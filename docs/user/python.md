@@ -22,26 +22,31 @@ the same standard capsules for consumers:
 
 ## Query composition
 
-Plans are immutable; these calls return new plans and bind fields/types before
+Each query call returns a new plan. Rows are processed when you call
+`collect()`, `stream()` or `sink_parquet()`. Fields and types are checked before
 execution. `query.schema` inspects output fields and `query.explain()` describes
 the plan without pulling input batches. Parquet scan construction reads file
 metadata.
 
 ```python
-grouped = session.from_arrow(pa.record_batch({
-    "key": [1, 1, 2], "value": [10, None, 30],
-})).group_by("key").agg(
-    qe.col("value").sum().alias("total"),
-    qe.count_rows().alias("rows"),
-)
-finished = grouped.filter(qe.col("total") > 20).select("key", "total").limit(1)
-assert pa.table(finished.collect()).to_pydict() == {"key": [2], "total": [30]}
+import pyarrow as pa
+import quixote as qe
+
+with qe.Runtime() as runtime, qe.Session(runtime) as session:
+    grouped = session.from_arrow(pa.record_batch({
+        "key": [1, 1, 2], "value": [10, None, 30],
+    })).group_by("key").agg(
+        qe.col("value").sum().alias("total"),
+        qe.count_rows().alias("rows"),
+    )
+    finished = grouped.filter(qe.col("total") > 20).select("key", "total").limit(1)
+    result = finished.collect()
+assert pa.table(result).to_pydict() == {"key": [2], "total": [30]}
 ```
 
-This fragment belongs inside a live `Session`; it uses the imports from the
-quickstart. Group order is unspecified. Filtering/projection/reductions after an
-aggregate remain one query execution. `limit(n)` applies at its position in the
-plan: limit then filter may return fewer rows than filter then limit.
+Group order is unspecified. You can filter, select, limit or aggregate again
+after a grouped result. Operations run in their written order: limit then
+filter can return fewer rows than filter then limit.
 
 Use `&`, `|` and `~` with parenthesized comparisons; Python `and`, `or`, `not`
 and chained comparisons cannot build expression trees. Use `datetime.date` and

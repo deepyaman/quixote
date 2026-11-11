@@ -5,25 +5,27 @@ SDK's `Quixote::parquet` component and include `<quixote/parquet.h>`.
 
 ## Read, query and write
 
-```python
-from pathlib import Path
-import pyarrow as pa
-import quixote as qe
+This complete example creates its own input, filters it, writes a second file
+and reads the result. It cleans up its temporary files when finished.
+The source distribution supplies it as `examples/parquet_roundtrip.py`:
 
-with qe.Runtime(cpu_threads=2, io_threads=2) as runtime, qe.Session(runtime) as session:
-    query = session.scan_parquet(Path("input.parquet"), columns=["x"])
-    selected = query.filter(qe.col("x") < 512).select("x").limit(100)
-    print(pa.table(selected.collect()))
-    selected.sink_parquet("output.parquet")
+```python
+--8<-- "examples/parquet_roundtrip.py"
 ```
 
-The input file must already exist and remain unchanged while the query exists.
-The writer defaults to `overwrite=False`; an existing destination is an error.
-PyArrow above displays the result, not execution or Parquet decoding.
+Expected result: `{"id": [1, 3], "value": [10, 30]}`. PyArrow supplies the input
+array and displays the output; Quixote reads, queries and writes the files.
+
+For your own file, use `session.scan_parquet("input.parquet", columns=["x"])`
+inside a live session. Keep the input unchanged while the query exists. Write
+with `query.sink_parquet("output.parquet")`. An existing destination is an
+error unless you explicitly pass `overwrite=True`.
 
 `columns=None` selects every field. An explicit list defines order and can omit
 unsupported flat fields in a wider schema. Every expression's input column must
 be selected. `columns=[]` preserves row counts without reading value columns.
+
+## Supported files
 
 | File feature | Reader | Writer |
 | --- | --- | --- |
@@ -77,7 +79,7 @@ revenue = selected.select(
 print(pa.table(revenue.collect()))
 ```
 
-Run inside a live session with the imports from the first example. Revenue is
+Run inside a live session with `import pyarrow as pa` and `import quixote as qe`. Revenue is
 decimal128(38, 4) for the usual Q6 decimal inputs. The supplied tiny
 `tests/fixtures/tpch_q6.parquet` fixture returns exactly **19.0000**; a real
 lineitem file has its own result. `examples/tpch/generate_q6.py` uses a separate

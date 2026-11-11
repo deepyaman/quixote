@@ -37,6 +37,11 @@ Keep existing performance gates open; research checkpoints do not replace delive
 - Work inline. No delegation or stacked PRs unless requested.
 - Use Kata project `quixote`; run `kata quickstart` for its contract. Record
   measured results and limitations in Kata and the development status.
+- Keep `docs/user` short, task-oriented and written in plain language. Include
+  runnable files from `examples/` rather than maintaining duplicate code blocks.
+  Zensical generates the agent index and expanded Markdown from those same pages;
+  do not add a separate agent guide or documentation generator. Check the strict
+  build, installed examples and served human/agent entry points when they change.
 - Commit completed, verified work on its feature branch under the Git policy
   above. Preserve source hashes for earlier qualification and performance
   evidence; commits identify subsequent source changes.

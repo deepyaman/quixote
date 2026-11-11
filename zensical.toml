@@ -1,6 +1,8 @@
 [project]
 site_name = "Quixote"
-site_description = "An embeddable C++20 query engine with a lazy Python API and Arrow interchange."
+site_description = "Query Arrow data and Parquet files from Python or C++."
+# Canonical deployment target; building the guide does not publish it.
+site_url = "https://wesm.github.io/quixote/"
 docs_dir = "docs/user"
 site_dir = "build/docs/site"
 watch = ["examples"]
@@ -10,9 +12,22 @@ nav = [
   { "Python" = "python.md" },
   { "C++" = "cpp.md" },
   { "Parquet" = "parquet.md" },
-  { "Semantics and limits" = "semantics.md" },
+  { "Behavior and limits" = "semantics.md" },
 ]
 
 [project.markdown_extensions.pymdownx.snippets]
 check_paths = true
+
+[project.theme]
+features = ["content.action.copy"]
+
+[project.plugins.llmstxt]
+# Keep the downloaded guide usable at any host or preview path.
+base_url = "."
+full_output = "llms-full.txt"
+
+[project.plugins.llmstxt.sections]
+Start = ["index.md", "installation.md"]
+Queries = ["python.md", "cpp.md", "parquet.md"]
+Behavior = ["semantics.md"]
 

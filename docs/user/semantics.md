@@ -1,4 +1,4 @@
-# Semantics and limits
+# Behavior and limits
 
 ## Values and reductions
 
@@ -19,7 +19,8 @@ precision 38 and preserves the input scale. There are no implicit numeric casts.
 Strings, float arithmetic, division, average, joins, sorting and spilling are
 not implemented.
 
-Arithmetic/comparisons propagate nulls. Filters keep valid true values.
+Arithmetic and comparisons with a null return null. Filters keep only true,
+non-null values.
 `false & null` is false and `true | null` is true; the other value/null cases
 remain null. Boolean operations evaluate both arguments. A decisive boolean
 does not suppress an arithmetic failure in the other argument; null tests also
@@ -55,22 +56,26 @@ Closing a runtime drains its sessions and executors. Close is idempotent.
 
 ## Memory budgets
 
-The query budget **Q** covers working buffers, execution state, scratch and
-undelivered output. `collect()` must fit its whole output inside Q. A streaming
-batch moves to caller-held bytes **H** when delivered, so keeping earlier batches
-does not block the next pull. Slices retain their backing allocation's full
-capacity; aliases count it once.
+Each query has a working memory budget. It covers execution state, temporary
+buffers and results that have not been handed to the caller.
 
-The runtime limit **R** controls admission. A request fails immediately when
-Q exceeds R or when caller-held results leave too little capacity; release
-results and retry. Otherwise it may wait for active reservations. Smaller fitting
-queries may pass a larger queued request; starvation freedom is not promised.
-An already admitted stream keeps progressing even if H later exceeds R.
+- `collect()` keeps the whole result inside this budget until completion.
+- `stream()` hands over one batch at a time. Once delivered, a batch belongs to
+  the caller. Keeping earlier batches does not block the next pull.
+- A slice keeps its entire backing allocation alive; two views of the same
+  allocation count it once.
 
-**R is not a process-memory cap.** Imported data, caller-owned plans/producers,
-some metadata, adapter/codec allocations and allocator overhead are outside Q
-or reported only as logical sizes. No spilling is available. A growing table or
-dictionary can fail the current query with `ResourceLimitError`.
+The runtime's `memory_limit` controls which queries can start. A query reserves
+its full working budget at admission. A request fails immediately if its budget
+exceeds the runtime limit, or if results you still hold leave too little space.
+Release those results and retry. If active queries are the blocker, it may wait.
+Smaller fitting queries can pass a larger waiting query.
+
+An admitted stream keeps progressing even if the results you hold grow beyond
+the runtime limit. **The runtime limit is not a cap on process memory.** Imported
+Arrow data, some metadata, adapter/codec allocations and allocator overhead are
+outside the working budget. The engine does not spill data to disk. A large
+page, dictionary or group table can exhaust the budget even when streaming.
 
 `runtime.stats()` / C++ `MemoryStats` expose `active_reserved_bytes`,
 `working_live_bytes`, `held_bytes`, `imported_logical_bytes` and
@@ -85,3 +90,14 @@ Ctrl-C uses `KeyboardInterrupt`. Other binding/type/I/O/unsupported failures map
 to ordinary Python exceptions. C++ uses exported `EngineError` with an `ErrorCode`.
 Arrow C callbacks never propagate C++ exceptions: check status/error text and
 release all exported objects.
+
+## Common problems
+
+| Problem | Next step |
+| --- | --- |
+| Import has no `Runtime` or `Session` | Check `quixote.__file__` in the interpreter you run. Use an isolated environment with `quixote-engine`; the unrelated `quixote` distribution shares the import name. |
+| A query exceeds its budget | Use streaming for a large output, or increase the query budget and runtime limit together. Streaming still needs enough working memory for pages and group tables. |
+| A second query cannot start while you hold results | Release unneeded results and retry. Raising the runtime limit allows more admission space. |
+| An imported stream cannot run a second time | Import the producer again. A PyArrow RecordBatch input is repeatable; an imported Table uses its one-shot stream interface. |
+| A Parquet field is unsupported | Select supported numeric/date fields with `columns=[...]`; see the [file matrix](parquet.md#supported-files). |
+| Output already exists | Choose another path or explicitly pass `overwrite=True`. Failed writes preserve the existing destination. |

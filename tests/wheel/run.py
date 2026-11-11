@@ -67,6 +67,7 @@ def main():
         os.environ["QUIXOTE_TEST_PARQUET"] = "1"
         run(*python, "-m", "pytest", "tests/python", "-q", "--junitxml=checks.xml")
         run(*python, ROOT / "examples/getting_started.py")
+        run(*python, ROOT / "examples/parquet_roundtrip.py")
         suite = ET.parse("checks.xml").getroot().find("testsuite")
         assert suite is not None
         counts = {key: int(suite.attrib[key]) for key in ["tests", "errors", "failures", "skipped"]}

@@ -18,6 +18,10 @@ uv run --no-sync zensical build --strict
 uv run --no-sync zensical serve
 ```
 
+The build also provides `llms.txt`, expanded Markdown for each page, and
+`llms-full.txt` for agents. Python and Parquet examples in the guide are runnable
+files under `examples/`.
+
 ```python
 import pyarrow as pa
 import quixote as qe
@@ -67,7 +71,8 @@ with a separate DuckDB tool, then execute through Quixote's installed query API.
 - [Provenance and qualification limits](docs/provenance.md)
 - [Development ledger](docs/development-progress.md)
 
-Development uses the feature branch in [wesm/quixote](https://github.com/wesm/quixote).
+Development uses feature branches and PRs against `main` in
+[wesm/quixote](https://github.com/wesm/quixote).
 Run `uv run --no-sync python scripts/workspace.py check` before building. Reuse
 the CMake preset directories; compilation uses a shared 8 GiB ccache. Completed
 research artifacts live in verified compressed bundles, rather than accumulated
