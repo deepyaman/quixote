@@ -77,6 +77,14 @@ jobs:
         with:
           name: quixote-source
           path: build/release/source
+      - name: Select Apple C++20 toolchain
+        if: runner.os == 'macOS'
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+        run: |
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          xcodebuild -version
+          xcrun clang++ --version
       - name: Prepare workspace-local tools
         env:
           CCACHE_ARCHIVE: ${{ matrix.ccache-archive }}

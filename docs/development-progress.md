@@ -12,6 +12,9 @@ Linux Python 3.14 source install runs both examples and the grouped query; all
 rebuilds the same 25 site files. Desktop/mobile navigation, search, Markdown copy
 and agent HTTP endpoints pass under a project subpath. Engine code is unchanged;
 new portable-wheel/Apple execution and deployment are separate gates.
+Hosted guide and source jobs pass. The Apple SDK build exposed the runner's
+older default C++ library; the workflow now selects Xcode 26.3 explicitly for
+SDK and wheel builds. Its hosted rerun remains pending.
 
 **Repository baseline and PR policy.** The user requested a single-commit
 `main` baseline from the current tree. The preceding 210-commit history ending

@@ -13,6 +13,10 @@ defaults to that deployment target and rejects lower targets from either the
 cache or environment. The Mac packaging override sets the same CMake target
 and wheel tag without requiring the release wrapper.
 
+The wheel workflow selects Xcode 26.3 explicitly for SDK and wheel qualification.
+The macOS 15 runner's default Xcode 16.4 lacks `std::jthread`, which the native
+tests use. Compiler selection does not raise the macOS 14.0 deployment target.
+
 CMake uses ccache when it is on `PATH` or installed as `prefix/ccache/ccache`.
 The launcher caps the shared host cache at 8 GiB and hashes compiler contents.
 Use the same launcher for research configurations; do not create a cache per
