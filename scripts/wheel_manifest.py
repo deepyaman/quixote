@@ -142,7 +142,7 @@ def write_manifest(source, artifacts, output):
         project = tomllib.loads(archive.extractfile(metadata).read().decode())["project"]
     version = Version(project["version"])
     expected = {(f"cp3{minor}", platform) for minor in range(11, 15)
-                for platform in ("manylinux_2_28_x86_64", "macosx_14_0_arm64")}
+                for platform in ("manylinux_2_28_x86_64", "macosx_15_0_arm64")}
     wheels = sorted(p for p in artifacts.rglob("*.whl") if "evidence" not in p.relative_to(artifacts).parts)
     require(len(wheels) == len(expected), "expected exactly eight wheels")
     sources, receipts = [], []

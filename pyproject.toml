@@ -53,7 +53,7 @@ BUILD_TESTING = false
 [[tool.scikit-build.overrides]]
 if.platform-system = "^darwin"
 inherit.cmake.define = "append"
-cmake.define.CMAKE_OSX_DEPLOYMENT_TARGET = "14.0"
+cmake.define.CMAKE_OSX_DEPLOYMENT_TARGET = "15.0"
 
 [tool.pytest.ini_options]
 testpaths = ["tests/python", "tests/tools"]
@@ -72,4 +72,4 @@ repair-wheel-command = "auditwheel repair --plat manylinux_2_28_x86_64 -w {dest_
 
 [tool.cibuildwheel.macos]
 archs = ["arm64"]
-environment = { MACOSX_DEPLOYMENT_TARGET = "14.0", CMAKE_BUILD_PARALLEL_LEVEL = "4" }
+environment = { MACOSX_DEPLOYMENT_TARGET = "15.0", CMAKE_BUILD_PARALLEL_LEVEL = "4" }

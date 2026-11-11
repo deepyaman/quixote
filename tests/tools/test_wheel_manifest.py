@@ -113,7 +113,7 @@ def candidates(tmp_path):
     wheels = tmp_path / "wheels"
     wheels.mkdir()
     records = []
-    for platform in ["manylinux_2_28_x86_64", "macosx_14_0_arm64"]:
+    for platform in ["manylinux_2_28_x86_64", "macosx_15_0_arm64"]:
         for minor in range(11, 15):
             abi = f"cp3{minor}"
             payload = f"native fixture {platform} {abi}".encode()

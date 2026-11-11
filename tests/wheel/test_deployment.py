@@ -20,9 +20,9 @@ def test_macos_rejects_unsupported_target(tmp_path, setting):
     command = ["cmake", "-S", str(root), "-B", str(tmp_path / "build"),
                "-G", "Ninja", "-DBUILD_TESTING=OFF"]
     if setting == "cache":
-        command += ["-DCMAKE_OSX_DEPLOYMENT_TARGET=11.0"]
+        command += ["-DCMAKE_OSX_DEPLOYMENT_TARGET=14.0"]
     else:
-        env["MACOSX_DEPLOYMENT_TARGET"] = "11.0"
+        env["MACOSX_DEPLOYMENT_TARGET"] = "14.0"
     result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60)
     assert result.returncode != 0, result.stdout + result.stderr
-    assert "Quixote requires macOS 14.0 or newer for libc++ PMR" in result.stderr
+    assert "Quixote requires macOS 15.0 or newer" in result.stderr

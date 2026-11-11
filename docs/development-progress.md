@@ -16,6 +16,13 @@ Hosted guide and source jobs pass. The Apple SDK build exposed the runner's
 older default C++ library; the workflow now selects Xcode 26.3 explicitly for
 SDK and wheel builds. Its hosted rerun remains pending.
 
+**Apple support floor.** Current source now requires macOS 15.0 (Sequoia),
+including standalone CMake, Python wheel builds and the release manifest.
+Native Apple tests reject macOS 14 through both cache and environment overrides;
+a default CMake build produces a Mach-O object with minimum OS 15.0.
+Earlier macOS 14 artifact records retain their original qualification scope.
+The updated Apple SDK/wheel cohort still needs hosted qualification.
+
 **Repository baseline and PR policy.** The user requested a single-commit
 `main` baseline from the current tree. The preceding 210-commit history ending
 at `ac84d8f` is retained locally at `refs/archive/pre-baseline-20261111`.

@@ -8,14 +8,14 @@ uv 0.13.0 and regular CPython 3.14.4 on Linux. Use uv for all Python commands. `
 Installations stay in this checkout;
 the host compiler and libc are not a hermetic release SDK.
 
-Apple builds require macOS 14.0 or newer for libc++ PMR. Standalone CMake
+Apple builds target macOS 15.0 (Sequoia) or newer. Standalone CMake
 defaults to that deployment target and rejects lower targets from either the
 cache or environment. The Mac packaging override sets the same CMake target
 and wheel tag without requiring the release wrapper.
 
 The wheel workflow selects Xcode 26.3 explicitly for SDK and wheel qualification.
 The macOS 15 runner's default Xcode 16.4 lacks `std::jthread`, which the native
-tests use. Compiler selection does not raise the macOS 14.0 deployment target.
+tests use. The compiler version and macOS deployment target are separate settings.
 
 CMake uses ccache when it is on `PATH` or installed as `prefix/ccache/ccache`.
 The launcher caps the shared host cache at 8 GiB and hashes compiler contents.
@@ -388,7 +388,7 @@ uv run --no-sync python scripts/build_wheels.py \
 
 For the full native matrix, omit `--only` and repeat `--python` with the four
 3.11–3.14 interpreter paths. The runner checks versions/architecture before
-building, targets macOS 14.0/arm64, repairs with delocate and tests the repaired
+building, targets macOS 15.0/arm64, repairs with delocate and tests the repaired
 wheel in a fresh uv environment. It reuses one cache under
 `build/release/native/source/`; the source archive must match those staged files
 on subsequent invocations. Output includes JUnit results and explicit CMake/Ninja
@@ -396,10 +396,10 @@ flags. Temporary test environments are removed; required wheels and evidence
 stay available for freezing. Current qualification scope is in
 [the status ledger](development-progress.md).
 
-The Apple floor is 14.0 because the engine imports libc++ PMR runtime symbols.
-libc++ deliberately omits PMR availability annotations, so compiling/linking for
-11.0 and passing delocate is insufficient. The runner checks the toolchain's
-PMR availability macro at the configured target before building. See
+The supported Apple floor is 15.0. The engine imports libc++ PMR runtime symbols;
+libc++ deliberately omits their availability annotations, so a successful link
+and delocate pass alone do not prove runtime availability. The runner checks the
+toolchain's PMR availability macro at the configured target before building. See
 [LLVM's availability definitions](https://github.com/llvm/llvm-project/blob/main/libcxx/include/__configuration/availability.h).
 
 For final candidate identity, qualification and eventual publication, follow

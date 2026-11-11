@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.28)
 if(CMAKE_HOST_APPLE AND "$ENV{MACOSX_DEPLOYMENT_TARGET}" STREQUAL "")
-  set(CMAKE_OSX_DEPLOYMENT_TARGET "14.0" CACHE STRING "Minimum macOS deployment version")
+  set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING "Minimum macOS deployment version")
 endif()
 file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/pyproject.toml" quixote_version_line
   REGEX "^version = \"[^\"]+\"$")
@@ -12,8 +12,8 @@ project(Quixote VERSION "${CMAKE_MATCH_2}" LANGUAGES C CXX)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/pyproject.toml")
 
-if(APPLE AND CMAKE_OSX_DEPLOYMENT_TARGET VERSION_LESS "14.0")
-  message(FATAL_ERROR "Quixote requires macOS 14.0 or newer for libc++ PMR")
+if(APPLE AND CMAKE_OSX_DEPLOYMENT_TARGET VERSION_LESS "15.0")
+  message(FATAL_ERROR "Quixote requires macOS 15.0 or newer")
 endif()
 
 include(cmake/Development.cmake)

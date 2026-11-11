@@ -53,10 +53,10 @@ describe the foundation and do not call for repeating those builds.
   proves publishing rights. If the import stays, document that the two
   distributions must not be coinstalled; use isolated environments.
 - **Runtime matrix:** regular CPython 3.11–3.14 on Linux x86-64 and native macOS
-  arm64: eight wheel cells. Proposed floors: `manylinux_2_28_x86_64` and macOS
-  14.0. C60's symbol audit found libc++ PMR imports requiring 14.0; the original
-  11.0 proposal is withdrawn. A successful lower-target link/delocate pass does
-  not prove that those runtime symbols exist. Prove the revised floor in milestone 4.
+  arm64: eight wheel cells. Supported floors: `manylinux_2_28_x86_64` and macOS
+  15.0 (Sequoia), following the maintainer's support decision. Earlier cohorts
+  targeted 14.0 after C60's PMR symbol audit rejected 11.0. Keep their recorded
+  identities; qualify new Apple wheels and SDKs at the 15.0 target in milestone 4.
   No abi3, free-threaded, Windows, Linux ARM, Intel Mac or universal2 claim yet.
 - **Tooling interpreter:** retain Python 3.14 for research/developer tools using
   `compression.zstd`. Qualify older package runtimes in separate uv environments;
@@ -240,7 +240,7 @@ new `.github/workflows/wheels.yml`; installed-package harness/tests and runbook.
   missing notices/stubs and wrong metadata in the local C65 collection. Standalone
   SDKs retain hidden-visibility typed exception checks. Optional native host-first
   codec/Arrow renewal has separate source-scoped receipts; finalize those below.
-- [x] Enforce the macOS 14 PMR floor in ordinary sdist and standalone CMake
+- [x] Enforce the supported macOS floor in ordinary sdist and standalone CMake
   builds as well as the release wrapper. Check a default source build and reject
   an explicitly unsupported target; a Mach-O deployment tag alone is insufficient.
 - [ ] Execute the candidate workflow on GitHub after an authorized remote update;
@@ -400,8 +400,8 @@ review; it does not satisfy a required performance gate or approve a release.
   PR for the pre-baseline history. Preserve automatic hooks and do not start
   manual reviews. Publication and merging remain separate actions.
 - [ ] Require all **eight** repaired wheel cells: CPython **3.11–3.14**, Linux
-  **x86-64 manylinux 2.28** and macOS **arm64 target 14.0**. Retain actual
-  execution OS versions; the Apple deployment target is not macOS 14 testing.
+  **x86-64 manylinux 2.28** and macOS **arm64 target 15.0**. Retain actual
+  execution OS versions; the Apple deployment target is not macOS 15 testing.
 - [ ] Require each host's standalone SDK/native/relocated-consumer gates and the
   complete source-bound wheel manifest. Confirm installed module and actual
   dependency identities. A skipped or unrun required cell remains incomplete.

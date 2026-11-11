@@ -19,10 +19,11 @@ needed. The candidate matrix covers regular CPython 3.11–3.14:
 | Platform | Candidate target | Execution qualification |
 | --- | --- | --- |
 | Linux x86-64 | manylinux 2.28 | Repaired wheels tested in glibc 2.28 |
-| Apple Silicon | macOS 14.0+ arm64 | Repaired wheels tested natively on macOS 26.6.2 |
+| Apple Silicon | macOS 15.0+ arm64 (Sequoia) | Updated target qualification pending |
 
-macOS 14 is the minimum supported target. Execution on macOS 14 itself has
-not been tested; native tests used macOS 26.6.2. Windows, Linux ARM, Intel Mac, free-threaded Python
+macOS 15 is the minimum supported target. Updated Apple wheels and execution on
+macOS 15 itself remain unqualified; earlier candidates were tested on macOS 26.6.2.
+Windows, Linux ARM, Intel Mac, free-threaded Python
 and Python 3.15 are not qualified. These are development candidates, not a final
 alpha release. Hosted release CI and final artifact qualification remain pending.
 
@@ -69,7 +70,7 @@ cmake --build build/sdk --parallel 4
 cmake --install build/sdk --prefix "$PWD/prefix" --component Development
 ```
 
-Apple source builds default to macOS 14 and reject lower targets. Parquet carries
+Apple source builds default to macOS 15 and reject lower targets. Parquet carries
 its private static Zstd/Thrift implementation; no external codec prefix is needed.
 Follow the [C++ quickstart](cpp.md) to consume the installed prefix.
 
