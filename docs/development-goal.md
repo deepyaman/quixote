@@ -39,8 +39,12 @@ correctness issue in the reviewed paths and adds the unresolved C69 Apple p99
 finding to the supplied release notes. It is not independent maintainer approval.
 All 343 packaged source members remain unchanged from C72.
 
-Next obtain maintainer release review and execute the prepared wheel/docs CI after an
-authorized remote update. C72 resolves the Linux artifact-retention gap
+PR #1 is merged. Its `5dfa8ec` cohort passed hosted Linux/Apple SDK, eight-wheel
+and source-bound guide qualification in run 43081524918. The next delivery step
+is a single verified `quixote-alpha-candidate` artifact and maintainer release
+approval. `scripts/release_bundle.py` supplies the repeatable assembly path;
+the ledger records its installed rehearsal and pending hosted assembly step.
+C72 resolves the Linux artifact-retention gap
 (`quixote#94ca`), including real runtime/repair failures and container-owned
 metadata cleanup; it does not retroactively supply C71's missing files. C68 already
 adds native SDK/relocated-consumer gates to that workflow. C66's optional Arrow/TBB
@@ -79,9 +83,9 @@ separate, open commitments.
 | 1 | Self-contained sdist, wheel and relocated C++ SDK execute a Parquet read/query/write round trip | Locally delivered | quixote#mr16 |
 | 2 | Inspectable schemas/types, typed Python bindings and ordinary nullable expressions through both APIs | Locally delivered | quixote#bw23 |
 | 3 | Filter/project/limit after aggregation within one bounded execution | Locally delivered | quixote#23xk |
-| 4 | Qualified CPython 3.11–3.14 wheel candidates for Linux x86-64 and native Apple Silicon | Eight local cells tested; hosted CI pending | quixote#aa8d |
-| 5 | Minimal Zensical user site with executable Python and C++ quickstarts | Six pages locally verified; hosted build pending | quixote#03sa |
-| 6 | One immutable alpha candidate with artifact qualification and an explicit release checklist | Local kit prepared; maintainer review and hosted results pending | quixote#k8g6 |
+| 4 | Qualified CPython 3.11–3.14 wheel candidates for Linux x86-64 and native Apple Silicon | Eight hosted cells pass; Linux/Apple SDKs pass | quixote#aa8d |
+| 5 | Minimal Zensical user site with executable Python and C++ quickstarts | Source-bound hosted guide passes | quixote#03sa |
+| 6 | One immutable alpha candidate with artifact qualification and an explicit release checklist | Hosted cohort assembled/rehearsed; automatic bundle and release approval pending | quixote#k8g6 |
 
 The work plan records which milestones are locally delivered and which checks
 remain open; this table is not a claim of hosted execution or publication.

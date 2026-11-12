@@ -1,0 +1,139 @@
+"""Assemble usable artifacts without rebuilding or changing qualified bytes."""
+from compression import zstd
+import hashlib
+import importlib.util
+import io
+import json
+from pathlib import Path
+import shutil
+import tarfile
+import zipfile
+
+import pytest
+
+from test_wheel_manifest import candidates
+
+
+@pytest.fixture
+def artifacts(candidates, tmp_path):
+    source, wheels = candidates
+    root = tmp_path / "artifacts"
+    (root / "quixote-source").mkdir(parents=True)
+    shutil.move(source, root / "quixote-source" / source.name)
+    lines = (wheels / "build.log").read_text().splitlines()
+    for platform in ("linux", "macos"):
+        target = root / f"quixote-wheels-{platform}" / platform
+        (target / "evidence").mkdir(parents=True)
+        for wheel in wheels.glob("*.whl"):
+            if ("macosx" in wheel.name) == (platform == "macos"):
+                shutil.move(wheel, target / wheel.name)
+        suffix = "darwin" if platform == "macos" else "linux"
+        for record in (wheels / "evidence").glob(f"*-{suffix}"):
+            shutil.move(record, target / "evidence" / record.name)
+        receipts = [line for line in lines if line.startswith("QUIXOTE_WHEEL_INTEROP_OK ")
+                    and json.loads(line.split(" ", 1)[1])["checks"]["skipped"] == int(platform == "macos")]
+        (target / "build.log").write_text("\n".join([lines[0], *receipts]) + "\n")
+    guide = root / "quixote-release-docs/quixote_engine-0.1.0a1/build/docs/site"
+    guide.mkdir(parents=True)
+    (guide / "index.html").write_bytes(b"<h1>Quixote</h1>")
+    (guide / "llms.txt").write_bytes(b"Guide for agents\n")
+    for platform in ("linux", "macos"):
+        sdk = root / f"quixote-sdk-{platform}" / "sdk-qualified"
+        prefix = sdk / "relocated-parquet"
+        (prefix / "lib/cmake/Quixote").mkdir(parents=True)
+        (prefix / "lib/cmake/Quixote/QuixoteConfig.cmake").write_bytes(b"SDK config")
+        (prefix / "lib/libquixote_core.a").write_bytes(platform.encode())
+        for name in ("dev", "parquet", "consumer-core", "consumer-parquet",
+                     "consumer-parquet-core-only"):
+            payload = b"qualified consumer image"
+            archive = sdk / f"native-{name}.tar.zst"
+            with zstd.open(archive, "wb") as stream:
+                with tarfile.open(fileobj=stream, mode="w|") as tar:
+                    member = tarfile.TarInfo("consumer")
+                    member.size = len(payload)
+                    tar.addfile(member, io.BytesIO(payload))
+            archive.with_suffix("").with_suffix(".json").write_text(json.dumps({
+                "archive_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
+                "members": {"consumer": hashlib.sha256(payload).hexdigest()},
+                "retired_images": {}, "tests": {"tests": [{"name": "consumer"}]},
+            }))
+    return root
+
+
+@pytest.fixture
+def bundle_tool(monkeypatch):
+    root = Path(__file__).resolve().parents[2]
+    monkeypatch.syspath_prepend(str(root / "scripts"))
+    spec = importlib.util.spec_from_file_location("release_bundle", root / "scripts/release_bundle.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_bundle_preserves_installed_payloads_and_records_all_bytes(artifacts, bundle_tool, tmp_path):
+    output = tmp_path / "bundle"
+    bundle_tool.build_bundle(artifacts, output, revision="a" * 40,
+                             run_url="https://github.com/example/quixote/actions/runs/123")
+    assert len(list((output / "wheels/linux").glob("*.whl"))) == 4
+    assert len(list((output / "wheels/macos").glob("*.whl"))) == 4
+    assert (output / "sdk/linux/lib/libquixote_core.a").read_bytes() == b"linux"
+    assert (output / "sdk/macos/lib/libquixote_core.a").read_bytes() == b"macos"
+    assert (output / "docs/index.html").read_bytes() == b"<h1>Quixote</h1>"
+    assert (output / "examples/getting_started.py").read_bytes() == b"print('quickstart')\n"
+    assert (output / "data/tpch_q6.parquet").read_bytes() == b"fixture parquet"
+    receipt = json.loads((output / "qualification.json").read_text())
+    assert receipt["revision"] == "a" * 40
+    assert receipt["run_url"].endswith("/123")
+    assert receipt["version"] == "0.1.0a1"
+    for line in (output / "SHA256SUMS").read_text().splitlines():
+        digest, name = line.split("  ", 1)
+        assert hashlib.sha256((output / name).read_bytes()).hexdigest() == digest
+    assert {line.split("  ", 1)[1] for line in (output / "SHA256SUMS").read_text().splitlines()} == {
+        str(path.relative_to(output)) for path in output.rglob("*")
+        if path.is_file() and path.name != "SHA256SUMS"}
+    with pytest.raises(FileExistsError):
+        bundle_tool.build_bundle(artifacts, output, revision="b" * 40, run_url="other")
+    assert json.loads((output / "qualification.json").read_text()) == receipt
+
+
+@pytest.mark.parametrize("fault", ["wheel", "sdk", "capsule", "native-member", "empty-native", "guide"])
+def test_failed_input_leaves_no_candidate(artifacts, bundle_tool, tmp_path, fault):
+    if fault == "wheel":
+        next((artifacts / "quixote-wheels-linux/linux").glob("*.whl")).write_bytes(b"changed wheel")
+    elif fault == "sdk":
+        shutil.rmtree(artifacts / "quixote-sdk-macos/sdk-qualified/relocated-parquet")
+    elif fault == "capsule":
+        (artifacts / "quixote-sdk-linux/sdk-qualified/native-parquet.tar.zst").write_bytes(b"changed image")
+    elif fault in ("native-member", "empty-native"):
+        path = artifacts / "quixote-sdk-linux/sdk-qualified/native-parquet.json"
+        record = json.loads(path.read_text())
+        if fault == "native-member":
+            record["members"]["consumer"] = "0" * 64
+        else:
+            record["tests"]["tests"] = []
+        path.write_text(json.dumps(record))
+    else:
+        (artifacts / "quixote-release-docs/quixote_engine-0.1.0a1/build/docs/site/index.html").unlink()
+    output = tmp_path / "bundle"
+    with pytest.raises((ValueError, FileNotFoundError, zipfile.BadZipFile)):
+        bundle_tool.build_bundle(artifacts, output, revision="a" * 40, run_url="fixture")
+    assert not output.exists()
+
+
+def test_source_examples_cannot_write_outside_candidate(artifacts, bundle_tool, tmp_path):
+    source, = (artifacts / "quixote-source").glob("*.tar.gz")
+    before = hashlib.sha256(source.read_bytes()).hexdigest()
+    with tarfile.open(source) as archive:
+        files = [(member, archive.extractfile(member).read()) for member in archive]
+    with tarfile.open(source, "w:gz") as archive:
+        for member, data in files:
+            archive.addfile(member, io.BytesIO(data))
+        member = tarfile.TarInfo("quixote_engine-0.1.0a1/examples/../../../escaped")
+        member.size = 7
+        archive.addfile(member, io.BytesIO(b"escaped"))
+    after = hashlib.sha256(source.read_bytes()).hexdigest()
+    for log in artifacts.glob("quixote-wheels-*/*/build.log"):
+        log.write_text(log.read_text().replace(before, after))
+    with pytest.raises(ValueError, match="source archive path"):
+        bundle_tool.build_bundle(artifacts, tmp_path / "bundle", revision="a" * 40, run_url="fixture")
+    assert not (tmp_path / "escaped").exists()

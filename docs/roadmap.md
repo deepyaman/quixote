@@ -1,7 +1,8 @@
 # Installable alpha implementation plan
 
-Updated 2026-11-11. Status: local 0.1.0a1 source, eight wheels, both SDKs and
-user docs are tested. Hosted CI and final alpha review remain open.
+Updated 2026-11-12. Status: the reviewed 0.1.0a1 source passes hosted eight-wheel,
+both SDK and source-bound guide checks. Automatic handoff assembly and final
+release approval remain open.
 Implements the [active goal](development-goal.md), tracked as `quixote#hmn6`.
 Work inline, milestone by milestone, under the repository's existing restrictions.
 
@@ -392,24 +393,21 @@ review; it does not satisfy a required performance gate or approve a release.
 `scripts/macos_wheels.py`, `scripts/wheel_manifest.py`,
 `scripts/qualify_install.py`, `tests/wheel/` and `zensical.toml`.
 
-- [ ] Execute the prepared workflows for the source under review. The initial
-  handoff was pushed and dispatched on November 11; its documentation preview
-  passed and wheel qualification was still running at the recorded status check.
-  The user then requested a single-commit `main` baseline. Future changes use
-  feature branches and draft PRs under `AGENTS.md`; do not open a retrospective
-  PR for the pre-baseline history. Preserve automatic hooks and do not start
-  manual reviews. Publication and merging remain separate actions.
-- [ ] Require all **eight** repaired wheel cells: CPython **3.11–3.14**, Linux
+- [x] Execute the prepared workflows for the source under review. PR #1's
+  `5dfa8ec` passes run 43081524918; the source-bound guide and both hosts pass.
+  Continue through feature branches and PRs under `AGENTS.md`. Publication and
+  merging remain separate actions.
+- [x] Require all **eight** repaired wheel cells: CPython **3.11–3.14**, Linux
   **x86-64 manylinux 2.28** and macOS **arm64 target 15.0**. Retain actual
   execution OS versions; the Apple deployment target is not macOS 15 testing.
-- [ ] Require each host's standalone SDK/native/relocated-consumer gates and the
+- [x] Require each host's standalone SDK/native/relocated-consumer gates and the
   complete source-bound wheel manifest. Confirm installed module and actual
   dependency identities. A skipped or unrun required cell remains incomplete.
-- [ ] Require the wheel workflow's strict Zensical build inside the common
+- [x] Require the wheel workflow's strict Zensical build inside the common
   extracted sdist and its six-page `quixote-release-docs` artifact. The separate
   docs workflow checks the checkout preview. Keep deployment disabled. Reuse the installed quickstart checks;
   no additional theme, API generator or documentation framework is needed.
-- [ ] Inspect results once when available, retain artifacts before their
+- [x] Inspect results once when available, retain artifacts before their
   seven-day expiry, and record run/source identities. Do not poll unless asked.
   Fix real failures through the existing tools and focused regressions.
 
@@ -428,6 +426,9 @@ release notes and the source-bound handoff manifest.
 - [ ] Deliver one clearly indexed source, eight wheels, both SDKs, guide,
   notices, checksums, rebuild commands and execution receipts. Reuse canonical
   artifacts; do not retain another set of full build trees or environments.
+  The shared `scripts/release_bundle.py` assembler is rehearsed locally against
+  the successful hosted cohort; its new `quixote-alpha-candidate` CI output
+  still needs a hosted run.
 - [ ] Confirm the final artifact instructions cover wheel installation with uv,
   lazy query construction/inspection, collect/stream, Parquet round trip,
   relocated CMake consumption and exact Q6 **19.0000**. Renew installed checks

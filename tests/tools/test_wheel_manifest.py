@@ -107,9 +107,16 @@ def candidates(tmp_path):
     source = tmp_path / "quixote_engine-0.1.0a1.tar.gz"
     project = b'[project]\nname="quixote-engine"\nversion="0.1.0a1"\nrequires-python=">=3.11"\n'
     with tarfile.open(source, "w:gz") as archive:
-        member = tarfile.TarInfo("quixote_engine-0.1.0a1/pyproject.toml")
-        member.size = len(project)
-        archive.addfile(member, io.BytesIO(project))
+        files = {"pyproject.toml": project, "LICENSE": b"fixture license",
+                 "NOTICE": b"fixture notice",
+                 "examples/getting_started.py": b"print('quickstart')\n",
+                 "examples/parquet_roundtrip.py": b"print('roundtrip')\n",
+                 "examples/cpp/main.cc": b"int main() {}\n",
+                 "tests/fixtures/tpch_q6.parquet": b"fixture parquet"}
+        for name, data in files.items():
+            member = tarfile.TarInfo("quixote_engine-0.1.0a1/" + name)
+            member.size = len(data)
+            archive.addfile(member, io.BytesIO(data))
     wheels = tmp_path / "wheels"
     wheels.mkdir()
     records = []

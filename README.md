@@ -78,11 +78,11 @@ the CMake preset directories; compilation uses a shared 8 GiB ccache. Completed
 research artifacts live in verified compressed bundles, rather than accumulated
 unpacked build trees. See [workspace upkeep](docs/development.md#workspace-upkeep).
 
-Local candidate wheels are qualified for regular CPython 3.11–3.14 on Linux
-x86-64 and native Apple Silicon. Current source targets manylinux 2.28 and
-macOS 15 (Sequoia). Earlier Apple candidates targeted macOS 14 and ran on
-macOS 26.6.2; the new minimum needs fresh wheel qualification. Hosted CI and
-final alpha qualification remain pending. The numeric reader is qualified against an offline corpus from
+Hosted candidate wheels pass for regular CPython 3.11–3.14 on Linux x86-64
+(manylinux 2.28) and Apple Silicon (macOS 15 Sequoia; tested on 15.8.2).
+The wheel workflow produces a `quixote-alpha-candidate` bundle with install
+instructions, source, wheels, C++ SDKs, examples, guide and checksums. Publication
+and final release approval remain separate. The numeric reader is qualified against an offline corpus from
 multiple writers, and the bounded writer is cross-read by Arrow, DuckDB and
 Polars. Broader throughput, parallel compressed writing and Apple performance
 work remain open. This numeric subset does not yet cover all TPC-H physical plans.

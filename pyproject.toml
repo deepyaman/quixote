@@ -41,6 +41,7 @@ sdist.include = [
   "/scripts/loaded_libraries.py",
   "/scripts/macos_wheels.py",
   "/scripts/wheel_manifest.py",
+  "/scripts/release_bundle.py", "/docs/release-bundle.md", "/docs/releases/0.1.0a1.md",
   "/zensical.toml", "/docs/user/**",
 ]
 sdist.exclude = ["/tests/tools/**", "**/__pycache__/**", "**/*.pyc"]

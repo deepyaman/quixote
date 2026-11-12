@@ -23,7 +23,7 @@ jobs:
         run: |
           uv python install --no-bin 3.14.4
           uv sync --frozen --no-install-project --group release --group docs
-          uv run --no-sync pytest tests/tools/test_workspace.py tests/tools/test_wheel_manifest.py tests/tools/test_build_wheels.py tests/tools/test_macos_wheels.py -q
+          uv run --no-sync pytest tests/tools/test_workspace.py tests/tools/test_wheel_manifest.py tests/tools/test_build_wheels.py tests/tools/test_macos_wheels.py tests/tools/test_release_bundle.py -q
           uv run --no-sync python scripts/workspace.py check
           uv build --sdist --out-dir build/release/source
       - name: Build release guide from the common source
@@ -175,24 +175,25 @@ jobs:
           enable-cache: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: quixote-source
-          path: build/release/source
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: quixote-wheels-*
-          path: build/release/candidates
-          merge-multiple: true
+          pattern: quixote-*
+          path: build/release/artifacts
       - name: Verify complete candidate set and execution identities
         run: |
           uv python install --no-bin 3.14.4
           uv sync --frozen --no-install-project --group release
-          uv run --no-sync python scripts/wheel_manifest.py \
-            --source build/release/source/*.tar.gz \
-            --artifacts build/release/candidates \
-            --output build/release/manifest.json
+          uv run --no-sync python scripts/release_bundle.py \
+            --artifacts build/release/artifacts --output build/release/alpha \
+            --revision "$GITHUB_SHA" \
+            --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: quixote-wheel-manifest
-          path: build/release/manifest.json
+          path: build/release/alpha/wheel-manifest.json
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: quixote-alpha-candidate
+          path: build/release/alpha/
           if-no-files-found: error
           retention-days: 7

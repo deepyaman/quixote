@@ -19,7 +19,7 @@ Before freezing an alpha, record these decisions in its release receipt:
 | CMake version | Numeric release base agrees with Python (`0.1.0` for that alpha) |
 | Source identity | Source archive filename and SHA256; Git revision and any patch identity |
 | Toolchain | Compiler, standard library, SDK, CMake/Ninja, uv, lockfile and build flags |
-| Platforms | CPython 3.11–3.14; Linux x86-64 manylinux 2.28; macOS arm64 target 14 |
+| Platforms | CPython 3.11–3.14; Linux x86-64 manylinux 2.28; macOS arm64 target 15 |
 | Actual execution | Name the OS/runtime used; a deployment target is not an OS execution result |
 
 Do not change identity after qualification and keep using the old receipts.
@@ -67,21 +67,24 @@ artifact metadata; do not hand-edit wheel filenames or deployment tags.
    remain. Metadata updates use atomic replacement because container-created
    receipts can be owned by root. C72 qualifies this path with successful cells
    and real runtime/repair failures, resolving `quixote#94ca`.
-5. Collect both host outputs under `build/release/candidates`, with precisely
-   eight wheels and their original build logs. Validate them against the source:
+5. Download all artifacts from one completed wheel run and assemble a new
+   candidate directory:
 
    ```sh
-   uv run --no-sync python scripts/wheel_manifest.py \
-     --source build/release/source/<source-archive>.tar.gz \
-     --artifacts build/release/candidates \
-     --output build/release/manifest.json
+   gh run download <run-id> --dir build/release/artifacts
+   uv run --no-sync python scripts/release_bundle.py \
+     --artifacts build/release/artifacts --output build/release/candidate \
+     --revision <source-revision> \
+     --run-url https://github.com/<owner>/<repo>/actions/runs/<run-id>
    ```
 
-   Replace the source placeholder with the frozen filename. The output must not
-   already exist. Preserve a failed collection and diagnose it; do not edit its
-   logs into passing receipts. The collector checks each cell's actual XML and
-   flags against its artifact hashes and executed module; keep `evidence/`
-   alongside its canonical wheels when collecting or restoring the cohort.
+   Replace the placeholders with the producer's actual run and revision. Reuse
+   the same command locally and in CI. It validates all eight wheels against the
+   source and execution receipts, verifies the native capsules, and preserves
+   SDKs, guide, runnable examples, notices and checksums. Existing output is never
+   replaced; failed assembly leaves no candidate directory. Preserve failed
+   inputs rather than editing receipts. CI uploads `quixote-alpha-candidate`
+   alongside the separate producer artifacts and wheel manifest.
 6. Complete the roadmap's final native/sanitizer, installed SDK, cancellation,
    write-cleanup, retained-output and exact-Q6 gates on Linux and Apple. Use the
    bounded CTest runner for sanitizer suites. Review changed engine paths against
@@ -97,19 +100,17 @@ the release receipt.
 
 ## Reviewable handoff
 
-The current local handoff is `build/release/alpha`. It contains the C72 source
-and eight wheels, C71's exact relocated SDKs and guide, notices, release notes,
-qualification scopes and checksums. Frozen artifacts are hardlinked: never edit
-them in place. Recreate a candidate from the hashes in its `qualification.json`
-and `SHA256SUMS`; changing source requires a new qualification scope. C73's Linux
-rehearsal executes both quickstarts and Q6 from that directory without research
-paths. Hosted run identities and final branch review remain open.
+Download `quixote-alpha-candidate` from a successful Wheel candidates run. Its
+README contains index-free wheel installation, both Python examples, exact Q6,
+a relocated C++ SDK example and a local guide command. `qualification.json`
+identifies the source and producer run; `wheel-manifest.json` connects all cells
+to their executed modules. `SHA256SUMS` covers every supplied file.
 
-C74 records an inline source/release review and adds the known C69 Apple native
-SDK latency finding to the supplied release notes. It changes no packaged source
-or binary. Its kit index supersedes C73 only for `RELEASE-NOTES.md`/`SHA256SUMS`;
-historical C73 metadata remains recoverable. Maintainer branch review and actual
-hosted runs remain required.
+Retain the original cohort unchanged. Reassemble from the exact producer inputs;
+do not relabel a previous source or binary as newly qualified. The November 11
+local C71/C72 kit remains historical evidence with its original source scope.
+The ledger records the current hosted cohort and handoff rehearsal. Merging
+source changes does not itself approve a release or publish a package.
 
 Review the advertised workflows against these installed checks before handoff.
 Use the candidate's own sources and receipts; finding a test in the checkout

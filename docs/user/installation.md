@@ -19,13 +19,16 @@ needed. The candidate matrix covers regular CPython 3.11–3.14:
 | Platform | Candidate target | Execution qualification |
 | --- | --- | --- |
 | Linux x86-64 | manylinux 2.28 | Repaired wheels tested in glibc 2.28 |
-| Apple Silicon | macOS 15.0+ arm64 (Sequoia) | Updated target qualification pending |
+| Apple Silicon | macOS 15.0+ arm64 (Sequoia) | Repaired wheels tested natively on macOS 15.8.2 |
 
-macOS 15 is the minimum supported target. Updated Apple wheels and execution on
-macOS 15 itself remain unqualified; earlier candidates were tested on macOS 26.6.2.
-Windows, Linux ARM, Intel Mac, free-threaded Python
+macOS 15 is the minimum supported target. Windows, Linux ARM, Intel Mac, free-threaded Python
 and Python 3.15 are not qualified. These are development candidates, not a final
-alpha release. Hosted release CI and final artifact qualification remain pending.
+alpha release. Check the supplied qualification receipt for the exact source and
+execution results.
+
+The `quixote-alpha-candidate` artifact from a successful Wheel candidates CI run
+bundles all eight wheels, both C++ SDKs, examples and this guide. Its `README.md`
+gives commands to install from the bundle without a package index.
 
 For the Python quickstart, add the optional consumer:
 
