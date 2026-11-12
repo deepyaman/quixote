@@ -49,8 +49,10 @@ def build_bundle(artifacts, output, *, revision, run_url):
                          "consumer-parquet-core-only"):
                 verify_native_capsule(qualified / f"native-{name}.json")
             prefix = qualified / "relocated-parquet"
-            require((prefix / "lib/cmake/Quixote/QuixoteConfig.cmake").is_file(),
-                    f"missing relocated SDK: {platform}")
+            expected = json.loads((qualified / "installed-parquet.json").read_text())["files"]
+            actual = {path.relative_to(prefix).as_posix(): digest(path)
+                      for path in prefix.rglob("*") if path.is_file()}
+            require(expected and actual == expected, f"SDK inventory differs: {platform}")
             shutil.copytree(prefix, staged / "sdk" / platform)
             shutil.copytree(sdk, staged / "evidence" / f"sdk-{platform}",
                             ignore=shutil.ignore_patterns("relocated-*"))

@@ -43,6 +43,13 @@ def artifacts(candidates, tmp_path):
         (prefix / "lib/cmake/Quixote").mkdir(parents=True)
         (prefix / "lib/cmake/Quixote/QuixoteConfig.cmake").write_bytes(b"SDK config")
         (prefix / "lib/libquixote_core.a").write_bytes(platform.encode())
+        (prefix / "include/quixote").mkdir(parents=True)
+        (prefix / "include/quixote/query.h").write_bytes(b"installed header\n")
+        (sdk / "installed-parquet.json").write_text(json.dumps({"files": {
+            "lib/cmake/Quixote/QuixoteConfig.cmake": hashlib.sha256(b"SDK config").hexdigest(),
+            "lib/libquixote_core.a": hashlib.sha256(platform.encode()).hexdigest(),
+            "include/quixote/query.h": hashlib.sha256(b"installed header\n").hexdigest(),
+        }}))
         for name in ("dev", "parquet", "consumer-core", "consumer-parquet",
                      "consumer-parquet-core-only"):
             payload = b"qualified consumer image"
@@ -116,6 +123,32 @@ def test_failed_input_leaves_no_candidate(artifacts, bundle_tool, tmp_path, faul
         (artifacts / "quixote-release-docs/quixote_engine-0.1.0a1/build/docs/site/index.html").unlink()
     output = tmp_path / "bundle"
     with pytest.raises((ValueError, FileNotFoundError, zipfile.BadZipFile)):
+        bundle_tool.build_bundle(artifacts, output, revision="a" * 40, run_url="fixture")
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("platform", ["linux", "macos"])
+@pytest.mark.parametrize("file", ["lib/libquixote_core.a", "include/quixote/query.h"])
+@pytest.mark.parametrize("fault", ["missing", "changed"])
+def test_sdk_payload_must_match_producer_inventory(artifacts, bundle_tool, tmp_path,
+                                                  platform, file, fault):
+    prefix = artifacts / f"quixote-sdk-{platform}/sdk-qualified/relocated-parquet"
+    path = prefix / file
+    if fault == "missing":
+        path.unlink()
+    else:
+        path.write_bytes(b"changed installed file")
+    assert (prefix / "lib/cmake/Quixote/QuixoteConfig.cmake").is_file()
+    output = tmp_path / "bundle"
+    with pytest.raises(ValueError, match="SDK inventory"):
+        bundle_tool.build_bundle(artifacts, output, revision="a" * 40, run_url="fixture")
+    assert not output.exists()
+
+
+def test_sdk_without_producer_inventory_is_rejected(artifacts, bundle_tool, tmp_path):
+    (artifacts / "quixote-sdk-linux/sdk-qualified/installed-parquet.json").unlink()
+    output = tmp_path / "bundle"
+    with pytest.raises(FileNotFoundError):
         bundle_tool.build_bundle(artifacts, output, revision="a" * 40, run_url="fixture")
     assert not output.exists()
 

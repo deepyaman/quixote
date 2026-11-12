@@ -78,6 +78,41 @@ add_test(NAME sdk COMMAND "${{CMAKE_BINARY_DIR}}/tests/consumer/query_consumer")
     assert sdk['retired_images'] == {}
 
 
+def test_sdk_inventory_records_installed_library_and_header_before_relocation(tmp_path, monkeypatch):
+    root = Path(__file__).resolve().parents[2]
+    monkeypatch.syspath_prepend(str(root / 'scripts'))
+    import qualify_install
+    source = tmp_path / 'source'
+    source.mkdir()
+    (source / 'sdk.cc').write_text('int sdk_value() { return 7; }\n')
+    (source / 'sdk.h').write_bytes(b'int sdk_value();\n')
+    (source / 'CMakeLists.txt').write_text('''
+cmake_minimum_required(VERSION 3.28)
+project(inventory LANGUAGES CXX)
+add_library(sdk STATIC sdk.cc)
+install(TARGETS sdk ARCHIVE DESTINATION lib COMPONENT Development)
+install(FILES sdk.h DESTINATION include COMPONENT Development)
+''')
+    build, prefix = tmp_path / 'build', tmp_path / 'installed'
+    ccache = shutil.which('ccache') or str(root / 'prefix/ccache/ccache')
+    subprocess.run(['cmake', '-S', source, '-B', build, '-G', 'Ninja',
+                    f'-DCMAKE_CXX_COMPILER_LAUNCHER={ccache};max_size={qualify_install.CCACHE_MAX_SIZE};compiler_check=content'],
+                   check=True)
+    subprocess.run(['cmake', '--build', build], check=True)
+    subprocess.run(['cmake', '--install', build, '--prefix', prefix,
+                    '--component', 'Development'], check=True)
+    receipt = tmp_path / 'installed.json'
+    qualify_install.write_sdk_inventory(prefix, receipt)
+    prefix.rename(tmp_path / 'relocated')
+    record = json.loads(receipt.read_text())
+    assert record == {'files': {
+        'include/sdk.h': hashlib.sha256(b'int sdk_value();\n').hexdigest(),
+        'lib/libsdk.a': hashlib.sha256((tmp_path / 'relocated/lib/libsdk.a').read_bytes()).hexdigest(),
+    }}
+    (tmp_path / 'relocated/include/sdk.h').write_bytes(b'changed header')
+    assert json.loads(receipt.read_text()) == record
+
+
 def test_context_recipe_stages_with_the_standard_python_suite(tmp_path, monkeypatch):
     root = Path(__file__).resolve().parents[2]
     monkeypatch.syspath_prepend(str(root / 'scripts'))

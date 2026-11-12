@@ -107,6 +107,10 @@ jobs:
           tar -xf prefix/mold/archive -C prefix/mold --strip-components=1
           rm prefix/mold/archive
           echo "$PWD/prefix/mold/bin" >> "$GITHUB_PATH"
+      - name: Test SDK inventory producer
+        run: |
+          uv run --no-sync python scripts/workspace.py check
+          uv run --no-sync pytest tests/tools/test_qualify_install.py::test_sdk_inventory_records_installed_library_and_header_before_relocation -q
       - name: Qualify standalone C++ SDK from the common source
         run: |
           mkdir -p build/release/sdk-source
@@ -125,6 +129,7 @@ jobs:
             build/release/sdk-qualified/logs/
             build/release/sdk-qualified/native-*.json
             build/release/sdk-qualified/native-*.tar.zst
+            build/release/sdk-qualified/installed-*.json
             build/release/sdk-qualified/relocated-*/
             build/release/sdk-build/CMakeCache.txt
             build/release/sdk-build/build.ninja

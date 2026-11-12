@@ -80,11 +80,17 @@ artifact metadata; do not hand-edit wheel filenames or deployment tags.
 
    Replace the placeholders with the producer's actual run and revision. Reuse
    the same command locally and in CI. It validates all eight wheels against the
-   source and execution receipts, verifies the native capsules, and preserves
-   SDKs, guide, runnable examples, notices and checksums. Existing output is never
-   replaced; failed assembly leaves no candidate directory. Preserve failed
+   source and execution receipts, verifies native capsules and installed SDK
+   inventories, and preserves SDKs, guide, runnable examples, notices and checksums.
+   Existing output is never replaced; failed assembly leaves no candidate directory. Preserve failed
    inputs rather than editing receipts. CI uploads `quixote-alpha-candidate`
    alongside the separate producer artifacts and wheel manifest.
+
+   SDK producers record `installed-<preset>.json` immediately after installation,
+   before moving the prefix. Assembly requires the Parquet SDK inventory and
+   compares every installed file and hash before copying. Missing or changed
+   libraries/headers fail assembly. Older SDK artifacts without this receipt
+   need a new producer run; do not generate receipts from downloaded SDKs.
 6. Complete the roadmap's final native/sanitizer, installed SDK, cancellation,
    write-cleanup, retained-output and exact-Q6 gates on Linux and Apple. Use the
    bounded CTest runner for sanitizer suites. Review changed engine paths against

@@ -4,6 +4,18 @@ Updated 2026-11-11. Development uses feature branches and PRs against `main`.
 Frozen source/binary manifests identify tested revisions. The
 [development goal](development-goal.md) remains active as `quixote#hmn6`.
 
+**Installed SDK identity.** PR #2's initial hosted bundle job passed, but review
+identified that native test capsules did not cover the installed SDK
+payload. SDK producers now record the installed file inventory and hashes before
+relocation. Assembly requires that receipt and rejects missing or changed
+libraries/headers before copying, leaving no candidate on failure. Both platform
+fixtures reproduce the original gap and now reject all eight damage cases;
+missing receipts are rejected too. All 660 Python/tool checks pass. The real
+Linux producer passes both native suites and relocated consumers; its receipts
+match all 24 core and 31 Parquet installed files after relocation. Fresh hosted
+SDK inventories and bundle qualification remain required for this revision;
+earlier artifact identities and qualification scopes remain unchanged.
+
 **Hosted delivery and installable handoff.** PR #1 merged as `febc7da`.
 Its reviewed source `5dfa8ec` passed the complete wheel workflow
 ([run 43081524918](https://github.com/wesm/quixote/actions/runs/43081524918)):

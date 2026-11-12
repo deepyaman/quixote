@@ -37,6 +37,16 @@ def extract_source(sdist, destination):
     return source
 
 
+def write_sdk_inventory(prefix, destination):
+    files = {path.relative_to(prefix).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+             for path in sorted(prefix.rglob('*')) if path.is_file()}
+    if not files:
+        raise ValueError(f"empty installed SDK: {prefix}")
+    with destination.open('x') as output:
+        json.dump({'files': files}, output, indent=2)
+        output.write('\n')
+
+
 def seal_native_tests(build, destination, *, ctest="ctest", retain_executables=False):
     """Record a passing suite, retaining consumers, fixtures and special images."""
     catalog = json.loads(subprocess.check_output(
@@ -241,6 +251,7 @@ def main():
         original = work / f"install-{preset}"
         run(f"{preset}-install", ["cmake", "--install", sdk_build,
                                   "--prefix", original, "--component", "Development"])
+        write_sdk_inventory(original, work / f"installed-{preset}.json")
         prefix = work / f"relocated-{preset}"
         original.rename(prefix)
         relocated[preset] = prefix
