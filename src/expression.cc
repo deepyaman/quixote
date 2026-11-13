@@ -185,7 +185,7 @@ BoundPlan BindInput(const Schema& schema) {
 }
 
 BoundPlan BindFilter(const BoundPlan& input, const Expr& predicate) {
-  if (input.aggregate || input.row_limit) return BindFilter(StageInput(input), predicate);
+  if (input.aggregate || input.row_limit || !input.order.empty()) return BindFilter(StageInput(input), predicate);
   auto binding = Bind(ExprAccess::Get(predicate), input, false);
   if (binding.field.type != Type::Boolean) throw EngineError(ErrorCode::Type, "filter requires a boolean expression");
   auto plan = input;
@@ -194,7 +194,7 @@ BoundPlan BindFilter(const BoundPlan& input, const Expr& predicate) {
 }
 
 BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expressions) {
-  if (input.aggregate || input.row_limit) return BindSelect(StageInput(input), expressions);
+  if (input.aggregate || input.row_limit || !input.order.empty()) return BindSelect(StageInput(input), expressions);
   BoundPlan plan{{{}, input.schema.metadata}, {}, input.predicates};
   plan.upstream = input.upstream;
   bool first = true;
@@ -213,7 +213,7 @@ BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expression
 }
 BoundPlan BindGroupBy(const BoundPlan& input, const std::vector<Expr>& keys,
                       const std::vector<Expr>& aggregates) {
-  if (input.aggregate || input.row_limit) return BindGroupBy(StageInput(input), keys, aggregates);
+  if (input.aggregate || input.row_limit || !input.order.empty()) return BindGroupBy(StageInput(input), keys, aggregates);
   if (keys.empty()) throw EngineError(ErrorCode::Invalid, "group_by requires at least one key");
   BoundPlan plan{{{}, input.schema.metadata}, {}, input.predicates, true};
   plan.upstream = input.upstream;
@@ -237,6 +237,19 @@ BoundPlan BindGroupBy(const BoundPlan& input, const std::vector<Expr>& keys,
 BoundPlan BindLimit(const BoundPlan& input, uint64_t rows) {
   auto plan = StageInput(input);
   plan.row_limit = rows;
+  return plan;
+}
+
+BoundPlan BindSort(const BoundPlan& input, const std::vector<SortKey>& keys) {
+  if (keys.empty()) throw EngineError(ErrorCode::Invalid, "sort requires at least one key");
+  auto plan = StageInput(input);
+  for (const auto& key : keys) {
+    const auto it = std::find_if(input.schema.fields.begin(), input.schema.fields.end(),
+        [&](const Field& field) { return field.name == key.name; });
+    if (it == input.schema.fields.end()) throw EngineError(ErrorCode::Invalid, "unknown field: " + key.name);
+    plan.order.push_back({static_cast<std::size_t>(it - input.schema.fields.begin()),
+                          key.descending, key.nulls_first});
+  }
   return plan;
 }
 

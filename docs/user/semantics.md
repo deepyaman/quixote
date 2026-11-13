@@ -16,7 +16,7 @@ all selected rows.
 
 Decimal operations derive precision/scale and fail on overflow; sum uses
 precision 38 and preserves the input scale. There are no implicit numeric casts.
-Strings, float arithmetic, division, average, joins, sorting and spilling are
+Strings, float arithmetic, division, average, joins and spilling are
 not implemented.
 
 Arithmetic and comparisons with a null return null. Filters keep only true,
@@ -31,6 +31,13 @@ Group order is unspecified. Filter/project/limit preserve source order, subject
 to any earlier unordered grouping. Direct column aliases retain field metadata;
 computed expressions clear it. Schema metadata survives. Duplicate output names
 and mixed scalar/reduction projections are errors.
+
+`sort("key", "other", descending=[False, True])` orders rows by named columns.
+Equal keys keep incoming order. Nulls come last by default in either direction;
+use `nulls_first=True` to put them first. Sorting consumes all input before
+producing output. Its index and engine-owned buffers must fit the query budget;
+foreign Arrow buffers retain the usual imported-buffer accounting. There is no spill or
+top-k optimization; `sort(...).limit(n)` still sorts the whole input.
 
 ## Execution and lifetimes
 

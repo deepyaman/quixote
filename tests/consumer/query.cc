@@ -46,13 +46,13 @@ void AggregateStages() {
     auto runtime = MakeConsumerRuntime({1, 1, 512 << 10});
     Session session(runtime, 128 << 10);
     auto limited = session.FromTable(Table::FromBatches(input.schema(), {input}))
-        .Limit(2).Select({CountRows().Alias("count")}).Collect();
+        .Sort({{"x", true}}).Limit(2).Select({Col("x").Sum().Alias("count")}).Collect();
     CHECK(limited.num_rows() == 1);
     ArrowSchema limited_schema{}; ArrowArray limited_array{};
     ExportArray(limited.batches()[0], &limited_schema, &limited_array);
     int64_t count;
     std::memcpy(&count, limited_array.children[0]->buffers[1], sizeof(count));
-    CHECK(count == 2);
+    CHECK(count == 5);
     limited_array.release(&limited_array); limited_schema.release(&limited_schema);
     auto query = session.FromTable(Table::FromBatches(input.schema(), {input}))
         .GroupBy({Col("x").Less(Lit(int64_t{3})).Alias("small")},

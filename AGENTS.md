@@ -7,9 +7,11 @@ as `quixote#hmn6`. [Current status and research index](docs/development-progress
 identify integrated changes, staged experiments and remaining acceptance gates.
 Read the relevant experiment's notes before repeating it.
 
-The next delivery priority is the installable alpha in `docs/roadmap.md`:
-complete Python/C++ workflows, portable wheels and minimal Zensical user docs.
-Keep existing performance gates open; research checkpoints do not replace delivery.
+The numeric alpha has a retained hosted wheel/SDK/guide candidate. The next
+functional priority is Q1 in `docs/roadmap.md`: ordered results, UTF-8 grouping,
+required arithmetic and averages. Keep both APIs, installed-artifact checks and
+the short user guide current. Publication and existing performance gates remain
+open; research checkpoints do not replace delivery.
 
 ## Git and review
 

@@ -27,6 +27,11 @@ struct ExecutionOptions {
   std::optional<uint64_t> memory_limit;
   std::optional<std::size_t> max_contexts;
 };
+struct SortKey {
+  std::string name;
+  bool descending = false;
+  bool nulls_first = false;
+};
 namespace detail { struct QueryData; struct StreamData; struct QueryAccess; }
 
 class QUIXOTE_EXPORT ResultStream {
@@ -52,6 +57,7 @@ class QUIXOTE_EXPORT Query {
   Query Select(std::vector<Expr> expressions) const;
   Query GroupBy(std::vector<Expr> keys, std::vector<Expr> aggregates) const;
   Query Limit(uint64_t rows) const;
+  Query Sort(std::vector<SortKey> keys) const;
   const Schema& schema() const noexcept;
   std::string Explain() const;
   Table Collect(ExecutionOptions options = {}) const;

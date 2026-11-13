@@ -2,7 +2,7 @@
 
 An embeddable C++20 query engine with a small Python API and Arrow interchange.
 The first implementation supports nullable int64/boolean/Date32/decimal128 columns, filtering,
-projection, scalar and grouped sum/count reductions, bounded streaming and collection.
+projection, scalar and grouped sum/count reductions, stable sorting, bounded streaming and collection.
 
 Start with the [user guide](docs/user/index.md), [installation](docs/user/installation.md)
 and [Python](docs/user/python.md) or [C++](docs/user/cpp.md) quickstart.
@@ -47,7 +47,10 @@ An optional `Quixote::tbb` component selects shared oneTBB for CPU execution;
 the plain pool remains the default. Python selects it with
 `Runtime(cpu_executor="tbb")` in a build that enables the component.
 Queries run bounded parallel contexts with one shared working budget. Filter/project
-output retains source order; grouped output is unordered. Use `collect(max_contexts=1)` for a sequential control; the default
+output retains source order; grouped output is unordered until explicitly sorted.
+`query.sort("key", descending=True)` orders named columns with stable ties and
+nulls last. The sort index and engine-owned buffers must fit the query budget;
+there is no spilling or top-k optimization. Use `collect(max_contexts=1)` for a sequential control; the default
 context limit follows the runtime's CPU capacity.
 
 The optional Parquet reader supports flat int64, Date32 and decimal PLAIN/dictionary data,

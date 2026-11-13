@@ -1,7 +1,7 @@
 # Quixote development goal
 
 Established 2026-10-22. Reoriented 2026-11-10; delivery queue refreshed
-2026-11-11. Status: active.
+2026-11-13. Status: active.
 
 Deliver Quixote as a usable, documented Python package and embeddable C++20 query
 engine: complete the supported query workflows, produce portable wheel candidates
@@ -39,11 +39,19 @@ correctness issue in the reviewed paths and adds the unresolved C69 Apple p99
 finding to the supplied release notes. It is not independent maintainer approval.
 All 343 packaged source members remain unchanged from C72.
 
-PR #1 is merged. Its `5dfa8ec` cohort passed hosted Linux/Apple SDK, eight-wheel
+PR #2 is merged as `d971117`. Its reviewed `07c1e81` head passed hosted
+Linux/Apple SDK, eight-wheel, source-bound guide and candidate assembly checks
+in [run 43276561396](https://github.com/wesm/quixote/actions/runs/43276561396).
+The retained candidate's 252 files verify, including both 31-file SDK inventories.
+Its source archive SHA256 is
+`b0be74fad6a5228e1d49545e7cd1161cd77bc2c2017884fcc7ea478adf2598ef`.
+Publication and release approval remain separate. Continue with Q1's functional
+increments while preserving this numeric baseline.
+
+PR #1's `5dfa8ec` cohort passed hosted Linux/Apple SDK, eight-wheel
 and source-bound guide qualification in run 43081524918. The next delivery step
-is a single verified `quixote-alpha-candidate` artifact and maintainer release
-approval. `scripts/release_bundle.py` supplies the repeatable assembly path;
-the ledger records its installed rehearsal and pending hosted assembly step.
+was a single verified `quixote-alpha-candidate` artifact. The later PR #2 run
+supplies it through `scripts/release_bundle.py`; the ledger records the cohort.
 C72 resolves the Linux artifact-retention gap
 (`quixote#94ca`), including real runtime/repair failures and container-owned
 metadata cleanup; it does not retroactively supply C71's missing files. C68 already
@@ -85,15 +93,15 @@ separate, open commitments.
 | 3 | Filter/project/limit after aggregation within one bounded execution | Locally delivered | quixote#23xk |
 | 4 | Qualified CPython 3.11–3.14 wheel candidates for Linux x86-64 and native Apple Silicon | Eight hosted cells pass; Linux/Apple SDKs pass | quixote#aa8d |
 | 5 | Minimal Zensical user site with executable Python and C++ quickstarts | Source-bound hosted guide passes | quixote#03sa |
-| 6 | One immutable alpha candidate with artifact qualification and an explicit release checklist | Hosted cohort assembled/rehearsed; automatic bundle and release approval pending | quixote#k8g6 |
+| 6 | One immutable alpha candidate with artifact qualification and an explicit release checklist | Hosted automatic bundle retained and verified; release approval pending | quixote#k8g6 |
 
 The work plan records which milestones are locally delivered and which checks
 remain open; this table is not a claim of hosted execution or publication.
 Platform floors, package naming and exact API scope are in the work plan.
-Finish the existing candidate before adding another engine feature. The next
-reviewable result is a source-bound hosted wheel/SDK/site cohort and a completed
-release checklist. Remote changes remain subject to the existing authorization
-boundary; awaiting them does not authorize another research campaign. Reuse the
+The hosted numeric candidate is retained. The next functional increment adds
+ordered results toward Q1, followed by UTF-8 grouping and required arithmetic/
+averages. Remote changes remain subject to the existing authorization
+boundary. Reuse the
 passing local evidence unless source changes or a specific unresolved concern
 requires new qualification.
 

@@ -93,6 +93,11 @@ Query Query::Limit(uint64_t rows) const {
   data->plan = std::make_shared<detail::BoundPlan>(detail::BindLimit(*data_->plan, rows));
   return Query(std::move(data));
 }
+Query Query::Sort(std::vector<SortKey> keys) const {
+  auto data = std::make_shared<detail::QueryData>(*data_);
+  data->plan = std::make_shared<detail::BoundPlan>(detail::BindSort(*data_->plan, keys));
+  return Query(std::move(data));
+}
 const Schema& Query::schema() const noexcept { return data_->plan->schema; }
 
 std::string Query::Explain() const {
@@ -101,6 +106,18 @@ std::string Query::Explain() const {
   for (auto stage = data_->plan.get(); stage; stage = stage->upstream.get()) stages.push_back(stage);
   for (auto it = stages.rbegin(); it != stages.rend(); ++it) {
     const auto& stage = **it;
+    if (!stage.order.empty()) {
+      result += " -> sort [";
+      for (std::size_t i = 0; i < stage.order.size(); ++i) {
+        const auto& key = stage.order[i];
+        if (i) result += ", ";
+        result += stage.schema.fields[key.column].name;
+        result += key.descending ? " desc" : " asc";
+        result += key.nulls_first ? " nulls first" : " nulls last";
+      }
+      result += "]";
+      continue;
+    }
     if (stage.row_limit) {
       result += " -> limit " + std::to_string(*stage.row_limit);
       continue;

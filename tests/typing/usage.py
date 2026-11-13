@@ -14,6 +14,8 @@ def inspect_query(input: object, output: Path) -> None:
             selected = query.select("x", (qe.col("x") - 1).alias("previous"))
             assert_type(selected, qe.Query)
             assert_type(selected.limit(3), qe.Query)
+            assert_type(selected.sort("x", descending=True), qe.Query)
+            assert_type(selected.sort("x", "previous", descending=[False, True]), qe.Query)
             assert_type(selected.schema.fields, tuple[qe.Field, ...])
             assert_type(selected.schema.metadata, tuple[tuple[bytes, bytes], ...])
             assert_type(selected.schema.fields[0].type.id, qe.TypeId)

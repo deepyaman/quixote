@@ -289,6 +289,28 @@ void Bind(nb::module_& module) {
       if (PyErr_Occurred()) throw nb::python_error();
       return std::make_unique<PyQuery>(self.value->Limit(count), self.session);
     }, "n"_a, "Keep the first n rows in source order; grouped order is unspecified.\nZero preserves the schema without pulling input. Earlier operators execute before the limit.")
+    .def("sort", [](const PyQuery& self, nb::args names, nb::object descending, bool nulls_first) {
+      std::vector<SortKey> keys;
+      for (nb::handle name : names) {
+        if (!PyUnicode_Check(name.ptr())) throw nb::type_error("sort keys must be column names");
+        keys.push_back({nb::cast<std::string>(name), false, nulls_first});
+      }
+      if (PyBool_Check(descending.ptr())) {
+        for (auto& key : keys) key.descending = descending.ptr() == Py_True;
+      } else {
+        nb::object directions = nb::steal(PySequence_Fast(descending.ptr(), "descending must be a bool or a sequence of bools"));
+        if (!directions.is_valid()) throw nb::python_error();
+        if (static_cast<std::size_t>(PySequence_Fast_GET_SIZE(directions.ptr())) != keys.size())
+          throw nb::value_error("descending must have one bool per sort key");
+        for (std::size_t i = 0; i < keys.size(); ++i) {
+          auto* direction = PySequence_Fast_GET_ITEM(directions.ptr(), i);
+          if (!PyBool_Check(direction)) throw nb::type_error("descending must contain only bools");
+          keys[i].descending = direction == Py_True;
+        }
+      }
+      return std::make_unique<PyQuery>(self.value->Sort(std::move(keys)), self.session);
+    }, "by"_a, nb::kw_only(), "descending"_a = false, "nulls_first"_a = false,
+       "Stable sort by column names. A sequence of directions must match the keys.\nConsumes all input before output. Sort state and engine-owned buffers must fit the query budget; no spilling.")
     .def("explain", [](const PyQuery& self) { return self.value->Explain(); },
          "Describe the bound plan without pulling source batches.")
     .def("sink_parquet", [](const PyQuery& self, nb::handle path,

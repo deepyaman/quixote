@@ -1,0 +1,183 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "pipeline.h"
+
+#include <algorithm>
+#include <cstring>
+#include <tuple>
+#include "vendor/arrow/bit_util.h"
+
+namespace quixote::detail {
+namespace {
+bool Valid(const Column& column, uint64_t row) {
+  return !column.validity.size() || bits::GetBit(
+      reinterpret_cast<const uint8_t*>(column.validity.data()), column.offset + row);
+}
+
+template <typename T>
+T Load(const Column& column, uint64_t row) {
+  T value;
+  std::memcpy(&value, column.values.data() + (column.offset + row) * sizeof(T), sizeof(T));
+  return value;
+}
+
+Int128 Value(Type type, const Column& column, uint64_t row) {
+  switch (type.id()) {
+    case TypeId::Boolean:
+      return bits::GetBit(reinterpret_cast<const uint8_t*>(column.values.data()), column.offset + row);
+    case TypeId::Date32: return Load<int32_t>(column, row);
+    case TypeId::Decimal128:
+      if (column.value_width == 4) return Load<int32_t>(column, row);
+      if (column.value_width == 8) return Load<int64_t>(column, row);
+      return Load<Int128>(column, row);
+    case TypeId::Int64: return Load<int64_t>(column, row);
+  }
+  throw EngineError(ErrorCode::Internal, "unsupported sort type");
+}
+
+class SortState {
+ public:
+  SortState(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,
+      std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
+      std::shared_ptr<OutputState> output, bool collect)
+      : resource_(std::move(resource)), budget_(std::move(budget)), input_(std::move(input)),
+        plan_(std::move(plan)), output_(std::move(output)), collect_(collect),
+        batches_(resource_.get()), rows_(resource_.get()),
+        collected_resource_(std::make_shared<BudgetResource>(budget_)),
+        collected_(collected_resource_.get()) {
+    if (!input_->channel) throw EngineError(ErrorCode::Internal, "sort requires a stage channel");
+  }
+
+  InvokeResult Invoke(QueryState& query) {
+    if (query.IsTerminal()) return InvokeResult::Cancelled;
+    if (output_->stopped) return InvokeResult::Finished;
+    if (!sorted_) {
+      std::optional<Batch> batch;
+      bool eof;
+      {
+        auto& source = *input_->channel;
+        std::lock_guard lock(source.mutex);
+        batch.swap(source.batch);
+        eof = source.finished;
+      }
+      if (batch) {
+        const auto index = batches_.size();
+        batches_.push_back(*batch);
+        for (uint64_t row = 0; row < batch->num_rows(); ++row) rows_.push_back({index, row});
+        query.Wake();
+        return InvokeResult::Ready;
+      }
+      if (!eof) return InvokeResult::Waiting;
+      std::size_t comparisons = 0;
+      std::sort(rows_.begin(), rows_.end(), [&](const Row& left, const Row& right) {
+        if (++comparisons % 4096 == 0 && query.IsTerminal())
+          throw EngineError(ErrorCode::Cancelled, "sort cancelled");
+        const auto a = Columns(batches_[left.batch]), b = Columns(batches_[right.batch]);
+        for (const auto& key : plan_->order) {
+          const auto& ca = a[key.column];
+          const auto& cb = b[key.column];
+          const auto va = Valid(ca, left.row), vb = Valid(cb, right.row);
+          if (va != vb) return key.nulls_first ? !va : va;
+          if (!va) continue;
+          const auto type = plan_->schema.fields[key.column].type;
+          const auto av = Value(type, ca, left.row), bv = Value(type, cb, right.row);
+          if (av != bv) return key.descending ? av > bv : av < bv;
+        }
+        // Input ordinals give stable ties without std::stable_sort's extra allocation.
+        return std::tie(left.batch, left.row) < std::tie(right.batch, right.row);
+      });
+      sorted_ = true;
+      return InvokeResult::Ready;
+    }
+
+    std::lock_guard lock(output_->mutex);
+    if (output_->failed) return InvokeResult::Cancelled;
+    if (output_->batch) return InvokeResult::Waiting;
+    if (position_ < rows_.size()) {
+      const auto count = std::min<std::size_t>(32768, rows_.size() - position_);
+      auto batch = Materialize(count);
+      position_ += count;
+      if (collect_) collected_.push_back(std::move(batch));
+      else output_->batch.emplace(std::move(batch));
+      output_->Notify();
+      return InvokeResult::Ready;
+    }
+    batches_.clear();
+    std::pmr::vector<Batch>(resource_.get()).swap(batches_);
+    std::pmr::vector<Row>(resource_.get()).swap(rows_);
+    if (collect_) {
+      if (!published_) {
+        output_->table.emplace(MakeTable(plan_->schema, collected_resource_, std::move(collected_)));
+        published_ = true;
+        output_->Notify();
+      }
+      return InvokeResult::Waiting;
+    }
+    output_->finished = true;
+    output_->Notify();
+    query.Wake();
+    return InvokeResult::Finished;
+  }
+
+ private:
+  struct Row { std::size_t batch; uint64_t row; };
+  Batch Materialize(std::size_t count) {
+    std::pmr::vector<Column> columns(resource_.get());
+    for (std::size_t c = 0; c < plan_->schema.fields.size(); ++c) {
+      const auto& field = plan_->schema.fields[c];
+      const auto width = ValueBitWidth(field.type) / 8;
+      auto values = MutableBuffer::Allocate(budget_, field.type == Type::Boolean ?
+          (count + 7) / 8 : CheckedSize(count, width));
+      std::memset(values.data(), 0, values.size());
+      MutableBuffer validity;
+      if (field.nullable) {
+        validity = MutableBuffer::Allocate(budget_, (count + 7) / 8);
+        std::memset(validity.data(), 0, validity.size());
+      }
+      for (std::size_t i = 0; i < count; ++i) {
+        const auto& row = rows_[position_ + i];
+        const auto& source = Columns(batches_[row.batch])[c];
+        if (!Valid(source, row.row)) continue;
+        if (field.nullable) validity.data()[i / 8] |= std::byte(1 << (i % 8));
+        if (field.type == Type::Boolean) {
+          if (Value(field.type, source, row.row)) values.data()[i / 8] |= std::byte(1 << (i % 8));
+        } else if (field.type.id() == TypeId::Decimal128 && source.value_width) {
+          const auto value = Value(field.type, source, row.row);
+          std::memcpy(values.data() + i * 16, &value, 16);
+        } else {
+          std::memcpy(values.data() + i * width, source.values.data() + (source.offset + row.row) * width, width);
+        }
+      }
+      columns.push_back({std::move(values).Freeze(), std::move(validity).Freeze()});
+    }
+    return MakeBatch(budget_, plan_->schema, count, columns);
+  }
+
+  std::shared_ptr<BudgetResource> resource_;
+  std::shared_ptr<QueryBudget> budget_;
+  std::shared_ptr<Input> input_;
+  std::shared_ptr<const BoundPlan> plan_;
+  std::shared_ptr<OutputState> output_;
+  bool collect_, sorted_ = false, published_ = false;
+  std::pmr::vector<Batch> batches_;
+  std::pmr::vector<Row> rows_;
+  std::shared_ptr<BudgetResource> collected_resource_;
+  std::pmr::vector<Batch> collected_;
+  std::size_t position_ = 0;
+};
+}  // namespace
+
+Invocation MakeSortPipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
+    std::shared_ptr<OutputState> output, bool collect) {
+  return [input = std::move(input), plan = std::move(plan), output = std::move(output), collect,
+          state = std::shared_ptr<SortState>{}](QueryState& query, std::size_t index) mutable {
+    // Only context zero accesses sort state; other contexts still run upstream work.
+    if (index) return InvokeResult::Waiting;
+    if (!state) {
+      auto resource = std::make_shared<BudgetResource>(query.budget());
+      state = std::allocate_shared<SortState>(ResourceAllocator<SortState>(resource),
+          resource, query.budget(), input, plan, output, collect);
+    }
+    return state->Invoke(query);
+  };
+}
+}  // namespace quixote::detail

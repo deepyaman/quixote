@@ -299,6 +299,26 @@ Start from the qualified 32K-row research setting, then measure their effects
 separately. A row budget cannot bound the duration of a large decompression call;
 report cancellation and short-query latency on those cases too.
 
+`Sort(std::vector<SortKey>)` / Python `sort(*by, descending=False,
+nulls_first=False)` freezes the preceding stage and orders its output by named
+columns. Keys compare lexicographically in their declared direction; null
+placement is independent of direction. Equal keys preserve incoming row order.
+An earlier grouping still has unspecified tie order. Python accepts a bool for
+all directions or a sequence of bools matching the key count. Binding rejects
+empty/unknown keys and invalid direction arguments before pulling input.
+
+The first implementation covers the existing int64, boolean, Date32 and
+decimal128 types. A single context retains sealed input batches and a budgeted
+row index, sorts that index, then copies canonical output in batches of at most
+32K rows. The row index, descriptors and engine-owned buffers share Q with the
+upstream and downstream stages; foreign buffers keep their usual borrowed-input
+accounting. Sorting needs all input before output and raises ResourceLimit on
+working-budget exhaustion; it does not spill. A downstream limit does not turn
+it into top-k. Output uses the
+ordinary channel, handoff, first-error and drain contracts. Sort comparisons
+check cancellation every 4096 comparisons. Parallel/external sorting requires
+separate workload evidence; no sort performance target is claimed here.
+
 An explicit `Runtime` owns CPU/I/O capacity, memory admission and query rotation.
 Sessions share a caller-supplied runtime; creating a session does not create a
 pool or arena. Closing a session cancels and drains its queries without closing

@@ -44,9 +44,14 @@ with qe.Runtime() as runtime, qe.Session(runtime) as session:
 assert pa.table(result).to_pydict() == {"key": [2], "total": [30]}
 ```
 
-Group order is unspecified. You can filter, select, limit or aggregate again
+Group order is unspecified. You can filter, select, sort, limit or aggregate again
 after a grouped result. Operations run in their written order: limit then
 filter can return fewer rows than filter then limit.
+
+Use `grouped.sort("total", descending=True).limit(10)` for the largest totals.
+For multiple keys, pass column names as positional arguments and one direction
+per key: `query.sort("key", "total", descending=[False, True])`.
+Sorting consumes all input before output; see [limits](semantics.md).
 
 Use `&`, `|` and `~` with parenthesized comparisons; Python `and`, `or`, `not`
 and chained comparisons cannot build expression trees. Use `datetime.date` and
@@ -58,7 +63,7 @@ and chained comparisons cannot build expression trees. Use `datetime.date` and
 | --- | --- |
 | `Runtime` | `cpu_threads`, `io_threads`, `memory_limit`, `cpu_executor`; `stats()`, `close()`, context manager |
 | `Session` | `from_arrow()`, `scan_parquet(path, columns=...)`, `cancel()`, `close()`; default `query_memory_limit` |
-| `Query` | `schema`, `explain()`, `filter()`, `select()`, `group_by()`, `limit()`, `collect()`, `stream()`, `sink_parquet()` |
+| `Query` | `schema`, `explain()`, `filter()`, `select()`, `group_by()`, `sort()`, `limit()`, `collect()`, `stream()`, `sink_parquet()` |
 | `GroupedQuery` | `agg(*expressions)` returns a `Query` |
 | `Expr` | `+`, `-`, `*`, comparisons, `&`, `|`, `~`; `is_null()`, `is_not_null()`, `sum()`, `count()`, `alias()` |
 | `col`, `lit`, `count_rows` | Column references, typed int/bool/date/decimal literals, row count |

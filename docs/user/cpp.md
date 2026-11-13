@@ -52,7 +52,7 @@ and TBB components need their corresponding SDK/runtime installations.
 | `batch.h`: `TypeId`, `Type`, `Field`, `Schema`, `Metadata` | Int64, Boolean, Date32, Decimal128(precision, scale); descriptors and metadata |
 | `batch.h`: `Batch`, `Table` | `schema()`, `num_rows()`; `Table::FromBatches` and `batches()` |
 | `expression.h`: `Col`, `Lit`, `LitDecimal`, `CountRows`, `Expr` | `Add`, `Subtract`, `Multiply`, `Less`, `LessEqual`, `Equal`, `NotEqual`, `And`, `Or`, `Not`, null tests, `Sum`, `Count`, `Alias` |
-| `query.h`: `Query`, `ExecutionOptions` | `Filter`, `Select`, `GroupBy`, `Limit`, `schema`, `Explain`, `Collect`, `Stream`; memory/context overrides |
+| `query.h`: `Query`, `ExecutionOptions`, `SortKey` | `Filter`, `Select`, `GroupBy`, `Sort`, `Limit`, `schema`, `Explain`, `Collect`, `Stream`; memory/context overrides |
 | `query.h`: `ResultStream` | Move-only cursor: `Next`, `WaitFor`, `Close`, `schema`; one consumer |
 | `query.h`: `BatchSource` | Stable `schema`, serialized blocking `Next`, nonblocking `RequestCancel`; one admitted execution |
 | `interchange.h` | `ImportArray`, `ImportStream`, `ExportArray`, `ExportTable`, `ExportStream` |
@@ -63,6 +63,10 @@ and TBB components need their corresponding SDK/runtime installations.
 
 Use explicit `int64_t` for integer `Lit` calls to distinguish them from booleans.
 Dates use `std::chrono::sys_days`; exact decimal literals use `LitDecimal("0.05")`.
+`query.Sort({{"key"}, {"total", true}})` orders by ascending key then descending
+total. `SortKey` holds `name`, `descending` and `nulls_first`; both bools default
+to false. Equal keys keep incoming order. Sorting consumes all input before
+output; its index and engine-owned buffers must fit the query budget.
 
 Successful C imports consume the input structs: `release` becomes null. A failed
 import leaves ownership with the caller. Keep imported buffers immutable.

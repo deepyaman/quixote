@@ -3,6 +3,7 @@
 #include <optional>
 #include "quixote/batch.h"
 #include "quixote/expression.h"
+#include "quixote/query.h"
 #include "decimal.h"
 
 namespace quixote::detail {
@@ -36,11 +37,14 @@ struct BoundPlan {
   std::vector<std::shared_ptr<const BoundExpr>> keys;
   std::shared_ptr<const BoundPlan> upstream;
   std::optional<uint64_t> row_limit;
+  struct OrderKey { std::size_t column; bool descending, nulls_first; };
+  std::vector<OrderKey> order;
 };
 BoundPlan BindInput(const Schema& schema);
 BoundPlan BindFilter(const BoundPlan& input, const Expr& predicate);
 BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expressions);
 BoundPlan BindLimit(const BoundPlan& input, uint64_t rows);
+BoundPlan BindSort(const BoundPlan& input, const std::vector<SortKey>& keys);
 BoundPlan BindGroupBy(const BoundPlan&, const std::vector<Expr>& keys,
                       const std::vector<Expr>& aggregates);
 struct ScanProjection {

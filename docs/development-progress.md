@@ -1,8 +1,48 @@
 # Development status
 
-Updated 2026-11-11. Development uses feature branches and PRs against `main`.
+Updated 2026-11-13. Development uses feature branches and PRs against `main`.
 Frozen source/binary manifests identify tested revisions. The
 [development goal](development-goal.md) remains active as `quixote#hmn6`.
+
+**Current functional work.** Ordered results are the first Q1 increment:
+C++ `Query::Sort` and Python `sort()` support named keys, per-key direction,
+explicit null placement and stable ties for all existing types. The stage
+retains an index and sealed batches under the existing working-budget rules,
+then copies bounded canonical output through ordinary channels. Later operators
+stay after the sort. There is no spilling, top-k or sort-speed claim. UTF-8,
+averages and full Q1 execution remain open.
+
+The new Python tests cover offsets, signed/decimal extremes, stable ties,
+post-aggregate plans, source errors through C Stream, Parquet round trips and
+retained streamed output beyond admission limits. A native handoff test exposed
+and reproduced a duplicate-publication bug in the first implementation; the
+sort now seals collected output after publishing once. Linux renewal passes
+684 Python/tool checks against the installed host wheel, 31 core and 38 Parquet
+native checks, relocated consumer suites (5/6/5), and five focused fatal
+ASan/UBSan suites with leak detection. Both SDK inventories verify after
+relocation. A bare wheel environment runs the sorted Parquet smoke without
+PyArrow/Polars; the updated guide strict-builds and its human/agent entry points
+pass local HTTP checks. Apple and portable-wheel renewal remain CI gates;
+earlier numeric artifacts do not qualify this source. Kata's selected daemon still reports that project `quixote` is not
+registered, so this ledger and the PR record current work without initializing
+a replacement tracker.
+
+**Retained numeric baseline.** PR #2 merged as `d971117`. All hosted jobs for
+its reviewed head `07c1e81` passed in
+[run 43276561396](https://github.com/wesm/quixote/actions/runs/43276561396),
+including both SDKs, eight repaired wheels, guide and candidate assembly.
+The downloaded `quixote-alpha-candidate` has 252 verified files; each 31-file
+SDK matches its producer inventory. Its source archive SHA256 is
+`b0be74fad6a5228e1d49545e7cd1161cd77bc2c2017884fcc7ea478adf2598ef`.
+The complete kit is frozen in the shared research workspace's
+`results/quixote-hosted-alpha-20261113/candidate.tar.zst`, with its verified
+manifest and source/run receipt. Release approval, publication and the original
+performance gates remain open, including C69's Apple p99 loss.
+
+## Earlier checkpoints
+
+The entries below retain each checkpoint's source scope and then-pending gates.
+The current position above supersedes those delivery status statements.
 
 **Installed SDK identity.** PR #2's initial hosted bundle job passed, but review
 identified that native test capsules did not cover the installed SDK

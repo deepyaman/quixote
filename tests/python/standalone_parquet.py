@@ -53,6 +53,8 @@ def main(fixture):
                     (qe.col("x") + qe.col("y")).alias("z"))
                 retained = list(query.stream())
                 assert [value for batch in retained for value in int64_values(batch)] == [11, 43]
+                ordered = query.sort("z", descending=True).collect()
+                assert [value for batch in ordered.iter_batches() for value in int64_values(batch)] == [43, 11]
                 result = query.collect()
                 assert result.num_rows == 2
                 query.sink_parquet(output, compression="zstd")

@@ -525,6 +525,8 @@ struct LazyPipeline {
 static PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,
     OutputState* source_claim, bool restrict_memory) {
+  if (!plan->order.empty())
+    return {MakeSortPipeline(std::move(input), std::move(plan), std::move(output), collect), limit};
   if (collect && input->table && !plan->predicates.empty() && !plan->aggregate && plan->keys.empty())
     return {MakeFilteredCollect(std::move(input), std::move(plan), std::move(output), contexts), limit, true};
   auto lazy = std::make_shared<LazyPipeline>();

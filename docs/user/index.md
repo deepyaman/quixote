@@ -18,10 +18,10 @@ PyArrow and Polars are optional ways to supply or consume Arrow data.
 
 The alpha supports int64, boolean, Date32 and decimal128 columns, including
 nulls. Queries support filtering, projection, scalar/grouped sum and count,
-and limits. You can continue a query after aggregation and choose collection
+stable sorting and limits. You can continue a query after aggregation and choose collection
 or streaming for its results.
 
-APIs may change. SQL, joins, sorting, spilling, strings and floating point are
+APIs may change. SQL, joins, spilling, strings and floating point are
 not implemented. The TPC-H example covers exact decimal Q6. The
 [Parquet matrix](parquet.md#supported-files) lists file support;
 [behavior and limits](semantics.md) covers nulls, ownership and memory.

@@ -1,8 +1,9 @@
 # Installable alpha implementation plan
 
-Updated 2026-11-12. Status: the reviewed 0.1.0a1 source passes hosted eight-wheel,
-both SDK and source-bound guide checks. Automatic handoff assembly and final
-release approval remain open.
+Updated 2026-11-13. Status: PR #2's reviewed 0.1.0a1 source passes hosted
+eight-wheel, both SDK, source-bound guide and automatic candidate assembly checks.
+The candidate is retained and verified. Release approval remains open; functional
+work proceeds toward Q1.
 Implements the [active goal](development-goal.md), tracked as `quixote#hmn6`.
 Work inline, milestone by milestone, under the repository's existing restrictions.
 
@@ -349,10 +350,9 @@ remain open. [Release notes](releases/0.1.0a1.md) describe the supported scope.
 
 ## Immediate execution order
 
-The next milestone is **a reviewed, reproducibly delivered numeric alpha**.
-The foundation is implemented; new scheduler, codec and compiler experiments
-are not prerequisites. Keep the existing issues rather than creating a second
-alpha backlog.
+The numeric alpha now has a retained hosted candidate. Continue with the Q1
+increments below. Release approval/publication remain separate; keep the existing
+delivery issues and performance findings rather than creating another alpha backlog.
 
 | Deliverable | Local evidence | Remaining gate |
 | --- | --- | --- |
@@ -420,15 +420,15 @@ If a required run is pending, report it plainly and keep the issue open.
 **Owners:** `docs/releasing.md`, `docs/user/{installation,python,cpp,parquet,semantics}.md`,
 release notes and the source-bound handoff manifest.
 
-- [ ] Reconcile hosted outputs with the reviewed cohort. Different source or
+- [x] Reconcile hosted outputs with the reviewed cohort. Different source or
   native payloads require explicit qualification; do not relabel local artifacts
   as products of hosted execution. Use the existing manifest/qualification tools.
-- [ ] Deliver one clearly indexed source, eight wheels, both SDKs, guide,
+- [x] Deliver one clearly indexed source, eight wheels, both SDKs, guide,
   notices, checksums, rebuild commands and execution receipts. Reuse canonical
   artifacts; do not retain another set of full build trees or environments.
   The shared `scripts/release_bundle.py` assembler is rehearsed locally against
   the successful hosted cohort; its new `quixote-alpha-candidate` CI output
-  still needs a hosted run.
+  passes in PR #2's run 43276561396 and has been retained with verified checksums.
 - [ ] Confirm the final artifact instructions cover wheel installation with uv,
   lazy query construction/inspection, collect/stream, Parquet round trip,
   relocated CMake consumption and exact Q6 **19.0000**. Renew installed checks
@@ -449,12 +449,30 @@ under explicit authority, and publish the **reviewed artifacts** rather than
 rebuilding during upload. Documentation hosting, release tags, account changes
 and repository visibility changes also require separate authorization.
 
-The supported alpha remains numeric: int64, boolean, Date32 and decimal128,
-with the documented narrower Parquet matrix. No SQL, joins, sorting, spilling,
-full Polars parity or all-TPC-H claim. Publication is a separate outcome from
-this plan's tested, reviewable candidate.
+The retained numeric cohort covers int64, boolean, Date32 and decimal128,
+with the documented narrower Parquet matrix. It predates ordering. There is no
+SQL, joins, spilling, full Polars parity or all-TPC-H claim. Publication is a
+separate outcome from this plan's tested, reviewable candidate.
 
 ## Dependencies and subsequent work
+
+Q1 is the next functional milestone. Keep the numeric candidate immutable and
+deliver these as focused PRs:
+
+1. Add budgeted stable ordering through C++ `Query::Sort` and Python `sort()`.
+   Cover nullable keys, exact decimals, stage boundaries, C Stream delivery,
+   one-worker progress, cancellation and real allocator failures. Update typing,
+   relocated consumers and the six-page guide together.
+2. Add UTF-8 data/interchange, filtering and grouping, then standalone Parquet
+   hydration for the lineitem flag/status columns. Preserve actual TPC-H schemas.
+3. Define and implement Q1's arithmetic/average result types and rounding,
+   including float64 contracts where used. Add an executable Q1 plan with
+   independently checked fixture and generated-data results.
+
+The sorting contract lives in `docs/design/engine.md`. It is an in-memory,
+single-context first implementation, with no top-k/spilling or speed claim.
+Qualify changed operators through native/installed APIs on both supported hosts;
+the earlier numeric wheel cohort does not qualify new source.
 
 Milestones 1–3 supply the runnable baseline, typed APIs and query composition.
 Wheel automation and documentation now build on the installed baseline; rerun them against the final API and
