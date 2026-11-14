@@ -7,7 +7,7 @@ Frozen source/binary manifests identify tested revisions. The
 **Current functional work.** Ordered results are the first Q1 increment:
 C++ `Query::Sort` and Python `sort()` support named keys, per-key direction,
 explicit null placement and stable ties for all existing types. The stage
-retains an index and sealed batches under the existing working-budget rules,
+retains budgeted indexes and sealed batches under the existing working-budget rules,
 then copies bounded canonical output through ordinary channels. Later operators
 stay after the sort. There is no spilling, top-k or sort-speed claim. UTF-8,
 averages and full Q1 execution remain open.
@@ -17,8 +17,8 @@ post-aggregate plans, source errors through C Stream, Parquet round trips and
 retained streamed output beyond admission limits. A native handoff test exposed
 and reproduced a duplicate-publication bug in the first implementation; the
 sort now seals collected output after publishing once. Linux renewal passes
-684 Python/tool checks against the installed host wheel, 31 core and 38 Parquet
-native checks, relocated consumer suites (5/6/5), and five focused fatal
+685 Python/tool checks against the installed host wheel, 31 core and 38 Parquet
+native checks, relocated consumer suites (5/6/5), and seven focused fatal
 ASan/UBSan suites with leak detection. Both SDK inventories verify after
 relocation. A bare wheel environment runs the sorted Parquet smoke without
 PyArrow/Polars; the updated guide strict-builds and its human/agent entry points
@@ -26,6 +26,16 @@ pass local HTTP checks. Apple and portable-wheel renewal remain CI gates;
 earlier numeric artifacts do not qualify this source. Kata's selected daemon still reports that project `quixote` is not
 registered, so this ledger and the PR record current work without initializing
 a replacement tracker.
+
+PR #3 review found two sort scheduling errors. The EOF wake could synchronously
+run a cancellation hook under the output mutex, and sorting the complete index
+in one invocation blocked query rotation. Regressions reproduce both failures.
+The wake now releases the mutex first. Sorting yields after each 2048-row run
+or 32K-row merge quantum, with budgeted workspace and resumable merge cursors.
+Tests cover a synchronous EOF cancellation hook, independent-query progress on
+one worker, cancellation during runs/merges, comparison bounds, stable ties
+across merge boundaries and real PMR exhaustion of the second index. This is
+correctness/cooperation qualification, not a new throughput or latency claim.
 
 **Retained numeric baseline.** PR #2 merged as `d971117`. All hosted jobs for
 its reviewed head `07c1e81` passed in

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "pipeline.h"
+#include "sort.h"
 
 #include <algorithm>
 #include <cstring>
@@ -41,7 +42,7 @@ class SortState {
       std::shared_ptr<OutputState> output, bool collect)
       : resource_(std::move(resource)), budget_(std::move(budget)), input_(std::move(input)),
         plan_(std::move(plan)), output_(std::move(output)), collect_(collect),
-        batches_(resource_.get()), rows_(resource_.get()),
+        batches_(resource_.get()), order_(resource_.get()),
         collected_resource_(std::make_shared<BudgetResource>(budget_)),
         collected_(collected_resource_.get()) {
     if (!input_->channel) throw EngineError(ErrorCode::Internal, "sort requires a stage channel");
@@ -50,7 +51,7 @@ class SortState {
   InvokeResult Invoke(QueryState& query) {
     if (query.IsTerminal()) return InvokeResult::Cancelled;
     if (output_->stopped) return InvokeResult::Finished;
-    if (!sorted_) {
+    if (!input_finished_) {
       std::optional<Batch> batch;
       bool eof;
       {
@@ -62,13 +63,17 @@ class SortState {
       if (batch) {
         const auto index = batches_.size();
         batches_.push_back(*batch);
-        for (uint64_t row = 0; row < batch->num_rows(); ++row) rows_.push_back({index, row});
+        for (uint64_t row = 0; row < batch->num_rows(); ++row) order_.rows.push_back({index, row});
         query.Wake();
         return InvokeResult::Ready;
       }
       if (!eof) return InvokeResult::Waiting;
+      input_finished_ = true;
+      return InvokeResult::Ready;
+    }
+    if (!sorted_) {
       std::size_t comparisons = 0;
-      std::sort(rows_.begin(), rows_.end(), [&](const Row& left, const Row& right) {
+      sorted_ = order_.Step([&](const SortRow& left, const SortRow& right) {
         if (++comparisons % 4096 == 0 && query.IsTerminal())
           throw EngineError(ErrorCode::Cancelled, "sort cancelled");
         const auto a = Columns(batches_[left.batch]), b = Columns(batches_[right.batch]);
@@ -85,15 +90,14 @@ class SortState {
         // Input ordinals give stable ties without std::stable_sort's extra allocation.
         return std::tie(left.batch, left.row) < std::tie(right.batch, right.row);
       });
-      sorted_ = true;
       return InvokeResult::Ready;
     }
 
-    std::lock_guard lock(output_->mutex);
+    std::unique_lock lock(output_->mutex);
     if (output_->failed) return InvokeResult::Cancelled;
     if (output_->batch) return InvokeResult::Waiting;
-    if (position_ < rows_.size()) {
-      const auto count = std::min<std::size_t>(32768, rows_.size() - position_);
+    if (position_ < order_.rows.size()) {
+      const auto count = std::min<std::size_t>(32768, order_.rows.size() - position_);
       auto batch = Materialize(count);
       position_ += count;
       if (collect_) collected_.push_back(std::move(batch));
@@ -103,7 +107,7 @@ class SortState {
     }
     batches_.clear();
     std::pmr::vector<Batch>(resource_.get()).swap(batches_);
-    std::pmr::vector<Row>(resource_.get()).swap(rows_);
+    std::pmr::vector<SortRow>(resource_.get()).swap(order_.rows);
     if (collect_) {
       if (!published_) {
         output_->table.emplace(MakeTable(plan_->schema, collected_resource_, std::move(collected_)));
@@ -114,12 +118,12 @@ class SortState {
     }
     output_->finished = true;
     output_->Notify();
+    lock.unlock();
     query.Wake();
     return InvokeResult::Finished;
   }
 
  private:
-  struct Row { std::size_t batch; uint64_t row; };
   Batch Materialize(std::size_t count) {
     std::pmr::vector<Column> columns(resource_.get());
     for (std::size_t c = 0; c < plan_->schema.fields.size(); ++c) {
@@ -134,7 +138,7 @@ class SortState {
         std::memset(validity.data(), 0, validity.size());
       }
       for (std::size_t i = 0; i < count; ++i) {
-        const auto& row = rows_[position_ + i];
+        const auto& row = order_.rows[position_ + i];
         const auto& source = Columns(batches_[row.batch])[c];
         if (!Valid(source, row.row)) continue;
         if (field.nullable) validity.data()[i / 8] |= std::byte(1 << (i % 8));
@@ -157,9 +161,9 @@ class SortState {
   std::shared_ptr<Input> input_;
   std::shared_ptr<const BoundPlan> plan_;
   std::shared_ptr<OutputState> output_;
-  bool collect_, sorted_ = false, published_ = false;
+  bool collect_, input_finished_ = false, sorted_ = false, published_ = false;
   std::pmr::vector<Batch> batches_;
-  std::pmr::vector<Row> rows_;
+  RowOrder order_;
   std::shared_ptr<BudgetResource> collected_resource_;
   std::pmr::vector<Batch> collected_;
   std::size_t position_ = 0;

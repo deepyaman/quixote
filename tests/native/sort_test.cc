@@ -3,8 +3,11 @@
 #include "quixote/query.h"
 #include "runtime_factory.h"
 #include "pipeline.h"
+#include "sort.h"
+#include <atomic>
 #include <future>
 #include <latch>
+#include <thread>
 
 using namespace quixote;
 
@@ -106,10 +109,194 @@ void CollectionHandoffIsFinal() {
   CHECK(sealed);
 }
 
+namespace {
+struct EofSubmission {
+  std::atomic<bool> reject{false};
+};
+EofSubmission* eof_submission;
+class EofExecutor final : public quixote::detail::Executor {
+ public:
+  explicit EofExecutor(std::size_t count) : pool_(MakeTestExecutor(count)) {}
+  bool Submit(std::function<void()> task) override {
+    if (eof_submission->reject.exchange(false)) return false;
+    return pool_->Submit(std::move(task));
+  }
+  std::size_t capacity() const noexcept override { return pool_->capacity(); }
+  std::size_t metadata_bytes() const noexcept override { return sizeof(*this) + pool_->metadata_bytes(); }
+  bool IsWorker() const noexcept override { return pool_->IsWorker(); }
+  void Drain() override { pool_->Drain(); }
+  void Close() override { pool_->Close(); }
+ private:
+  std::unique_ptr<quixote::detail::Executor> pool_;
+};
+std::unique_ptr<quixote::detail::Executor> MakeEofExecutor(std::size_t count) {
+  return std::make_unique<EofExecutor>(count);
+}
+}  // namespace
+
+void EofWakeCanRunCancellationHook() {
+  using namespace quixote::detail;
+  EofSubmission submission;
+  eof_submission = &submission;
+  auto runtime = RuntimeAccess::Make({2, 1, 4 << 20}, MakeEofExecutor);
+  Session session(runtime, 1 << 20);
+  const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
+  auto channel = std::make_shared<OutputState>();
+  channel->finished = true;
+  auto output = std::make_shared<OutputState>();
+  auto plan = std::make_shared<BoundPlan>(BindSort(BindInput(schema), {{"x"}}));
+  auto invoke = MakeSortPipeline(std::make_shared<Input>(schema, channel), plan, output, false);
+  std::thread::id worker;
+  bool eof_hook = false, unlocked = false;
+  auto query = RuntimeAccess::Start(RuntimeAccess::Bind(session), [&](QueryState& state, std::size_t index) {
+    CHECK(index == 0);
+    worker = std::this_thread::get_id();
+    submission.reject = true;
+    // Empty input reaches EOF without an earlier wake. The EOF wake readies
+    // context one; rejected submission runs the real runtime's hook inline.
+    InvokeResult result;
+    do { result = invoke(state, index); } while (result == InvokeResult::Ready);
+    return result;
+  }, {}, [&] {
+    eof_hook = output->finished && std::this_thread::get_id() == worker;
+    std::thread probe([&] {
+      std::unique_lock lock(output->mutex, std::try_to_lock);
+      unlocked = lock.owns_lock();
+    });
+    probe.join();
+    // Avoid wedging the failing test; Fail() would deadlock if the probe failed.
+    if (unlocked) output->Fail();
+  }, 2, {}, true);
+  bool failed = false;
+  try { query->Wait(); }
+  catch (const EngineError& error) { failed = error.code() == ErrorCode::Internal; }
+  CHECK(failed);
+  CHECK(eof_hook);
+  CHECK(unlocked);
+  invoke = {};
+  runtime->Close();
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
+void IndependentQueryRunsDuringSorting(bool cancel = false, std::size_t after_steps = 4) {
+  using namespace quixote::detail;
+  auto runtime = MakeTestRuntime({1, 1, 64 << 20});
+  Session large(runtime, 32 << 20), small(runtime, 1 << 20);
+  const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
+  std::vector<Cell> values;
+  for (int i = 32768; i > 0; --i) values.push_back(i);
+  const auto batch = FixtureBatch(schema, {values});
+  auto channel = std::make_shared<OutputState>(), output = std::make_shared<OutputState>();
+  auto plan = std::make_shared<BoundPlan>(BindSort(BindInput(schema), {{"x"}}));
+  auto invoke = MakeSortPipeline(std::make_shared<Input>(schema, channel), plan, output, false);
+  std::shared_ptr<QueryState> independent;
+  std::size_t supplied = 0, sorting_steps = 0;
+  uint64_t delivered = 0;
+  bool saw_output = false, ran_before_output = false;
+  auto query = RuntimeAccess::Start(large, [&](QueryState& state, std::size_t index) {
+    if (supplied < 8) {
+      channel->batch = batch;
+      channel->finished = ++supplied == 8;
+    } else {
+      ++sorting_steps;
+    }
+    const auto result = invoke(state, index);
+    if (output->batch) {
+      saw_output = true;
+      delivered += output->batch->num_rows();
+      output->batch.reset();
+    }
+    // Admit a separate query after EOF, while a bounded sort of eight full
+    // batches must still be unfinished. One CPU worker must rotate queries.
+    if (sorting_steps == after_steps) {
+      independent = RuntimeAccess::Start(small, [&](QueryState&, std::size_t) {
+        ran_before_output = !saw_output;
+        if (cancel) large.Cancel();
+        return InvokeResult::Finished;
+      });
+    }
+    return result;
+  });
+  bool cancelled = false;
+  try { query->Wait(); }
+  catch (const EngineError& error) {
+    CHECK(cancel && error.code() == ErrorCode::Cancelled);
+    cancelled = true;
+  }
+  CHECK(cancelled == cancel);
+  CHECK(independent);
+  independent->Wait();
+  invoke = {};
+  CHECK(delivered == (cancel ? 0 : 8 * 32768));
+  CHECK(ran_before_output);
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
+void SortStepsBoundComparisonsAndPreserveRows() {
+  using namespace quixote::detail;
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 16 << 20);
+  BudgetResource resource(budget);
+  {
+    RowOrder order(&resource);
+    constexpr uint64_t count = 300003;
+    order.rows.reserve(count);
+    for (uint64_t i = 0; i < count; ++i) order.rows.push_back({0, i});
+    const auto key = [](uint64_t row) { return row * 48271 % 1009; };
+    std::size_t steps = 0;
+    bool done;
+    do {
+      std::size_t comparisons = 0;
+      done = order.Step([&](const SortRow& left, const SortRow& right) {
+        ++comparisons;
+        const auto a = key(left.row), b = key(right.row);
+        return a < b || (a == b && left.row < right.row);
+      });
+      CHECK(comparisons <= 131072);
+      CHECK(++steps < count);
+    } while (!done);
+    CHECK(steps > 1);
+    std::vector<bool> seen(count);
+    CHECK(order.rows.size() == count);
+    for (std::size_t i = 0; i < order.rows.size(); ++i) {
+      const auto row = order.rows[i].row;
+      CHECK(row < count && !seen[row]);
+      seen[row] = true;
+      if (i) {
+        const auto previous = order.rows[i - 1].row;
+        CHECK(key(previous) < key(row) || (key(previous) == key(row) && previous < row));
+      }
+    }
+  }
+  CHECK(ledger->stats().working_live_bytes == 0);
+}
+
+void MergeWorkspaceUsesQueryBudget() {
+  using namespace quixote::detail;
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 65536);
+  BudgetResource resource(budget);
+  bool exhausted = false;
+  try {
+    RowOrder order(&resource);
+    order.rows.reserve(3000);
+    for (uint64_t i = 0; i < 3000; ++i) order.rows.push_back({0, i});
+    while (!order.Step([](const SortRow& a, const SortRow& b) { return a.row > b.row; })) {}
+  } catch (const EngineError& error) { exhausted = error.code() == ErrorCode::ResourceLimit; }
+  CHECK(exhausted);
+  CHECK(ledger->stats().working_live_bytes == 0);
+}
+
 int main() {
   SortBatchesAndCompose(1);
   SortBatchesAndCompose(4);
   CloseSortedStream();
   CancelAcceptedRead();
   CollectionHandoffIsFinal();
+  EofWakeCanRunCancellationHook();
+  IndependentQueryRunsDuringSorting();
+  IndependentQueryRunsDuringSorting(true);
+  IndependentQueryRunsDuringSorting(true, 140);
+  SortStepsBoundComparisonsAndPreserveRows();
+  MergeWorkspaceUsesQueryBudget();
 }

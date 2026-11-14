@@ -308,15 +308,21 @@ all directions or a sequence of bools matching the key count. Binding rejects
 empty/unknown keys and invalid direction arguments before pulling input.
 
 The first implementation covers the existing int64, boolean, Date32 and
-decimal128 types. A single context retains sealed input batches and a budgeted
-row index, sorts that index, then copies canonical output in batches of at most
-32K rows. The row index, descriptors and engine-owned buffers share Q with the
+decimal128 types. A single context retains sealed input batches and budgeted
+row indexes. Each sorting invocation orders one run of at most 2048 rows or
+merges at most 32K rows, then returns Ready so the runtime can rotate queries.
+Merge cursors survive between invocations. The second index reserves capacity
+without initializing all rows in one invocation. Canonical output arrives in
+batches of at most 32K rows. Both indexes, descriptors and engine-owned buffers
+share Q with the
 upstream and downstream stages; foreign buffers keep their usual borrowed-input
 accounting. Sorting needs all input before output and raises ResourceLimit on
 working-budget exhaustion; it does not spill. A downstream limit does not turn
 it into top-k. Output uses the
-ordinary channel, handoff, first-error and drain contracts. Sort comparisons
-check cancellation every 4096 comparisons. Parallel/external sorting requires
+ordinary channel, handoff, first-error and drain contracts. The EOF wake occurs
+after releasing the output mutex, since runtime pumping may call the cancellation
+hook synchronously. Sort comparisons check cancellation every 4096 comparisons,
+and each invocation checks cancellation before doing more work. Parallel/external sorting requires
 separate workload evidence; no sort performance target is claimed here.
 
 An explicit `Runtime` owns CPU/I/O capacity, memory admission and query rotation.

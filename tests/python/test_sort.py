@@ -146,3 +146,14 @@ def test_sort_does_not_publish_partial_results_before_source_error():
                 reader.read_next_batch()
         assert runtime.stats()["working_live_bytes"] == 0
         assert runtime.stats()["active_reserved_bytes"] == 0
+
+
+def test_sort_stable_ties_across_runs_and_partial_merge_quanta():
+    count = 70001
+    keys = [None if i % 11 == 0 else i % 5 for i in range(count)]
+    batch = pa.record_batch({"key": pa.array(keys, pa.int64()), "id": range(count)})
+    batches = [batch.slice(0, 30001), batch.slice(30001)]
+    expected = sorted(range(count), key=lambda i: (keys[i] is None, keys[i] or 0))
+    with make_runtime(cpu_threads=4) as runtime, qe.Session(runtime) as session:
+        query = session.from_arrow(pa.Table.from_batches(batches)).sort("key")
+        assert pa.table(query.collect()).column("id").to_pylist() == expected
