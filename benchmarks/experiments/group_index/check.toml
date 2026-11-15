@@ -17,6 +17,12 @@ cwd = "$repo"
 stdout_contains = '"result_rows":512'
 
 [[check]]
+name = "nullable-tuple-all-groups"
+argv = ["$probe", "1048576", "1024", "4", "1", "nullable-tuple"]
+cwd = "$repo"
+stdout_contains = '"result_rows":5125'
+
+[[check]]
 name = "bad-number"
 argv = ["$probe", "33oops", "3", "1", "2", "uniform"]
 cwd = "$repo"

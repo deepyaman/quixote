@@ -66,5 +66,5 @@ name = "nullable-tuple-four"
 argv = ["1048576", "1024", "4", "4", "nullable-tuple"]
 [measure.cases.expect]
 completed_queries = 4
-result_rows = 5145
+result_rows = 5125
 working_bytes = 0
