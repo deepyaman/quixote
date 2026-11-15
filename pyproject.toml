@@ -37,6 +37,7 @@ sdist.include = [
   "/CMakeLists.txt", "/CMakePresets.json", "/README.md", "/LICENSE", "/NOTICE",
   "/pyproject.toml", "/uv.lock", "/.python-version", "/cmake/**", "/include/**",
   "/src/**", "/python/**", "/third_party/**", "/tests/**", "/examples/**",
+  "/benchmarks/group_index_probe.cc",
   "/scripts/workspace.py", "/scripts/qualify_install.py", "/scripts/build_wheels.py",
   "/scripts/loaded_libraries.py",
   "/scripts/macos_wheels.py",
