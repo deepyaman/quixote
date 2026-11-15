@@ -1,6 +1,6 @@
 # Development status
 
-Updated 2026-11-13. Development uses feature branches and PRs against `main`.
+Updated 2026-11-14. Development uses feature branches and PRs against `main`.
 Frozen source/binary manifests identify tested revisions. The
 [development goal](development-goal.md) remains active as `quixote#hmn6`.
 
@@ -36,6 +36,13 @@ Tests cover a synchronous EOF cancellation hook, independent-query progress on
 one worker, cancellation during runs/merges, comparison bounds, stable ties
 across merge boundaries and real PMR exhaustion of the second index. This is
 correctness/cooperation qualification, not a new throughput or latency claim.
+
+The next review exposed cancellation re-entry while releasing retained sort
+input, even with the explicit EOF wake unlocked. A public C Stream regression
+reproduces the deadlock when an imported array's release callback cancels its
+session. Sort now releases input outside the output mutex and rechecks failure
+before publishing the table or EOF. The test covers collection and streaming,
+one and two workers, plus non-cancelling controls that verify copied results.
 
 **Retained numeric baseline.** PR #2 merged as `d971117`. All hosted jobs for
 its reviewed head `07c1e81` passed in

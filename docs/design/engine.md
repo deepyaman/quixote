@@ -319,9 +319,11 @@ upstream and downstream stages; foreign buffers keep their usual borrowed-input
 accounting. Sorting needs all input before output and raises ResourceLimit on
 working-budget exhaustion; it does not spill. A downstream limit does not turn
 it into top-k. Output uses the
-ordinary channel, handoff, first-error and drain contracts. The EOF wake occurs
-after releasing the output mutex, since runtime pumping may call the cancellation
-hook synchronously. Sort comparisons check cancellation every 4096 comparisons,
+ordinary channel, handoff, first-error and drain contracts. The output mutex
+protects publication. Materialization and retained-input cleanup happen outside
+it: foreign array release callbacks and exported-buffer accounting can re-enter
+cancellation synchronously. Publication rechecks failure after cleanup, and the
+EOF wake also runs unlocked. Sort comparisons check cancellation every 4096 comparisons,
 and each invocation checks cancellation before doing more work. Parallel/external sorting requires
 separate workload evidence; no sort performance target is claimed here.
 

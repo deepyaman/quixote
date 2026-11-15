@@ -93,32 +93,44 @@ class SortState {
       return InvokeResult::Ready;
     }
 
-    std::unique_lock lock(output_->mutex);
-    if (output_->failed) return InvokeResult::Cancelled;
-    if (output_->batch) return InvokeResult::Waiting;
+    {
+      std::lock_guard lock(output_->mutex);
+      if (output_->failed) return InvokeResult::Cancelled;
+      if (output_->batch) return InvokeResult::Waiting;
+    }
     if (position_ < order_.rows.size()) {
       const auto count = std::min<std::size_t>(32768, order_.rows.size() - position_);
       auto batch = Materialize(count);
       position_ += count;
+      std::lock_guard lock(output_->mutex);
+      if (output_->failed) return InvokeResult::Cancelled;
       if (collect_) collected_.push_back(std::move(batch));
       else output_->batch.emplace(std::move(batch));
       output_->Notify();
       return InvokeResult::Ready;
     }
+    // Foreign release callbacks and exported-buffer accounting can synchronously
+    // pump cancellation, whose hook needs output_->mutex.
     batches_.clear();
     std::pmr::vector<Batch>(resource_.get()).swap(batches_);
     std::pmr::vector<SortRow>(resource_.get()).swap(order_.rows);
+    if (query.IsTerminal()) return InvokeResult::Cancelled;
     if (collect_) {
-      if (!published_) {
-        output_->table.emplace(MakeTable(plan_->schema, collected_resource_, std::move(collected_)));
-        published_ = true;
-        output_->Notify();
-      }
+      if (published_) return InvokeResult::Waiting;
+      auto table = MakeTable(plan_->schema, collected_resource_, std::move(collected_));
+      std::lock_guard lock(output_->mutex);
+      if (output_->failed) return InvokeResult::Cancelled;
+      output_->table.emplace(std::move(table));
+      published_ = true;
+      output_->Notify();
       return InvokeResult::Waiting;
     }
-    output_->finished = true;
-    output_->Notify();
-    lock.unlock();
+    {
+      std::lock_guard lock(output_->mutex);
+      if (output_->failed) return InvokeResult::Cancelled;
+      output_->finished = true;
+      output_->Notify();
+    }
     query.Wake();
     return InvokeResult::Finished;
   }

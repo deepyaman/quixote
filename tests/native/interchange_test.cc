@@ -9,6 +9,7 @@
 #include <iostream>
 #include <latch>
 #include <thread>
+#include <utility>
 
 using namespace quixote;
 
@@ -359,9 +360,71 @@ void PrivateSinkStorageDoesNotExport() {
     CHECK(ledger->stats().held_bytes == 0);
   }
 }
+void SortReleasesForeignInputOutsidePublication() {
+  for (const auto workers : {1u, 2u}) {
+    for (const bool streaming : {false, true}) {
+      for (const bool cancel : {false, true}) {
+        auto runtime = Runtime::Make({workers, 1, 4 << 20});
+        Session session(runtime, 1 << 20);
+        struct Producer {
+          Session* session;
+          bool cancel, sent = false;
+          int releases = 0;
+          const int64_t values[3]{3, 1, 2};
+          const void* buffers[2]{nullptr, values};
+        } producer{&session, cancel};
+        ArrowArrayStream input{
+          [](ArrowArrayStream*, ArrowSchema* out) {
+            *out = {"l", "x", nullptr, 0, 0, nullptr, nullptr,
+              [](ArrowSchema* schema) { schema->release = nullptr; }, nullptr};
+            return 0;
+          },
+          [](ArrowArrayStream* stream, ArrowArray* out) {
+            auto& producer = *static_cast<Producer*>(stream->private_data);
+            *out = {};
+            if (std::exchange(producer.sent, true)) return 0;
+            *out = {3, 0, 0, 2, 0, producer.buffers, nullptr, nullptr,
+              [](ArrowArray* array) noexcept {
+                auto& producer = *static_cast<Producer*>(array->private_data);
+                array->release = nullptr;
+                ++producer.releases;
+                // The sort must permit synchronous cancellation while dropping
+                // its last reference, before publishing a table or stream EOF.
+                if (producer.cancel) producer.session->Cancel();
+              }, &producer};
+            return 0;
+          }, nullptr,
+          [](ArrowArrayStream* stream) { stream->release = nullptr; }, &producer};
+        auto query = session.FromSource(ImportStream(&input)).Sort({{"x"}});
+        bool cancelled = false;
+        try {
+          if (streaming) {
+            auto stream = query.Stream();
+            auto first = stream.Next();
+            CHECK(first && Values(Table::FromBatches(first->schema(), {*first})) ==
+                (std::vector<Cell>{1, 2, 3}));
+            CHECK(!stream.Next());
+          } else {
+            auto table = query.Collect();
+            CHECK(Values(table) == (std::vector<Cell>{1, 2, 3}));
+          }
+        } catch (const EngineError& error) {
+          CHECK(error.code() == ErrorCode::Cancelled);
+          cancelled = true;
+        }
+        CHECK(cancelled == cancel && producer.releases == 1);
+        CHECK(runtime->stats().active_reserved_bytes == 0);
+        CHECK(runtime->stats().working_live_bytes == 0);
+        runtime->Close();
+      }
+    }
+  }
+}
+
 int main() {
   try { ImportAndExport(); DateArrays(); RejectedOwnership(); Streams(); PrimitiveAndEmpty();
         AliasesAndChildMove(); MetadataAndNames(); FailedStreamImportAndClose(); AllocationRollback(); ErrorMapping();
-        CancelDuringForeignCall(); ThrowingReleaseIsContained(); PrivateSinkStorageDoesNotExport(); }
+        CancelDuringForeignCall(); ThrowingReleaseIsContained(); PrivateSinkStorageDoesNotExport();
+        SortReleasesForeignInputOutsidePublication(); }
   catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }
