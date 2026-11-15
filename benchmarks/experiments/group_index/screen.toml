@@ -10,6 +10,8 @@ candidate = "native"
 image = "$work/group-original/group_index_probe"
 [measure.variants.scalar]
 image = "$work/group-fingerprint-scalar/group_index_probe"
+[measure.variants.initial]
+image = "$work/group-native/group_index_probe"
 [measure.variants.native]
 image = "$probe"
 

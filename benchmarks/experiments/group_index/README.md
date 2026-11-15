@@ -15,11 +15,13 @@ validated warmup and validation are excluded. This is not a peak-memory probe.
 
 Set `repo`, `work`, `build_directory`, and `probe` in an ignored paths TOML.
 `work` contains `group-original/group_index_probe` and
-`group-fingerprint-scalar/group_index_probe`; `probe` points to the native image.
-Run `scripts/experiment.py check` with `check.toml` for all three images. Use
+`group-fingerprint-scalar/group_index_probe`; `group-native/group_index_probe`
+keeps the initial SIMD index, and `probe` points to the home-probe candidate.
+Run `scripts/experiment.py check` with `check.toml` for all four images. Use
 `run` with `screen.toml` after all builds/transfers finish, then `report` to
 compare both fingerprint variants with the original. Select `--baseline scalar`
-to isolate the native matching change. Keep the fixed launch path and randomized
+to compare against the scalar fingerprint reference, or `--baseline initial`
+to compare home probing with the initial SIMD table. Keep the fixed launch path and randomized
 seven-block order on each host. Use uv for all runner commands.
 
 This isolates the grouping-index change in owning-engine queries. It does not

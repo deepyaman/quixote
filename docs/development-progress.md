@@ -1,8 +1,29 @@
 # Development status
 
-Updated 2026-11-14. Development uses feature branches and PRs against `main`.
+Updated 2026-11-15. Development uses feature branches and PRs against `main`.
 Frozen source/binary manifests identify tested revisions. The
 [development goal](development-goal.md) remains active as `quixote#hmn6`.
+
+**Grouping index investigation.** PR #3 merged as `1f7d1a9`. Draft PRs #4, #5,
+#6 and #8 add a private fingerprint index, SSE2/NEON matching, a public-API
+benchmark and direct home probing. Quixote originally inherited only Arrow's
+integer hashing primitives, not Acero's SwissTable. The new implementation
+preserves dense group payloads and query/interchange APIs.
+
+Native Linux and M4 checks pass, including relocated SDK consumers and both
+installed host wheels: 685 Python/tool tests on Linux, 678 on M4 with seven
+platform skips, 32 core and 39 Parquet native tests on each host, and eight
+focused fatal ASan/UBSan tests on Linux. Guard-page tests check bounded SIMD
+loads, all fingerprints and lane masks; native objects contain SSE2/NEON.
+
+Performance does not justify adoption. The first M4 SIMD screen improves
+low-cardinality throughput by 23–25%, but loses roughly 11% at high cardinality;
+Linux loses on every tested shape. The home-probe revision still loses common
+single-key cases and gives up the earlier M4 gains. The
+[design and complete ratio table](design/group-index.md#owning-query-measurements)
+record both versions and the next profiling/batched-lookup work. Keep the stack
+in draft and the original linear table as the control. No project performance
+gate advances; UTF-8, averages and complete Q1 remain open.
 
 **Current functional work.** Ordered results are the first Q1 increment:
 C++ `Query::Sort` and Python `sort()` support named keys, per-key direction,
