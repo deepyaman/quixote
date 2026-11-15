@@ -1,0 +1,28 @@
+# Grouping index screen
+
+Build `group_index_probe` explicitly in the existing native build. It uses only
+the public C++ query and Arrow C Data APIs, so the same frontend can link to
+the original linear index, scalar fingerprint index and native fingerprint
+index without private-layout differences. Keep each exact linked image, flags,
+source revision and input hashes before rebuilding that configuration.
+
+The CLI accepts `ROWS CARDINALITY WORKERS ITERATIONS SHAPE`. Shapes are uniform,
+skew, nulls, tuple and nullable-tuple. It constructs borrowed Arrow input in 32K
+batches, then times complete `GroupBy(...).Collect()` calls, including context
+merge and output materialization. Validate every group's key, sum and count
+against an independent ordered map outside timing. Fixture construction, a
+validated warmup and validation are excluded. This is not a peak-memory probe.
+
+Set `repo`, `work`, `build_directory`, and `probe` in an ignored paths TOML.
+`work` contains `group-original/group_index_probe` and
+`group-fingerprint-scalar/group_index_probe`; `probe` points to the native image.
+Run `scripts/experiment.py check` with `check.toml` for all three images. Use
+`run` with `screen.toml` after all builds/transfers finish, then `report` to
+compare both fingerprint variants with the original. Select `--baseline scalar`
+to isolate the native matching change. Keep the fixed launch path and randomized
+seven-block order on each host. Use uv for all runner commands.
+
+This isolates the grouping-index change in owning-engine queries. It does not
+qualify the original Acero/page comparisons, Parquet performance, concurrent
+query latency or end-to-end Q1. Keep adverse results and inspect native objects
+before making a claim about SIMD or throughput.

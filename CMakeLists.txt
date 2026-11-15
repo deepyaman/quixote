@@ -100,6 +100,11 @@ target_include_directories(quixote_interchange PRIVATE src third_party/nanoarrow
 target_compile_definitions(quixote_interchange PRIVATE NANOARROW_DLL=)
 target_link_libraries(quixote_interchange PUBLIC Quixote::core)
 
+if(BUILD_TESTING)
+  add_executable(group_index_probe EXCLUDE_FROM_ALL benchmarks/group_index_probe.cc)
+  target_link_libraries(group_index_probe PRIVATE Quixote::interchange)
+endif()
+
 install(TARGETS quixote_core quixote_thread_pool quixote_interchange EXPORT QuixoteTargets
   ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT Development)
 install(DIRECTORY include/quixote DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
