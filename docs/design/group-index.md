@@ -1,0 +1,36 @@
+# Group lookup on x86 and Apple Silicon
+
+Quixote copied Arrow's integer hash primitives, not Acero's SwissTable or row
+encoder. Its original numeric grouping uses scalar linear probing. Keep the
+dense group IDs, keys and accumulators and replace only the private index.
+
+The index stores a seven-bit hash fingerprint beside each uint32 group ID.
+Probe aligned groups of 16 control bytes; candidate fingerprints still require
+exact key/validity equality. Empty slots use a distinct high-bit marker. Linear
+group probing wraps at a power-of-two capacity. No deletion or tombstones are
+needed. Keep the existing maximum 50% occupancy for the first implementation.
+Allocation and rehashing use the query's PMR resource. Commit an index entry only
+after its payload exists; failure leaves the context destructible.
+
+Porting the complete Acero map would bring row encoding, callback and memory
+interfaces that this numeric engine does not need. A general third-party map
+would add a dependency and a second allocation contract. The small fingerprint
+index preserves the current dense payloads and leaves variable-width keys for
+the Q1 work that follows.
+
+Implement and review a dependent stack:
+
+1. `src/group_index.{h,cc}` and GroupState integration. Test collision chains,
+   wraparound, tag collisions, growth, reuse, exact equality and PMR failures.
+   Existing public grouping tests retain null, tuple, merge and lifetime gates.
+2. Native SSE2 and AArch64 NEON control-byte matching. Scalar matching remains
+   the portable implementation and test oracle. Check every tag, lane and empty
+   position, bounded loads, native instruction generation and actual Mac runs.
+3. Reusable public-API grouping benchmark and runner recipes. Compare the
+   original scalar index and fingerprint variants on cardinality, skew, tuples
+   and nulls, including complete grouped queries and context merging. Qualify
+   installed Python/C++ artifacts. Keep exact measured images and raw output.
+
+No public API, executor or output-order changes. No new speed claim until native
+measurements support it; these grouping checks do not replace the original
+Acero/page throughput and mixed-query latency gates.

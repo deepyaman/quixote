@@ -48,7 +48,7 @@ if(QUIXOTE_TASK_TRACE)
 endif()
 
 add_library(quixote_core STATIC src/error.cc src/memory.cc src/batch.cc src/decimal.cc src/runtime.cc
-  src/expression.cc src/query.cc src/pipeline.cc src/sort.cc src/kernels.cc src/grouping.cc
+  src/expression.cc src/query.cc src/pipeline.cc src/sort.cc src/kernels.cc src/grouping.cc src/group_index.cc
   src/filtered_collect.cc src/masked_projection.cc src/masked_reduce.cc)
 add_library(Quixote::core ALIAS quixote_core)
 set_target_properties(quixote_core PROPERTIES EXPORT_NAME core)
@@ -423,7 +423,7 @@ if(BUILD_TESTING)
   target_link_libraries(interchange_test PRIVATE Quixote::interchange)
   add_test(NAME interchange COMMAND interchange_test)
   set_tests_properties(interchange PROPERTIES LABELS interchange TIMEOUT 20)
-  foreach(name executor runtime submission completion_wait query sort cancellation lifecycle parallel scan grouping sink)
+  foreach(name executor runtime submission completion_wait query sort cancellation lifecycle parallel scan grouping group_index sink)
     add_executable(${name}_test tests/native/${name}_test.cc)
     target_include_directories(${name}_test PRIVATE src tests/support)
     target_link_libraries(${name}_test PRIVATE Quixote::core)
