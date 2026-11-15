@@ -55,30 +55,43 @@ class GroupIndex {
   bool NeedsGrowth(std::size_t next_size) const { return next_size > control_.size() / 2; }
   void Grow(std::span<const uint64_t> hashes);
   void Reset();
+  uint32_t HomeEntry(uint64_t hash) const {
+    return slots_.empty() ? 0 : slots_[hash & (slots_.size() - 1)];
+  }
 
   template <typename Equal>
   Lookup Find(uint64_t hash, Equal equal) const {
     if (control_.empty()) return {missing, 0};
     auto base = Start(hash, control_.size());
+    const auto lane = hash & 15;
     for (;;) {
+      const auto home = base + lane;
+      const auto entry = slots_[home];
+      // With no erasure, an empty home cannot hide a displaced equal key.
+      if (!entry) return {missing, home};
+      if (equal(entry - 1)) return {entry - 1, home};
       auto mask = MatchGroupControl(control_.data() + base, Tag(hash));
+      mask.matches &= ~(uint16_t(1) << lane);
       while (mask.matches) {
         const auto slot = base + std::countr_zero(mask.matches);
-        if (equal(slots_[slot])) return {slots_[slot], slot};
+        if (equal(slots_[slot] - 1)) return {slots_[slot] - 1, slot};
         mask.matches &= mask.matches - 1;
       }
-      if (mask.empty) return {missing, base + std::countr_zero(mask.empty)};
+      if (mask.empty) return {missing, base + EmptyLane(mask.empty, lane)};
       base = (base + 16) & (control_.size() - 1);
     }
   }
   void Insert(std::size_t slot, uint64_t hash, uint32_t id) {
-    slots_[slot] = id;
+    slots_[slot] = id + 1;
     control_[slot] = Tag(hash);
   }
  private:
   static uint8_t Tag(uint64_t hash) { return hash >> 57; }
   static std::size_t Start(uint64_t hash, std::size_t capacity) {
-    return (hash & (capacity / 16 - 1)) * 16;
+    return (hash & (capacity - 1)) & ~std::size_t(15);
+  }
+  static std::size_t EmptyLane(uint16_t empty, unsigned start) {
+    return (std::countr_zero(std::rotr(empty, int(start))) + start) & 15;
   }
   std::pmr::vector<uint8_t> control_;
   std::pmr::vector<uint32_t> slots_;

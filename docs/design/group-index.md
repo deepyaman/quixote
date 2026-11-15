@@ -30,6 +30,11 @@ Implement and review a dependent stack:
    original scalar index and fingerprint variants on cardinality, skew, tuples
    and nulls, including complete grouped queries and context merging. Qualify
    installed Python/C++ artifacts. Keep exact measured images and raw output.
+4. Preserve a direct home-slot hit and use SIMD for displaced candidates. IDs
+   use zero for empty and ID+1 for occupied slots. With no erasure, an empty home
+   cannot hide an equal key later in the probe. Rotate empty-lane selection from
+   the home lane, including wraparound. Keep the common GroupState hit small
+   enough to inline; collision lookup and insertion use an out-of-line method.
 
 No public API, executor or output-order changes. No new speed claim until native
 measurements support it; these grouping checks do not replace the original

@@ -18,6 +18,13 @@ GroupState::GroupState(std::pmr::memory_resource* resource, std::size_t keys, st
   }
 }
 
+uint32_t GroupState::FindOrInsertSlow(std::span<const int64_t> key, std::span<const uint8_t> valid,
+                                    uint64_t hash) {
+  const auto found = index_.Find(hash, [&](uint32_t id) { return EqualKey(id, key, valid, hash); });
+  if (found.id != GroupIndex::missing) return found.id;
+  return Insert(key, valid, hash, found.slot);
+}
+
 uint32_t GroupState::Insert(std::span<const int64_t> key, std::span<const uint8_t> valid,
                            uint64_t hash, std::size_t slot) {
   if (size() == std::numeric_limits<uint32_t>::max())

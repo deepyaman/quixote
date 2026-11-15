@@ -96,7 +96,27 @@ void ControlMasksAndBoundedLoads() {
   }
 }
 
+void HomeHitsAvoidPayloadScan() {
+  GroupIndex index(std::pmr::new_delete_resource());
+  index.Grow({});
+  std::vector<uint64_t> hashes;
+  for (uint32_t id = 0; id < 16; ++id) {
+    const auto found = index.Find(id, [](uint32_t) { return false; });
+    hashes.push_back(id);
+    index.Insert(found.slot, id, id);
+  }
+  for (uint32_t id = 0; id < 16; ++id) {
+    unsigned comparisons = 0;
+    CHECK(index.Find(id, [&](uint32_t candidate) {
+      ++comparisons;
+      return candidate == id;
+    }).id == id);
+    CHECK(comparisons == 1);
+  }
+}
+
 int main() {
-  try { CollisionsGrowthAndReuse(); FailedGrowthKeepsEntries(); ControlMasksAndBoundedLoads(); }
+  try { CollisionsGrowthAndReuse(); FailedGrowthKeepsEntries(); ControlMasksAndBoundedLoads();
+        HomeHitsAvoidPayloadScan(); }
   catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

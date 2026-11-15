@@ -46,24 +46,14 @@ class GroupState {
   GroupState(std::pmr::memory_resource*, std::size_t keys, std::span<const Field> aggregates);
   uint32_t FindOne(int64_t value, uint8_t valid) {
     const auto hash = HashGroupKey(0, value, valid);
-    const auto found = index_.Find(hash, [&](uint32_t id) {
-      return keys_[id] == value && valid_[id] == valid;
-    });
-    if (found.id != GroupIndex::missing) return found.id;
-    return Insert({&value, 1}, {&valid, 1}, hash, found.slot);
+    const auto entry = index_.HomeEntry(hash);
+    if (entry && keys_[entry - 1] == value && valid_[entry - 1] == valid) return entry - 1;
+    return FindOrInsertSlow({&value, 1}, {&valid, 1}, hash);
   }
   uint32_t FindOrInsert(std::span<const int64_t> key, std::span<const uint8_t> valid, uint64_t hash) {
-    const auto found = index_.Find(hash, [&](uint32_t id) {
-      if (hashes_[id] == hash) {
-        if (key_count_ == 1) {
-          return keys_[id] == key[0] && valid_[id] == valid[0];
-        } else if (std::equal(key.begin(), key.end(), Key(id).begin()) &&
-                   std::equal(valid.begin(), valid.end(), Valid(id).begin())) return true;
-      }
-      return false;
-    });
-    if (found.id != GroupIndex::missing) return found.id;
-    return Insert(key, valid, hash, found.slot);
+    const auto entry = index_.HomeEntry(hash);
+    if (entry && EqualKey(entry - 1, key, valid, hash)) return entry - 1;
+    return FindOrInsertSlow(key, valid, hash);
   }
   void Merge(const GroupState&, std::size_t begin, std::size_t count);
   void Reset();
@@ -81,6 +71,14 @@ class GroupState {
   }
   GroupScratch scratch;
  private:
+  bool EqualKey(uint32_t id, std::span<const int64_t> key, std::span<const uint8_t> valid,
+                uint64_t hash) const {
+    if (hashes_[id] != hash) return false;
+    if (key_count_ == 1) return keys_[id] == key[0] && valid_[id] == valid[0];
+    return std::equal(key.begin(), key.end(), Key(id).begin()) &&
+        std::equal(valid.begin(), valid.end(), Valid(id).begin());
+  }
+  uint32_t FindOrInsertSlow(std::span<const int64_t>, std::span<const uint8_t>, uint64_t hash);
   uint32_t Insert(std::span<const int64_t>, std::span<const uint8_t>, uint64_t hash, std::size_t slot);
   std::pmr::memory_resource* resource_;
   std::size_t key_count_, aggregate_count_;

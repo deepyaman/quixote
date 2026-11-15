@@ -11,11 +11,18 @@ void GroupIndex::Grow(std::span<const uint64_t> hashes) {
   std::pmr::vector<uint32_t> slots(capacity, resource);
   for (std::size_t id = 0; id < hashes.size(); ++id) {
     auto base = Start(hashes[id], capacity);
+    const auto lane = hashes[id] & 15;
     while (true) {
+      const auto home = base + lane;
+      if (!slots[home]) {
+        slots[home] = static_cast<uint32_t>(id + 1);
+        control[home] = Tag(hashes[id]);
+        break;
+      }
       const auto mask = MatchGroupControl(control.data() + base, Tag(hashes[id]));
       if (mask.empty) {
-        const auto slot = base + std::countr_zero(mask.empty);
-        slots[slot] = static_cast<uint32_t>(id);
+        const auto slot = base + EmptyLane(mask.empty, lane);
+        slots[slot] = static_cast<uint32_t>(id + 1);
         control[slot] = Tag(hashes[id]);
         break;
       }
