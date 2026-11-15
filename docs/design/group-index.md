@@ -34,3 +34,10 @@ Implement and review a dependent stack:
 No public API, executor or output-order changes. No new speed claim until native
 measurements support it; these grouping checks do not replace the original
 Acero/page throughput and mixed-query latency gates.
+
+Control matching uses baseline SSE2 on x86-64 and NEON on AArch64, with bounded
+16-byte loads and no optional ISA flags. NEON compares all lanes and reduces
+weighted low/high halves to masks; every bit position agrees with the scalar
+oracle. The [Arm intrinsic reference](https://arm-software.github.io/acle/neon_intrinsics/advsimd.html)
+specifies these baseline operations. Tests also exercise every mask pattern and
+unaligned loads, including a final group immediately before a guard page.

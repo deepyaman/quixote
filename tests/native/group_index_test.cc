@@ -2,7 +2,11 @@
 #include "group_index.h"
 #include "memory.h"
 #include "check.h"
+#include <algorithm>
+#include <array>
 #include <iostream>
+#include <sys/mman.h>
+#include <unistd.h>
 
 using namespace quixote;
 using namespace quixote::detail;
@@ -56,7 +60,43 @@ void FailedGrowthKeepsEntries() {
   CHECK(ledger->stats().working_live_bytes == 0);
 }
 
+void ControlMasksAndBoundedLoads() {
+  const auto page = sysconf(_SC_PAGESIZE);
+  CHECK(page >= 16);
+  auto* memory = static_cast<uint8_t*>(mmap(nullptr, page * 2,
+      PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  CHECK(memory != MAP_FAILED);
+  CHECK(mprotect(memory + page, page, PROT_NONE) == 0);
+  // The final group ends exactly at an inaccessible page. Other offsets check
+  // unaligned loads without granting padding to the implementation.
+  for (unsigned offset = 0; offset < 16; ++offset) {
+    auto* control = memory + page - 16 - offset;
+    for (unsigned tag = 0; tag < 128; ++tag) {
+      for (unsigned lane = 0; lane < 16; ++lane) {
+        for (unsigned empty = 0; empty < 16; ++empty) {
+          std::fill_n(control, 16, (tag + 1) % 128);
+          control[lane] = tag;
+          control[empty] = 0x80;
+          const auto scalar = MatchGroupControlScalar(control, tag);
+          const auto native = MatchGroupControl(control, tag);
+          CHECK(scalar.matches == (empty == lane ? 0 : 1u << lane));
+          CHECK(scalar.empty == (1u << empty));
+          CHECK(native.matches == scalar.matches && native.empty == scalar.empty);
+        }
+      }
+    }
+  }
+  CHECK(munmap(memory, page * 2) == 0);
+  std::array<uint8_t, 16> control;
+  for (unsigned pattern = 0; pattern < 65536; ++pattern) {
+    for (unsigned lane = 0; lane < 16; ++lane)
+      control[lane] = pattern & (1u << lane) ? 127 : 0x80;
+    const auto mask = MatchGroupControl(control.data(), 127);
+    CHECK(mask.matches == pattern && mask.empty == uint16_t(~pattern));
+  }
+}
+
 int main() {
-  try { CollisionsGrowthAndReuse(); FailedGrowthKeepsEntries(); }
+  try { CollisionsGrowthAndReuse(); FailedGrowthKeepsEntries(); ControlMasksAndBoundedLoads(); }
   catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }
