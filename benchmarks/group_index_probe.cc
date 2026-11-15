@@ -18,7 +18,7 @@ using Counts = std::map<Key, uint64_t>;
 using Clock = std::chrono::steady_clock;
 
 void Require(bool value) {
-  if (!value) throw std::runtime_error("grouped result differs from ordered-map oracle");
+  if (!value) throw std::runtime_error("grouped result differs from expected values");
 }
 uint64_t Number(const char* text) {
   uint64_t value;
