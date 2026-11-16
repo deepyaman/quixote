@@ -30,7 +30,7 @@ uint64_t Number(const char* text) {
 }
 double Cpu() {
   rusage usage{};
-  if (getrusage(RUSAGE_SELF, &usage)) throw std::runtime_error("getrusage failed");
+  if (getrusage(RUSAGE_SELF, &usage)) throw std::runtime_error("CPU timing failed");
   return usage.ru_utime.tv_sec + usage.ru_stime.tv_sec +
       (usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1e6;
 }
