@@ -113,6 +113,11 @@ open; research checkpoints do not replace delivery.
 
 ## Internal design
 
+- Reuse Acero's batched SwissTable lookup algorithms for the next grouping
+  implementation. Do not build another custom hash table. The fingerprint
+  experiment is test-only; keep the original production lookup until an
+  Acero-derived replacement passes correctness and whole-query measurements
+  on Linux and Apple Silicon. See `docs/design/group-index.md`.
 - Only query/interchange APIs are public. Private Parquet, scheduling, Buffer,
   Column and Batch interfaces may change freely. Arrow C Data/C Stream lifetimes
   and query semantics are contracts; Arrow's object model and conventions are not.

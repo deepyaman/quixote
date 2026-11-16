@@ -7,7 +7,7 @@
 namespace quixote::detail {
 GroupState::GroupState(std::pmr::memory_resource* resource, std::size_t keys, std::span<const Field> aggregates)
     : scratch(resource), resource_(resource), key_count_(keys), aggregate_count_(aggregates.size()),
-      keys_(resource), valid_(resource), accumulators_(resource), hashes_(resource), index_(resource),
+      keys_(resource), valid_(resource), accumulators_(resource), hashes_(resource), slots_(resource),
       decimal_indices_(resource), decimal_sums_(resource) {
   for (const auto& field : aggregates) decimal_count_ += field.type.id() == TypeId::Decimal128;
   if (decimal_count_) {
@@ -18,20 +18,25 @@ GroupState::GroupState(std::pmr::memory_resource* resource, std::size_t keys, st
   }
 }
 
-uint32_t GroupState::FindOrInsertSlow(std::span<const int64_t> key, std::span<const uint8_t> valid,
-                                    uint64_t hash) {
-  const auto found = index_.Find(hash, [&](uint32_t id) { return EqualKey(id, key, valid, hash); });
-  if (found.id != GroupIndex::missing) return found.id;
-  return Insert(key, valid, hash, found.slot);
+void GroupState::Grow() {
+  const auto capacity = slots_.empty() ? 32 : CheckedSize(slots_.size(), 2);
+  std::pmr::vector<uint32_t> slots(capacity, resource_);
+  for (std::size_t id = 0; id < size(); ++id) {
+    auto slot = hashes_[id] & (capacity - 1);
+    while (slots[slot]) slot = (slot + 1) & (capacity - 1);
+    slots[slot] = static_cast<uint32_t>(id + 1);
+  }
+  slots_.swap(slots);
 }
 
 uint32_t GroupState::Insert(std::span<const int64_t> key, std::span<const uint8_t> valid,
                            uint64_t hash, std::size_t slot) {
   if (size() == std::numeric_limits<uint32_t>::max())
     throw EngineError(ErrorCode::ResourceLimit, "too many groups");
-  if (index_.NeedsGrowth(size() + 1)) {
-    index_.Grow(hashes_);
-    slot = index_.Find(hash, [](uint32_t) { return false; }).slot;
+  if ((size() + 1) * 2 > slots_.size()) {
+    Grow();
+    slot = hash & (slots_.size() - 1);
+    while (slots_[slot]) slot = (slot + 1) & (slots_.size() - 1);
   }
   const auto id = static_cast<uint32_t>(size());
   keys_.insert(keys_.end(), key.begin(), key.end());
@@ -39,7 +44,7 @@ uint32_t GroupState::Insert(std::span<const int64_t> key, std::span<const uint8_
   accumulators_.resize(CheckedSize(std::size_t(id) + 1, aggregate_count_));
   if (decimal_count_) decimal_sums_.resize(CheckedSize(std::size_t(id) + 1, decimal_count_));
   hashes_.push_back(hash);
-  index_.Insert(slot, hash, id);
+  slots_[slot] = id + 1;
   return id;
 }
 
@@ -62,7 +67,7 @@ void GroupState::Merge(const GroupState& other, std::size_t begin, std::size_t c
 }
 
 void GroupState::DropLookup() {
-  index_.Reset();
+  std::pmr::vector<uint32_t>(resource_).swap(slots_);
   scratch = GroupScratch(resource_);
 }
 

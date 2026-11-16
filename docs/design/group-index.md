@@ -1,8 +1,64 @@
 # Group lookup on x86 and Apple Silicon
 
+## Current decision
+
+Use Acero's batched SwissTable algorithms for the next implementation. The
+fingerprint experiment below regresses common queries and is not adopted.
+Production `GroupState` keeps the original linear lookup. The experimental
+`group_index.{h,cc}` compiles only into its standalone test, never into the
+installed core archive. Its source and tests preserve the investigation;
+the public query benchmark remains useful for the Acero port.
+
+The November 16 decision supersedes the earlier choice to avoid SwissTable
+in [numeric grouping](slice4-grouping.md). Reuse the lookup algorithms while
+adapting their allocation and error handling to Quixote. This does not require
+Arrow's arrays, builders, compute registry or thread-indexed aggregate state.
+
+## Acero batch lookup
+
+Source is the clean Arrow pin
+`9b34c4a6a8856212b885f6a1e934795af04f3192`, not the research worktree's edits:
+
+- `cpp/src/arrow/compute/key_map_internal.{h,cc}` provides `early_filter`,
+  `find`, `map_new_keys`, compact group IDs and growth.
+- `cpp/src/arrow/compute/key_map_internal_avx2.cc` supplies batch filtering
+  and group-ID extraction with runtime-gated AVX2/BMI2.
+- `cpp/src/arrow/compute/row/grouper.cc` shows the complete call sequence and
+  key-comparison/append callbacks. Its minibatches start at 128 rows and grow
+  to 1024. Quixote's 32768-row invocation must split into those minibatches.
+
+Port these stages together. Merely comparing control bytes with SIMD leaves
+row-at-a-time lookup dependencies intact. Keep Acero's eight-slot blocks,
+stamp search, selection handling, duplicate insertion and resize algorithm.
+Its table uses 32-bit hashes; qualify the matching hash path as part of the
+port, including deliberately colliding hashes. Do not silently truncate and
+assume the existing 64-bit hash has equivalent behavior.
+
+Implementation sequence:
+
+1. Copy the selected clean-pin files with source hashes and Apache attribution.
+   Adapt private buffers and temporary vectors to context-owned budgeted PMR
+   storage, and Status returns to exceptions. Use dense payload equality/append
+   callbacks for numeric keys; retain the row encoder as the UTF-8 reference.
+   Preserve failure-destructibility and never resume a failed context.
+2. Integrate batch mapping in ingestion and context merging. Keep cancellation
+   and query rotation bounded by the existing invocation contract. Test repeated
+   new keys in one minibatch, stamp/hash collisions, growth, null/tuple equality,
+   sliced inputs, resource exhaustion and cleanup through both public APIs.
+3. Retain Acero's portable implementation and gated x86 kernels. Implement
+   NEON equivalents for the batch operations, with scalar/native agreement,
+   tails, offsets and guard-page coverage on Apple Silicon. The experiment's
+   NEON control matcher alone does not qualify this port.
+4. Run the same public-query comparisons against the original lookup and frozen
+   fingerprint versions on both hosts. Include ingestion, final merging, CPU
+   and live memory. Adopt only after whole-query evidence supports it; the
+   original Acero/page and mixed-query latency gates remain independent.
+
+## Fingerprint experiment
+
 Quixote copied Arrow's integer hash primitives, not Acero's SwissTable or row
-encoder. Its original numeric grouping uses scalar linear probing. Keep the
-dense group IDs, keys and accumulators and replace only the private index.
+encoder. The experiment kept the dense group IDs, keys and accumulators and
+replaced only the private index.
 
 The index stores a seven-bit hash fingerprint beside each uint32 group ID.
 Probe aligned groups of 16 control bytes; candidate fingerprints still require
@@ -12,11 +68,8 @@ needed. Keep the existing maximum 50% occupancy for the first implementation.
 Allocation and rehashing use the query's PMR resource. Commit an index entry only
 after its payload exists; failure leaves the context destructible.
 
-Porting the complete Acero map would bring row encoding, callback and memory
-interfaces that this numeric engine does not need. A general third-party map
-would add a dependency and a second allocation contract. The small fingerprint
-index preserves the current dense payloads and leaves variable-width keys for
-the Q1 work that follows.
+The experiment avoided Acero's callback and memory interfaces and postponed
+variable-width keys. Its results below do not justify continuing that approach.
 
 The dependent PRs separate these components:
 
@@ -50,7 +103,7 @@ unaligned loads, including a final group immediately before a guard page.
 ## Owning-query measurements
 
 The first fingerprint table and the home-probe revision both pass functional
-checks, but neither clears the performance target. Keep the stack in draft.
+checks, but neither clears the performance target. They remain test-only.
 The original linear table remains the comparison, including cases where it wins.
 
 Median throughput relative to that original, with values above 1 faster:
@@ -74,7 +127,6 @@ The frontend and compiler optimization flags match across each host's versions.
 The initial GCC image outlines FindOne; the home revision removes that call.
 The home revision still loses to the original despite removing that call.
 Home placement and the smaller hot path changed together, so the screen does
-not isolate their individual costs. Profile hashing, key
-lookup and merge before the next change, then investigate batching row lookup
-as Acero's map does. Scope here is in-memory numeric grouping. The original
+not isolate their individual costs. The next implementation ports Acero's
+batch lookup as described above. Scope here is in-memory numeric grouping. The original
 Acero/page, mixed-query latency and full Q1 gates remain open.

@@ -4,6 +4,10 @@ Execute inline under #fax2, using the existing C++20/PMR/exception contracts in
 `engine.md`. This increment implements grouping; the streaming Parquet writer
 remains a separate part of the same milestone. No new dependency or executor.
 
+The initial lookup decision below is superseded by the
+[Acero batch lookup decision](group-index.md#acero-batch-lookup). Production
+still uses this original lookup while that port is developed and qualified.
+
 ## Decisions and port size
 
 Support one or more int64/boolean key expressions, including aliases and nulls.
