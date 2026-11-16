@@ -21,7 +21,8 @@
 #include <cstdint>
 #include <cstring>
 #include <memory_resource>
-#include <vector>
+#include <new>
+#include <type_traits>
 
 namespace quixote::detail::swiss_util {
 
@@ -65,7 +66,10 @@ class TempVectorStack {
   template <typename> friend class TempVectorHolder;
  public:
   TempVectorStack(std::pmr::memory_resource* resource, uint32_t bytes)
-      : buffer_(EstimatedAllocationSize(bytes) / 8, 0, resource) {}
+      : resource_(resource), buffer_size_(EstimatedAllocationSize(bytes)),
+        buffer_(::new (resource_->allocate(buffer_size_, alignof(uint64_t)))
+                    uint8_t[buffer_size_]) {}
+  ~TempVectorStack() { resource_->deallocate(buffer_, buffer_size_, alignof(uint64_t)); }
   TempVectorStack(const TempVectorStack&) = delete;
   TempVectorStack& operator=(const TempVectorStack&) = delete;
   std::size_t AllocatedSize() const { return top_; }
@@ -75,9 +79,9 @@ class TempVectorStack {
   }
   void alloc(uint32_t bytes, uint8_t** data, int* id) {
     const auto size = EstimatedAllocationSize(bytes);
-    if (size > buffer_.size() * 8 - top_)
+    if (size > buffer_size_ - top_)
       throw EngineError(ErrorCode::ResourceLimit, "grouping temporary workspace exhausted");
-    auto* base = reinterpret_cast<uint8_t*>(buffer_.data());
+    auto* base = buffer_;
     *data = base + top_ + sizeof(uint64_t);
 #ifndef NDEBUG
     SafeStore(base + top_, kGuard1);
@@ -90,15 +94,16 @@ class TempVectorStack {
     assert(num_vectors_ == id + 1);
     const auto size = EstimatedAllocationSize(bytes);
     assert(top_ >= size);
-    assert(SafeLoadAs<uint64_t>(reinterpret_cast<const uint8_t*>(buffer_.data()) +
-                               top_ - sizeof(uint64_t)) == kGuard2);
+    assert(SafeLoadAs<uint64_t>(buffer_ + top_ - sizeof(uint64_t)) == kGuard2);
     top_ -= size;
-    assert(SafeLoadAs<uint64_t>(reinterpret_cast<const uint8_t*>(buffer_.data()) + top_) == kGuard1);
+    assert(SafeLoadAs<uint64_t>(buffer_ + top_) == kGuard1);
     --num_vectors_;
   }
   static constexpr uint64_t kGuard1 = 0x3141592653589793ULL;
   static constexpr uint64_t kGuard2 = 0x0577215664901532ULL;
-  std::pmr::vector<uint64_t> buffer_;
+  std::pmr::memory_resource* resource_;
+  std::size_t buffer_size_;
+  uint8_t* buffer_;
   std::size_t top_ = 0;
   int num_vectors_ = 0;
 };
@@ -106,16 +111,21 @@ class TempVectorStack {
 template <typename T> class TempVectorHolder {
  public:
   TempVectorHolder(TempVectorStack* stack, uint32_t count) : stack_(stack), count_(count) {
-    stack_->alloc(count * sizeof(T), &data_, &id_);
+    static_assert(std::is_trivially_default_constructible_v<T> &&
+                  std::is_trivially_destructible_v<T> && alignof(T) <= alignof(uint64_t));
+    uint8_t* storage;
+    stack_->alloc(count * sizeof(T), &storage, &id_);
+    // Begin the typed array's lifetime in the byte storage without zero-filling.
+    data_ = ::new (static_cast<void*>(storage)) T[count];
   }
   ~TempVectorHolder() { stack_->release(id_, count_ * sizeof(T)); }
   TempVectorHolder(const TempVectorHolder&) = delete;
   TempVectorHolder& operator=(const TempVectorHolder&) = delete;
-  T* mutable_data() { return reinterpret_cast<T*>(data_); }
+  T* mutable_data() { return data_; }
  private:
   TempVectorStack* stack_;
   uint32_t count_;
-  uint8_t* data_;
+  T* data_;
   int id_;
 };
 }  // namespace quixote::detail::swiss_util
