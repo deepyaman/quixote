@@ -4,13 +4,14 @@ Updated 2026-11-16. Development uses feature branches and PRs against `main`.
 Frozen source/binary manifests identify tested revisions. The
 [development goal](development-goal.md) remains active as `quixote#hmn6`.
 
-**Grouping index investigation.** PR #3 merged as `1f7d1a9`. The stack
-of PRs #4, #5, #6 and #8 preserves the private fingerprint/SSE2/NEON experiment,
+**Grouping index investigation.** PR #3 merged as `1f7d1a9`. PRs #4, #5, #6
+and #8 are merged through `abe4d4c`, preserving the fingerprint/SSE2/NEON experiment,
 public-API benchmark and measured results. The final layer restores the original
 production lookup and compiles the experimental index only into its test.
 Quixote inherited Arrow's integer hashing, not Acero's batched SwissTable.
-The next implementation will port Acero's batch lookup algorithms from the
-clean Arrow pin with context-owned PMR storage and existing exception contracts.
+The portable Acero batch lookup is now ported from the clean Arrow pin with
+context-owned PMR storage and existing exception contracts. It remains test-only
+until batch integration, x86/NEON kernels and whole-query measurements qualify it.
 The [design](design/group-index.md#acero-batch-lookup) records the source,
 minibatch integration, x86/NEON work and acceptance checks.
 

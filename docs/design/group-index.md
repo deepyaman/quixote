@@ -54,6 +54,22 @@ Implementation sequence:
    and live memory. Adopt only after whole-query evidence supports it; the
    original Acero/page and mixed-query latency gates remain independent.
 
+## Portable Acero port
+
+`src/swiss_table.{h,cc}` now carries the portable filter/find/new-key mapping
+and two-pass growth algorithm. The
+[source receipt](acero-swiss-table-provenance.json) identifies every original
+file by the clean-pin hash. Blocks keep Acero's reversed eight-byte stamps
+and compact group IDs; temporary vectors use its padded LIFO discipline.
+PMR vectors replace Arrow buffers, exceptions replace Status, and memcpy-based
+loads avoid aliasing typed PMR storage through a different integer type.
+
+The port currently compiles only into `swiss_table_test`. Tests cover duplicate
+and null keys, equal hashes, wrapped overflow, all three group-ID widths,
+non-full minibatches, repeated lookups and allocation/callback failure cleanup.
+There is no production integration, x86/NEON batch kernel or throughput claim
+yet. Follow the remaining sequence above before replacing GroupState.
+
 ## Fingerprint experiment
 
 Quixote copied Arrow's integer hash primitives, not Acero's SwissTable or row

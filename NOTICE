@@ -2,7 +2,7 @@ Quixote
 Copyright 2026 Quixote contributors
 
 Licensed under the Apache License, Version 2.0.
-This product includes bitmap helpers and flat Parquet cursor adaptations from
+This product includes batch group lookup, bitmap helpers and flat Parquet cursor adaptations from
 Apache Arrow and C code from
 Apache Arrow nanoarrow. Their original notices are distributed with this product.
 Copyright 2016-2026 The Apache Software Foundation.

@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "swiss_table.h"
+#include "memory.h"
+#include "check.h"
+#include <array>
+#include <numeric>
+#include <optional>
+#include <span>
+#include <vector>
+
+using namespace quixote;
+using namespace quixote::detail;
+using Key = std::optional<int64_t>;
+
+// The adapter owns keys; SwissTable owns only lookup metadata and group IDs.
+struct Keys {
+  explicit Keys(std::pmr::memory_resource* resource) : stored(resource) {}
+  std::pmr::vector<Key> stored;
+  std::span<const Key> input;
+  SwissTable::EqualImpl equal = [this](int n, const uint16_t* selection,
+      const uint32_t* groups, uint32_t* mismatches, uint16_t* output, void*) {
+    *mismatches = 0;
+    for (int i = 0; i < n; ++i) {
+      const auto row = selection ? selection[i] : i;
+      CHECK(groups[row] < stored.size());
+      if (input[row] != stored[groups[row]]) output[(*mismatches)++] = row;
+    }
+  };
+  SwissTable::AppendImpl append = [this](int n, const uint16_t* selection, void*) {
+    for (int i = 0; i < n; ++i) stored.push_back(input[selection[i]]);
+  };
+
+  void Map(SwissTable& table, swiss_util::TempVectorStack& scratch,
+           std::span<const Key> values, std::span<const uint32_t> hashes,
+           std::span<uint32_t> groups) {
+    input = values;
+    std::array<uint8_t, 128> matches{};
+    std::array<uint8_t, 1024> slots{};
+    std::array<uint16_t, 1024> missing{};
+    table.early_filter(values.size(), hashes.data(), matches.data(), slots.data());
+    table.find(values.size(), hashes.data(), matches.data(), slots.data(), groups.data(),
+               &scratch, equal, nullptr);
+    uint32_t count = 0;
+    for (uint16_t i = 0; i < values.size(); ++i)
+      if (!(matches[i / 8] & (1u << (i % 8)))) missing[count++] = i;
+    table.map_new_keys(count, missing.data(), hashes.data(), groups.data(),
+                       &scratch, equal, append, nullptr);
+  }
+};
+
+void DuplicatesNullsAndStampCollisions() {
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 1 << 20);
+  BudgetResource resource(budget);
+  {
+    SwissTable table(&resource);
+    swiss_util::TempVectorStack scratch(&resource, 64 * 1024);
+    Keys keys(&resource);
+    const std::array<Key, 8> values{7, {}, 7, 0, {}, -1, 0, -1};
+    const std::array<uint32_t, 8> hashes{UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX,
+                                      UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
+    std::array<uint32_t, 8> groups{};
+    keys.Map(table, scratch, values, hashes, groups);
+    const std::array<uint32_t, 8> expected{0, 1, 0, 2, 1, 3, 2, 3};
+    CHECK(groups == expected);
+    CHECK(keys.stored.size() == 4);
+    // The second lookup must find existing keys, including a zero-row tail.
+    keys.Map(table, scratch, values, hashes, groups);
+    CHECK(groups == expected);
+    keys.Map(table, scratch, {}, {}, {});
+    CHECK(keys.stored.size() == 4);
+  }
+  CHECK(ledger->stats().working_live_bytes == 0);
+}
+
+void OverflowWrapAndCompactIdGrowth() {
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 32 << 20);
+  BudgetResource resource(budget);
+  for (bool collide : {true, false}) {
+    SwissTable table(&resource);
+    swiss_util::TempVectorStack scratch(&resource, 64 * 1024);
+    Keys keys(&resource);
+    // Mixed hashes exercise 8-, 16- and 32-bit group IDs; equal hashes force
+    // overflow from the final block back to the first through several grows.
+    const uint32_t total = collide ? 257 : 70003;
+    std::array<Key, 1024> values;
+    std::array<uint32_t, 1024> hashes, groups;
+    std::vector<uint32_t> expected(total);
+    for (uint32_t start = 0; start < total; start += 1024) {
+      const auto n = std::min(1024u, total - start);
+      for (uint32_t i = 0; i < n; ++i) {
+        values[i] = start + i;
+        hashes[i] = collide ? UINT32_MAX : (start + i) * 2654435761u;
+      }
+      keys.Map(table, scratch, std::span(values).first(n), std::span(hashes).first(n),
+               std::span(groups).first(n));
+      for (uint32_t i = 0; i < n; ++i) {
+        CHECK(keys.stored[groups[i]] == values[i]);
+        expected[start + i] = groups[i];
+      }
+    }
+    CHECK(keys.stored.size() == total);
+    for (uint32_t start = 0; start < total; start += 1024) {
+      const auto n = std::min(1024u, total - start);
+      for (uint32_t i = 0; i < n; ++i) {
+        const auto value = total - 1 - start - i;
+        values[i] = value;
+        hashes[i] = collide ? UINT32_MAX : value * 2654435761u;
+      }
+      keys.Map(table, scratch, std::span(values).first(n), std::span(hashes).first(n),
+               std::span(groups).first(n));
+      for (uint32_t i = 0; i < n; ++i) CHECK(groups[i] == expected[total - 1 - start - i]);
+    }
+    CHECK(keys.stored.size() == total);
+  }
+  CHECK(ledger->stats().working_live_bytes == 0);
+}
+
+void AllocationAndCallbackFailuresUnwind() {
+  auto ledger = std::make_shared<MemoryLedger>();
+  for (bool fail_append : {false, true}) {
+    auto budget = std::make_shared<QueryBudget>(ledger, fail_append ? 1 << 20 : 67 << 10);
+    BudgetResource resource(budget);
+    bool failed = false;
+    {
+      SwissTable table(&resource);
+      swiss_util::TempVectorStack scratch(&resource, 64 * 1024);
+      Keys keys(&resource);
+      if (fail_append) keys.append = [](int, const uint16_t*, void*) {
+        throw EngineError(ErrorCode::IO, "source keys unavailable");
+      };
+      std::array<Key, 1024> values;
+      std::array<uint32_t, 1024> hashes, groups;
+      for (uint32_t i = 0; i < 1024; ++i) { values[i] = i; hashes[i] = UINT32_MAX; }
+      try { keys.Map(table, scratch, values, hashes, groups); }
+      catch (const EngineError& e) {
+        CHECK(e.code() == (fail_append ? ErrorCode::IO : ErrorCode::ResourceLimit));
+        failed = true;
+      }
+      CHECK(failed);
+      CHECK(scratch.AllocatedSize() == 0);
+      // Failed contexts are destroyed, never resumed.
+    }
+    CHECK(ledger->stats().working_live_bytes == 0);
+  }
+}
+
+int main() {
+  DuplicatesNullsAndStampCollisions();
+  OverflowWrapAndCompactIdGrowth();
+  AllocationAndCallbackFailuresUnwind();
+}

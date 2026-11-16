@@ -1,0 +1,26 @@
+{
+  "pin": "9b34c4a6a8856212b885f6a1e934795af04f3192",
+  "files": [
+    {
+      "path": "cpp/src/arrow/compute/key_map_internal.h",
+      "sha256": "7cadb1dfd225ed7d791c496483294a57b267193e1b844ca4d707ce3e445236e4",
+      "lines": 350
+    },
+    {
+      "path": "cpp/src/arrow/compute/key_map_internal.cc",
+      "sha256": "6f975bd8dcf54acc38a238987006d9931ba3a3feb85bd394edf5ebaaf630f7f1",
+      "lines": 824
+    },
+    {
+      "path": "cpp/src/arrow/compute/util_internal.h",
+      "sha256": "3c28541365b42b6cb69b1a7e3bf3be063203836f47d6e49545a94567fb877635",
+      "lines": 95
+    },
+    {
+      "path": "cpp/src/arrow/compute/util_internal.cc",
+      "sha256": "34c25f069b0f5819947ead72667db33d73b1dcb684315ad96287b738ba034694",
+      "lines": 100
+    }
+  ],
+  "treatment": "Port portable SwissTable block layout, filter/find/new-key mapping and grow; replace Arrow buffers, temporary stack and errors with budgeted PMR and exceptions. AVX2/BMI2 and production integration follow separately."
+}
