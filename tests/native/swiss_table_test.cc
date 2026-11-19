@@ -146,7 +146,33 @@ void AllocationAndCallbackFailuresUnwind() {
   }
 }
 
+void EarlyFilterBitmapAndSlots() {
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 1 << 20);
+  BudgetResource resource(budget);
+  SwissTable table(&resource);
+  swiss_util::TempVectorStack scratch(&resource, 64 * 1024);
+  Keys keys(&resource);
+  const std::array<Key, 3> values{7, {}, 0};
+  const std::array<uint32_t, 3> inserted{1u << 25, 2u << 25, 3u << 25};
+  std::array<uint32_t, 3> groups;
+  keys.Map(table, scratch, values, inserted, groups);
+
+  // Four full vector groups and one tail from a nonzero input offset.
+  const std::array<uint32_t, 4> stamps{1, 2, 13, 3};
+  const std::array<uint8_t, 4> expected_slots{0, 1, 3, 2};
+  std::array<uint32_t, 34> hashes{};
+  std::array<uint8_t, 33> slots{};
+  std::array<uint8_t, 5> matches;
+  matches.fill(0xff);
+  for (std::size_t i = 0; i < slots.size(); ++i) hashes[i + 1] = stamps[i % 4] << 25;
+  table.early_filter(slots.size(), hashes.data() + 1, matches.data(), slots.data());
+  CHECK((matches == std::array<uint8_t, 5>{0xbb, 0xbb, 0xbb, 0xbb, 0x01}));
+  for (std::size_t i = 0; i < slots.size(); ++i) CHECK(slots[i] == expected_slots[i % 4]);
+}
+
 int main() {
+  EarlyFilterBitmapAndSlots();
   DuplicatesNullsAndStampCollisions();
   OverflowWrapAndCompactIdGrowth();
   AllocationAndCallbackFailuresUnwind();

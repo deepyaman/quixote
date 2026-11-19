@@ -4,7 +4,7 @@
 
 Use Acero's batched SwissTable algorithms for the next implementation. The
 fingerprint experiment below regresses common queries and is not adopted.
-The released engine keeps the original linear lookup while the Acero candidate is
+`main` keeps the original linear lookup while the Acero candidate is
 qualified. The experimental
 `group_index.{h,cc}` compiles only into its standalone test, never into the
 installed core archive. Its source and tests preserve the investigation;
@@ -77,8 +77,39 @@ before publishing batches and keeps the existing 32768-group merge quantum.
 The focused tests cover duplicate and null keys, equal hashes, wrapped
 overflow, all three group-ID widths, non-full minibatches, repeated lookups,
 allocation/callback failure, filtered offsets, and merge cancellation. The
-candidate uses the portable lookup. The x86/NEON batch kernels and adoption
-gate are follow-up work.
+candidate uses the portable lookup on Linux and NEON for the starting-block
+filter on Apple Silicon. NEON compares two eight-byte blocks at a time.
+It keeps Acero's synthetic last-slot hit for full blocks and uses the portable
+filter for tails. Exact comparisons, overflow lookup and group-ID extraction
+still use the portable implementation.
+
+## Acero integration screen
+
+On November 19, the public grouped-query probe validated every returned key,
+sum and count. Each shape ran seven randomized pairs with 1,048,576 input
+rows and four timed queries per process. The Apple comparison ran all three
+images in each block. Ratios are median throughput relative to the original
+linear lookup. Values above 1 favor the candidate.
+
+| Shape | Linux portable | Apple M4 portable | Apple M4 NEON |
+| --- | ---: | ---: | ---: |
+| 1024 groups, one worker | 0.321 | 0.664 | 0.754 |
+| 1024 groups, four workers | 0.388 | 0.665 | 0.800 |
+| 262144 groups, four workers | 0.809 | 0.872 | 0.923 |
+| Skew, four workers | 0.674 | 0.801 | 0.848 |
+| Null keys, four workers | 0.428 | 0.668 | 0.801 |
+| Two keys, four workers | 1.064 | 1.100 | 1.187 |
+| Two nullable keys, four workers | 0.881 | 0.843 | 0.886 |
+
+Apple stack samples from the one-worker case put the starting-block filter
+at the top of the leaf counts. In a separate paired run, the NEON filter
+improved the two low-cardinality cases by 18–20% over portable, winning all
+seven pairs on each. The direct comparison against the original still shows
+20–25% lower throughput on those cases. Linux portable used 3.12× the original
+CPU time on the one-worker case. Keep this integration in draft. Measure key
+materialization, bitmap handling, exact comparison and ID extraction before
+choosing the next changes. Acero's x86 kernels, peak working memory and the
+wider project gates remain open.
 
 ## Fingerprint experiment
 

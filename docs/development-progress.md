@@ -1,6 +1,6 @@
 # Development status
 
-Updated 2026-11-16. Development uses feature branches and PRs against `main`.
+Updated 2026-11-19. Development uses feature branches and PRs against `main`.
 Frozen source/binary manifests identify tested revisions. The
 [development goal](development-goal.md) remains active as `quixote#hmn6`.
 
@@ -8,12 +8,13 @@ Frozen source/binary manifests identify tested revisions. The
 and #8 are merged through `abe4d4c`, preserving the fingerprint/SSE2/NEON experiment,
 public-API benchmark and measured results. The final layer restores the original
 production lookup and compiles the experimental index only into its test.
-Quixote inherited Arrow's integer hashing, not Acero's batched SwissTable.
-The portable Acero batch lookup is now ported from the clean Arrow pin with
-context-owned PMR storage and existing exception contracts. It remains test-only
-until batch integration, x86/NEON kernels and whole-query measurements qualify it.
-The [design](design/group-index.md#acero-batch-lookup) records the source,
-minibatch integration, x86/NEON work and acceptance checks.
+PR #9 merged the portable Acero batch lookup as a standalone test. Draft
+PR #10 connects it to ingestion and context merging and adds a NEON
+starting-block filter. The M4 three-way comparison puts NEON at 75–80% of
+the original throughput on low-cardinality single-key grouping and 119% on
+non-null tuples. Linux portable also regresses common single-key cases.
+See the [paired results](design/group-index.md#acero-integration-screen).
+The original lookup remains in `main` pending performance qualification.
 
 The experimental builds passed native Linux and M4 checks, including relocated SDK consumers and both
 installed host wheels: 685 Python/tool tests on Linux, 678 on M4 with seven

@@ -20,6 +20,9 @@
 #include <algorithm>
 #include <bit>
 #include <cstdint>
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 namespace quixote::detail {
 
@@ -285,6 +288,33 @@ void SwissTable::early_filter(const int num_keys, const uint32_t* hashes,
   // Optimistically use simplified lookup involving only a start block to find
   // a single group id candidate for every input.
   int num_processed = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+  const int block_bytes = num_block_bytes_from_num_groupid_bits(
+      num_groupid_bits_from_log_blocks(log_blocks_));
+  const auto empty_byte = vdupq_n_u8(0x80);
+  const auto last_slot = vreinterpretq_u8_u64(vdupq_n_u64(0xff));
+  for (; num_processed + 8 <= num_keys; num_processed += 8) {
+    uint8_t match_byte = 0;
+    for (int lane = 0; lane < 8; lane += 2) {
+      const auto left = hashes[num_processed + lane] >> bits_shift_for_block_and_stamp_;
+      const auto right = hashes[num_processed + lane + 1] >> bits_shift_for_block_and_stamp_;
+      const auto controls = vcombine_u8(
+          vld1_u8(block_data(left >> bits_shift_for_block_, block_bytes)),
+          vld1_u8(block_data(right >> bits_shift_for_block_, block_bytes)));
+      const auto stamps = vcombine_u8(vdup_n_u8(left & 0x7f), vdup_n_u8(right & 0x7f));
+      const auto empty = vceqq_u8(controls, empty_byte);
+      // A full block with no stamp hit still needs an exact lookup past its end.
+      const auto hits = vorrq_u8(vceqq_u8(controls, stamps), vbicq_u8(last_slot, empty));
+      const auto candidates = vreinterpretq_u64_u8(vorrq_u8(hits, empty));
+      const auto hit_words = vreinterpretq_u64_u8(hits);
+      out_local_slots[num_processed + lane] = std::countl_zero(vgetq_lane_u64(candidates, 0)) / 8;
+      out_local_slots[num_processed + lane + 1] = std::countl_zero(vgetq_lane_u64(candidates, 1)) / 8;
+      match_byte |= (vgetq_lane_u64(hit_words, 0) != 0) << lane;
+      match_byte |= (vgetq_lane_u64(hit_words, 1) != 0) << (lane + 1);
+    }
+    out_match_bitvector[num_processed / 8] = match_byte;
+  }
+#endif
   early_filter_imp(num_keys - num_processed, hashes + num_processed,
                    out_match_bitvector + num_processed / 8,
                    out_local_slots + num_processed);
