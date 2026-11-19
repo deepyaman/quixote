@@ -4,7 +4,8 @@
 
 Use Acero's batched SwissTable algorithms for the next implementation. The
 fingerprint experiment below regresses common queries and is not adopted.
-Production `GroupState` keeps the original linear lookup. The experimental
+The released engine keeps the original linear lookup while the Acero candidate is
+qualified. The experimental
 `group_index.{h,cc}` compiles only into its standalone test, never into the
 installed core archive. Its source and tests preserve the investigation;
 the public query benchmark remains useful for the Acero port.
@@ -64,11 +65,20 @@ and compact group IDs; temporary vectors use its padded LIFO discipline.
 PMR vectors replace Arrow buffers, exceptions replace Status, and memcpy-based
 loads avoid aliasing typed PMR storage through a different integer type.
 
-The port currently compiles only into `swiss_table_test`. Tests cover duplicate
-and null keys, equal hashes, wrapped overflow, all three group-ID widths,
-non-full minibatches, repeated lookups and allocation/callback failure cleanup.
-There is no production integration, x86/NEON batch kernel or throughput claim
-yet. Follow the remaining sequence above before replacing GroupState.
+The portable port landed as a standalone test in PR #9. The integration
+candidate calls it from `GroupState` for ingestion and context merging. Key
+expressions produce dense selected values, validities and Arrow's 32-bit integer
+hashes. Both consumers split input into up to 1024 keys per lookup. The table
+stores dense IDs and uses exact key and validity checks for hash collisions.
+Keys, accumulators, table storage and reusable scratch belong to the query
+budget. Empty contexts allocate no table. Finalization drops lookup storage
+before publishing batches and keeps the existing 32768-group merge quantum.
+
+The focused tests cover duplicate and null keys, equal hashes, wrapped
+overflow, all three group-ID widths, non-full minibatches, repeated lookups,
+allocation/callback failure, filtered offsets, and merge cancellation. The
+candidate uses the portable lookup. The x86/NEON batch kernels and adoption
+gate are follow-up work.
 
 ## Fingerprint experiment
 

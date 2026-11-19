@@ -79,6 +79,24 @@ void NullEmptyOverflowAndBinding() {
   CHECK(SortedRows(query.Select({Col("k")}).Collect()) == (Rows{{{}}, {0}}));
 }
 
+void FilteredMinibatchTail() {
+  const Schema schema{{{"k", Type::Int64, true, {}}, {"keep", Type::Boolean, false, {}}}, {}};
+  std::vector<Cell> keys, keep;
+  for (int i = 0; i < 4106; ++i) {
+    keep.push_back(i % 2 == 0);
+    if (i % 2) keys.push_back(-17);
+    else if (i == 2048 || i == 4098) keys.push_back({});
+    else if (i == 2050 || i == 4100) keys.push_back(int64_t{7} << 32);
+    else if (i == 4104) keys.push_back(8);
+    else keys.push_back(7);
+  }
+  auto runtime = MakeTestRuntime({1, 1, 8 << 20});
+  Session session(runtime, 4 << 20);
+  auto input = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {keys, keep}, 5, true)}));
+  const auto result = input.Filter(Col("keep")).GroupBy({Col("k")}, {CountRows()}).Collect();
+  CHECK(SortedRows(result) == (Rows{{{}, 2}, {7, 2048}, {8, 1}, {int64_t{7} << 32, 2}}));
+}
+
 void GrowthStreamingAndBudget() {
   const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
   std::vector<Batch> input;
@@ -250,7 +268,7 @@ void MergeYieldsAndCancels(bool cancel) {
 int main() {
   try {
     NullableTuplesAndExpressions(); NullEmptyOverflowAndBinding();
-    GrowthStreamingAndBudget(); FailureAndCancellation();
+    FilteredMinibatchTail(); GrowthStreamingAndBudget(); FailureAndCancellation();
     MergeYieldsAndCancels(false); MergeYieldsAndCancels(true);
   } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

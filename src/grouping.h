@@ -16,63 +16,38 @@
 // under the License.
 #pragma once
 #include "kernels.h"
-#include <algorithm>
+#include "swiss_table.h"
 
 namespace quixote::detail {
-// Integer multiply/byte-swap and combine adapted from Arrow Hashing64 at the
-// clean pin. Nulls use a distinct hash input; equality still checks validity.
-inline uint64_t HashGroupKey(uint64_t previous, int64_t value, bool valid) {
-  uint64_t hash = 0x9e3779b97f4a7c15ULL;
-  if (valid) {
-    const uint64_t x = static_cast<uint64_t>(value) * 11400714785074694791ULL;
-    hash = __builtin_bswap64(x);
-  }
-  return previous ^ (hash + 0x9e3779b9UL + (previous << 6) + (previous >> 2));
+// Arrow Hashing32::HashIntImp keeps the high product bits before byte swapping.
+inline uint32_t HashNumericGroupKey(int64_t value, bool valid) {
+  return valid ? static_cast<uint32_t>(__builtin_bswap64(
+                     static_cast<uint64_t>(value) * 11400714785074694791ULL)) : 0;
+}
+
+inline uint32_t CombineGroupHashes(uint32_t previous, uint32_t hash) {
+  return previous ^ (hash + 0x9e3779b9u + (previous << 6) + (previous >> 2));
 }
 
 struct GroupScratch {
   explicit GroupScratch(std::pmr::memory_resource* r) : keys(r), valid(r), hashes(r), ids(r) {}
   std::pmr::vector<int64_t> keys;
   std::pmr::vector<uint8_t> valid;
-  std::pmr::vector<uint64_t> hashes;
+  std::pmr::vector<uint32_t> hashes;
   std::pmr::vector<uint32_t> ids;
 };
 
-// No ownership per group: slots hold ID+1 (zero is empty); payloads are dense.
+// Dense payloads are independent of SwissTable slot order.
 // Only the owning execution context mutates this state until final merging.
 class GroupState {
  public:
   GroupState(std::pmr::memory_resource*, std::size_t keys, std::span<const Field> aggregates);
-  uint32_t FindOne(int64_t value, uint8_t valid) {
-    const auto hash = HashGroupKey(0, value, valid);
-    if (slots_.empty()) Grow();
-    auto slot = hash & (slots_.size() - 1);
-    while (slots_[slot]) {
-      const auto id = slots_[slot] - 1;
-      if (keys_[id] == value && valid_[id] == valid) return id;
-      slot = (slot + 1) & (slots_.size() - 1);
-    }
-    return Insert({&value, 1}, {&valid, 1}, hash, slot);
-  }
-  uint32_t FindOrInsert(std::span<const int64_t> key, std::span<const uint8_t> valid, uint64_t hash) {
-    if (slots_.empty()) Grow();
-    auto slot = hash & (slots_.size() - 1);
-    while (slots_[slot]) {
-      const auto id = slots_[slot] - 1;
-      if (hashes_[id] == hash) {
-        if (key_count_ == 1) {
-          if (keys_[id] == key[0] && valid_[id] == valid[0]) return id;
-        } else if (std::equal(key.begin(), key.end(), Key(id).begin()) &&
-                   std::equal(valid.begin(), valid.end(), Valid(id).begin())) return id;
-      }
-      slot = (slot + 1) & (slots_.size() - 1);
-    }
-    return Insert(key, valid, hash, slot);
-  }
+  void Map(std::span<const int64_t> keys, std::span<const uint8_t> valid,
+           std::span<const uint32_t> hashes, std::span<uint32_t> ids);
   void Merge(const GroupState&, std::size_t begin, std::size_t count);
   void Reset();
   void DropLookup();
-  std::size_t size() const { return hashes_.size(); }
+  std::size_t size() const { return keys_.size() / key_count_; }
   std::span<const int64_t> Key(std::size_t id) const { return std::span(keys_).subspan(id * key_count_, key_count_); }
   std::span<const uint8_t> Valid(std::size_t id) const { return std::span(valid_).subspan(id * key_count_, key_count_); }
   std::span<Accumulator> accumulators() { return accumulators_; }
@@ -85,15 +60,22 @@ class GroupState {
   }
   GroupScratch scratch;
  private:
-  uint32_t Insert(std::span<const int64_t>, std::span<const uint8_t>, uint64_t hash, std::size_t slot);
-  void Grow();
+  struct Lookup {
+    explicit Lookup(std::pmr::memory_resource* resource)
+        : table(resource), temp(resource, 8 * SwissTable::kMiniBatchLength) {}
+    SwissTable table;
+    swiss_util::TempVectorStack temp;
+  };
+
+  void MapMinibatch(std::span<const int64_t> keys, std::span<const uint8_t> valid,
+                    std::span<const uint32_t> hashes, std::span<uint32_t> ids);
+  std::optional<Lookup> lookup_;
   std::pmr::memory_resource* resource_;
   std::size_t key_count_, aggregate_count_;
   std::pmr::vector<int64_t> keys_;
   std::pmr::vector<uint8_t> valid_;
   std::pmr::vector<Accumulator> accumulators_;
-  std::pmr::vector<uint64_t> hashes_;
-  std::pmr::vector<uint32_t> slots_;
+  std::pmr::vector<uint32_t> hashes_;
   std::pmr::vector<std::size_t> decimal_indices_;
   std::pmr::vector<DecimalSum> decimal_sums_;
   std::size_t decimal_count_ = 0;

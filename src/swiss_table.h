@@ -40,7 +40,7 @@ class SwissTable {
       : blocks_(resource), hashes_(resource) { init(); }
   SwissTable(const SwissTable&) = delete;
   SwissTable& operator=(const SwissTable&) = delete;
-  ~SwissTable() { cleanup(); }
+  SwissTable(SwissTable&&) noexcept = default;
 
   using EqualImpl =
       std::function<void(int num_keys, const uint16_t* selection /* may be null */,
@@ -66,7 +66,7 @@ class SwissTable {
                       const EqualImpl& equal_impl, const AppendImpl& append_impl,
                       void* callback_ctx);
 
-  int minibatch_size() const { return 1 << log_minibatch_; }
+  static constexpr int kMiniBatchLength = 1024;
 
   uint32_t num_inserted() const { return num_inserted_; }
 
@@ -265,7 +265,6 @@ class SwissTable {
   // Padding bytes added at the end of buffers for ease of SIMD access
   static constexpr int padding_ = 64;
 
-  int log_minibatch_;
   // Base 2 log of the number of blocks
   int log_blocks_ = 0;
   // The following two variables are derived from log_blocks_ as log_blocks_ changes, and

@@ -48,7 +48,7 @@ if(QUIXOTE_TASK_TRACE)
 endif()
 
 add_library(quixote_core STATIC src/error.cc src/memory.cc src/batch.cc src/decimal.cc src/runtime.cc
-  src/expression.cc src/query.cc src/pipeline.cc src/sort.cc src/kernels.cc src/grouping.cc
+  src/expression.cc src/query.cc src/pipeline.cc src/sort.cc src/kernels.cc src/grouping.cc src/swiss_table.cc
   src/filtered_collect.cc src/masked_projection.cc src/masked_reduce.cc)
 add_library(Quixote::core ALIAS quixote_core)
 set_target_properties(quixote_core PROPERTIES EXPORT_NAME core)
@@ -434,7 +434,7 @@ if(BUILD_TESTING)
   target_link_libraries(group_index_test PRIVATE Quixote::core)
   add_test(NAME group_index COMMAND group_index_test)
   set_tests_properties(group_index PROPERTIES LABELS core TIMEOUT 20)
-  add_executable(swiss_table_test tests/native/swiss_table_test.cc src/swiss_table.cc)
+  add_executable(swiss_table_test tests/native/swiss_table_test.cc)
   target_include_directories(swiss_table_test PRIVATE src tests/support)
   target_link_libraries(swiss_table_test PRIVATE Quixote::core)
   add_test(NAME swiss_table COMMAND swiss_table_test)

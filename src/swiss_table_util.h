@@ -23,6 +23,7 @@
 #include <memory_resource>
 #include <new>
 #include <type_traits>
+#include <utility>
 
 namespace quixote::detail::swiss_util {
 
@@ -69,9 +70,16 @@ class TempVectorStack {
       : resource_(resource), buffer_size_(EstimatedAllocationSize(bytes)),
         buffer_(::new (resource_->allocate(buffer_size_, alignof(uint64_t)))
                     uint8_t[buffer_size_]) {}
-  ~TempVectorStack() { resource_->deallocate(buffer_, buffer_size_, alignof(uint64_t)); }
+  ~TempVectorStack() {
+    if (buffer_) resource_->deallocate(buffer_, buffer_size_, alignof(uint64_t));
+  }
   TempVectorStack(const TempVectorStack&) = delete;
   TempVectorStack& operator=(const TempVectorStack&) = delete;
+  TempVectorStack(TempVectorStack&& other) noexcept
+      : resource_(other.resource_), buffer_size_(other.buffer_size_),
+        buffer_(std::exchange(other.buffer_, nullptr)) {
+    assert(other.top_ == 0);
+  }
   std::size_t AllocatedSize() const { return top_; }
  private:
   static std::size_t EstimatedAllocationSize(std::size_t bytes) {

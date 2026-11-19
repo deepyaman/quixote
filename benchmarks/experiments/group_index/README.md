@@ -9,8 +9,10 @@ source revision and input hashes before rebuilding that configuration.
 The current engine uses the original linear lookup. The fingerprint index is
 test-only. `screen.toml` describes the frozen four-version experiment, so its
 `probe` must select the preserved home-probe image, not a fresh default build.
-For the Acero port, use a new recipe with the original control and actual port
-image, and record both engine revisions.
+For the Acero integration screen, use `acero.toml`. Set `control` to the
+original engine probe and `probe` to the Acero candidate. Build them with
+matching compilers and flags, check both with `check.toml`, and record both
+engine revisions.
 
 The CLI accepts `ROWS CARDINALITY WORKERS ITERATIONS SHAPE`. Shapes are uniform,
 skew, nulls, tuple and nullable-tuple. It constructs borrowed Arrow input in 32K

@@ -20,7 +20,27 @@
       "path": "cpp/src/arrow/compute/util_internal.cc",
       "sha256": "34c25f069b0f5819947ead72667db33d73b1dcb684315ad96287b738ba034694",
       "lines": 100
+    },
+    {
+      "path": "cpp/src/arrow/compute/key_hash_internal.cc",
+      "sha256": "415c93caeb66bea98390b3cca2a408ae4b8fd2100759f51da1faa8230d47a585",
+      "lines": 918,
+      "selected_lines": [
+        300,
+        312
+      ],
+      "treatment": "Port 32-bit numeric hash"
+    },
+    {
+      "path": "cpp/src/arrow/compute/key_hash_internal.h",
+      "sha256": "e59a386d9100a6e9a3c1e18b5189d48870b87902b0ded2acdf4cd86968f985f6",
+      "lines": 240,
+      "selected_lines": [
+        96,
+        100
+      ],
+      "treatment": "Port 32-bit hash combination"
     }
   ],
-  "treatment": "Port portable SwissTable block layout, filter/find/new-key mapping and grow; replace Arrow buffers, temporary stack and errors with budgeted PMR and exceptions. AVX2/BMI2 and production integration follow separately."
+  "treatment": "Port portable SwissTable block layout, filter/find/new-key mapping and grow. Use budgeted PMR storage and exceptions. Connect the lookup to numeric grouping with the pinned integer hash and combination."
 }

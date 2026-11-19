@@ -418,7 +418,7 @@ void SwissTable::find(const int num_keys, const uint32_t* hashes,
   // match bit-vector. Eventually we switch from this bit-vector
   // to array of ids.
   //
-  assert(num_keys <= (1 << log_minibatch_));
+  assert(num_keys <= kMiniBatchLength);
   auto ids_buf = swiss_util::TempVectorHolder<uint16_t>(temp_stack, num_keys);
   uint16_t* ids = ids_buf.mutable_data();
   int num_ids;
@@ -496,7 +496,7 @@ void SwissTable::map_new_keys_helper(
   // Temporary arrays are of limited size.
   // The input needs to be split into smaller portions if it exceeds that limit.
   //
-  assert(*inout_num_selected <= static_cast<uint32_t>(1 << log_minibatch_));
+  assert(*inout_num_selected <= kMiniBatchLength);
 
   size_t num_bytes_for_bits = (*inout_num_selected + 7) / 8 + bytes_status_in_block_;
   auto match_bitvector_buf = swiss_util::TempVectorHolder<uint8_t>(
@@ -586,8 +586,8 @@ void SwissTable::map_new_keys(uint32_t num_ids, uint16_t* ids, const uint32_t* h
 
   // Temporary buffers have limited size.
   // Caller is responsible for splitting larger input arrays into smaller chunks.
-  assert(static_cast<int>(num_ids) <= (1 << log_minibatch_));
-  assert(static_cast<int>(max_id + 1) <= (1 << log_minibatch_));
+  assert(num_ids <= kMiniBatchLength);
+  assert(max_id < kMiniBatchLength);
 
   // Allocate temporary buffers for slot ids and initialize them
   auto slot_ids_buf = swiss_util::TempVectorHolder<uint32_t>(temp_stack, max_id + 1);
@@ -744,7 +744,6 @@ void SwissTable::grow_double() {
 }
 
 void SwissTable::init() {
-  log_minibatch_ = 10;
   log_blocks_ = 0;
   bits_shift_for_block_and_stamp_ = ComputeBitsShiftForBlockAndStamp(log_blocks_);
   bits_shift_for_block_ = ComputeBitsShiftForBlock(log_blocks_);
