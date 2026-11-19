@@ -8,7 +8,7 @@ Frozen source/binary manifests identify tested revisions. The
 and #8 are merged through `abe4d4c`, preserving the fingerprint/SSE2/NEON experiment,
 public-API benchmark and measured results. The final layer restores the original
 production lookup and compiles the experimental index only into its test.
-PR #9 merged the portable Acero batch lookup as a standalone test. Draft
+PR #9 merged the portable Acero batch lookup as a standalone test.
 PR #10 connects it to ingestion and context merging and adds a NEON
 starting-block filter. The M4 three-way comparison puts NEON at 75–80% of
 the original throughput on low-cardinality single-key grouping and 119% on

@@ -106,7 +106,8 @@ at the top of the leaf counts. In a separate paired run, the NEON filter
 improved the two low-cardinality cases by 18–20% over portable, winning all
 seven pairs on each. The direct comparison against the original still shows
 20–25% lower throughput on those cases. Linux portable used 3.12× the original
-CPU time on the one-worker case. Keep this integration in draft. Measure key
+CPU time on the one-worker case. The integration still needs to meet the
+performance target before adoption. Measure key
 materialization, bitmap handling, exact comparison and ID extraction before
 choosing the next changes. Acero's x86 kernels, peak working memory and the
 wider project gates remain open.

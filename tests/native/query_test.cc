@@ -1087,11 +1087,15 @@ void LimitDrainsAcceptedSourceIO() {
         [output, source] { output->Fail(); if (output->source_claimed) source->RequestCancel(); },
         4, prepared.reservation);
     std::optional<Batch> retained;
-    bool published;
+    bool notified;
     {
       std::unique_lock lock(output->mutex);
-      published = output->changed.wait_for(lock, 3s, [&] { return output->batch || output->failed; });
-      if (output->batch) {
+      // An accepted I/O failure can reach QueryState before its hook clears
+      // the queued batch. Observe the failure instead of racing that handoff.
+      notified = output->changed.wait_for(lock, 3s, [&] {
+        return output->failed || (!fail && output->batch.has_value());
+      });
+      if (notified && !output->failed) {
         state->TransferOutput(*output->batch);
         retained = std::move(output->batch); output->batch.reset();
       }
@@ -1105,7 +1109,7 @@ void LimitDrainsAcceptedSourceIO() {
       saw_io_error = e.code() == ErrorCode::IO && std::string(e.what()) == "accepted tail read stopped";
       if (!saw_io_error) throw;
     }
-    CHECK(published && drained && source->calls == 2 && source->cancels >= 1);
+    CHECK(notified && drained && source->calls == 2 && source->cancels >= 1);
     CHECK(saw_io_error == fail);
     if (!fail) {
       CHECK(retained && retained->num_rows() == 1);
