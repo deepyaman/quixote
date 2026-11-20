@@ -10,9 +10,24 @@ The current engine uses the original linear lookup. The fingerprint index is
 test-only. `screen.toml` describes the frozen four-version experiment, so its
 `probe` must select the preserved home-probe image, not a fresh default build.
 For the Acero integration screen, use `acero.toml`. Set `control` to the
-original engine probe and `probe` to the Acero candidate. Build them with
-matching compilers and flags, check both with `check.toml`, and record both
-engine revisions.
+original engine probe and `probe` to the Acero candidate. Keep the original
+control from the previous screen. For a new matched pair, build the control
+with `-DQUIXOTE_EXPERIMENTAL_ACERO_GROUPING=OFF` and save its probe before
+configuring the same build with the option enabled.
+
+To build and qualify the Acero candidate in an existing development build:
+
+```sh
+uv run --no-sync python scripts/workspace.py check
+cmake -S . -B build/dev -DQUIXOTE_EXPERIMENTAL_ACERO_GROUPING=ON
+cmake --build build/dev --target group_index_probe grouping_test swiss_table_test
+ctest --test-dir build/dev --no-tests=error --output-on-failure -R '^(grouping|swiss_table)$'
+```
+
+Save the candidate probe, check both probes with `check.toml`, and record both
+engine revisions and build flags. After the experiment, reconfigure the reused
+build with `-DQUIXOTE_EXPERIMENTAL_ACERO_GROUPING=OFF` before building a
+production SDK or Python extension.
 
 The CLI accepts `ROWS CARDINALITY WORKERS ITERATIONS SHAPE`. Shapes are uniform,
 skew, nulls, tuple and nullable-tuple. It constructs borrowed Arrow input in 32K

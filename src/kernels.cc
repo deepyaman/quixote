@@ -614,6 +614,7 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
   const auto keys = plan.keys.size(), aggregates = plan.values.size();
   auto& work = groups.scratch;
   work.ids.resize(rows);
+#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   if (keys == 1) {
     const auto capacity = std::min<uint64_t>(rows, SwissTable::kMiniBatchLength);
     work.keys.resize(capacity);
@@ -663,6 +664,42 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
     }
     groups.Map(work.keys, work.valid, work.hashes, work.ids);
   }
+#else
+  if (keys == 1) {
+    auto* ids = work.ids.data();
+    VisitRows(selection.has_value(), selection.value_or(std::span<const uint32_t>{}), [&](auto index) {
+      VisitExpression(scratch, *plan.keys[0], input, begin, count, selection, [&](auto get, auto valid) {
+        for (std::size_t r = 0; r < rows; ++r) {
+          const auto row = index(r);
+          const bool present = valid(row);
+          ids[r] = groups.FindOne(present ? get(row) : 0, present);
+        }
+      });
+    });
+  } else {
+    work.keys.resize(CheckedSize(rows, keys));
+    work.valid.resize(work.keys.size());
+    work.hashes.assign(rows, 0);
+    for (std::size_t c = 0; c < keys; ++c) {
+      VisitRows(selection.has_value(), selection.value_or(std::span<const uint32_t>{}), [&](auto index) {
+        VisitExpression(scratch, *plan.keys[c], input, begin, count, selection, [&](auto get, auto valid) {
+          for (std::size_t r = 0; r < rows; ++r) {
+            const auto row = index(r);
+            const bool present = valid(row);
+            const int64_t value = present ? get(row) : 0;
+            work.keys[r * keys + c] = value;
+            work.valid[r * keys + c] = present;
+            work.hashes[r] = HashGroupKey(work.hashes[r], value, present);
+          }
+        });
+      });
+    }
+    for (std::size_t r = 0; r < rows; ++r) {
+      work.ids[r] = groups.FindOrInsert(std::span(work.keys).subspan(r * keys, keys),
+                                      std::span(work.valid).subspan(r * keys, keys), work.hashes[r]);
+    }
+  }
+#endif
   auto* state = groups.accumulators().data();
   const auto* ids = work.ids.data();
   for (std::size_t c = 0; c < aggregates; ++c) {

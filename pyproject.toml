@@ -50,6 +50,7 @@ sdist.exclude = ["/tests/tools/**", "**/__pycache__/**", "**/*.pyc"]
 [tool.scikit-build.cmake.define]
 QUIXOTE_BUILD_PYTHON = true
 QUIXOTE_BUILD_PARQUET = true
+QUIXOTE_EXPERIMENTAL_ACERO_GROUPING = false
 BUILD_TESTING = false
 
 [[tool.scikit-build.overrides]]

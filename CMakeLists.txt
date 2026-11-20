@@ -29,6 +29,7 @@ option(QUIXOTE_BUILD_TBB "Build the optional shared-oneTBB CPU executor" OFF)
 option(QUIXOTE_BUILD_PARQUET "Build the optional scheduled Parquet scan" OFF)
 option(QUIXOTE_TEST_ARROW_REFERENCE "Build tests using official Arrow/Parquet reference libraries" OFF)
 option(QUIXOTE_TASK_TRACE "Build benchmark-only scheduler instrumentation" OFF)
+option(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING "Use Acero's batched SwissTable for grouped queries" OFF)
 mark_as_advanced(QUIXOTE_TASK_TRACE)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
@@ -48,7 +49,7 @@ if(QUIXOTE_TASK_TRACE)
 endif()
 
 add_library(quixote_core STATIC src/error.cc src/memory.cc src/batch.cc src/decimal.cc src/runtime.cc
-  src/expression.cc src/query.cc src/pipeline.cc src/sort.cc src/kernels.cc src/grouping.cc src/swiss_table.cc
+  src/expression.cc src/query.cc src/pipeline.cc src/sort.cc src/kernels.cc src/grouping.cc
   src/filtered_collect.cc src/masked_projection.cc src/masked_reduce.cc)
 add_library(Quixote::core ALIAS quixote_core)
 set_target_properties(quixote_core PROPERTIES EXPORT_NAME core)
@@ -57,6 +58,10 @@ target_link_libraries(quixote_core PUBLIC Quixote::thread_pool Threads::Threads)
 target_include_directories(quixote_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+if(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+  target_compile_definitions(quixote_core PRIVATE QUIXOTE_EXPERIMENTAL_ACERO_GROUPING=1)
+  target_sources(quixote_core PRIVATE src/swiss_table.cc)
+endif()
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND
    CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_sources(quixote_core PRIVATE src/selection_avx2.cc)
@@ -73,10 +78,12 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND
   set_source_files_properties(src/masked_reduce_avx2.cc PROPERTIES COMPILE_OPTIONS "-mavx2")
   set_source_files_properties(src/masked_reduce.cc PROPERTIES
     COMPILE_DEFINITIONS QUIXOTE_HAS_MASKED_REDUCE_AVX2=1)
-  target_sources(quixote_core PRIVATE src/swiss_table_avx2.cc)
-  set_source_files_properties(src/swiss_table_avx2.cc PROPERTIES COMPILE_OPTIONS "-mavx2")
-  set_source_files_properties(src/swiss_table.cc PROPERTIES
-    COMPILE_DEFINITIONS QUIXOTE_HAS_SWISS_AVX2=1)
+  if(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+    target_sources(quixote_core PRIVATE src/swiss_table_avx2.cc)
+    set_source_files_properties(src/swiss_table_avx2.cc PROPERTIES COMPILE_OPTIONS "-mavx2")
+    set_source_files_properties(src/swiss_table.cc PROPERTIES
+      COMPILE_DEFINITIONS QUIXOTE_HAS_SWISS_AVX2=1)
+  endif()
 endif()
 
 if(QUIXOTE_BUILD_TBB)
@@ -439,6 +446,9 @@ if(BUILD_TESTING)
   add_test(NAME group_index COMMAND group_index_test)
   set_tests_properties(group_index PROPERTIES LABELS core TIMEOUT 20)
   add_executable(swiss_table_test tests/native/swiss_table_test.cc)
+  if(NOT QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+    target_sources(swiss_table_test PRIVATE src/swiss_table.cc)
+  endif()
   target_include_directories(swiss_table_test PRIVATE src tests/support)
   target_link_libraries(swiss_table_test PRIVATE Quixote::core)
   add_test(NAME swiss_table COMMAND swiss_table_test)

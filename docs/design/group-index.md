@@ -65,10 +65,15 @@ and compact group IDs; temporary vectors use its padded LIFO discipline.
 PMR vectors replace Arrow buffers, exceptions replace Status, and memcpy-based
 loads avoid aliasing typed PMR storage through a different integer type.
 
-The portable port landed as a standalone test in PR #9. The integration
-candidate calls it from `GroupState` for ingestion and context merging. Key
-expressions produce dense selected values, validities and Arrow's 32-bit integer
-hashes. Both consumers split input into up to 1024 keys per lookup. The table
+The portable port landed as a standalone test in PR #9. Ordinary SDK and
+wheel builds use the original linear lookup. Configure with
+`-DQUIXOTE_EXPERIMENTAL_ACERO_GROUPING=ON` to select Acero for both ingestion
+and context merging. The standalone SwissTable test runs in either build.
+See the [benchmark and qualification commands](../../benchmarks/experiments/group_index/README.md).
+
+In the Acero build, key expressions produce dense selected values, validities
+and Arrow's 32-bit integer hashes. Ingestion and merging split input into up to
+1024 keys per lookup. The table
 stores dense IDs and uses exact key and validity checks for hash collisions.
 Keys, accumulators, table storage and reusable scratch belong to the query
 budget. Empty contexts allocate no table. Finalization drops lookup storage
@@ -77,8 +82,8 @@ before publishing batches and keeps the existing 32768-group merge quantum.
 The focused tests cover duplicate and null keys, equal hashes, wrapped
 overflow, all three group-ID widths, non-full minibatches, repeated lookups,
 allocation/callback failure, filtered offsets, and merge cancellation. The
-candidate uses the portable lookup on Linux and NEON for the starting-block
-filter on Apple Silicon. NEON compares two eight-byte blocks at a time.
+candidate's initial screen used the portable filter on Linux. On Apple
+Silicon, NEON compares two eight-byte blocks at a time.
 It keeps Acero's synthetic last-slot hit for full blocks and uses the portable
 filter for tails. Exact comparisons, overflow lookup and group-ID extraction
 still use the portable implementation.
@@ -133,9 +138,10 @@ loop and emitting four independent pairs per match byte brought both low-cardina
 cases closer to parity. Scalar group-ID extraction also keeps block stride and
 shift outside the row loop.
 
-Two independent seven-block series compared the revised code with the original
-linear lookup. Each process ran four timed queries over 1,048,576 rows and
-checked every result. Ranges show the two series medians for throughput.
+Two independent seven-block series compared the Acero candidate at `9033b2b`
+with the original linear lookup. Each process ran four timed queries over
+1,048,576 rows and checked every result. Ranges show the two series medians
+for throughput.
 
 | Shape | Linux AVX2 | Apple M4 NEON |
 | --- | ---: | ---: |

@@ -22,6 +22,9 @@ both hosts. The revised candidate is 22–27% faster on non-null tuples on Linux
 and 39–40% faster on M4. Linux low-cardinality single keys still lose 17–24%
 and M4 skew loses 6–9%. See the
 [regression investigation](design/group-index.md#regression-investigation).
+Production SDK and wheel builds use the original lookup for ingestion and
+merging. Benchmark builds select SwissTable with
+`-DQUIXOTE_EXPERIMENTAL_ACERO_GROUPING=ON`.
 
 The experimental builds passed native Linux and M4 checks, including relocated SDK consumers and both
 installed host wheels: 685 Python/tool tests on Linux, 678 on M4 with seven
