@@ -44,19 +44,33 @@ void GroupState::MapMinibatch(std::span<const int64_t> keys, std::span<const uin
     const auto& in = *static_cast<const Input*>(context);
     const auto& groups = in.groups;
     const auto width = groups.key_count_;
+    const auto* stored_keys = groups.keys_.data();
+    const auto* stored_valid = groups.valid_.data();
+    const auto* keys = in.keys.data();
+    const auto* valid = in.valid.data();
     uint32_t out = 0;
-    for (int i = 0; i < count; ++i) {
-      const auto row = selected ? selected[i] : i;
-      const auto id = ids[row];
-      const auto offset = row * width;
-      const bool match = width == 1
-          ? groups.keys_[id] == in.keys[offset] && groups.valid_[id] == in.valid[offset]
-          : std::equal(in.keys.data() + offset, in.keys.data() + offset + width,
-                       groups.keys_.data() + id * width) &&
-            std::equal(in.valid.data() + offset, in.valid.data() + offset + width,
-                       groups.valid_.data() + id * width);
-      output[out] = row;
-      out += !match;
+    auto compare = [&]<bool Selected>(auto matches) {
+      for (int i = 0; i < count; ++i) {
+        const auto row = Selected ? selected[i] : i;
+        if (!matches(row, ids[row])) output[out++] = row;
+      }
+    };
+    auto compare_rows = [&](auto matches) {
+      if (selected) compare.template operator()<true>(matches);
+      else compare.template operator()<false>(matches);
+    };
+    if (width == 1) {
+      compare_rows([&](int row, uint32_t id) {
+        return stored_keys[id] == keys[row] && stored_valid[id] == valid[row];
+      });
+    } else {
+      compare_rows([&](int row, uint32_t id) {
+        const auto key = keys + row * width;
+        const auto validity = valid + row * width;
+        const auto offset = id * width;
+        return std::equal(key, key + width, stored_keys + offset) &&
+               std::equal(validity, validity + width, stored_valid + offset);
+      });
     }
     *mismatches = out;
   };
@@ -86,11 +100,10 @@ void GroupState::MapMinibatch(std::span<const int64_t> keys, std::span<const uin
   const auto count = static_cast<int>(hashes.size());
   table.early_filter(count, hashes.data(), matches.data(), slots.data());
   table.find(count, hashes.data(), matches.data(), slots.data(), ids.data(), &temp, equal, &input);
-  // Acero's dense fast path already filled all IDs when every key matches.
-  if (swiss_util::CountSetBits(matches.data(), 0, count) == count) return;
   std::array<uint16_t, SwissTable::kMiniBatchLength> missing;
   int num_missing;
   swiss_util::bit_util::bits_to_indexes(0, count, matches.data(), &num_missing, missing.data());
+  if (!num_missing) return;
   table.map_new_keys(num_missing, missing.data(), hashes.data(), ids.data(), &temp, equal, append,
                      &input);
 }

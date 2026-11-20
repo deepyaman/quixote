@@ -97,6 +97,19 @@ void FilteredMinibatchTail() {
   CHECK(SortedRows(result) == (Rows{{{}, 2}, {7, 2048}, {8, 1}, {int64_t{7} << 32, 2}}));
 }
 
+void SingleKeyGroupingFitsSmallBudget() {
+  const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
+  std::vector<Cell> keys(32768, 7);
+  keys.push_back(8);
+  auto runtime = MakeTestRuntime({1, 1, 8 << 20});
+  Session session(runtime, 4 << 20);
+  auto input = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {keys})}));
+  const auto result = input.GroupBy({Col("k")}, {CountRows()})
+      .Collect({.memory_limit = 224 << 10, .max_contexts = 1});
+  CHECK(SortedRows(result) == (Rows{{7, 32768}, {8, 1}}));
+  CHECK(runtime->stats().working_live_bytes == 0);
+}
+
 void GrowthStreamingAndBudget() {
   const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
   std::vector<Batch> input;
@@ -268,7 +281,8 @@ void MergeYieldsAndCancels(bool cancel) {
 int main() {
   try {
     NullableTuplesAndExpressions(); NullEmptyOverflowAndBinding();
-    FilteredMinibatchTail(); GrowthStreamingAndBudget(); FailureAndCancellation();
+    FilteredMinibatchTail(); SingleKeyGroupingFitsSmallBudget();
+    GrowthStreamingAndBudget(); FailureAndCancellation();
     MergeYieldsAndCancels(false); MergeYieldsAndCancels(true);
   } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

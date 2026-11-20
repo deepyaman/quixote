@@ -107,10 +107,57 @@ improved the two low-cardinality cases by 18–20% over portable, winning all
 seven pairs on each. The direct comparison against the original still shows
 20–25% lower throughput on those cases. Linux portable used 3.12× the original
 CPU time on the one-worker case. The integration still needs to meet the
-performance target before adoption. Measure key
-materialization, bitmap handling, exact comparison and ID extraction before
-choosing the next changes. Acero's x86 kernels, peak working memory and the
-wider project gates remain open.
+performance target before adoption.
+
+## Regression investigation
+
+With the portable implementation on Linux, a one-worker profile attributed
+28% of CPU samples to key preparation, 23% to the starting-block filter, and
+19% to exact comparison. In the four-worker profile the same loops accounted
+for 28%, 26%, and 16%. The generated code reloaded the staging buffers and
+computed a variable row stride for each value.
+
+Single-key grouping now fills keys, validity and hashes in 1,024-row
+minibatches. It keeps the group IDs for the existing accumulator passes.
+Comparisons choose the key width and selection once per batch. The lookup
+counts candidate bits once and compacts missing IDs by word with a bounded
+tail load. A C++ query grouping 32,769 rows into two groups now succeeds in
+224 KiB of working memory. The previous integration exhausted that budget.
+That case measures whether the query fits, while peak live memory across the
+benchmark matrix remains unmeasured.
+
+The x86 path uses Acero's eight-key AVX2 filter. A lane sign-bit mask replaces
+the BMI2 extraction. On M4, a follow-up profile and disassembly showed repeated
+loads of block metadata in the NEON filter. Holding the metadata outside the
+loop and emitting four independent pairs per match byte brought both low-cardinality
+cases closer to parity. Scalar group-ID extraction also keeps block stride and
+shift outside the row loop.
+
+Two independent seven-block series compared the revised code with the original
+linear lookup. Each process ran four timed queries over 1,048,576 rows and
+checked every result. Ranges show the two series medians for throughput.
+
+| Shape | Linux AVX2 | Apple M4 NEON |
+| --- | ---: | ---: |
+| 1024 groups, one worker | 0.761–0.830× | 0.998–1.044× |
+| 1024 groups, four workers | 0.808–0.823× | 0.955–0.986× |
+| 262144 groups, four workers | 0.896–0.984× | 0.969–1.014× |
+| Skew, four workers | 0.987–1.029× | 0.909–0.943× |
+| Null keys, four workers | 0.827–0.875× | 0.977–1.016× |
+| Two keys, four workers | 1.216–1.271× | 1.395–1.396× |
+| Two nullable keys, four workers | 1.018–1.032× | 1.026–1.038× |
+
+Linux one-worker CPU use fell from 3.12× the original to 1.20–1.31×.
+Non-null tuples won all 14 pairs on each host. Linux low-cardinality single
+keys and M4 skew still lose. The original lookup stays in production.
+
+On Linux the revised low-cardinality profiles still spend 9–10% of samples
+extracting group IDs. A separate AVX2 gather trial improved one-worker
+throughput by 2–3% over the revised candidate. The nullable tuple case lost
+4% in one series and gained 2% in the other. The trial adds another gather
+to a path that already loads the same blocks during filtering. It stays in
+the measured research artifacts. Sharing block loads between filtering and
+ID extraction is the next lookup experiment.
 
 ## Fingerprint experiment
 

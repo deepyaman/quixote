@@ -212,8 +212,10 @@ class SwissTable {
   void early_filter_imp(const int num_keys, const uint32_t* hashes,
                         uint8_t* out_match_bitvector, uint8_t* out_local_slots) const;
 
-  void run_comparisons(const int num_keys, const uint16_t* optional_selection_ids,
-                       const uint8_t* optional_selection_bitvector,
+  int early_filter_imp_avx2_x8(int num_hashes, const uint32_t* hashes,
+                              uint8_t* out_match_bitvector, uint8_t* out_local_slots) const;
+
+  void run_comparisons(int num_keys, const uint16_t* selection,
                        const uint32_t* groupids, int* out_num_not_equal,
                        uint16_t* out_not_equal_selection, const EqualImpl& equal_impl,
                        void* callback_ctx) const;

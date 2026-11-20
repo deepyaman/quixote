@@ -12,6 +12,26 @@
       "lines": 824
     },
     {
+      "path": "cpp/src/arrow/compute/key_map_internal_avx2.cc",
+      "sha256": "bd0a06a1005e5a1352c5396533adc5813407138d4ea8a6d38e1af5057e624691",
+      "lines": 438,
+      "selected_lines": [
+        25,
+        136
+      ],
+      "treatment": "Port the eight-key starting-block filter with AVX2-only mask extraction"
+    },
+    {
+      "path": "cpp/src/arrow/compute/util.cc",
+      "sha256": "601634ff3106e1ae3b6369d798f4b5cd3e54443d4405e98991908df625c0e546",
+      "lines": 335,
+      "selected_lines": [
+        65,
+        132
+      ],
+      "treatment": "Scan selected bits by word with a bounded tail load"
+    },
+    {
       "path": "cpp/src/arrow/compute/util_internal.h",
       "sha256": "3c28541365b42b6cb69b1a7e3bf3be063203836f47d6e49545a94567fb877635",
       "lines": 95

@@ -614,25 +614,55 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
   const auto keys = plan.keys.size(), aggregates = plan.values.size();
   auto& work = groups.scratch;
   work.ids.resize(rows);
-  work.keys.resize(CheckedSize(rows, keys));
-  work.valid.resize(work.keys.size());
-  work.hashes.resize(rows);
-  for (std::size_t c = 0; c < keys; ++c) {
+  if (keys == 1) {
+    const auto capacity = std::min<uint64_t>(rows, SwissTable::kMiniBatchLength);
+    work.keys.resize(capacity);
+    work.valid.resize(capacity);
+    work.hashes.resize(capacity);
+    auto* key_data = work.keys.data();
+    auto* validity = work.valid.data();
+    auto* hashes = work.hashes.data();
+    auto* group_ids = work.ids.data();
     VisitRows(selection.has_value(), selection.value_or(std::span<const uint32_t>{}), [&](auto index) {
-      VisitExpression(scratch, *plan.keys[c], input, begin, count, selection, [&](auto get, auto valid) {
-        for (std::size_t r = 0; r < rows; ++r) {
-          const auto row = index(r);
-          const bool present = valid(row);
-          const int64_t value = present ? get(row) : 0;
-          work.keys[r * keys + c] = value;
-          work.valid[r * keys + c] = present;
-          const auto hash = HashNumericGroupKey(value, present);
-          work.hashes[r] = c == 0 ? hash : CombineGroupHashes(work.hashes[r], hash);
+      VisitExpression(scratch, *plan.keys[0], input, begin, count, selection, [=, &groups](auto get, auto valid) {
+        for (uint64_t first = 0; first < rows; first += capacity) {
+          const auto n = std::min(capacity, rows - first);
+          for (uint64_t r = 0; r < n; ++r) {
+            const auto row = index(first + r);
+            const bool present = valid(row);
+            const int64_t value = present ? get(row) : 0;
+            key_data[r] = value;
+            validity[r] = present;
+            hashes[r] = HashNumericGroupKey(value, present);
+          }
+          groups.Map({key_data, n}, {validity, n}, {hashes, n}, {group_ids + first, n});
         }
       });
     });
+  } else {
+    work.keys.resize(CheckedSize(rows, keys));
+    work.valid.resize(work.keys.size());
+    work.hashes.resize(rows);
+    auto* key_data = work.keys.data();
+    auto* validity = work.valid.data();
+    auto* hashes = work.hashes.data();
+    for (std::size_t c = 0; c < keys; ++c) {
+      VisitRows(selection.has_value(), selection.value_or(std::span<const uint32_t>{}), [&](auto index) {
+        VisitExpression(scratch, *plan.keys[c], input, begin, count, selection, [=](auto get, auto valid) {
+          for (std::size_t r = 0; r < rows; ++r) {
+            const auto row = index(r);
+            const bool present = valid(row);
+            const int64_t value = present ? get(row) : 0;
+            key_data[r * keys + c] = value;
+            validity[r * keys + c] = present;
+            const auto hash = HashNumericGroupKey(value, present);
+            hashes[r] = c == 0 ? hash : CombineGroupHashes(hashes[r], hash);
+          }
+        });
+      });
+    }
+    groups.Map(work.keys, work.valid, work.hashes, work.ids);
   }
-  groups.Map(work.keys, work.valid, work.hashes, work.ids);
   auto* state = groups.accumulators().data();
   const auto* ids = work.ids.data();
   for (std::size_t c = 0; c < aggregates; ++c) {

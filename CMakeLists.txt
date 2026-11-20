@@ -73,6 +73,10 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND
   set_source_files_properties(src/masked_reduce_avx2.cc PROPERTIES COMPILE_OPTIONS "-mavx2")
   set_source_files_properties(src/masked_reduce.cc PROPERTIES
     COMPILE_DEFINITIONS QUIXOTE_HAS_MASKED_REDUCE_AVX2=1)
+  target_sources(quixote_core PRIVATE src/swiss_table_avx2.cc)
+  set_source_files_properties(src/swiss_table_avx2.cc PROPERTIES COMPILE_OPTIONS "-mavx2")
+  set_source_files_properties(src/swiss_table.cc PROPERTIES
+    COMPILE_DEFINITIONS QUIXOTE_HAS_SWISS_AVX2=1)
 endif()
 
 if(QUIXOTE_BUILD_TBB)

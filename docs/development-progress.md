@@ -16,6 +16,13 @@ non-null tuples. Linux portable also regresses common single-key cases.
 See the [paired results](design/group-index.md#acero-integration-screen).
 The original lookup remains in `main` pending performance qualification.
 
+The follow-up on PR #10 bounds single-key staging to 1,024 rows and adds
+Acero's AVX2 starting-block filter. A 224 KiB GroupBy query now succeeds on
+both hosts. The revised candidate is 22–27% faster on non-null tuples on Linux
+and 39–40% faster on M4. Linux low-cardinality single keys still lose 17–24%
+and M4 skew loses 6–9%. See the
+[regression investigation](design/group-index.md#regression-investigation).
+
 The experimental builds passed native Linux and M4 checks, including relocated SDK consumers and both
 installed host wheels: 685 Python/tool tests on Linux, 678 on M4 with seven
 platform skips, 32 core and 39 Parquet native tests on each host, and eight

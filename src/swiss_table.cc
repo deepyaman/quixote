@@ -92,27 +92,22 @@ template <typename T, bool use_selection>
 void SwissTable::extract_group_ids_imp(const int num_keys, const uint16_t* selection,
                                        const uint32_t* hashes, const uint8_t* local_slots,
                                        uint32_t* out_group_ids) const {
+  const auto* slots = reinterpret_cast<const uint8_t*>(blocks_.data()) + bytes_status_in_block_;
   if (log_blocks_ == 0) {
     assert(sizeof(T) == sizeof(uint8_t));
     for (int i = 0; i < num_keys; ++i) {
       uint32_t id = use_selection ? selection[i] : i;
-      uint32_t group_id =
-          block_data(/*block_id=*/0,
-                     /*num_block_bytes=*/0)[bytes_status_in_block_ + local_slots[id]];
-      out_group_ids[id] = group_id;
+      out_group_ids[id] = slots[local_slots[id]];
     }
   } else {
-    int num_groupid_bits = num_groupid_bits_from_log_blocks(log_blocks_);
-    assert(sizeof(T) * 8 == num_groupid_bits);
-    int num_block_bytes = num_block_bytes_from_num_groupid_bits(num_groupid_bits);
-
+    const auto shift = bits_hash_ - log_blocks_;
+    constexpr int block_bytes = bytes_status_in_block_ + kSlotsPerBlock * sizeof(T);
+    assert(sizeof(T) * 8 == num_groupid_bits_from_log_blocks(log_blocks_));
     for (int i = 0; i < num_keys; ++i) {
       uint32_t id = use_selection ? selection[i] : i;
-      uint32_t hash = hashes[id];
-      uint32_t block_id = block_id_from_hash(hash, log_blocks_);
-      const uint8_t* slots_base = block_data(block_id, num_block_bytes) + bytes_status_in_block_;
-      uint32_t group_id = swiss_util::SafeLoadAs<T>(slots_base + sizeof(T) * local_slots[id]);
-      out_group_ids[id] = group_id;
+      const auto block = hashes[id] >> shift;
+      out_group_ids[id] = swiss_util::SafeLoadAs<T>(
+          slots + uint64_t{block} * block_bytes + sizeof(T) * local_slots[id]);
     }
   }
 }
@@ -288,98 +283,60 @@ void SwissTable::early_filter(const int num_keys, const uint32_t* hashes,
   // Optimistically use simplified lookup involving only a start block to find
   // a single group id candidate for every input.
   int num_processed = 0;
-#if defined(__aarch64__) && defined(__ARM_NEON)
+#if defined(QUIXOTE_HAS_SWISS_AVX2)
+  if (__builtin_cpu_supports("avx2")) {
+    num_processed =
+        early_filter_imp_avx2_x8(num_keys, hashes, out_match_bitvector, out_local_slots);
+  }
+#elif defined(__aarch64__) && defined(__ARM_NEON)
   const int block_bytes = num_block_bytes_from_num_groupid_bits(
       num_groupid_bits_from_log_blocks(log_blocks_));
+  const auto* blocks = reinterpret_cast<const uint8_t*>(blocks_.data());
+  const int hash_shift = bits_shift_for_block_and_stamp_;
+  const int block_shift = bits_shift_for_block_;
   const auto empty_byte = vdupq_n_u8(0x80);
   const auto last_slot = vreinterpretq_u8_u64(vdupq_n_u64(0xff));
+  auto lookup_pair = [&](int row) {
+    const auto left = hashes[row] >> hash_shift;
+    const auto right = hashes[row + 1] >> hash_shift;
+    const auto controls = vcombine_u8(
+        vld1_u8(block_data(blocks, left >> block_shift, block_bytes)),
+        vld1_u8(block_data(blocks, right >> block_shift, block_bytes)));
+    const auto stamps = vcombine_u8(vdup_n_u8(left & 0x7f), vdup_n_u8(right & 0x7f));
+    const auto empty = vceqq_u8(controls, empty_byte);
+    // A full block with no stamp hit still needs an exact lookup past its end.
+    const auto hits = vorrq_u8(vceqq_u8(controls, stamps), vbicq_u8(last_slot, empty));
+    const auto candidates = vreinterpretq_u64_u8(vorrq_u8(hits, empty));
+    const auto hit_words = vreinterpretq_u64_u8(hits);
+    out_local_slots[row] = std::countl_zero(vgetq_lane_u64(candidates, 0)) / 8;
+    out_local_slots[row + 1] = std::countl_zero(vgetq_lane_u64(candidates, 1)) / 8;
+    return (vgetq_lane_u64(hit_words, 0) != 0) | ((vgetq_lane_u64(hit_words, 1) != 0) << 1);
+  };
   for (; num_processed + 8 <= num_keys; num_processed += 8) {
-    uint8_t match_byte = 0;
-    for (int lane = 0; lane < 8; lane += 2) {
-      const auto left = hashes[num_processed + lane] >> bits_shift_for_block_and_stamp_;
-      const auto right = hashes[num_processed + lane + 1] >> bits_shift_for_block_and_stamp_;
-      const auto controls = vcombine_u8(
-          vld1_u8(block_data(left >> bits_shift_for_block_, block_bytes)),
-          vld1_u8(block_data(right >> bits_shift_for_block_, block_bytes)));
-      const auto stamps = vcombine_u8(vdup_n_u8(left & 0x7f), vdup_n_u8(right & 0x7f));
-      const auto empty = vceqq_u8(controls, empty_byte);
-      // A full block with no stamp hit still needs an exact lookup past its end.
-      const auto hits = vorrq_u8(vceqq_u8(controls, stamps), vbicq_u8(last_slot, empty));
-      const auto candidates = vreinterpretq_u64_u8(vorrq_u8(hits, empty));
-      const auto hit_words = vreinterpretq_u64_u8(hits);
-      out_local_slots[num_processed + lane] = std::countl_zero(vgetq_lane_u64(candidates, 0)) / 8;
-      out_local_slots[num_processed + lane + 1] = std::countl_zero(vgetq_lane_u64(candidates, 1)) / 8;
-      match_byte |= (vgetq_lane_u64(hit_words, 0) != 0) << lane;
-      match_byte |= (vgetq_lane_u64(hit_words, 1) != 0) << (lane + 1);
-    }
-    out_match_bitvector[num_processed / 8] = match_byte;
+    const auto p0 = lookup_pair(num_processed);
+    const auto p1 = lookup_pair(num_processed + 2);
+    const auto p2 = lookup_pair(num_processed + 4);
+    const auto p3 = lookup_pair(num_processed + 6);
+    out_match_bitvector[num_processed / 8] = p0 | (p1 << 2) | (p2 << 4) | (p3 << 6);
   }
 #endif
-  early_filter_imp(num_keys - num_processed, hashes + num_processed,
-                   out_match_bitvector + num_processed / 8,
-                   out_local_slots + num_processed);
+  if (num_processed < num_keys) {
+    early_filter_imp(num_keys - num_processed, hashes + num_processed,
+                     out_match_bitvector + num_processed / 8,
+                     out_local_slots + num_processed);
+  }
 }
 
-// Input selection may be:
-// - a range of all ids from 0 to num_keys - 1
-// - a selection vector with list of ids
-// - a bit-vector marking ids that are included
-// Either selection index vector or selection bit-vector must be provided
-// but both cannot be set at the same time (one must be null).
-//
-// Input and output selection index vectors are allowed to point to the same buffer
-// (in-place filtering of ids).
-//
-// Output selection vector needs to have enough space for num_keys entries.
-//
-void SwissTable::run_comparisons(const int num_keys,
-                                 const uint16_t* optional_selection_ids,
-                                 const uint8_t* optional_selection_bitvector,
+// The density decision is made once in find(). A null selection compares all
+// rows. Sparse callers can compact the selection in place.
+void SwissTable::run_comparisons(int num_keys, const uint16_t* selection,
                                  const uint32_t* groupids, int* out_num_not_equal,
                                  uint16_t* out_not_equal_selection,
                                  const EqualImpl& equal_impl, void* callback_ctx) const {
-  assert(optional_selection_ids || optional_selection_bitvector);
-  assert(!optional_selection_ids || !optional_selection_bitvector);
-
-  if (num_keys == 0) {
-    *out_num_not_equal = 0;
-    return;
-  }
-
-  if (!optional_selection_ids && optional_selection_bitvector) {
-    // Count rows with matches (based on stamp comparison)
-    // and decide based on their percentage whether to call dense or sparse comparison
-    // function. Dense comparison means evaluating it for all inputs, even if the
-    // matching stamp was not found. It may be cheaper to evaluate comparison for all
-    // inputs if the extra cost of filtering is higher than the wasted processing of
-    // rows with no match.
-    //
-    // Dense comparison can only be used if there is at least one inserted key,
-    // because otherwise there is no key to compare to.
-    //
-    int64_t num_matches = swiss_util::CountSetBits(optional_selection_bitvector,
-                                                        /*offset=*/0, num_keys);
-
-    if (num_inserted_ > 0 && num_matches > 0 && num_matches > 3 * num_keys / 4) {
-      uint32_t out_num;
-      equal_impl(num_keys, nullptr, groupids, &out_num, out_not_equal_selection,
-                 callback_ctx);
-      *out_num_not_equal = static_cast<int>(out_num);
-    } else {
-      swiss_util::bit_util::bits_to_indexes(1, num_keys,
-                                      optional_selection_bitvector, out_num_not_equal,
-                                      out_not_equal_selection);
-      uint32_t out_num;
-      equal_impl(*out_num_not_equal, out_not_equal_selection, groupids, &out_num,
-                 out_not_equal_selection, callback_ctx);
-      *out_num_not_equal = static_cast<int>(out_num);
-    }
-  } else {
-    uint32_t out_num;
-    equal_impl(num_keys, optional_selection_ids, groupids, &out_num,
-               out_not_equal_selection, callback_ctx);
-    *out_num_not_equal = static_cast<int>(out_num);
-  }
+  uint32_t mismatches = 0;
+  if (num_keys)
+    equal_impl(num_keys, selection, groupids, &mismatches, out_not_equal_selection, callback_ctx);
+  *out_num_not_equal = mismatches;
 }
 
 // Given starting slot index, search blocks for a matching stamp
@@ -453,8 +410,7 @@ void SwissTable::find(const int num_keys, const uint32_t* hashes,
   uint16_t* ids = ids_buf.mutable_data();
   int num_ids;
 
-  int64_t num_matches = swiss_util::CountSetBits(inout_match_bitvector,
-                                                      /*offset=*/0, num_keys);
+  int64_t num_matches = swiss_util::bit_util::CountSetBits(inout_match_bitvector, num_keys);
 
   // If there is a high density of selected input rows
   // (majority of them are present in the selection),
@@ -465,13 +421,13 @@ void SwissTable::find(const int num_keys, const uint32_t* hashes,
   bool visit_all = num_matches > 0 && num_matches > 3 * num_keys / 4;
   if (visit_all) {
     extract_group_ids(num_keys, nullptr, hashes, local_slots, out_group_ids);
-    run_comparisons(num_keys, nullptr, inout_match_bitvector, out_group_ids, &num_ids,
+    run_comparisons(num_keys, nullptr, out_group_ids, &num_ids,
                     ids, equal_impl, callback_ctx);
   } else {
     swiss_util::bit_util::bits_to_indexes(1, num_keys, inout_match_bitvector,
                                     &num_ids, ids);
     extract_group_ids(num_ids, ids, hashes, local_slots, out_group_ids);
-    run_comparisons(num_ids, ids, nullptr, out_group_ids, &num_ids, ids, equal_impl,
+    run_comparisons(num_ids, ids, out_group_ids, &num_ids, ids, equal_impl,
                     callback_ctx);
   }
 
@@ -500,7 +456,7 @@ void SwissTable::find(const int num_keys, const uint32_t* hashes,
       }
     }
 
-    run_comparisons(num_ids, ids, nullptr, out_group_ids, &num_ids, ids, equal_impl,
+    run_comparisons(num_ids, ids, out_group_ids, &num_ids, ids, equal_impl,
                     callback_ctx);
   }
 }
@@ -580,7 +536,7 @@ void SwissTable::map_new_keys_helper(
   // Evaluate comparisons and append ids of rows that failed it to the non-match set.
   swiss_util::bit_util::bits_filter_indexes(1, num_processed, match_bitvector,
                                       inout_selection, &num_temp_ids, temp_ids);
-  run_comparisons(num_temp_ids, temp_ids, nullptr, out_group_ids, &num_temp_ids, temp_ids,
+  run_comparisons(num_temp_ids, temp_ids, out_group_ids, &num_temp_ids, temp_ids,
                   equal_impl, callback_ctx);
 
   if (num_temp_ids > 0) {
