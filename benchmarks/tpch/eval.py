@@ -92,13 +92,14 @@ def _verified_table_paths(data_dir: Path, manifest: dict, table_names: tuple[str
 
 
 def _make_audited_context(
-    inner_session: qe.Session, allowed_paths: set[Path]
+    inner_session: qe.Session, allowed_paths: frozenset[Path]
 ):
     """Build an unforgeable session/query capability pair backed by closure state.
 
     Builders never receive a reference to the raw quixote.Session or raw quixote.Query.
     Every returned query handle carries only an opaque token mapped inside this closure.
     """
+    allowed = frozenset(allowed_paths)
     queries_by_token: dict[object, qe.Query] = {}
     grouped_by_token: dict[object, qe.GroupedQuery] = {}
     scanned_paths: list[Path] = []
@@ -177,10 +178,10 @@ def _make_audited_context(
 
         def scan_parquet(self, path: str | Path, *, columns=None) -> _TrackedQuery:
             resolved = Path(path).resolve()
-            if resolved not in allowed_paths:
+            if resolved not in allowed:
                 raise PermissionError(
                     f"disallowed scan path {resolved}; expected one of "
-                    f"{sorted(p.name for p in allowed_paths)} in the verified tables directory"
+                    f"{sorted(p.name for p in allowed)} in the verified tables directory"
                 )
             scanned_paths.append(resolved)
             return _wrap_query(inner_session.scan_parquet(resolved, columns=columns))
@@ -195,8 +196,8 @@ def _make_audited_context(
             raise PermissionError(
                 "query builder must return a query constructed from the audited session's scan_parquet()"
             )
-        if not scanned_paths:
-            raise PermissionError("query builder did not scan any verified input table")
+        if not scanned_paths or any(p not in allowed for p in scanned_paths):
+            raise PermissionError("query builder did not scan verified input tables exclusively")
         native = queries_by_token[handle._tok]
         plan_text = native.explain()
         if "stream ->" in plan_text or "table ->" in plan_text:

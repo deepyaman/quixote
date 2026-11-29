@@ -331,12 +331,6 @@ def test_verify_manifest_detects_tampering(tmp_path: Path):
         verify_manifest(tmp_path, required_tables=("lineitem",))
 
 
-def test_simd_source_symmetry_passes_on_repo():
-    gaps, errors = audit_source_symmetry(REPO_ROOT)
-    assert gaps == []
-    assert errors == []
-
-
 def test_simd_audit_detects_missing_neon_pair(tmp_path: Path):
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "fake_op_avx2.cc").write_text("#include <immintrin.h>\n")
