@@ -39,7 +39,7 @@ aggregate lists already produce distinct key tuples, including null keys.
 The Linux x86-64 development build passed 40 native tests. Scalar and native
 byte search agreed at every match position for lengths 0 through 128. The
 binary audit found AVX2 in the string search object and no VEX/EVEX in baseline
-objects. All 799 Python and tool tests passed with the installed wheel. Q1
+objects. All 801 Python and tool tests passed with the installed wheel. Q1
 and Q6 matched their SF0.01 reference results. Native Apple Silicon
 verification is pending.
 

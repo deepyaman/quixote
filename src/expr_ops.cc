@@ -31,7 +31,8 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
   const bool string = expr.type == Type::Utf8;
   Vector result;
   if (string) {
-    out.strings.resize(count);
+    // Skipped lanes must not retain views into a previous batch.
+    out.strings.assign(count, std::string_view{});
     result.strings = out.strings.data();
   } else if (decimal) {
     out.decimals.resize(count);
@@ -53,7 +54,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
     bool valid = Valid(left, row);
     bool failed = Failed(left, row);
     if (expr.op == Op::IfElse) {
-      const bool then_arm = valid && ReadLane(left, row);
+      const bool then_arm = !failed && valid && ReadLane(left, row);
       const auto& arm = then_arm ? right : other;
       failed |= Failed(arm, row);
       valid = Valid(arm, row);

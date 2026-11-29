@@ -181,3 +181,23 @@ def test_distinct_budget_failure_releases_group_state():
             q.collect(memory_limit="128 KiB")
         assert runtime.stats()["active_reserved_bytes"] == runtime.stats()["working_live_bytes"] == 0
         assert q.collect().num_rows == values.num_rows
+
+
+@pytest.mark.parametrize("suppress_overflow", [False, True])
+def test_string_comparison_propagates_only_selected_errors(suppress_overflow):
+    schema = pa.schema([("n", pa.int64()), ("s", pa.string()), ("use_comparison", pa.bool_())])
+
+    def batches():
+        yield pa.record_batch([[1], ["first"], [True]], schema=schema)
+        yield pa.record_batch([[2**40], ["second"], [not suppress_overflow]], schema=schema)
+
+    checked = qe.col("n").cast(qe.Type.int32).is_not_null()
+    matches = qe.if_else(checked, "match", qe.col("s")) == "match"
+    reader = pa.RecordBatchReader.from_batches(schema, batches())
+    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        q = session.from_arrow(reader).select(qe.if_else(qe.col("use_comparison"), matches, False))
+        if suppress_overflow:
+            assert pa.table(q.collect(max_contexts=1))[0].to_pylist() == [True, False]
+        else:
+            with pytest.raises(ValueError, match="overflow"):
+                q.collect(max_contexts=1)

@@ -17,6 +17,7 @@
 #include "kernels.h"
 #include "pipeline.h"
 #include "string_ops.h"
+#include "utf8.h"
 
 using namespace quixote;
 using namespace std::chrono_literals;
@@ -1195,6 +1196,33 @@ void StringSearchParity() {
   }
 }
 
+void ConditionalStringScratchAcrossBatches() {
+  using namespace quixote::detail;
+  const Schema schema{{{"n", Type::Int64}, {"s", Type::Utf8}}};
+  const auto condition = Col("n").Cast(Type::Int32).IsNotNull();
+  const auto plan = BindSelect(BindInput(schema), {IfElse(condition, Col("s"), LitUtf8(""))});
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+  BudgetResource resource(budget);
+  KernelScratch scratch(&resource);
+  auto project_batch = [&](int64_t first, StringValue second) {
+    const std::array<int64_t, 2> numbers{first, 0};
+    const std::array<Column, 2> input{Column{Buffer::Copy(budget, std::as_bytes(std::span(numbers)))},
+        MakeStrings(budget, 2, [&](size_t i) { return i == 0 ? StringValue("first") : second; })};
+    return Project(budget, &resource, scratch, plan, input, 0, 2, {});
+  };
+
+  // Each call releases its input buffers before the next batch uses the same slot.
+  auto first = project_batch(1, "second");
+  CHECK(StringAt(Columns(first)[0], 0) == "first" && StringAt(Columns(first)[0], 1) == "second");
+  bool overflow = false;
+  try { (void)project_batch(INT64_MAX, std::nullopt); }
+  catch (const EngineError& error) { overflow = error.code() == ErrorCode::Invalid; }
+  CHECK(overflow);
+  const auto& strings = scratch.slots.front().strings;
+  CHECK(strings.size() == 2);
+  CHECK(strings[0].empty() && strings[1].empty());
+}
+
 void ConditionalProjection() {
   const Schema schema{{{"day", Type::Date32}, {"k", Type::Int64}}};
   auto runtime = MakeTestRuntime({2, 1, 4 << 20});
@@ -1215,6 +1243,7 @@ void ConditionalProjection() {
 
 int main() {
   try {
+    ConditionalStringScratchAcrossBatches();
     ConditionalProjection();
     StringSearchParity();
     CompletedCollectionDoesNotNeedAnotherWorker();

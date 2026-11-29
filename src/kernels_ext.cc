@@ -104,7 +104,9 @@ void EvaluateExtended(const BoundExpr& e, const Vector& left, const Vector& righ
     const bool valid = (!left.validity || bits::GetBit(left.validity, left.offset + i)) &&
                        (!right.validity || bits::GetBit(right.validity, right.offset + i));
     if (validity) bits::SetBitTo(validity, i, valid);
-    if (!valid) continue;
+    // Evaluate propagates child errors after combining operand validity.
+    if (!valid || (left.errors && bits::GetBit(left.errors, i)) ||
+        (right.errors && bits::GetBit(right.errors, i))) continue;
     auto a = ReadLane(left, i), b = ReadLane(right, i);
     Int128 v = 0;
     bool ok = true;
