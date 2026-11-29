@@ -15,7 +15,7 @@
 namespace quixote {
 class Batch;
 namespace detail {
-enum class InvokeResult { Ready, Waiting, Finished, Cancelled };
+enum class InvokeResult { Ready, Waiting, OutputFull, Finished, Cancelled };
 class QueryState;
 struct QueryQueueLink {
   QueryState* previous = nullptr;

@@ -2,6 +2,7 @@
 #include <future>
 #include <latch>
 #include <semaphore>
+#include <utility>
 #include "array_fixture.h"
 #include "join.h"
 #include "quixote/error.h"
@@ -141,6 +142,54 @@ void LimitedBuildWithOutstandingIO() {
   CHECK(left->calls == 2 && runtime->stats().working_live_bytes == 0);
 }
 
+void DuplicateChainBeforeLeftEOF() {
+  struct LeftSource final : BatchSource {
+    explicit LeftSource(Batch value) : batch(std::move(value)) {}
+    const Schema& schema() const override { return batch.schema(); }
+    std::optional<Batch> Next() override {
+      if (!std::exchange(sent, true)) return batch;
+      reading_eof.set_value();
+      release.wait();
+      return {};
+    }
+    void AllowEOF() noexcept { std::call_once(once, [&] { release.count_down(); }); }
+    void RequestCancel() noexcept override { AllowEOF(); }
+    Batch batch;
+    bool sent = false;
+    std::promise<void> reading_eof;
+    std::latch release{1};
+    std::once_flag once;
+  };
+  static thread_local Executor* created_cpu;
+  auto runtime = RuntimeAccess::Make({1, 1, 32 << 20}, [](std::size_t workers) {
+    auto pool = MakeTestExecutor(workers);
+    created_cpu = pool.get();
+    return pool;
+  });
+  auto* cpu = std::exchange(created_cpu, nullptr);
+  Session session(runtime, 16 << 20);
+  const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
+  auto left = std::make_shared<LeftSource>(FixtureBatch(schema, {{1, 1}}));
+  auto right = session.FromTable(Table::FromBatches(schema,
+      {FixtureBatch(schema, {std::vector<Cell>(12000, 1)})}));
+  auto stream = session.FromSource(left).Join(right, {"k"}, {"k"}).Stream({.max_contexts = 1});
+  CHECK(stream.WaitFor(3s));
+  // Leave the first public slot full until the producer runs out of CPU work.
+  cpu->Drain();
+  uint64_t rows = 0;
+  while (rows < 24000) {
+    CHECK(stream.WaitFor(3s));
+    auto batch = stream.Next();
+    CHECK(batch && batch->num_rows() > 0);
+    rows += batch->num_rows();
+  }
+  CHECK(rows == 24000);
+  CHECK(left->reading_eof.get_future().wait_for(3s) == std::future_status::ready);
+  left->AllowEOF();
+  CHECK(stream.WaitFor(3s) && !stream.Next());
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
 void DuplicateChainAcrossBatches() {
   const Schema schema{{{"k", Type::Int64, true, {}}, {"id", Type::Int64, true, {}}}, {}};
   auto runtime = MakeTestRuntime({4, 1, 32 << 20});
@@ -180,6 +229,7 @@ void DuplicateChainAcrossBatches() {
 int main() {
   CancelDuringBuild();
   LimitedBuildWithOutstandingIO();
+  DuplicateChainBeforeLeftEOF();
   DuplicateChainAcrossBatches();
   const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, false, {}}}, {}};
   for (std::size_t workers : {1, 4}) {

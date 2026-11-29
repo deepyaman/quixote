@@ -262,7 +262,7 @@ class JoinState {
         if (local.ordinal != publish_) return InvokeResult::Waiting;
         if (local.pending) {
           std::lock_guard out(output.mutex);
-          if (output.batch) return InvokeResult::Waiting;
+          if (output.batch) return InvokeResult::OutputFull;
           output.batch.swap(local.pending);
           output.Notify();
         }
