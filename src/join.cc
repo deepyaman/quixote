@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "join.h"
 #include "swiss_table.h"
+#include "utf8.h"
 #include "vendor/arrow/bit_util.h"
 #include <algorithm>
 #include <array>
@@ -129,6 +130,16 @@ class BuildStore {
     const auto nleft = left.schema().fields.size();
     for (std::size_t c = 0; c < schema.fields.size(); ++c) {
       const auto& field = schema.fields[c];
+      if (field.type == Type::Utf8) {
+        columns.push_back(MakeStrings(budget, pairs.size(), [&](std::size_t i) -> StringValue {
+          const auto pair = pairs[i];
+          if (c < nleft) return StringAt(Columns(left)[c], pair.left);
+          if (pair.right == missing) return std::nullopt;
+          const auto& row = rows_[pair.right];
+          return StringAt(Columns(batches_[row.batch])[c - nleft], row.offset);
+        }));
+        continue;
+      }
       const auto width = ValueBitWidth(field.type) / 8;
       const auto bitmap = (pairs.size() + 7) / 8;
       auto values = MutableBuffer::Allocate(budget, width ? width * pairs.size() : bitmap);

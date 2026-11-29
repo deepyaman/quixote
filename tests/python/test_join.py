@@ -36,6 +36,32 @@ def test_empty_inputs(how):
             assert result["k_right"].to_pylist() == [None, None]
 
 
+@pytest.mark.parametrize(("how", "left_rows", "right_rows"), [
+    ("inner", [0, 0, 1], [1, 2, 0]),
+    ("left", [0, 0, 1, 2], [1, 2, 0, None]),
+    ("semi", [0, 1], None),
+    ("anti", [2], None),
+    ("cross", [0, 0, 0, 1, 1, 1, 2, 2, 2], [0, 1, 2] * 3),
+])
+def test_sliced_utf8_join_payloads(how, left_rows, right_rows):
+    left = pa.table({"k": [99, 1, 2, 3], "label": ["skip", "é", None, ""]}).slice(1)
+    right = pa.Table.from_batches([
+        pa.record_batch({"id": [99, 2, 1], "name": ["skip", "", None]}).slice(1),
+        pa.record_batch({"id": [99, 1], "name": ["skip", "雪"]}).slice(1),
+    ])
+    keys = {} if how == "cross" else {"left_on": "k", "right_on": "id"}
+    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        query = session.from_arrow(left).join(session.from_arrow(right), how=how, **keys)
+        result = pa.table(query.collect())
+
+    expected = left.take(left_rows)
+    if right_rows is not None:
+        matched = right.take(pa.array(right_rows, type=pa.int64()))
+        for name in matched.column_names:
+            expected = expected.append_column(name, matched[name])
+    assert result.equals(expected)
+
+
 def test_q21_residual_and_downstream_stages():
     with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
         orders = session.from_arrow(pa.record_batch({"k": [1, 2, 3], "supplier": [10, 20, 30]}))
