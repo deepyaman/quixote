@@ -13,6 +13,7 @@ namespace quixote::detail {
 GroupState::GroupState(std::pmr::memory_resource* resource, const BoundPlan& plan)
     : scratch(resource),
       strings(resource),
+      extrema(resource),
       plan(plan),
       resource_(resource),
       key_count_(plan.keys.size()),
@@ -219,8 +220,8 @@ void GroupState::Merge(const GroupState& other, std::size_t begin, std::size_t c
       const auto& source = other.accumulators_[i * aggregate_count_ + c];
       const auto& expr = *plan.values[c];
       if (ExtendedAggregate(expr)) {
-        MergeExtended(expr, target, WideAggregate(expr) ? &Decimal(id, c) : nullptr, strings, source,
-                      WideAggregate(expr) ? &other.Decimal(i, c) : nullptr, other.strings);
+        MergeExtended(expr, target, WideAggregate(expr) ? &Decimal(id, c) : nullptr, extrema, source,
+                      WideAggregate(expr) ? &other.Decimal(i, c) : nullptr, other.extrema);
         continue;
       }
       target.sum += source.sum;
@@ -246,6 +247,7 @@ void GroupState::DropLookup() {
 
 void GroupState::Reset() {
   strings = StringPool(resource_);
+  StringExtrema(resource_).swap(extrema);
   std::pmr::vector<int64_t>(resource_).swap(keys_);
   std::pmr::vector<uint8_t>(resource_).swap(valid_);
   std::pmr::vector<Accumulator>(resource_).swap(accumulators_);

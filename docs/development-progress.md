@@ -7,15 +7,17 @@ Frozen source/binary manifests identify tested revisions. The
 **TPC-H Q1.** On Linux x86-64, the lazy Parquet query returned the four ordered
 DuckDB reference rows at SF0.01. Q6 also passed. All eight tables matched
 PyArrow row for row, both after scanning and after a Quixote Parquet write.
-The development build passed 39 native tests, the installed wheel passed
-713 Python and tool tests, and six focused native suites passed under ASan
-and UBSan.
+The development build passed 39 native tests and the benchmark-enabled Acero
+build passed 65, including the grouping probe. The installed wheel passed 722 Python
+and tool tests. Scalar and grouped UTF-8 extrema over 4,096 monotonic rows
+fit a 192 KiB query budget. Six focused native suites passed under ASan and
+UBSan on the initial Q1 revision.
 
-At SF0.1, five runs with four threads took a median of 44.32 ms for Q1 and
+At SF0.1 on `c8f24cc`, five runs with four threads took a median of 44.32 ms for Q1 and
 4.40 ms for Q6. The recorded DuckDB medians were 13.74 ms and 4.94 ms.
 Other builds were active on the host. These timings are exploratory.
-Apple Silicon and the separate experimental Acero grouping branch still
-need qualification with these types.
+The experimental Acero lookup also passes the Q1 and Q6 golden checks on
+Linux with these types. Apple Silicon qualification is pending.
 
 **Hash joins (2026-11-29).** Both query APIs support inner, left, semi, anti
 and cross joins. A residual predicate can inspect both sides before a probe row

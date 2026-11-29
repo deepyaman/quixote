@@ -55,6 +55,16 @@ void Store(const BoundExpr& e, Int128 v, Accumulator& a, DecimalSum* d) {
   else
     a.sum = static_cast<uint64_t>(v);
 }
+void UpdateStringExtremum(Op op, std::string_view candidate, Accumulator& state,
+                          StringExtrema& extrema) {
+  if (!state.count) {
+    state.sum = extrema.size();
+    extrema.emplace_back(candidate);
+    return;
+  }
+  auto& winner = extrema[state.sum];
+  if (op == Op::Min ? candidate < winner : candidate > winner) winner.assign(candidate);
+}
 void AddDouble(Accumulator& a, double value) {
   a.sum = std::bit_cast<uint64_t>(std::bit_cast<double>(a.sum) + value);
 }
@@ -132,12 +142,10 @@ void EvaluateExtended(const BoundExpr& e, const Vector& left, const Vector& righ
   }
 }
 void AccumulateExtended(const BoundExpr& e, const Vector& v, uint64_t row, Accumulator& a,
-                        DecimalSum* wide, StringPool& strings) {
+                        DecimalSum* wide, StringExtrema& extrema) {
   if (v.validity && !bits::GetBit(v.validity, v.offset + row)) return;
   if (e.type == Type::Utf8) {
-    auto text = *ReadString(v, row);
-    if (!a.count || (e.op == Op::Min ? text < strings.Get(a.sum) : text > strings.Get(a.sum)))
-      a.sum = strings.Intern(text);
+    UpdateStringExtremum(e.op, *ReadString(v, row), a, extrema);
   } else {
     auto value = ReadLane(v, row);
     if (e.op == Op::Min || e.op == Op::Max) {
@@ -149,13 +157,11 @@ void AccumulateExtended(const BoundExpr& e, const Vector& v, uint64_t row, Accum
   }
   ++a.count;
 }
-void MergeExtended(const BoundExpr& e, Accumulator& a, DecimalSum* wide, StringPool& strings,
-                   const Accumulator& b, const DecimalSum* other, const StringPool& source) {
+void MergeExtended(const BoundExpr& e, Accumulator& a, DecimalSum* wide, StringExtrema& extrema,
+                   const Accumulator& b, const DecimalSum* other, const StringExtrema& source) {
   if (!b.count) return;
   if (e.type == Type::Utf8) {
-    auto text = source.Get(b.sum);
-    if (!a.count || (e.op == Op::Min ? text < strings.Get(a.sum) : text > strings.Get(a.sum)))
-      a.sum = strings.Intern(text);
+    UpdateStringExtremum(e.op, source[b.sum], a, extrema);
   } else if (e.op == Op::Min || e.op == Op::Max) {
     auto value = Stored(e, b, other);
     if (!a.count || Extreme(e, value, Stored(e, a, wide))) Store(e, value, a, wide);

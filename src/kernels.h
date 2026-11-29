@@ -28,8 +28,11 @@ class StringPool {
   std::pmr::map<std::pmr::string, int64_t, std::less<>> ids_;
   std::pmr::vector<std::string_view> strings_;
 };
+// One owned string per non-null UTF-8 extrema accumulator. Its sum field holds the index.
+using StringExtrema = std::pmr::vector<std::pmr::string>;
+
 struct KernelScratch {
-  explicit KernelScratch(std::pmr::memory_resource* resource) : slots(resource), strings(resource) {}
+  explicit KernelScratch(std::pmr::memory_resource* resource) : slots(resource), extrema(resource) {}
   struct Slot {
     explicit Slot(std::pmr::memory_resource* resource)
         : values(resource), decimals(resource), validity(resource), errors(resource) {}
@@ -39,7 +42,7 @@ struct KernelScratch {
     std::pmr::vector<uint8_t> errors;
   };
   std::pmr::vector<Slot> slots;
-  StringPool strings;
+  StringExtrema extrema;
   std::size_t next = 0;
 };
 struct Accumulator { uint64_t sum = 0, count = 0; };
@@ -60,7 +63,7 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
     uint64_t begin, uint64_t count, Selection selection,
     std::span<Accumulator> state, std::span<DecimalSum> decimals);
 Batch Reduce(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
-    const BoundPlan& plan, std::span<const Accumulator> state, std::span<const DecimalSum> decimals, const StringPool& strings);
+    const BoundPlan& plan, std::span<const Accumulator> state, std::span<const DecimalSum> decimals, const StringExtrema& extrema);
 void AccumulateGroups(KernelScratch&, const BoundPlan&, std::span<const Column>,
     uint64_t begin, uint64_t count, Selection, GroupState&);
 Batch ReduceGroups(const std::shared_ptr<QueryBudget>&, BudgetResource*,

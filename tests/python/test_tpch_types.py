@@ -129,3 +129,39 @@ def test_decimal_average_uses_wide_group_partials():
         for result in [query.select(qe.col("d").avg().alias("mean")),
                        query.group_by("key").agg(qe.col("d").avg().alias("mean"))]:
             assert pa.table(result.collect()).column("mean").to_pylist() == [float(value)]
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_monotonic_string_extrema_fit_query_budget(grouped):
+    def word(i):
+        return f"{i:04d}-" + "é" * 32
+
+    # Each input batch fits comfortably. Every non-null row replaces a winner.
+    batches = [pa.record_batch({
+        "key": [i % 2 for i in range(start, start + 64)],
+        "asc": [word(i) for i in range(start, start + 64)],
+        "desc": [word(4095 - i) for i in range(start, start + 64)],
+    }) for start in range(0, 4096, 64)]
+    with qe.Runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        query = session.from_arrow(pa.Table.from_batches(batches))
+        extremes = [qe.col("asc").max().alias("hi"), qe.col("desc").min().alias("lo")]
+        if grouped:
+            query = query.group_by("key").agg(*extremes).sort("key")
+            expected = {"key": [0, 1], "hi": [word(4094), word(4095)], "lo": [word(1), word(0)]}
+        else:
+            query = query.select(*extremes)
+            expected = {"hi": [word(4095)], "lo": [word(0)]}
+        assert pa.table(query.collect(memory_limit="192 KiB", max_contexts=1)).to_pydict() == expected
+
+
+@pytest.mark.skipif(not os.getenv("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
+def test_parquet_large_string_literal_min(tmp_path):
+    path = tmp_path / "rows.parquet"
+    pq.write_table(pa.table({"id": [1, 2, 3]}), path)
+    value = "é" * (256 * 1024)
+    with qe.Runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        query = session.scan_parquet(path).select(qe.lit(value).min().alias("winner"))
+        with pytest.raises(qe.ResourceLimitError):
+            query.collect(memory_limit="128 KiB", max_contexts=1)
+        result = query.collect(memory_limit="4 MiB", max_contexts=1)
+        assert pa.table(result).column("winner").to_pylist() == [value]

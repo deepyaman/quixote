@@ -34,6 +34,9 @@ uint64_t ScratchSlots(const BoundExpr& expr, uint64_t cap) {
 
 uint64_t ReductionWorkingBytes(const BoundPlan& plan, uint64_t scan_bytes,
                               std::size_t contexts, uint64_t limit) {
+  // The winning string and its output buffer can each span the query budget.
+  for (const auto& value : plan.values)
+    if (value->type == Type::Utf8) return limit;
   WorkingBound total(limit);
   total.Add(scan_bytes);
   if (total.bytes() == limit) return limit;
@@ -465,14 +468,14 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       std::pmr::vector<Accumulator> merged(plan_->values.size(), resource_.get());
       std::pmr::vector<DecimalSum> decimals(resource_.get());
       if (has_decimal_sums_) decimals.resize(plan_->values.size());
-      StringPool strings(resource_.get());
+      StringExtrema extrema(resource_.get());
       for (const auto& local : locals_) {
         for (std::size_t c = 0; c < local.accumulators.size(); ++c) {
           const auto& expr = *plan_->values[c];
           if (ExtendedAggregate(expr)) {
-            MergeExtended(expr, merged[c], WideAggregate(expr) ? &decimals[c] : nullptr, strings,
+            MergeExtended(expr, merged[c], WideAggregate(expr) ? &decimals[c] : nullptr, extrema,
                           local.accumulators[c], WideAggregate(expr) ? &local.decimals[c] : nullptr,
-                          local.scratch.strings);
+                          local.scratch.extrema);
             continue;
           }
           merged[c].sum += local.accumulators[c].sum;
@@ -487,7 +490,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       // Final columns and their published descriptors overlap. Once all
       // partials are merged, their scratch and accumulators can be released.
       locals_.clear();
-      auto batch = Reduce(budget_, resource_.get(), *plan_, merged, decimals, strings);
+      auto batch = Reduce(budget_, resource_.get(), *plan_, merged, decimals, extrema);
       if (collect_) collected_.push_back(std::move(batch));
       else output_->batch.emplace(std::move(batch));
     }

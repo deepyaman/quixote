@@ -113,6 +113,7 @@ class GroupState {
   }
   GroupScratch scratch;
   StringPool strings;
+  StringExtrema extrema;
   const BoundPlan& plan;
  private:
   GroupHash RemapStrings(std::span<int64_t> key, std::span<const uint8_t> valid, const StringPool& source);

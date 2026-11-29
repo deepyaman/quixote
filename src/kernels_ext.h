@@ -37,8 +37,8 @@ inline bool ExtendedAggregate(const BoundExpr& e) {
   return e.op == Op::Avg || e.op == Op::Min || e.op == Op::Max ||
          (e.op == Op::Sum && e.type == Type::Float64);
 }
-void AccumulateExtended(const BoundExpr&, const Vector&, uint64_t, Accumulator&, DecimalSum*, StringPool&);
-void MergeExtended(const BoundExpr&, Accumulator&, DecimalSum*, StringPool&, const Accumulator&,
-                   const DecimalSum*, const StringPool&);
+void AccumulateExtended(const BoundExpr&, const Vector&, uint64_t, Accumulator&, DecimalSum*, StringExtrema&);
+void MergeExtended(const BoundExpr&, Accumulator&, DecimalSum*, StringExtrema&, const Accumulator&,
+                   const DecimalSum*, const StringExtrema&);
 Int128 FinishExtended(const BoundExpr&, const Accumulator&, const DecimalSum*);
 }

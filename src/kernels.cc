@@ -605,7 +605,7 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
       if (AnyErrors(v, {}, count, selection, false)) throw EngineError(ErrorCode::Invalid, "aggregate operand overflow");
       for (size_t r = 0; r < rows; ++r)
         AccumulateExtended(expr,v,selection ? (*selection)[r] : r, accumulator,
-                           WideAggregate(expr) ? &decimals[c] : nullptr, scratch.strings);
+                           WideAggregate(expr) ? &decimals[c] : nullptr, scratch.extrema);
       continue;
     }
     VisitRows(filtered, selection.value_or(std::span<const uint32_t>{}), [&](auto index) {
@@ -741,7 +741,7 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
       for (size_t r = 0; r < rows; ++r) {
         auto id = ids[r];
         AccumulateExtended(expr,v,selection ? (*selection)[r] : r,state[size_t(id)*aggregates+c],
-                           WideAggregate(expr) ? &groups.Decimal(id,c) : nullptr, groups.strings);
+                           WideAggregate(expr) ? &groups.Decimal(id,c) : nullptr, groups.extrema);
       }
       continue;
     }
@@ -806,7 +806,7 @@ Batch ReduceGroups(const std::shared_ptr<QueryBudget>& budget, BudgetResource* r
     if (field.type == Type::Utf8) {
       columns.push_back(MakeStrings(budget,count,[&](size_t r) -> StringValue {
         auto& a = state[r*aggregates];
-        return a.count ? StringValue(groups.strings.Get(a.sum)) : std::nullopt;
+        return a.count ? StringValue(groups.extrema[a.sum]) : std::nullopt;
       }));
       continue;
     }
@@ -835,7 +835,7 @@ Batch ReduceGroups(const std::shared_ptr<QueryBudget>& budget, BudgetResource* r
 }
 
 Batch Reduce(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
-    const BoundPlan& plan, std::span<const Accumulator> state, std::span<const DecimalSum> decimals, const StringPool& strings) {
+    const BoundPlan& plan, std::span<const Accumulator> state, std::span<const DecimalSum> decimals, const StringExtrema& extrema) {
   std::pmr::vector<Column> columns(resource);
   columns.reserve(plan.values.size());
   for (std::size_t c = 0; c < plan.values.size(); ++c) {
@@ -845,7 +845,7 @@ Batch Reduce(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resourc
     const auto& expr = *plan.values[c];
     if (expr.type == Type::Utf8) {
       columns.push_back(MakeStrings(budget,1,[&](size_t) -> StringValue {
-        return state[c].count ? StringValue(strings.Get(state[c].sum)) : std::nullopt;
+        return state[c].count ? StringValue(extrema[state[c].sum]) : std::nullopt;
       }));
       continue;
     }
