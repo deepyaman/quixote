@@ -5,6 +5,7 @@
 #include "grouping.h"
 #include "filtered_collect.h"
 #include "masked_reduce.h"
+#include "decimal_reduce.h"
 #include <algorithm>
 #include "batch.h"
 #include "quixote/error.h"
@@ -102,7 +103,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         groups_.emplace_back(resource_.get(), *plan_);
     }
     if (input_->scan) scan_ = input_->scan->Open(budget_, projection, contexts);
-    masked_reduction_ = SupportsMaskedReduction(*plan_);
+    decimal_product_ = SupportsDecimalProduct(*plan_);
+    masked_reduction_ = decimal_product_ || SupportsMaskedReduction(*plan_);
     if (plan_->row_limit == 0) eof_ = true;
   }
 
@@ -293,6 +295,12 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   bool ReduceMasked(Local& local, std::span<const Column> filters,
                     std::span<const Column> output, uint64_t begin, uint64_t count) {
     if (!count) return true;
+    if (decimal_product_) {
+      if (local.accumulators.empty()) local.accumulators.resize(1);
+      if (local.decimals.empty()) local.decimals.resize(1);
+      return FilterDecimalProduct(*plan_, filters, output, begin, count,
+                                  local.decimals[0], local.accumulators[0]);
+    }
     // The pruned filter and output column indices occupy separate spaces.
     const auto& predicate = *plan_->predicates[0];
     const auto& value = *plan_->values[0]->left;
@@ -508,7 +516,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   std::shared_ptr<const BoundPlan> plan_;
   std::shared_ptr<OutputState> output_;
   bool collect_;
-  bool masked_reduction_ = false;
+  bool masked_reduction_ = false, decimal_product_ = false;
   bool has_decimal_sums_ = false;
   std::pmr::vector<Local> locals_;
   std::pmr::vector<GroupState> groups_;
@@ -547,6 +555,13 @@ static PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::sha
   if (input->scan) {
     auto bound = std::make_shared<BoundPlan>(*plan);
     lazy->projection = PruneInput(*bound);
+    if (SupportsDecimalProduct(*bound)) {
+      // Make both factors available in the same invocation as the filter mask.
+      for (auto c : lazy->projection.outputs) {
+        auto& eager = lazy->projection.filters;
+        if (std::find(eager.begin(), eager.end(), c) == eager.end()) eager.push_back(c);
+      }
+    }
     lazy->projection.preserve_storage = output->internal_sink;
     plan = std::move(bound);
   }

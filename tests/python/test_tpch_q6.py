@@ -19,3 +19,40 @@ def test_installed_q6_example():
         table = pa.table(selected.select(revenue).collect())
     assert table.schema == pa.schema([pa.field("revenue", pa.decimal128(38, 4))])
     assert table.to_pydict() == {"revenue": [Decimal("19.0000")]}
+
+
+@pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
+@pytest.mark.parametrize("precision", [9, 15])
+@pytest.mark.parametrize("complement", [False, True])
+@pytest.mark.parametrize("nullable", [False, True])
+def test_filtered_decimal_product(tmp_path, precision, complement, nullable):
+    import pyarrow.parquet as pq
+
+    # Exercise full vectors, mixed validity, the wide fallback and an empty range.
+    values = [None, "-999.99", "0", "17.29", "1.00", "29.00", "14.98"] * 37
+    prices = [None if v is None else Decimal(v) for v in values]
+    prices[32:48] = [Decimal("1.87")] * 16
+    if precision == 15:
+        prices[31] = Decimal("7890123456.00")
+    rates = [Decimal("0.03") if i % 23 else None for i in range(len(prices))]
+    flags = [None if i % 13 == 0 else Decimal(i % 6) for i in range(len(prices))]
+    if not nullable:
+        prices = [Decimal("2.10") if p is None else p for p in prices]
+        rates = [Decimal("0.37") if r is None else r for r in rates]
+    typ = pa.decimal128(precision, 2)
+    source = pa.table({name: pa.array(column, typ) for name, column in
+                       [("p", prices), ("r", rates), ("f", flags)]})
+    path = tmp_path / "product.parquet"
+    pq.write_table(source, path, store_decimal_as_integer=True, use_dictionary=False, compression=None)
+    with make_runtime(cpu_threads=1, io_threads=1) as runtime, qe.Session(runtime) as session:
+        scan = session.scan_parquet(str(path))
+        factor = qe.lit(Decimal("1")) - qe.col("r") if complement else qe.col("r")
+        agg = (qe.col("p") * factor).sum().alias("s")
+        for hi in [Decimal("7"), Decimal("2"), Decimal("-1")]:
+            lower = qe.col("f") >= Decimal("0")
+            upper = qe.col("f") < hi
+            selected = scan.filter(lower & upper) if nullable else scan.filter(lower).filter(upper)
+            expected = [p * (1-r if complement else r) for p, r, f in zip(prices, rates, flags)
+                        if p is not None and r is not None and f is not None and 0 <= f < hi]
+            assert pa.table(selected.select(agg).collect()).to_pydict() == {
+                "s": [sum(expected) if expected else None]}

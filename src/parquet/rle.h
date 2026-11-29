@@ -11,6 +11,7 @@ class RleDecoder {
   void Reset(std::span<const uint8_t> data, unsigned width);
   void Read(std::span<uint32_t> out);
   void Read(std::span<int16_t> out);
+  bool ConsumeRepeated(uint32_t value, uint32_t count);
  private:
   void NextRun();
   template<class T> void Decode(std::span<T> out);

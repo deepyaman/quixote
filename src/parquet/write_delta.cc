@@ -62,28 +62,6 @@ constexpr auto Packers(std::index_sequence<I...>) {
 }
 #if defined(__x86_64__) && defined(__GNUC__) && !defined(QUIXOTE_DISABLE_DELTA_AVX2)
 #define QUIXOTE_DELTA_AVX2 1
-// Input and the encoder's local scratch are disjoint. Explicit non-aliasing
-// lets the compiler vectorize these fixed-size reductions without alias checks.
-template<unsigned Count, class Word>
-__attribute__((target("avx2")))
-std::make_signed_t<Word> DifferenceBlock(const std::byte* __restrict previous,
-                                       Word* __restrict deltas) {
-  using Signed = std::make_signed_t<Word>;
-  Signed minimum = std::numeric_limits<Signed>::max();
-  for (unsigned i = 0; i < Count; ++i) {
-    deltas[i] = Load<Word>(previous + (i + 1) * sizeof(Word)) -
-                Load<Word>(previous + i * sizeof(Word));
-    minimum = std::min(minimum, std::bit_cast<Signed>(deltas[i]));
-  }
-  return minimum;
-}
-template<unsigned Count, class Word>
-__attribute__((target("avx2")))
-Word ResidualBlock(Word* data, Word minimum) {
-  Word maximum = 0;
-  for (unsigned i = 0; i < Count; ++i) { data[i] -= minimum; maximum |= data[i]; }
-  return maximum;
-}
 #endif
 template<class Word> struct ContiguousValues {
   std::span<const std::byte> values;

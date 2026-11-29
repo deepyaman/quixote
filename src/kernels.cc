@@ -1,75 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "kernels.h"
+#include "range_selection.h"
 #include "quixote/error.h"
 #include "grouping.h"
-#if defined(QUIXOTE_HAS_AVX2_SELECTION)
-#include "selection_avx2.h"
-#endif
 #include <bit>
 #include <cstring>
 #include "batch.h"
 #include "kernels_ext.h"
 #include "vendor/arrow/bit_util.h"
-#if defined(__aarch64__)
-#include <arm_neon.h>
-#include <array>
-#endif
 
 namespace quixote::detail {
 namespace {
-#if defined(__aarch64__)
-constexpr auto compact_indices = [] {
-  std::array<std::array<uint32_t, 4>, 16> indices{};
-  for (unsigned mask = 0; mask < 16; ++mask) {
-    unsigned selected = 0;
-    for (unsigned lane = 0; lane < 4; ++lane) {
-      if (mask & (1U << lane)) indices[mask][selected++] = lane;
-    }
-  }
-  return indices;
-}();
-
-template <bool Less, bool Nullable = false>
-uint64_t SelectInt64(const std::byte* data, uint64_t count, int64_t value,
-                     uint32_t* output, const uint8_t* validity = nullptr,
-                     uint64_t offset = 0) {
-  uint64_t row = 0, selected = 0;
-  const auto select_lane = [&] {
-    int64_t lane;
-    std::memcpy(&lane, data + row * 8, 8);
-    output[selected] = row;
-    bool keep = Less ? lane < value : lane == value;
-    if constexpr (Nullable) keep = keep && bits::GetBit(validity, offset + row);
-    selected += keep;
-  };
-  if constexpr (Nullable) {
-    // Align to a validity nibble so every four-row mask needs only one byte.
-    for (; row < count && (offset + row) % 4; ++row) select_lane();
-  }
-  const auto scalar = vdupq_n_s64(value);
-  const uint32x4_t weights{1, 2, 4, 8};
-  for (; row + 4 <= count; row += 4) {
-    int64x2_t a, b;
-    std::memcpy(&a, data + row * 8, 16);
-    std::memcpy(&b, data + row * 8 + 16, 16);
-    const auto c0 = Less ? vcltq_s64(a, scalar) : vceqq_s64(a, scalar);
-    const auto c1 = Less ? vcltq_s64(b, scalar) : vceqq_s64(b, scalar);
-    const auto flags = vcombine_u32(vmovn_u64(c0), vmovn_u64(c1));
-    auto mask = vaddvq_u32(vandq_u32(flags, weights));
-    if constexpr (Nullable) {
-      const auto bit = offset + row;
-      mask &= validity[bit / 8] >> (bit % 8);
-    }
-    const auto indices = vaddq_u32(vld1q_u32(compact_indices[mask].data()), vdupq_n_u32(row));
-    // selected <= row, so this full store stays within the count-sized output.
-    vst1q_u32(output + selected, indices);
-    selected += std::popcount(mask);
-  }
-  for (; row < count; ++row) select_lane();
-  return selected;
-}
-#endif
-
 // Raw views borrow the invocation's input or scratch. Integer loads use memcpy
 // because foreign Arrow buffers need not be aligned. Booleans in scratch use
 // int64 lanes; packing is confined to materialized Arrow output.
@@ -456,6 +397,10 @@ void Write(OutputColumn& output, Type type, uint64_t rows,
 }
 }  // namespace
 
+bool UsesInt32Lanes(Type type, const Column& column) {
+  return ColumnVector(type, column).kind == Vector::Integers32;
+}
+
 std::span<const uint32_t> SelectRows(KernelScratch& scratch, const BoundPlan& plan,
     std::span<const Column> input,
     uint64_t begin, uint64_t count, std::pmr::vector<uint32_t>& selection) {
@@ -468,45 +413,29 @@ std::span<const uint32_t> SelectRows(KernelScratch& scratch, const BoundPlan& pl
   }
   uint64_t active = count;
   bool first = true;
-  for (const auto& predicate : plan.predicates) {
+  const auto ranges = BindRanges(plan, input, begin);
+  if (ranges.size) {
+    active = SelectRanges(ranges.view(), count, reinterpret_cast<std::byte*>(selection.data()));
+    if (!active) return {};
+    first = false;
+  }
+  for (const auto& predicate : std::span(plan.predicates).subspan(ranges.predicates)) {
     uint64_t selected = 0;
     auto* output = selection.data();
-#if defined(__aarch64__) || defined(QUIXOTE_HAS_AVX2_SELECTION)
-    if (
-#if defined(QUIXOTE_HAS_AVX2_SELECTION)
-        __builtin_cpu_supports("avx2") && __builtin_cpu_supports("popcnt") &&
-#endif
-        first && (predicate->op == Op::Less || predicate->op == Op::Equal) &&
+    if (first && (predicate->op == Op::Less || predicate->op == Op::Equal) &&
         predicate->left->op == Op::Column && predicate->left->type == Type::Int64 &&
-        predicate->right->op == Op::Literal
-#if defined(QUIXOTE_HAS_AVX2_SELECTION)
-        && input[predicate->left->column].validity.size() == 0
-#endif
-        ) {
+        predicate->right->op == Op::Literal) {
       const auto& column = input[predicate->left->column];
       const auto* data = column.values.data() + (column.offset + begin) * 8;
-#if defined(QUIXOTE_HAS_AVX2_SELECTION)
-      selected = SelectInt64Avx2(data, count, predicate->right->value,
-                               predicate->op == Op::Less, output);
-#else
-      if (column.validity.size()) {
-        const auto* valid = reinterpret_cast<const uint8_t*>(column.validity.data());
-        const auto offset = column.offset + begin;
-        selected = predicate->op == Op::Less
-            ? SelectInt64<true, true>(data, count, predicate->right->value, output, valid, offset)
-            : SelectInt64<false, true>(data, count, predicate->right->value, output, valid, offset);
-      } else {
-        selected = predicate->op == Op::Less
-            ? SelectInt64<true>(data, count, predicate->right->value, output)
-            : SelectInt64<false>(data, count, predicate->right->value, output);
-      }
-#endif
+      selected = SelectInt64(data, count, predicate->right->value, predicate->op == Op::Less,
+                             reinterpret_cast<std::byte*>(output), column.validity.size() ?
+                                 reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr,
+                             column.offset + begin);
       active = selected;
       if (selected == 0) break;
       first = false;
       continue;
     }
-#endif
     VisitRows(!first, std::span<const uint32_t>(selection.data(), active), [&](auto index) {
       VisitExpression(scratch, *predicate, input, begin, count,
           first ? Selection{} : Selection{std::span<const uint32_t>(selection.data(), active)}, [&](auto get, auto is_valid) {
@@ -664,8 +593,8 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
             const int64_t value = present ? get(row) : 0;
             key_data[r] = value;
             validity[r] = present;
-            hashes[r] = HashNumericGroupKey(value, present);
           }
+          HashGroupKeys(key_data, n, hashes);
           groups.Map({key_data, n}, {validity, n}, {hashes, n}, {group_ids + first, n});
         }
       });

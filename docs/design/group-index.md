@@ -165,6 +165,45 @@ to a path that already loads the same blocks during filtering. It stays in
 the measured research artifacts. Sharing block loads between filtering and
 ID extraction is the next lookup experiment.
 
+## Fused single-key lookup
+
+The optional SwissTable filter uses the same block addresses to find the first
+stamp match and fetch its compact group ID. AVX2 processes eight hashes at a
+time. NEON compares pairs of blocks. The single-key path checks the candidate's
+value and validity directly, then follows Acero's existing collision and insert
+paths. Tuple lookup still uses the batch callbacks.
+
+Each entry below shows the first and second independent seven-block series on
+Linux x86-64. Wall time covers four complete queries over 1,048,576 input rows.
+The four variants ran in randomized order within each block. Ratios are medians
+of paired throughput ratios. The linear and fused builds used the same source
+and compiler flags with `QUIXOTE_EXPERIMENTAL_ACERO_GROUPING` OFF and ON.
+“Previous” is the original experimental executable from the November 19 capsule.
+
+| Grouping query | Linear ms | Fused SwissTable ms | Fused / linear throughput | Fused / previous SwissTable throughput |
+| --- | ---: | ---: | ---: | ---: |
+| 1,024 groups, 1 worker | 20.64 / 21.28 | 32.36 / 31.11 | 0.683× / 0.709× | 0.791× / 0.833× |
+| 1,024 groups, 4 workers | 7.51 / 7.46 | 10.47 / 10.77 | 0.707× / 0.690× | 0.870× / 0.860× |
+| 262,144 groups, 4 workers | 134.47 / 148.71 | 154.48 / 148.15 | 0.861× / 1.013× | 1.004× / 0.972× |
+| Skew, 4 workers | 23.85 / 25.12 | 25.34 / 25.64 | 0.911× / 0.978× | 0.976× / 0.970× |
+| Null keys, 4 workers | 8.79 / 8.88 | 12.10 / 11.98 | 0.742× / 0.750× | 0.876× / 0.913× |
+| Two keys, 4 workers | 30.81 / 31.19 | 25.90 / 25.44 | 1.185× / 1.277× | 0.997× / 1.014× |
+| Two nullable keys, 4 workers | 34.39 / 34.92 | 33.67 / 34.28 | 1.000× / 1.000× | 1.005× / 1.021× |
+
+Keep the linear lookup as the default. Batching improved the first prototype,
+but low-cardinality single-key queries still ran slower than both the linear
+lookup and the previous experimental binary. Non-null tuples retained their
+throughput advantage over linear. The nullable tuples were at parity.
+
+The first fused prototype resolved each candidate immediately after reading its
+block. It ran at 0.583× and 0.565× linear throughput for 1,024 groups with one
+worker. Both trials and the historical executables are in the Linux evidence
+capsule. Its research results directory is `quixote-fused-simd-20261129`.
+The archive SHA-256 is `31a23a9dd8c83fccf1e4f29ed06dee72fa2e88e14e4d3cec40d0047694d8be96`.
+It contains the measured executables, source, Q6 inputs, build flags and raw
+results. The [recipe](../../benchmarks/experiments/group_index/fused.toml)
+replays all seven shapes.
+
 ## Fingerprint experiment
 
 Quixote copied Arrow's integer hash primitives, not Acero's SwissTable or row

@@ -141,6 +141,18 @@ int main() {
   decoder.Read(std::span(levels).subspan(3));
   CHECK((levels == std::array<int16_t, 8>{1, 0, 1, 0, 1, 0, 0, 1}));
 
+  const uint8_t mixed_runs[] = {12, 1, 4, 0, 3, 0x95};
+  decoder.Reset(mixed_runs, 1);
+  CHECK(!decoder.ConsumeRepeated(0, 2));
+  CHECK(decoder.ConsumeRepeated(1, 4));
+  CHECK(!decoder.ConsumeRepeated(1, 3));
+  decoder.Read(std::span(levels).first(4));
+  CHECK((std::array<int16_t, 4>{levels[0], levels[1], levels[2], levels[3]} ==
+         std::array<int16_t, 4>{1, 1, 0, 0}));
+  CHECK(!decoder.ConsumeRepeated(1, 1));
+  decoder.Read(levels);
+  CHECK((levels == std::array<int16_t, 8>{1, 0, 1, 0, 1, 0, 0, 1}));
+
   // A bit-at-a-time fixture packs one literal run, independently of block decoding.
   for (unsigned width = 0; width <= 32; ++width) {
     std::vector<uint32_t> expected(1051), values(expected.size());

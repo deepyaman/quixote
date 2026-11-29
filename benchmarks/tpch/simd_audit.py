@@ -98,7 +98,7 @@ NEON_INSN_RE = re.compile(
 NEON_SOURCE_MARKERS = ("<arm_neon.h>", "__aarch64__")
 
 # Optional experimental AVX2 translation units not always compiled into quixote_core.
-OPTIONAL_AVX2_SOURCES = frozenset({"swiss_table_avx2.cc"})
+OPTIONAL_AVX2_SOURCES = frozenset({"swiss_table_avx2.cc", "group_hash_avx2.cc"})
 
 CORE_ADD_LIBRARY_RE = re.compile(
     r"add_library\(\s*quixote_core\s+STATIC\s+([^)]+)\)",
@@ -181,20 +181,13 @@ def _find_neon_pairs(repo_root: Path) -> tuple[dict[str, Path], list[str], list[
         errors.append("no *_avx2.cc files found in src/")
         return pairs, gaps, errors
 
-    explicit_pairs = {
-        "selection_avx2.cc": [src_dir / "kernels.cc", src_dir / "selection_neon.cc"],
-    }
-
     for avx2_file in avx2_files:
         stem = avx2_file.name.removesuffix("_avx2.cc")
-        candidates = explicit_pairs.get(
-            avx2_file.name,
-            [
-                avx2_file.with_name(f"{stem}_neon.cc"),
-                avx2_file.with_name(f"{stem}.cc"),
-                avx2_file.with_name(f"{stem}.h"),
-            ],
-        )
+        candidates = [
+            avx2_file.with_name(f"{stem}_neon.cc"),
+            avx2_file.with_name(f"{stem}.cc"),
+            avx2_file.with_name(f"{stem}.h"),
+        ]
         matched_candidate: Path | None = None
         for candidate in candidates:
             if candidate.exists():
@@ -244,8 +237,15 @@ def audit_build_simd(repo_root: Path, build_dir: Path | None) -> SimdAuditReport
     if not core_obj_dir.exists():
         errors.append(f"core object directory not found: {core_obj_dir}")
     else:
-        objects = sorted(core_obj_dir.rglob("*.o"))
-        present = {obj.relative_to(core_obj_dir).as_posix() for obj in objects}
+        cache = build_dir / "CMakeCache.txt"
+        options = set(cache.read_text().splitlines()) if cache.exists() else set()
+        parquet = "QUIXOTE_BUILD_PARQUET:BOOL=ON" in options
+        grouping = "QUIXOTE_EXPERIMENTAL_ACERO_GROUPING:BOOL=ON" in options
+        roots = [core_obj_dir]
+        if parquet:
+            roots.append(build_dir / "CMakeFiles" / "quixote_parquet.dir" / "src")
+        objects = {obj.relative_to(root).as_posix(): obj for root in roots for obj in root.rglob("*.o")}
+        present = set(objects)
         required_baseline = _configured_core_baseline_objects(repo_root)
         if not required_baseline:
             errors.append("could not determine required quixote_core objects from CMakeLists.txt")
@@ -255,7 +255,9 @@ def audit_build_simd(repo_root: Path, build_dir: Path | None) -> SimdAuditReport
 
         required_neon_objects: set[str] = set()
         for avx2_rel, neon_src in neon_pairs.items():
-            if Path(avx2_rel).name in OPTIONAL_AVX2_SOURCES:
+            if avx2_rel in OPTIONAL_AVX2_SOURCES and not grouping:
+                continue
+            if avx2_rel.startswith("parquet/") and not parquet:
                 continue
             if arch in ("x86_64", "amd64"):
                 req_avx2 = avx2_rel + ".o"
@@ -267,8 +269,7 @@ def audit_build_simd(repo_root: Path, build_dir: Path | None) -> SimdAuditReport
                 if req_neon not in present:
                     errors.append(f"missing required ARM64 NEON object: {req_neon}")
 
-        for obj in objects:
-            rel = obj.relative_to(core_obj_dir).as_posix()
+        for rel, obj in sorted(objects.items()):
             asm = _disassemble(obj)
             if arch in ("x86_64", "amd64"):
                 avx2_hits, vex_hits = classify_x86_disassembly(asm)

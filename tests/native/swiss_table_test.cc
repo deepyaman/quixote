@@ -101,15 +101,27 @@ void OverflowWrapAndCompactIdGrowth() {
       }
     }
     CHECK(keys.stored.size() == total);
+    std::vector<int64_t> stored;
+    for (const auto& key : keys.stored) stored.push_back(*key);
+    std::vector<uint8_t> stored_valid(total, 1);
+    std::array<int64_t, 1024> raw;
+    std::array<uint8_t, 1024> valid;
+    valid.fill(1);
+    std::array<uint16_t, 1024> missing;
     for (uint32_t start = 0; start < total; start += 1024) {
       const auto n = std::min(1024u, total - start);
       for (uint32_t i = 0; i < n; ++i) {
         const auto value = total - 1 - start - i;
+        raw[i] = value;
         values[i] = value;
         hashes[i] = collide ? UINT32_MAX : value * 2654435761u;
       }
       keys.Map(table, scratch, std::span(values).first(n), std::span(hashes).first(n),
                std::span(groups).first(n));
+      for (uint32_t i = 0; i < n; ++i) CHECK(groups[i] == expected[total - 1 - start - i]);
+      groups.fill(UINT32_MAX);
+      CHECK(table.find_one_batch(n, hashes.data(), raw.data(), valid.data(), stored.data(),
+                                 stored_valid.data(), groups.data(), missing.data()) == 0);
       for (uint32_t i = 0; i < n; ++i) CHECK(groups[i] == expected[total - 1 - start - i]);
     }
     CHECK(keys.stored.size() == total);

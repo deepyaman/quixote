@@ -9,6 +9,8 @@ timeout = 300
 retain_images = ["typed_catch", "dynamic_typed_catch"]
 
 [ctest.targets]
+simd_kernels_native_test = ["simd_kernels_native"]
+simd_kernels_portable_test = ["simd_kernels_portable"]
 parquet_pack_native_test = ["parquet_pack_native"]
 parquet_pack_portable_test = ["parquet_pack_portable"]
 write_file_test = ["write_file"]

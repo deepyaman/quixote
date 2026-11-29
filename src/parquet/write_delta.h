@@ -4,8 +4,15 @@
 #include <memory_resource>
 #include <span>
 #include <vector>
+#include <cstdint>
+#include <type_traits>
 
 namespace quixote::detail::parquet_write {
+template<unsigned Count, class Word>
+std::make_signed_t<Word> DifferenceBlock(const std::byte* previous, Word* deltas);
+template<unsigned Count, class Word>
+Word ResidualBlock(Word* data, Word minimum);
+
 // Native, possibly unaligned INT32/INT64 words, with nulls already removed.
 // Input must not alias output. The caller owns the output's memory resource.
 void EncodeDelta(std::span<const std::byte> values, unsigned width,

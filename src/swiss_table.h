@@ -61,6 +61,9 @@ class SwissTable {
             swiss_util::TempVectorStack* temp_stack, const EqualImpl& equal_impl,
             void* callback_ctx) const;
 
+  int find_one_batch(int count, const uint32_t* hashes, const int64_t* keys,
+                     const uint8_t* valid, const int64_t* stored_keys,
+                     const uint8_t* stored_valid, uint32_t* ids, uint16_t* missing) const;
   void map_new_keys(uint32_t num_ids, uint16_t* ids, const uint32_t* hashes,
                       uint32_t* group_ids, swiss_util::TempVectorStack* temp_stack,
                       const EqualImpl& equal_impl, const AppendImpl& append_impl,

@@ -277,6 +277,49 @@ uint32_t SwissTable::wrap_global_slot_id(uint32_t global_slot_id) const {
   return global_slot_id & global_slot_id_mask;
 }
 
+#if defined(QUIXOTE_HAS_SWISS_AVX2)
+int FilterGroupIdsAvx2(int, const uint32_t*, uint8_t*, uint8_t*, uint32_t*, const uint8_t*,
+                       int, int, int, int);
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+template<bool ExtractIds>
+static int FilterBlocksNeon(int num_keys, const uint32_t* hashes, uint8_t* out_match_bitvector,
+                            uint8_t* out_local_slots, uint32_t* ids, const uint8_t* blocks,
+                            int block_bytes, int id_bytes, int hash_shift, int block_shift) {
+  int num_processed = 0;
+  const auto empty_byte = vdupq_n_u8(0x80);
+  const auto last_slot = vreinterpretq_u8_u64(vdupq_n_u64(0xff));
+  auto lookup_pair = [&](int row) {
+    const auto left = hashes[row] >> hash_shift;
+    const auto right = hashes[row + 1] >> hash_shift;
+    const auto* a = blocks + uint64_t(left >> block_shift) * block_bytes;
+    const auto* b = blocks + uint64_t(right >> block_shift) * block_bytes;
+    const auto controls = vcombine_u8(vld1_u8(a), vld1_u8(b));
+    const auto stamps = vcombine_u8(vdup_n_u8(left & 0x7f), vdup_n_u8(right & 0x7f));
+    const auto empty = vceqq_u8(controls, empty_byte);
+    // A full block with no stamp hit still needs an exact lookup past its end.
+    const auto hits = vorrq_u8(vceqq_u8(controls, stamps), vbicq_u8(last_slot, empty));
+    const auto candidates = vreinterpretq_u64_u8(vorrq_u8(hits, empty));
+    const auto hit_words = vreinterpretq_u64_u8(hits);
+    out_local_slots[row] = std::countl_zero(vgetq_lane_u64(candidates, 0)) / 8;
+    out_local_slots[row + 1] = std::countl_zero(vgetq_lane_u64(candidates, 1)) / 8;
+    if constexpr (ExtractIds) {
+      const auto mask = UINT32_MAX >> (32 - 8 * id_bytes);
+      ids[row] = swiss_util::SafeLoadAs<uint32_t>(a + 8 + out_local_slots[row] * id_bytes) & mask;
+      ids[row + 1] = swiss_util::SafeLoadAs<uint32_t>(b + 8 + out_local_slots[row + 1] * id_bytes) & mask;
+    }
+    return (vgetq_lane_u64(hit_words, 0) != 0) | ((vgetq_lane_u64(hit_words, 1) != 0) << 1);
+  };
+  for (; num_processed + 8 <= num_keys; num_processed += 8) {
+    const auto p0 = lookup_pair(num_processed);
+    const auto p1 = lookup_pair(num_processed + 2);
+    const auto p2 = lookup_pair(num_processed + 4);
+    const auto p3 = lookup_pair(num_processed + 6);
+    out_match_bitvector[num_processed / 8] = p0 | (p1 << 2) | (p2 << 4) | (p3 << 6);
+  }
+  return num_processed;
+}
+#endif
+
 void SwissTable::early_filter(const int num_keys, const uint32_t* hashes,
                               uint8_t* out_match_bitvector,
                               uint8_t* out_local_slots) const {
@@ -294,31 +337,8 @@ void SwissTable::early_filter(const int num_keys, const uint32_t* hashes,
   const auto* blocks = reinterpret_cast<const uint8_t*>(blocks_.data());
   const int hash_shift = bits_shift_for_block_and_stamp_;
   const int block_shift = bits_shift_for_block_;
-  const auto empty_byte = vdupq_n_u8(0x80);
-  const auto last_slot = vreinterpretq_u8_u64(vdupq_n_u64(0xff));
-  auto lookup_pair = [&](int row) {
-    const auto left = hashes[row] >> hash_shift;
-    const auto right = hashes[row + 1] >> hash_shift;
-    const auto controls = vcombine_u8(
-        vld1_u8(block_data(blocks, left >> block_shift, block_bytes)),
-        vld1_u8(block_data(blocks, right >> block_shift, block_bytes)));
-    const auto stamps = vcombine_u8(vdup_n_u8(left & 0x7f), vdup_n_u8(right & 0x7f));
-    const auto empty = vceqq_u8(controls, empty_byte);
-    // A full block with no stamp hit still needs an exact lookup past its end.
-    const auto hits = vorrq_u8(vceqq_u8(controls, stamps), vbicq_u8(last_slot, empty));
-    const auto candidates = vreinterpretq_u64_u8(vorrq_u8(hits, empty));
-    const auto hit_words = vreinterpretq_u64_u8(hits);
-    out_local_slots[row] = std::countl_zero(vgetq_lane_u64(candidates, 0)) / 8;
-    out_local_slots[row + 1] = std::countl_zero(vgetq_lane_u64(candidates, 1)) / 8;
-    return (vgetq_lane_u64(hit_words, 0) != 0) | ((vgetq_lane_u64(hit_words, 1) != 0) << 1);
-  };
-  for (; num_processed + 8 <= num_keys; num_processed += 8) {
-    const auto p0 = lookup_pair(num_processed);
-    const auto p1 = lookup_pair(num_processed + 2);
-    const auto p2 = lookup_pair(num_processed + 4);
-    const auto p3 = lookup_pair(num_processed + 6);
-    out_match_bitvector[num_processed / 8] = p0 | (p1 << 2) | (p2 << 4) | (p3 << 6);
-  }
+  num_processed = FilterBlocksNeon<false>(num_keys, hashes, out_match_bitvector,
+      out_local_slots, nullptr, blocks, block_bytes, 0, hash_shift, block_shift);
 #endif
   if (num_processed < num_keys) {
     early_filter_imp(num_keys - num_processed, hashes + num_processed,
@@ -459,6 +479,58 @@ void SwissTable::find(const int num_keys, const uint32_t* hashes,
     run_comparisons(num_ids, ids, out_group_ids, &num_ids, ids, equal_impl,
                     callback_ctx);
   }
+}
+
+// Single-column batches can resolve an exact hit while its control block and
+// compact IDs are hot. Continue from this slot on collisions or block overflow.
+int SwissTable::find_one_batch(int count, const uint32_t* hashes, const int64_t* keys,
+                               const uint8_t* valid, const int64_t* stored_keys,
+                               const uint8_t* stored_valid, uint32_t* ids,
+                               uint16_t* missing) const {
+  const auto width = num_groupid_bits_from_log_blocks(log_blocks_);
+  const auto stride = num_block_bytes_from_num_groupid_bits(width);
+  const auto* blocks = reinterpret_cast<const uint8_t*>(blocks_.data());
+  std::array<uint8_t, kMiniBatchLength> slots;
+  std::array<uint8_t, kMiniBatchLength / 8> matches{};
+  int processed = 0;
+#if defined(QUIXOTE_HAS_SWISS_AVX2)
+  if (__builtin_cpu_supports("avx2") && (uint64_t(stride) << log_blocks_) <= INT32_MAX)
+    processed = FilterGroupIdsAvx2(count, hashes, matches.data(), slots.data(), ids, blocks,
+        stride, width / 8, bits_shift_for_block_and_stamp_, bits_shift_for_block_);
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+  processed = FilterBlocksNeon<true>(count, hashes, matches.data(), slots.data(), ids, blocks,
+      stride, width / 8, bits_shift_for_block_and_stamp_, bits_shift_for_block_);
+#endif
+  const auto mask = UINT32_MAX >> (32 - width);
+  for (int row = processed; row < count; ++row) {
+    const auto header = hashes[row] >> bits_shift_for_block_and_stamp_;
+    const auto* block = block_data(header >> bits_shift_for_block_, stride);
+    int slot, match;
+    search_block<false>(swiss_util::SafeLoadAs<uint64_t>(block), header & 127, 0, &slot, &match);
+    slots[row] = slot;
+    matches[row / 8] |= match << (row % 8);
+    ids[row] = swiss_util::SafeLoadAs<uint32_t>(block + 8 + slot * (width / 8)) & mask;
+  }
+  int absent = 0;
+  for (int row = 0; row < count; ++row) {
+    if ((matches[row / 8] >> (row % 8)) & 1) {
+      auto id = ids[row];
+      if (stored_keys[id] == keys[row] && stored_valid[id] == valid[row]) continue;
+      const auto header = hashes[row] >> bits_shift_for_block_and_stamp_;
+      auto next = global_slot_id(header >> bits_shift_for_block_, slots[row]) + 1;
+      bool found = false;
+      while (find_next_stamp_match(hashes[row], next, &next, &id)) {
+        if (stored_keys[id] == keys[row] && stored_valid[id] == valid[row]) {
+          ids[row] = id;
+          found = true;
+          break;
+        }
+      }
+      if (found) continue;
+    }
+    missing[absent++] = row;
+  }
+  return absent;
 }
 
 // Slow processing of input keys in the most generic case.

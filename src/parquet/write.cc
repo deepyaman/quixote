@@ -18,6 +18,35 @@
 #include <deque>
 #include <mutex>
 
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+namespace quixote::detail::parquet_write {
+namespace {
+inline void StoreFour(const std::byte* values, unsigned mask, std::byte* output) {
+  if (mask == 15) {
+    std::memcpy(output, values, 32);
+  } else if (mask) {
+    const uint8x16x2_t data{{vld1q_u8(reinterpret_cast<const uint8_t*>(values)),
+                           vld1q_u8(reinterpret_cast<const uint8_t*>(values + 16))}};
+    const auto* order = permutations.bytes[mask].data();
+    vst1q_u8(reinterpret_cast<uint8_t*>(output), vqtbl2q_u8(data, vld1q_u8(order)));
+    vst1q_u8(reinterpret_cast<uint8_t*>(output + 16), vqtbl2q_u8(data, vld1q_u8(order + 16)));
+  }
+}
+}
+
+std::size_t PackFourNative(const std::byte* values, const uint8_t* validity,
+    std::size_t offset, std::size_t length, std::byte* output, uint8_t* levels,
+    std::size_t level_offset) {
+  return PackFour<StoreFour>(values, validity, offset, length, output, levels, level_offset);
+}
+SelectedValues SelectFourNative(const std::byte* values, const uint8_t* validity,
+    std::size_t offset, std::size_t length, std::byte* output, std::size_t capacity) {
+  return SelectValuesFour<StoreFour>(values, validity, offset, length, output, capacity);
+}
+}
+#endif
+
 namespace quixote::detail::parquet_write {
 namespace {
 class Compressor {

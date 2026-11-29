@@ -4,6 +4,9 @@
 #include "column.h"
 #include "utf8.h"
 #include "kernels.h"
+#if defined(QUIXOTE_HAS_RLE_AVX2)
+#include "rle_avx2.h"
+#endif
 #include "../task_trace.h"
 #include "decimal.h"
 #include "vendor/parquet/parquet_types.h"
@@ -260,7 +263,13 @@ void ColumnReader::ReadValues(Word* out, int count) {
       while (count) {
         const auto n = std::min<int>(count, indices.size());
         ReadIndices(std::span(indices).first(n));
-        for (int i = 0; i < n; ++i) out[i] = decode(dictionary + std::size_t(indices[i]) * encoding_.bytes);
+#if defined(QUIXOTE_HAS_RLE_AVX2)
+        if (!encoding_.big_endian && sizeof(Word) == encoding_.bytes &&
+            (sizeof(Word) == 4 || sizeof(Word) == 8) && __builtin_cpu_supports("avx2"))
+          GatherAvx2(dictionary, indices.data(), reinterpret_cast<std::byte*>(out), n, sizeof(Word));
+        else
+#endif
+          for (int i = 0; i < n; ++i) out[i] = decode(dictionary + std::size_t(indices[i]) * encoding_.bytes);
         out += n; count -= n;
       }
     });
@@ -277,6 +286,8 @@ void ColumnReader::ReadIndices(std::span<uint32_t> out) {
 
 int ColumnReader::ReadLevels(int count, std::pmr::vector<int16_t>& levels) {
   if (!nullable_) return count;
+  // Callers inspect individual levels only when at least one value is null.
+  if (!legacy_levels_ && definitions_.ConsumeRepeated(1, count)) return count;
   levels.resize(count);
   if (legacy_levels_) {
     for (auto& level : levels) {

@@ -4,6 +4,33 @@ Updated 2026-11-29. Development uses feature branches and PRs against `main`.
 Frozen source/binary manifests identify tested revisions. The
 [development goal](development-goal.md) remains active as `quixote#hmn6`.
 
+**TPC-H Q6 and SIMD, November 29.** The Linux x86-64 evaluator scanned
+DuckDB-generated Parquet through the installed Python module with eight CPU
+threads. Each entry shows two independent five-run medians. The second series
+reversed executable order. Both scales matched the exact decimal golden result.
+
+| TPC-H Q6 | Control ms | SIMD ms | Control CPU ms | SIMD CPU ms |
+| --- | ---: | ---: | ---: | ---: |
+| SF 0.1 | 4.013 / 4.089 | 3.885 / 4.081 | 23.215 / 25.016 | 22.579 / 22.956 |
+| SF 1.0 | 16.850 / 16.352 | 14.882 / 15.226 | 122.100 / 120.556 | 107.707 / 109.721 |
+
+SF 1 throughput improved by 7.4% and 13.2% across the two series. At SF 0.1,
+the second series was within 0.2% of the control. The saved SF 1 DuckDB
+reference is 19.155 ms with eight threads. The SF 0.1
+reference used four threads. The three dictionary columns in every SF 1 row
+group used 4-bit discount indices, 6-bit quantity indices, and 12-bit ship date
+indices. Both instruction sets now unpack those widths and apply the combined
+date and decimal range mask. The exact decimal sum supports both direct and
+complemented products.
+
+The x86 audit found 256-bit integer instructions in all eight isolated AVX2
+objects and zero AVX instructions in baseline core and Parquet objects. Linux
+passed 41 native tests, 709 Python/tool tests, and nine fatal ASan/UBSan tests.
+The AArch64 guard-page, decoder, writer-packing and SwissTable collision suites
+passed under emulation. Apple Silicon performance remains unmeasured.
+The [grouping measurements](design/group-index.md#fused-single-key-lookup)
+cover both flag settings and the historical binaries.
+
 **TPC-H Q1.** On Linux x86-64, the lazy Parquet query returned the four ordered
 DuckDB reference rows at SF0.01. Q6 also passed. All eight tables matched
 PyArrow row for row, both after scanning and after a Quixote Parquet write.

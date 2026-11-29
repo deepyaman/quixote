@@ -19,18 +19,12 @@
 #include <algorithm>
 #if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
 #include "swiss_table.h"
+#include "group_hash.h"
 #endif
 
 namespace quixote::detail {
 #if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
 using GroupHash = uint32_t;
-
-// Arrow Hashing32::HashIntImp keeps the high product bits before byte swapping.
-inline uint32_t HashNumericGroupKey(int64_t value, bool valid) {
-  return valid ? static_cast<uint32_t>(__builtin_bswap64(
-                     static_cast<uint64_t>(value) * 11400714785074694791ULL)) : 0;
-}
-
 inline uint32_t CombineGroupHashes(uint32_t previous, uint32_t hash) {
   return previous ^ (hash + 0x9e3779b9u + (previous << 6) + (previous >> 2));
 }

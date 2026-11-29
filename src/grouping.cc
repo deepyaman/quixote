@@ -118,11 +118,16 @@ void GroupState::MapMinibatch(std::span<const int64_t> keys, std::span<const uin
   auto& table = lookup_->table;
   auto& temp = lookup_->temp;
   const auto count = static_cast<int>(hashes.size());
-  table.early_filter(count, hashes.data(), matches.data(), slots.data());
-  table.find(count, hashes.data(), matches.data(), slots.data(), ids.data(), &temp, equal, &input);
   std::array<uint16_t, SwissTable::kMiniBatchLength> missing;
   int num_missing;
-  swiss_util::bit_util::bits_to_indexes(0, count, matches.data(), &num_missing, missing.data());
+  if (key_count_ == 1) {
+    num_missing = table.find_one_batch(count, hashes.data(), keys.data(), valid.data(),
+        keys_.data(), valid_.data(), ids.data(), missing.data());
+  } else {
+    table.early_filter(count, hashes.data(), matches.data(), slots.data());
+    table.find(count, hashes.data(), matches.data(), slots.data(), ids.data(), &temp, equal, &input);
+    swiss_util::bit_util::bits_to_indexes(0, count, matches.data(), &num_missing, missing.data());
+  }
   if (!num_missing) return;
   table.map_new_keys(num_missing, missing.data(), hashes.data(), ids.data(), &temp, equal, append,
                      &input);

@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "rle.h"
+#include "rle_unpack.h"
+#if defined(QUIXOTE_HAS_RLE_AVX2) && !defined(QUIXOTE_MASKS_PORTABLE)
+#include "rle_avx2.h"
+#endif
 #include <algorithm>
 #include <bit>
 #include <cstring>
 #include <numeric>
 #include <utility>
-#if defined(__SSE2__)
+#if defined(__SSE2__) && !defined(QUIXOTE_MASKS_PORTABLE)
 #include <emmintrin.h>
-#elif defined(__aarch64__)
+#elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(QUIXOTE_MASKS_PORTABLE)
 #include <arm_neon.h>
 #endif
 #include "quixote/error.h"
@@ -58,7 +62,7 @@ void Unpack(const uint8_t* data, T* out, std::size_t groups, std::index_sequence
     }
   }
   for (std::size_t group = 0; group < groups; ++group) {
-#if defined(__SSE2__)
+#if defined(__SSE2__) && !defined(QUIXOTE_MASKS_PORTABLE)
     if constexpr (sizeof(T) == 4 && (Width == 8 || Width == 16)) {
       const auto zero = _mm_setzero_si128();
       const auto values = [&] {
@@ -69,7 +73,17 @@ void Unpack(const uint8_t* data, T* out, std::size_t groups, std::index_sequence
       _mm_storeu_si128(reinterpret_cast<__m128i*>(out), _mm_unpacklo_epi16(values, zero));
       _mm_storeu_si128(reinterpret_cast<__m128i*>(out + 4), _mm_unpackhi_epi16(values, zero));
     } else
-#elif defined(__aarch64__)
+#elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(QUIXOTE_MASKS_PORTABLE)
+    if constexpr (sizeof(T) == 4 && (Width == 4 || Width == 6 || Width == 12)) {
+      using Lanes = PackedIndexLanes<Width>;
+      const auto bytes = Lanes::template Load<uint8x16_t>(data, groups - group);
+      for (unsigned half : {0U, 4U}) {
+        const auto words = vreinterpretq_u32_u8(vqtbl1q_u8(bytes, vld1q_u8(Lanes::bytes.data() + 4 * half)));
+        const auto shifts = vnegq_s32(vld1q_s32(Lanes::shifts.data() + half));
+        const auto indices = vandq_u32(vshlq_u32(words, shifts), vdupq_n_u32((1U << Width) - 1));
+        vst1q_u32(out + half, indices);
+      }
+    } else
     if constexpr (sizeof(T) == 4 && (Width == 8 || Width == 16)) {
       uint16x8_t values;
       if constexpr (Width == 8) {
@@ -97,6 +111,14 @@ constexpr auto Unpackers(std::index_sequence<Width...>) {
 }
 template<class T>
 void UnpackGroups(const uint8_t* data, T* out, std::size_t groups, unsigned width) {
+#if defined(QUIXOTE_HAS_RLE_AVX2) && !defined(QUIXOTE_MASKS_PORTABLE)
+  if constexpr (std::is_same_v<T, uint32_t>) {
+    if ((width == 4 || width == 6 || width == 8 || width == 12 || width == 16) && __builtin_cpu_supports("avx2")) {
+      UnpackIndicesAvx2(data, out, groups, width);
+      return;
+    }
+  }
+#endif
   static constexpr auto functions = Unpackers<T>(std::make_index_sequence<33>{});
   functions[width](data, out, groups, std::make_index_sequence<8>{});
 }
@@ -138,6 +160,14 @@ void RleDecoder::NextRun() {
     packed_ = nullptr;
     remaining_ = count;
   }
+}
+
+bool RleDecoder::ConsumeRepeated(uint32_t value, uint32_t count) {
+  if (!count) return true;
+  if (!remaining_) NextRun();
+  if (packed_ || repeated_ != value || remaining_ < count) return false;
+  remaining_ -= count;
+  return true;
 }
 
 template<class T>
