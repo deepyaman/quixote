@@ -109,6 +109,7 @@ class State final : public ScanState {
         const ScanProjection& projection, std::size_t contexts);
   ScanResult Next(QueryState&, std::size_t, uint64_t max_rows, ScanWork&) override;
   std::optional<std::span<const Column>> BorrowOutput(std::size_t, uint32_t) override;
+  std::optional<std::span<const Column>> ReadNarrowDecimalOutput(std::size_t, uint32_t) override;
   ScanOutput Hydrate(std::size_t, uint32_t, std::span<const uint32_t>) override;
   uint64_t ReductionWorkingBytes(uint64_t cap) const override;
 #if defined(__APPLE__)
@@ -118,6 +119,7 @@ class State final : public ScanState {
   }
 #endif
  private:
+  std::span<const Column> ReadOutput(Context&, uint32_t rows);
 #if defined(__APPLE__)
   void PlanReadGroup(Context&);
   bool TryReadGroup(Context&);
@@ -434,6 +436,17 @@ std::optional<std::span<const Column>> State::BorrowOutput(std::size_t index, ui
   auto& context = contexts_[index];
   for (auto c : output_columns_)
     if (c >= eager_columns_ && !context.columns[c].reader.CanBorrow(rows)) return {};
+  return ReadOutput(context, rows);
+}
+
+std::optional<std::span<const Column>> State::ReadNarrowDecimalOutput(std::size_t index, uint32_t rows) {
+  auto& context = contexts_[index];
+  for (auto c : output_columns_)
+    if (!context.columns[c].reader.PrivateWidth()) return {};
+  return ReadOutput(context, rows);
+}
+
+std::span<const Column> State::ReadOutput(Context& context, uint32_t rows) {
   auto& output = context.output;
   output.reserve(output_columns_.size());
   for (auto c : output_columns_)

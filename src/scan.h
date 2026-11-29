@@ -40,6 +40,10 @@ class ScanState {
   // without advancing any payload. Call once after Ready, instead of Hydrate.
   virtual std::optional<std::span<const Column>> BorrowOutput(std::size_t context,
                                                              uint32_t rows) = 0;
+  // A fused decimal reduction can consume source-positioned 4/8-byte decimal
+  // columns, including decoded pages. A miss leaves all payloads for Hydrate.
+  virtual std::optional<std::span<const Column>> ReadNarrowDecimalOutput(std::size_t,
+                                                                         uint32_t) { return {}; }
   // For a filtered scan, Next returns filter columns. Hydrate immediately follows
   // on the same context. Output is compacted to survivors, or retains source
   // positions with compacted=false when borrowing avoids materialization.

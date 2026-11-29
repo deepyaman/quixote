@@ -103,8 +103,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         groups_.emplace_back(resource_.get(), *plan_);
     }
     if (input_->scan) scan_ = input_->scan->Open(budget_, projection, contexts);
-    decimal_product_ = SupportsDecimalProduct(*plan_);
-    masked_reduction_ = decimal_product_ || SupportsMaskedReduction(*plan_);
+    decimal_product_ = BindDecimalProduct(*plan_);
+    masked_reduction_ = SupportsMaskedReduction(*plan_);
     if (plan_->row_limit == 0) eof_ = true;
   }
 
@@ -220,7 +220,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       }
       remaining -= count;
       bool borrowed_output = false;
-      if (masked_reduction_) {
+      if (decimal_product_) {
+        reduced = ReduceDecimal(local, columns, 0, count, index);
+      } else if (masked_reduction_) {
         if (auto borrowed = scan_->BorrowOutput(index, count)) {
           const auto filters = columns;
           columns = *borrowed;
@@ -230,7 +232,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
           borrowed_output = true;
         }
       }
-      if (!borrowed_output && !plan_->predicates.empty()) {
+      if (!reduced && !borrowed_output && !plan_->predicates.empty()) {
         const auto selected = SelectRows(local.scratch, *plan_, columns, 0, count, local.selection);
         const auto hydrated = scan_->Hydrate(index, count, selected);
         columns = hydrated.columns;
@@ -243,8 +245,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       begin = work->begin;
       count = work->count;
       remaining -= count;
-      if (masked_reduction_ && ReduceMasked(local, columns, columns, begin, count)) reduced = true;
-      else {
+      if (decimal_product_) reduced = ReduceDecimal(local, columns, begin, count, index);
+      else if (masked_reduction_) reduced = ReduceMasked(local, columns, columns, begin, count);
+      if (!reduced) {
         const auto selected = SelectRows(local.scratch, *plan_, columns, begin, count, local.selection);
         if (!plan_->predicates.empty()) selection = selected;
       }
@@ -292,15 +295,29 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     std::pmr::vector<DecimalSum> decimals;
     bool finished = false;
   };
+  bool ReduceDecimal(Local& local, std::span<const Column> columns, uint64_t begin,
+                     uint64_t count, std::size_t context) {
+    if (!count) return true;
+    const auto& product = *decimal_product_;
+    if (!scan_ && (!columns[product.left_column].value_width || !columns[product.right_column].value_width))
+      return false;
+    const auto ranges = BindRanges(*plan_, columns, begin);
+    if (ranges.predicates != plan_->predicates.size()) return false;
+    if (scan_) {
+      auto factors = scan_->ReadNarrowDecimalOutput(context, count);
+      if (!factors) return false;
+      columns = *factors;
+    }
+    if (local.accumulators.empty()) local.accumulators.resize(1);
+    if (local.decimals.empty()) local.decimals.resize(1);
+    product.Accumulate(ranges, columns[product.left_column], columns[product.right_column],
+                       begin, count, local.decimals[0], local.accumulators[0]);
+    return true;
+  }
+
   bool ReduceMasked(Local& local, std::span<const Column> filters,
                     std::span<const Column> output, uint64_t begin, uint64_t count) {
     if (!count) return true;
-    if (decimal_product_) {
-      if (local.accumulators.empty()) local.accumulators.resize(1);
-      if (local.decimals.empty()) local.decimals.resize(1);
-      return FilterDecimalProduct(*plan_, filters, output, begin, count,
-                                  local.decimals[0], local.accumulators[0]);
-    }
     // The pruned filter and output column indices occupy separate spaces.
     const auto& predicate = *plan_->predicates[0];
     const auto& value = *plan_->values[0]->left;
@@ -516,7 +533,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   std::shared_ptr<const BoundPlan> plan_;
   std::shared_ptr<OutputState> output_;
   bool collect_;
-  bool masked_reduction_ = false, decimal_product_ = false;
+  bool masked_reduction_ = false;
+  std::optional<DecimalProduct> decimal_product_;
   bool has_decimal_sums_ = false;
   std::pmr::vector<Local> locals_;
   std::pmr::vector<GroupState> groups_;
@@ -555,13 +573,6 @@ static PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::sha
   if (input->scan) {
     auto bound = std::make_shared<BoundPlan>(*plan);
     lazy->projection = PruneInput(*bound);
-    if (SupportsDecimalProduct(*bound)) {
-      // Make both factors available in the same invocation as the filter mask.
-      for (auto c : lazy->projection.outputs) {
-        auto& eager = lazy->projection.filters;
-        if (std::find(eager.begin(), eager.end(), c) == eager.end()) eager.push_back(c);
-      }
-    }
     lazy->projection.preserve_storage = output->internal_sink;
     plan = std::move(bound);
   }

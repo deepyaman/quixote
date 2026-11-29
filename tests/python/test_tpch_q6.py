@@ -56,3 +56,29 @@ def test_filtered_decimal_product(tmp_path, precision, complement, nullable):
                         if p is not None and r is not None and f is not None and 0 <= f < hi]
             assert pa.table(selected.select(agg).collect()).to_pydict() == {
                 "s": [sum(expected) if expected else None]}
+
+
+@pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
+@pytest.mark.parametrize(("id_type", "price_precision"), [(pa.int64(), 15), (pa.decimal128(9, 0), 22)])
+def test_ineligible_decimal_product_hydrates_selected_rows(tmp_path, id_type, price_precision):
+    import pyarrow.parquet as pq
+
+    rows = 32768
+    schema = pa.schema([pa.field("id", id_type, nullable=False),
+                        pa.field("p", pa.decimal128(price_precision, 2)),
+                        pa.field("r", pa.decimal128(15, 2))])
+    table = pa.table({"id": list(range(rows)),
+                      "p": [Decimal("2.25")] + [None] * (rows - 1),
+                      "r": [Decimal("0.40")] + [None] * (rows - 1)}, schema=schema)
+    path = tmp_path / "sparse-product.parquet"
+    pq.write_table(table, path, store_decimal_as_integer=True, use_dictionary=False,
+                   compression=None, max_rows_per_page=rows, data_page_size=1 << 20)
+    # The pages, selection and definition levels fit. Decoding both nullable
+    # factors for every row would need at least another 512 KiB.
+    budget = path.stat().st_size + (288 << 10)
+    with make_runtime(cpu_threads=1, io_threads=1) as runtime, qe.Session(runtime) as session:
+        zero = 0 if id_type == pa.int64() else Decimal("0")
+        scan = session.scan_parquet(str(path)).filter(qe.col("id") == zero)
+        result = scan.select((qe.col("p") * qe.col("r")).sum().alias("s"))
+        assert pa.table(result.collect(memory_limit=budget, max_contexts=1)).to_pydict() == {
+            "s": [Decimal("0.9000")]}

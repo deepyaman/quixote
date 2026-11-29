@@ -1,37 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "decimal_reduce.h"
-#include "range_selection.h"
 #include "quixote/error.h"
 #include <bit>
 #include <cstring>
 
 namespace quixote::detail {
-bool SupportsDecimalProduct(const BoundPlan& plan) {
-  if (!plan.keys.empty() || plan.predicates.empty() || plan.values.size() != 1) return false;
+std::optional<DecimalProduct> BindDecimalProduct(const BoundPlan& plan) {
+  if (!plan.keys.empty() || plan.predicates.empty() || plan.values.size() != 1) return {};
   const auto& sum = *plan.values.front();
-  if (sum.op != Op::Sum || sum.type.id() != TypeId::Decimal128) return false;
+  if (sum.op != Op::Sum || sum.type.id() != TypeId::Decimal128) return {};
   const auto& product = *sum.left;
-  if (product.op != Op::Multiply || product.left->op != Op::Column) return false;
-  const auto& rhs = *product.right;
-  return rhs.op == Op::Column ||
-         (rhs.op == Op::Subtract && rhs.left->op == Op::Literal && rhs.right->op == Op::Column &&
-          rhs.type.scale() == rhs.right->type.scale());
+  if (product.op != Op::Multiply || product.left->op != Op::Column) return {};
+  const auto& factor = *product.right;
+  if (factor.op == Op::Column)
+    return DecimalProduct{product.left->column, factor.column, product.type, factor.type, {}};
+  if (factor.op != Op::Subtract || factor.left->op != Op::Literal || factor.right->op != Op::Column ||
+      factor.type.scale() != factor.right->type.scale()) return {};
+  Int128 constant;
+  if (__builtin_mul_overflow(factor.left->decimal,
+      DecimalPower(factor.type.scale() - factor.left->type.scale()), &constant)) return {};
+  return DecimalProduct{product.left->column, factor.right->column, product.type, factor.type, constant};
 }
 
-bool FilterDecimalProduct(const BoundPlan& plan, std::span<const Column> filters,
-                          std::span<const Column> output, uint64_t begin, uint64_t count,
-                          DecimalSum& sum, Accumulator& state) {
-  const auto ranges = BindRanges(plan, filters, begin);
-  if (ranges.predicates != plan.predicates.size()) return false;
-  const auto& product = *plan.values.front()->left;
-  const auto& factor = *product.right;
-  const bool subtract = factor.op == Op::Subtract;
-  const auto& a = output[product.left->column];
-  const auto& b = output[subtract ? factor.right->column : factor.column];
-  if (!a.value_width || !b.value_width) return false;
-  Int128 constant = 0;
-  if (subtract && __builtin_mul_overflow(factor.left->decimal,
-      DecimalPower(factor.type.scale() - factor.left->type.scale()), &constant)) return false;
+void DecimalProduct::Accumulate(const FilterRanges& ranges, const Column& a, const Column& b,
+                                uint64_t begin, uint64_t count, DecimalSum& sum, Accumulator& state) const {
+  const bool subtract = subtract_from.has_value();
+  const Int128 constant = subtract_from.value_or(0);
   const auto load = [](const Column& column, uint64_t i) -> Int128 {
     if (column.value_width == 4) {
       int32_t value;
@@ -46,8 +40,8 @@ bool FilterDecimalProduct(const BoundPlan& plan, std::span<const Column> filters
     return !column.validity.size() || ((uint8_t(column.validity.data()[i / 8]) >> (i % 8)) & 1);
   };
   const bool narrow = !a.validity.size() && !b.validity.size() &&
-      product.type.precision() >= 19 && (!subtract ||
-      (factor.type.precision() >= 10 && constant >= INT32_MIN && constant <= INT32_MAX));
+      product_type.precision() >= 19 && (!subtract ||
+      (factor_type.precision() >= 10 && constant >= INT32_MIN && constant <= INT32_MAX));
   uint64_t valid = 0;
   for (uint64_t row = 0; row < count; row += 64) {
     const auto n = static_cast<unsigned>(std::min<uint64_t>(64, count - row));
@@ -70,10 +64,10 @@ bool FilterDecimalProduct(const BoundPlan& plan, std::span<const Column> filters
       mask &= mask - 1;
       if (!present(a, a.offset + i) || !present(b, b.offset + i)) continue;
       auto right = load(b, b.offset + i);
-      if (subtract && (__builtin_sub_overflow(constant, right, &right) || !FitsDecimal(right, factor.type)))
+      if (subtract && (__builtin_sub_overflow(constant, right, &right) || !FitsDecimal(right, factor_type)))
         throw EngineError(ErrorCode::Invalid, "decimal arithmetic overflow");
       Int128 result;
-      if (!MultiplyDecimal(load(a, a.offset + i), right, product.type, result))
+      if (!MultiplyDecimal(load(a, a.offset + i), right, product_type, result))
         throw EngineError(ErrorCode::Invalid, "decimal arithmetic overflow");
       sum.Add(result);
       ++valid;
@@ -81,6 +75,5 @@ bool FilterDecimalProduct(const BoundPlan& plan, std::span<const Column> filters
   }
   if (valid > UINT64_MAX - state.count) throw EngineError(ErrorCode::Invalid, "decimal sum row count overflow");
   state.count += valid;
-  return true;
 }
 }

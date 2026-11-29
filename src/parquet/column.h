@@ -38,6 +38,7 @@ class ColumnReader {
                       std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices);
   uint32_t BatchSize() const { return std::min<int32_t>(32768, page_left_); }
   bool CanBorrow(uint32_t count) const { return borrowed_ && count <= page_left_; }
+  uint8_t PrivateWidth() const { return type_.id() == TypeId::Decimal128 && StorageWidth() < 16 ? StorageWidth() : 0; }
  private:
   void LoadPage(Page);
   void FinishPage(Page);
@@ -53,7 +54,6 @@ class ColumnReader {
   void ReadIndices(std::span<uint32_t> out);
   int ReadLevels(int count, std::pmr::vector<int16_t>& levels);
   uint8_t StorageWidth() const { return encoding_.bytes <= 4 ? 4 : encoding_.bytes <= 8 ? 8 : 16; }
-  uint8_t PrivateWidth() const { return type_.id() == TypeId::Decimal128 && StorageWidth() < 16 ? StorageWidth() : 0; }
   std::shared_ptr<QueryBudget> budget_;
   ZstdDecoder& decoder_;
   Page encoded_;
