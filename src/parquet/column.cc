@@ -300,17 +300,29 @@ int ColumnReader::ReadLevels(int count, std::pmr::vector<int16_t>& levels) {
   return present;
 }
 
-Column ColumnReader::Read(uint32_t count, std::pmr::vector<int16_t>& levels) {
+ColumnReader::ReadBuffers ColumnReader::ReserveRead(uint32_t count) const {
+  ReadBuffers buffers;
+  if (CanBorrow(count)) return buffers;
+  buffers.values = MutableBuffer::Allocate(budget_, std::size_t(count) * StorageWidth());
+  if (nullable_) {
+    auto definitions = definitions_;
+    if (legacy_levels_ || !definitions.ConsumeRepeated(1, count))
+      buffers.validity = MutableBuffer::Allocate(budget_, (count + 7) / 8);
+  }
+  return buffers;
+}
+
+Column ColumnReader::Read(uint32_t count, std::pmr::vector<int16_t>& levels, ReadBuffers buffers) {
   if (type_ == Type::Utf8) return ReadStrings(count, levels);
   switch (StorageWidth()) {
-    case 4: return ReadTyped<int32_t>(count, levels);
-    case 8: return ReadTyped<int64_t>(count, levels);
-    default: return ReadTyped<Int128>(count, levels);
+    case 4: return ReadTyped<int32_t>(count, levels, buffers);
+    case 8: return ReadTyped<int64_t>(count, levels, buffers);
+    default: return ReadTyped<Int128>(count, levels, buffers);
   }
 }
 
 template <class Word>
-Column ColumnReader::ReadTyped(uint32_t count, std::pmr::vector<int16_t>& levels) {
+Column ColumnReader::ReadTyped(uint32_t count, std::pmr::vector<int16_t>& levels, ReadBuffers& buffers) {
   if (!count || count > rows_left_ || count > page_left_) Invalid("invalid Parquet read count");
   if (borrowed_ && count <= static_cast<uint32_t>(page_left_)) {
     const auto bytes = std::size_t(count) * sizeof(Word);
@@ -322,14 +334,16 @@ Column ColumnReader::ReadTyped(uint32_t count, std::pmr::vector<int16_t>& levels
     rows_left_ -= count;
     return {std::move(values), {}, 0, PrivateWidth()};
   }
-  auto values = MutableBuffer::Allocate(budget_, std::size_t(count) * sizeof(Word));
+  auto values = buffers.values.size() ? std::move(buffers.values) :
+      MutableBuffer::Allocate(budget_, std::size_t(count) * sizeof(Word));
   auto* decoded = reinterpret_cast<Word*>(values.data());
   int present = ReadLevels(count, levels);
   const bool has_nulls = present != static_cast<int>(count);
   MutableBuffer validity;
   std::byte* valid = nullptr;
   if (has_nulls) {
-    validity = MutableBuffer::Allocate(budget_, (count + 7) / 8);
+    validity = buffers.validity.size() ? std::move(buffers.validity) :
+        MutableBuffer::Allocate(budget_, (count + 7) / 8);
     valid = validity.data();
     std::memset(valid, 0, validity.size());
   }

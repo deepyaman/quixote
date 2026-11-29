@@ -27,13 +27,19 @@ class ZstdDecoder {
 // the prepared page, so hydration never performs I/O or crosses a page boundary.
 class ColumnReader {
  public:
+  struct ReadBuffers {
+    MutableBuffer values, validity;
+  };
   ColumnReader(std::shared_ptr<QueryBudget>, ZstdDecoder&,
       Type type, bool nullable, int64_t rows,
       Codec, ValueEncoding);
   // False means codec suspension when decoding(), otherwise a pending input read.
   bool Prepare(PageInput&, std::size_t& decode_bytes);
   bool decoding() const { return decoding_; }
-  Column Read(uint32_t count, std::pmr::vector<int16_t>& levels);
+  // Reserve decoded payloads without advancing the page. A validity buffer
+  // means Read may also need count entries of shared definition-level scratch.
+  ReadBuffers ReserveRead(uint32_t count) const;
+  Column Read(uint32_t count, std::pmr::vector<int16_t>& levels, ReadBuffers buffers = {});
   Column ReadSelected(uint32_t count, std::span<const uint32_t> selection,
                       std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices);
   uint32_t BatchSize() const { return std::min<int32_t>(32768, page_left_); }
@@ -43,7 +49,8 @@ class ColumnReader {
   void LoadPage(Page);
   void FinishPage(Page);
   template <class Word> void ReadValues(Word* out, int count);
-  template <class Word> Column ReadTyped(uint32_t count, std::pmr::vector<int16_t>& levels);
+  template <class Word> Column ReadTyped(uint32_t count, std::pmr::vector<int16_t>& levels,
+                                         ReadBuffers& buffers);
   template <class Word> Column ReadSelectedTyped(uint32_t count, std::span<const uint32_t> selection,
       std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices);
   Column ReadStrings(uint32_t count, std::pmr::vector<int16_t>& levels);

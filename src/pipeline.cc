@@ -303,13 +303,13 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       return false;
     const auto ranges = BindRanges(*plan_, columns, begin);
     if (ranges.predicates != plan_->predicates.size()) return false;
+    if (local.accumulators.empty()) local.accumulators.resize(1);
+    if (local.decimals.empty()) local.decimals.resize(1);
     if (scan_) {
       auto factors = scan_->ReadNarrowDecimalOutput(context, count);
       if (!factors) return false;
       columns = *factors;
     }
-    if (local.accumulators.empty()) local.accumulators.resize(1);
-    if (local.decimals.empty()) local.decimals.resize(1);
     product.Accumulate(ranges, columns[product.left_column], columns[product.right_column],
                        begin, count, local.decimals[0], local.accumulators[0]);
     return true;

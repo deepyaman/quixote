@@ -59,8 +59,13 @@ def test_filtered_decimal_product(tmp_path, precision, complement, nullable):
 
 
 @pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
-@pytest.mark.parametrize(("id_type", "price_precision"), [(pa.int64(), 15), (pa.decimal128(9, 0), 22)])
-def test_ineligible_decimal_product_hydrates_selected_rows(tmp_path, id_type, price_precision):
+@pytest.mark.parametrize(("id_type", "price_precision", "extra_kib"), [
+    pytest.param(pa.int64(), 15, 288, id="int64-predicate"),
+    pytest.param(pa.decimal128(9, 0), 22, 288, id="wide-factor"),
+    pytest.param(pa.decimal128(9, 0), 15, 288, id="narrow-factors"),
+    pytest.param(pa.decimal128(9, 0), 15, 540, id="narrow-factors-and-levels"),
+])
+def test_sparse_decimal_product_with_limited_memory(tmp_path, id_type, price_precision, extra_kib):
     import pyarrow.parquet as pq
 
     rows = 32768
@@ -73,9 +78,9 @@ def test_ineligible_decimal_product_hydrates_selected_rows(tmp_path, id_type, pr
     path = tmp_path / "sparse-product.parquet"
     pq.write_table(table, path, store_decimal_as_integer=True, use_dictionary=False,
                    compression=None, max_rows_per_page=rows, data_page_size=1 << 20)
-    # The pages, selection and definition levels fit. Decoding both nullable
-    # factors for every row would need at least another 512 KiB.
-    budget = path.stat().st_size + (288 << 10)
+    # Selected hydration fits both budgets. Full narrow factors need 512 KiB
+    # for values, 8 KiB for validity and 64 KiB for shared definition levels.
+    budget = path.stat().st_size + (extra_kib << 10)
     with make_runtime(cpu_threads=1, io_threads=1) as runtime, qe.Session(runtime) as session:
         zero = 0 if id_type == pa.int64() else Decimal("0")
         scan = session.scan_parquet(str(path)).filter(qe.col("id") == zero)

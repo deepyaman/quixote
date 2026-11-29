@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <array>
 #include <cerrno>
 #include <cstring>
 #include <chrono>
@@ -119,7 +120,7 @@ class State final : public ScanState {
   }
 #endif
  private:
-  std::span<const Column> ReadOutput(Context&, uint32_t rows);
+  std::span<const Column> ReadOutput(Context&, uint32_t rows, std::span<ColumnReader::ReadBuffers> = {});
 #if defined(__APPLE__)
   void PlanReadGroup(Context&);
   bool TryReadGroup(Context&);
@@ -443,15 +444,36 @@ std::optional<std::span<const Column>> State::ReadNarrowDecimalOutput(std::size_
   auto& context = contexts_[index];
   for (auto c : output_columns_)
     if (!context.columns[c].reader.PrivateWidth()) return {};
-  return ReadOutput(context, rows);
+  std::array<ColumnReader::ReadBuffers, 2> factors;
+  if (output_columns_.size() > factors.size()) return {};
+  // Own all storage before consuming either factor. Other contexts share the
+  // same budget and may allocate between the two reads.
+  try {
+    context.output.reserve(output_columns_.size());
+    bool needs_levels = false;
+    for (std::size_t i = 0; i < output_columns_.size(); ++i) {
+      const auto c = output_columns_[i];
+      if (c < eager_columns_) continue;
+      factors[i] = context.columns[c].reader.ReserveRead(rows);
+      needs_levels |= factors[i].validity.size() != 0;
+    }
+    if (needs_levels) context.levels.reserve(rows);
+  } catch (const EngineError& error) {
+    if (error.code() == ErrorCode::ResourceLimit) return {};
+    throw;
+  }
+  return ReadOutput(context, rows, factors);
 }
 
-std::span<const Column> State::ReadOutput(Context& context, uint32_t rows) {
+std::span<const Column> State::ReadOutput(Context& context, uint32_t rows,
+                                         std::span<ColumnReader::ReadBuffers> buffers) {
   auto& output = context.output;
   output.reserve(output_columns_.size());
-  for (auto c : output_columns_)
-    output.push_back(c < eager_columns_ ? context.filters[c] :
-        context.columns[c].reader.Read(rows, context.levels));
+  for (std::size_t i = 0; i < output_columns_.size(); ++i) {
+    const auto c = output_columns_[i];
+    output.push_back(c < eager_columns_ ? context.filters[c] : context.columns[c].reader.Read(
+        rows, context.levels, buffers.empty() ? ColumnReader::ReadBuffers{} : std::move(buffers[i])));
+  }
   return output;
 }
 
