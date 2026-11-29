@@ -302,6 +302,37 @@ def test_simd_audit_rejects_incomplete_object_directory(tmp_path: Path):
     assert any("missing required baseline object" in e for e in report.errors)
 
 
+@pytest.mark.parametrize("value", ["TRUE", "1", "yes", "Y", "-2", "OFF", "FALSE", "0"])
+def test_simd_audit_parquet_cache_option(tmp_path: Path, monkeypatch, value: str):
+    from benchmarks.tpch import simd_audit
+
+    parquet_src = tmp_path / "src" / "parquet"
+    parquet_src.mkdir(parents=True)
+    for name in ("rle.cc", "rle_avx2.cc"):
+        (parquet_src / name).symlink_to(REPO_ROOT / "src" / "parquet" / name)
+    (tmp_path / "CMakeLists.txt").write_text("add_library(quixote_core STATIC src/core.cc)\n")
+    build = tmp_path / "build"
+    core = build / "CMakeFiles" / "quixote_core.dir" / "src"
+    parquet = build / "CMakeFiles" / "quixote_parquet.dir" / "src" / "parquet"
+    core.mkdir(parents=True)
+    parquet.mkdir(parents=True)
+    (build / "CMakeCache.txt").write_text(f"QUIXOTE_BUILD_PARQUET:BOOL={value}\n")
+    # Supply objdump output for the two present objects. The Parquet AVX2 object is missing.
+    (core / "core.cc.o").write_text("  0: c3 ret\n")
+    (parquet / "rle.cc.o").write_text("  0: c5 f8 77 vzeroupper\n")
+    monkeypatch.setattr(simd_audit.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(simd_audit, "_disassemble", Path.read_text)
+
+    report = audit_build_simd(tmp_path, build)
+    if value in ("OFF", "FALSE", "0"):
+        assert report.ok, report.errors
+        assert not report.baseline_leaks
+    else:
+        assert not report.ok
+        assert "missing required AVX2 object: parquet/rle_avx2.cc.o" in report.errors
+        assert report.baseline_leaks == {"parquet/rle.cc.o": 1}
+
+
 def test_classify_x86_disassembly_rejects_avx1_and_catches_xmm_avx2():
     # XMM-only AVX2 instruction must be detected as both AVX2 and a baseline VEX leak.
     xmm_avx2 = "  10:\tc4 e2 79 59 c0\tvpbroadcastq %xmm0,%xmm0\n"

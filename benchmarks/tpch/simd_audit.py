@@ -211,6 +211,20 @@ def audit_source_symmetry(repo_root: Path) -> tuple[list[str], list[str]]:
     return gaps, errors
 
 
+def _cmake_option_enabled(cache: str, name: str) -> bool:
+    """Match CMake's if(variable) test on a cache entry."""
+    match = re.search(rf"^{name}:[A-Z]+=(.*)$", cache, re.MULTILINE)
+    if match is None:
+        return False
+    value = match[1]
+    # CMake's NOTFOUND sentinel and suffix are case-sensitive.
+    return (
+        value.upper() not in {"", "0", "OFF", "NO", "FALSE", "N", "IGNORE"}
+        and value != "NOTFOUND"
+        and not value.endswith("-NOTFOUND")
+    )
+
+
 def audit_build_simd(repo_root: Path, build_dir: Path | None) -> SimdAuditReport:
     arch = platform.machine().lower()
     neon_pairs, gaps, errors = _find_neon_pairs(repo_root)
@@ -238,9 +252,9 @@ def audit_build_simd(repo_root: Path, build_dir: Path | None) -> SimdAuditReport
         errors.append(f"core object directory not found: {core_obj_dir}")
     else:
         cache = build_dir / "CMakeCache.txt"
-        options = set(cache.read_text().splitlines()) if cache.exists() else set()
-        parquet = "QUIXOTE_BUILD_PARQUET:BOOL=ON" in options
-        grouping = "QUIXOTE_EXPERIMENTAL_ACERO_GROUPING:BOOL=ON" in options
+        options = cache.read_text() if cache.exists() else ""
+        parquet = _cmake_option_enabled(options, "QUIXOTE_BUILD_PARQUET")
+        grouping = _cmake_option_enabled(options, "QUIXOTE_EXPERIMENTAL_ACERO_GROUPING")
         roots = [core_obj_dir]
         if parquet:
             roots.append(build_dir / "CMakeFiles" / "quixote_parquet.dir" / "src")
