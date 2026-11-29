@@ -25,8 +25,9 @@ consumes the stream only on success and supplies a one-shot `BatchSource`.
 Failure before transfer leaves the stream live, although its get_schema callback
 has run and the temporary schema has been released.
 
-Inputs can be a record-batch struct with flat int64/boolean children or a single
-int64/boolean array. An unnamed primitive becomes a column called `value`.
+Inputs can be a record-batch struct with flat primitive children or one
+primitive array. Supported types are Int32, Int64, Float64, Utf8, Boolean,
+Date32 and Decimal128. Utf8 uses 32-bit offsets. An unnamed primitive becomes a column called `value`.
 Struct field names, including an empty name, are preserved; duplicate column
 names are rejected. Dictionary, extension and nested columns and null struct
 rows are unsupported. Non-nullable fields containing nulls are rejected.

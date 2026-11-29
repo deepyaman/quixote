@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "batch.h"
 #include "table_input.h"
+#include "utf8.h"
 
 #include <algorithm>
 #include <functional>
@@ -21,8 +22,10 @@ Type Type::Decimal128(int precision, int scale) {
 namespace quixote::detail {
 std::size_t ValueBitWidth(Type type) {
   switch (type.id()) {
+    case TypeId::Float64:
     case TypeId::Int64: return 64;
     case TypeId::Boolean: return 1;
+    case TypeId::Int32:
     case TypeId::Date32: return 32;
     case TypeId::Decimal128: return 128;
   }
@@ -62,9 +65,26 @@ void ValidateColumn(const Field& field, uint64_t rows, const Column& column, boo
   auto bitmap_size = end / 8 + (end % 8 != 0);
   std::size_t bytes;
   switch (field.type.id()) {
+    case TypeId::Float64:
     case TypeId::Int64: bytes = CheckedSize(static_cast<std::size_t>(end), 8); break;
+    case TypeId::Int32:
     case TypeId::Date32: bytes = CheckedSize(static_cast<std::size_t>(end), 4); break;
     case TypeId::Decimal128: bytes = CheckedSize(static_cast<std::size_t>(end), column.value_width ? column.value_width : 16); break;
+    case TypeId::Utf8: {
+      bytes = 0;
+      if (!rows && !end && !column.offsets.size()) break;
+      if (column.offsets.size() < CheckedSize(Add(end, 1), 4))
+        throw EngineError(ErrorCode::Invalid, "truncated UTF-8 offsets");
+      auto previous = StringOffset(column.offsets, column.offset);
+      if (previous < 0) throw EngineError(ErrorCode::Invalid, "negative UTF-8 offset");
+      for (auto i = column.offset; i < end; ++i) {
+        auto next = StringOffset(column.offsets, i+1);
+        if (next < previous) throw EngineError(ErrorCode::Invalid, "descending UTF-8 offsets");
+        previous = next;
+      }
+      bytes = previous;
+      break;
+    }
     case TypeId::Boolean: bytes = bitmap_size; break;
     default: throw EngineError(ErrorCode::Type, "unsupported column type");
   }
@@ -175,7 +195,7 @@ TableInputLease::TableInputLease(std::shared_ptr<MemoryLedger> ledger, Table inp
   for (const auto& batch : table_.batches()) {
     owners.clear();
     for (const auto& column : Columns(batch)) {
-      for (const auto* buffer : {&column.values, &column.validity}) {
+      for (const auto* buffer : {&column.values, &column.validity, &column.offsets}) {
         const auto owner = buffer->ForeignOwner(ledger_.get());
         if (owner.first) owners.push_back(owner);
       }
@@ -207,7 +227,8 @@ Batch ImportBatch(const std::shared_ptr<QueryBudget>& budget, BudgetResource* sc
   columns.reserve(Columns(input).size());
   for (const auto& column : Columns(input)) {
     columns.push_back({column.values.ImportInto(budget->state()->ledger, owners),
-                       column.validity.ImportInto(budget->state()->ledger, owners), column.offset});
+                       column.validity.ImportInto(budget->state()->ledger, owners), column.offset, 0,
+                       column.offsets.ImportInto(budget->state()->ledger, owners)});
   }
   return MakeBatch(budget, input.schema(), input.num_rows(), columns);
 }
@@ -218,6 +239,7 @@ void ExportBatch(const Batch& batch) {
   for (const auto& column : data.columns) {
     column.values.Export();
     column.validity.Export();
+    column.offsets.Export();
   }
   data.resource->Export();
 }

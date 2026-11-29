@@ -25,7 +25,7 @@ preserving rows, so `scan_parquet(path, columns=[]).select(qe.count_rows())`
 can count rows without reading values. Missing or duplicate names fail during
 planning. Referenced columns must be included in the scan's column list.
 
-Supported selected types: flat required/optional signed int64, Date32 and decimal128, PLAIN/dictionary encoding
+Supported selected types: flat required/optional signed int32/int64, float64, UTF-8, Date32 and decimal128, PLAIN/dictionary encoding
 including transitions, integer DELTA_BINARY_PACKED, data pages V1/V2,
 uncompressed and ZSTD pages. Delta encoding is supported for INT32/INT64 storage,
 including Date32 and integer-backed decimals. It uses bounded page views and can
@@ -163,7 +163,7 @@ Both entry points use the same scheduled sink. `max_contexts` limits producers
 and, independently, column preparation. Preparation is also capped by the number
 of columns and runtime CPU capacity; `max_contexts=1` is a serial encoding control.
 
-The writer supports flat required/nullable int64, Date32 and decimal128, PLAIN/adaptive-delta V2 pages, Zstandard level
+The writer supports flat required/nullable int32/int64, float64, UTF-8, Date32 and decimal128. It uses PLAIN, adaptive dictionary or delta encoding on V2 data pages, Zstandard level
 1 and explicit `compression="uncompressed"`. Row-group and page row counts must
 be positive, with page_rows no larger than row_group_rows. Schema names and
 nullability survive; Date32 output uses INT32 with DATE annotations. Decimal
@@ -171,7 +171,7 @@ output uses INT32 at precision 1–9, INT64 at 10–18, and 16-byte big-endian
 FIXED_LEN_BYTE_ARRAY at 19–38, with both DECIMAL annotations
 and preserves precision/scale. Arrow
 field/schema metadata is omitted. Empty input produces
-a schema/footer with zero row groups. Dictionaries, statistics, nested types,
+a schema/footer with zero row groups. Statistics, nested types,
 encryption and remote output are outside this writer's scope.
 
 Preparation contexts encode separate columns of one row group in parallel,

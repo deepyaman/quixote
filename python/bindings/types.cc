@@ -34,6 +34,9 @@ nb::tuple MetadataTuple(const Metadata& metadata) {
 
 std::string TypeName(Type type) {
   switch (type.id()) {
+    case TypeId::Int32: return "int32";
+    case TypeId::Float64: return "float64";
+    case TypeId::Utf8: return "utf8";
     case TypeId::Int64: return "int64";
     case TypeId::Boolean: return "boolean";
     case TypeId::Date32: return "date32";
@@ -53,11 +56,17 @@ std::string FieldName(const Field& field) {
 
 void BindTypes(nb::module_& module) {
   nb::enum_<TypeId>(module, "TypeId", "Supported scalar type kinds; decimal parameters belong to Type.")
+    .value("Int32", TypeId::Int32)
+    .value("Float64", TypeId::Float64)
+    .value("Utf8", TypeId::Utf8)
     .value("Int64", TypeId::Int64)
     .value("Boolean", TypeId::Boolean)
     .value("Date32", TypeId::Date32)
     .value("Decimal128", TypeId::Decimal128);
-  nb::class_<Type>(module, "Type", "Read-only type descriptor. Compare by value; descriptors are unhashable.\nUse int64, boolean, date32 or decimal128(precision, scale).")
+  nb::class_<Type>(module, "Type", "Read-only type descriptor. Compare by value; descriptors are unhashable.\nUse int32, int64, float64, utf8, boolean, date32 or decimal128(precision, scale).")
+    .def_prop_ro_static("int32", [](nb::handle) { return Type::Int32; })
+    .def_prop_ro_static("float64", [](nb::handle) { return Type::Float64; })
+    .def_prop_ro_static("utf8", [](nb::handle) { return Type::Utf8; })
     .def_prop_ro_static("int64", [](nb::handle) { return Type::Int64; })
     .def_prop_ro_static("boolean", [](nb::handle) { return Type::Boolean; })
     .def_prop_ro_static("date32", [](nb::handle) { return Type::Date32; })

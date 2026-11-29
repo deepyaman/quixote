@@ -22,6 +22,25 @@ def _unimplemented(query_id: int, missing: str) -> QueryBuilder:
     return builder
 
 
+def q01(session: qe.Session, tables_dir: Path) -> qe.Query:
+    scan = session.scan_parquet(tables_dir / "lineitem.parquet", columns=[
+        "l_shipdate", "l_returnflag", "l_linestatus", "l_quantity",
+        "l_extendedprice", "l_discount", "l_tax",
+    ])
+    quantity = qe.col("l_quantity")
+    price = qe.col("l_extendedprice")
+    discount = qe.col("l_discount")
+    discounted = price * (Decimal("1") - discount)
+    charge = discounted * (Decimal("1") + qe.col("l_tax"))
+    return (scan.filter(qe.col("l_shipdate") <= dt.date(1998, 9, 2))
+            .group_by("l_returnflag", "l_linestatus")
+            .agg(quantity.sum().alias("sum_qty"), price.sum().alias("sum_base_price"),
+                 discounted.sum().alias("sum_disc_price"), charge.sum().alias("sum_charge"),
+                 quantity.avg().alias("avg_qty"), price.avg().alias("avg_price"),
+                 discount.avg().alias("avg_disc"), qe.count_rows().alias("count_order"))
+            .sort("l_returnflag", "l_linestatus"))
+
+
 def q06(session: qe.Session, tables_dir: Path) -> qe.Query:
     scan = session.scan_parquet(
         tables_dir / "lineitem.parquet",
@@ -40,7 +59,7 @@ def q06(session: qe.Session, tables_dir: Path) -> qe.Query:
 
 
 TPCH_QUERIES: dict[int, QueryBuilder] = {
-    1: _unimplemented(1, "Utf8, Float64, avg(), Utf8 Parquet scan, Utf8 grouping/sort"),
+    1: q01,
     2: _unimplemented(2, "Int32, Utf8, HashJoin (Inner), min(), string ends_with/like"),
     3: _unimplemented(3, "Int32, Utf8, HashJoin (Inner), multi-key grouping"),
     4: _unimplemented(4, "Utf8, HashJoin (LeftSemi)"),

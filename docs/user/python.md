@@ -65,13 +65,13 @@ and chained comparisons cannot build expression trees. Use `datetime.date` and
 | `Session` | `from_arrow()`, `scan_parquet(path, columns=...)`, `cancel()`, `close()`; default `query_memory_limit` |
 | `Query` | `schema`, `explain()`, `filter()`, `select()`, `group_by()`, `join()`, `sort()`, `limit()`, `collect()`, `stream()`, `sink_parquet()` |
 | `GroupedQuery` | `agg(*expressions)` returns a `Query` |
-| `Expr` | `+`, `-`, `*`, comparisons, `&`, `|`, `~`; `is_null()`, `is_not_null()`, `sum()`, `count()`, `alias()` |
+| `Expr` | `+`, `-`, `*`, `/`, unary `-`, comparisons, `&`, `|`, `~`; `is_null()`, `is_not_null()`, `cast(type)`, `sum()`, `avg()`, `min()`, `max()`, `count()`, `alias()` |
 | `col`, `lit`, `count_rows` | Column references, typed int/bool/date/decimal literals, row count |
 | `Result` | `num_rows`, `schema`, repeatable `iter_batches()`, Arrow C Stream export |
 | `Stream` | `schema`, single-consumer iteration, `close()`, context manager, Arrow C Stream export |
 | `Batch` | `num_rows`, `schema`, Arrow C Array export |
 | `Schema`, `Field` | Immutable field/metadata descriptors; field `name`, `type`, `nullable` |
-| `Type`, `TypeId` | `Type.int64`, `.boolean`, `.date32`, `.decimal128(precision, scale)`; `id`, `precision`, `scale` |
+| `Type`, `TypeId` | `Type.int32`, `.int64`, `.float64`, `.utf8`, `.boolean`, `.date32`, `.decimal128(precision, scale)`; `id`, `precision`, `scale` |
 | `ResourceLimitError`, `CancelledError` | Budget failures (`MemoryError` subclass) and cancellation (`RuntimeError` subclass) |
 | `__version__` | Installed native/package version |
 

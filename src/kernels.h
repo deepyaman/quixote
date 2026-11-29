@@ -2,6 +2,7 @@
 #pragma once
 #include <memory_resource>
 #include <optional>
+#include <map>
 #include <vector>
 #include "expression.h"
 #include "batch.h"
@@ -10,8 +11,25 @@
 namespace quixote::detail {
 // Invocation-local views never escape this context-owned, budgeted scratch.
 // Slots form a stack: a parent reclaims its children's slots after evaluation.
+// Map nodes keep the reverse index's views stable across insertions.
+class StringPool {
+ public:
+  explicit StringPool(std::pmr::memory_resource* r) : ids_(r), strings_(r) {}
+  int64_t Intern(std::string_view text) {
+    auto found = ids_.lower_bound(text);
+    if (found != ids_.end() && found->first == text) return found->second;
+    auto id = strings_.size();
+    auto entry = ids_.emplace_hint(found, std::pmr::string(text, ids_.get_allocator().resource()), id);
+    strings_.push_back(entry->first);
+    return id;
+  }
+  std::string_view Get(size_t id) const { return strings_[id]; }
+ private:
+  std::pmr::map<std::pmr::string, int64_t, std::less<>> ids_;
+  std::pmr::vector<std::string_view> strings_;
+};
 struct KernelScratch {
-  explicit KernelScratch(std::pmr::memory_resource* resource) : slots(resource) {}
+  explicit KernelScratch(std::pmr::memory_resource* resource) : slots(resource), strings(resource) {}
   struct Slot {
     explicit Slot(std::pmr::memory_resource* resource)
         : values(resource), decimals(resource), validity(resource), errors(resource) {}
@@ -21,6 +39,7 @@ struct KernelScratch {
     std::pmr::vector<uint8_t> errors;
   };
   std::pmr::vector<Slot> slots;
+  StringPool strings;
   std::size_t next = 0;
 };
 struct Accumulator { uint64_t sum = 0, count = 0; };
@@ -41,7 +60,7 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
     uint64_t begin, uint64_t count, Selection selection,
     std::span<Accumulator> state, std::span<DecimalSum> decimals);
 Batch Reduce(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
-    const BoundPlan& plan, std::span<const Accumulator> state, std::span<const DecimalSum> decimals);
+    const BoundPlan& plan, std::span<const Accumulator> state, std::span<const DecimalSum> decimals, const StringPool& strings);
 void AccumulateGroups(KernelScratch&, const BoundPlan&, std::span<const Column>,
     uint64_t begin, uint64_t count, Selection, GroupState&);
 Batch ReduceGroups(const std::shared_ptr<QueryBudget>&, BudgetResource*,

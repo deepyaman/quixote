@@ -53,8 +53,8 @@ nulls last. The sort index and engine-owned buffers must fit the query budget;
 there is no spilling or top-k optimization. Use `collect(max_contexts=1)` for a sequential control; the default
 context limit follows the runtime's CPU capacity.
 
-The optional Parquet reader supports flat int64, Date32 and decimal PLAIN/dictionary data,
-integer DELTA_BINARY_PACKED values, V1/V2
+The optional Parquet reader supports flat signed integers, Float64, Utf8, Date32 and decimal PLAIN/dictionary data,
+delta-encoded integer and string values, V1/V2
 pages and ZSTD. It uses private decoding and metadata code, vendored minimal
 Thrift and static Zstandard, without linking libarrow or libparquet.
 `query.sink_parquet(path)` writes bounded row groups through the same CPU/I/O

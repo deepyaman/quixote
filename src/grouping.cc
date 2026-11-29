@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "grouping.h"
+#include "kernels_ext.h"
 #include "quixote/error.h"
 #include <algorithm>
 #if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
@@ -9,19 +10,29 @@
 #endif
 
 namespace quixote::detail {
-GroupState::GroupState(std::pmr::memory_resource* resource, std::size_t keys, std::span<const Field> aggregates)
-    : scratch(resource), resource_(resource), key_count_(keys), aggregate_count_(aggregates.size()),
-      keys_(resource), valid_(resource), accumulators_(resource), hashes_(resource),
+GroupState::GroupState(std::pmr::memory_resource* resource, const BoundPlan& plan)
+    : scratch(resource),
+      strings(resource),
+      plan(plan),
+      resource_(resource),
+      key_count_(plan.keys.size()),
+      aggregate_count_(plan.values.size()),
+      keys_(resource),
+      valid_(resource),
+      accumulators_(resource),
+      hashes_(resource),
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
       slots_(resource),
 #endif
-      decimal_indices_(resource), decimal_sums_(resource) {
-  for (const auto& field : aggregates) decimal_count_ += field.type.id() == TypeId::Decimal128;
+      decimal_indices_(resource),
+      decimal_sums_(resource) {
+  const auto& aggregates = plan.values;
+  for (const auto& expr : aggregates) decimal_count_ += WideAggregate(*expr);
   if (decimal_count_) {
     decimal_indices_.assign(aggregates.size(), SIZE_MAX);
     std::size_t index = 0;
     for (std::size_t c = 0; c < aggregates.size(); ++c)
-      if (aggregates[c].type.id() == TypeId::Decimal128) decimal_indices_[c] = index++;
+      if (WideAggregate(*aggregates[c])) decimal_indices_[c] = index++;
   }
 }
 
@@ -147,28 +158,71 @@ uint32_t GroupState::Insert(std::span<const int64_t> key, std::span<const uint8_
 }
 #endif
 
-void GroupState::Merge(const GroupState& other, std::size_t begin, std::size_t count) {
+GroupHash GroupState::RemapStrings(std::span<int64_t> key, std::span<const uint8_t> valid,
+                                   const StringPool& source) {
+  GroupHash hash = 0;
+  for (std::size_t c = 0; c < key_count_; ++c) {
+    if (valid[c] && plan.keys[c]->type == Type::Utf8) key[c] = strings.Intern(source.Get(key[c]));
 #if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+    const auto part = HashNumericGroupKey(key[c], valid[c]);
+    hash = c == 0 ? part : CombineGroupHashes(hash, part);
+#else
+    hash = HashGroupKey(hash, key[c], valid[c]);
+#endif
+  }
+  return hash;
+}
+
+void GroupState::Merge(const GroupState& other, std::size_t begin, std::size_t count) {
   if (!count) return;
-  const auto key_offset = begin * key_count_;
-  const auto key_count = count * key_count_;
+  const bool remap = std::any_of(plan.keys.begin(), plan.keys.end(),
+                                 [](const auto& key) { return key->type == Type::Utf8; });
+#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   scratch.ids.resize(count);
-  Map(std::span(other.keys_).subspan(key_offset, key_count),
-      std::span(other.valid_).subspan(key_offset, key_count),
-      std::span(other.hashes_).subspan(begin, count), scratch.ids);
+  for (std::size_t offset = 0; offset < count;) {
+    const auto n = std::min<std::size_t>(SwissTable::kMiniBatchLength, count - offset);
+    const auto first = begin + offset;
+    const auto valid = std::span(other.valid_).subspan(first * key_count_, n * key_count_);
+    auto keys = std::span(other.keys_).subspan(first * key_count_, n * key_count_);
+    auto hashes = std::span(other.hashes_).subspan(first, n);
+    if (remap) {
+      scratch.keys.assign(keys.begin(), keys.end());
+      scratch.hashes.resize(n);
+      for (std::size_t r = 0; r < n; ++r) {
+        scratch.hashes[r] = RemapStrings(std::span(scratch.keys).subspan(r * key_count_, key_count_),
+                                         valid.subspan(r * key_count_, key_count_), other.strings);
+      }
+      keys = scratch.keys;
+      hashes = scratch.hashes;
+    }
+    Map(keys, valid, hashes, std::span(scratch.ids).subspan(offset, n));
+    offset += n;
+  }
 #endif
   bool failed = false;
-#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-  for (std::size_t row = 0; row < count; ++row) {
-    const auto id = scratch.ids[row];
-    const auto i = begin + row;
-#else
   for (std::size_t i = begin; i < begin + count; ++i) {
-    const auto id = FindOrInsert(other.Key(i), other.Valid(i), other.hashes_[i]);
+#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+    const auto id = scratch.ids[i - begin];
+#else
+    auto key = other.Key(i);
+    auto valid = other.Valid(i);
+    auto hash = other.hashes_[i];
+    if (remap) {
+      scratch.keys.assign(key.begin(), key.end());
+      hash = RemapStrings(scratch.keys, valid, other.strings);
+      key = scratch.keys;
+    }
+    const auto id = FindOrInsert(key, valid, hash);
 #endif
     for (std::size_t c = 0; c < aggregate_count_; ++c) {
       auto& target = accumulators_[std::size_t(id) * aggregate_count_ + c];
       const auto& source = other.accumulators_[i * aggregate_count_ + c];
+      const auto& expr = *plan.values[c];
+      if (ExtendedAggregate(expr)) {
+        MergeExtended(expr, target, WideAggregate(expr) ? &Decimal(id, c) : nullptr, strings, source,
+                      WideAggregate(expr) ? &other.Decimal(i, c) : nullptr, other.strings);
+        continue;
+      }
       target.sum += source.sum;
       if (decimal_count_ && decimal_indices_[c] != SIZE_MAX) {
         failed |= source.count > UINT64_MAX - target.count;
@@ -191,6 +245,7 @@ void GroupState::DropLookup() {
 }
 
 void GroupState::Reset() {
+  strings = StringPool(resource_);
   std::pmr::vector<int64_t>(resource_).swap(keys_);
   std::pmr::vector<uint8_t>(resource_).swap(valid_);
   std::pmr::vector<Accumulator>(resource_).swap(accumulators_);

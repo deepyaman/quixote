@@ -11,6 +11,7 @@ struct Column {
   uint64_t offset = 0;
   // Nonzero only for narrow private decimal scan values; published batches use 0.
   uint8_t value_width = 0;
+  Buffer offsets{};
 };
 
 Batch MakeBatch(const std::shared_ptr<QueryBudget>& budget, const Schema& schema,

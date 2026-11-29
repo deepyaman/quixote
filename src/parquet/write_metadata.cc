@@ -5,6 +5,7 @@
 #include "vendor/thrift/protocol/TCompactProtocol.h"
 #include "vendor/thrift/transport/TVirtualTransport.h"
 #include <limits>
+#include <bit>
 
 namespace quixote::detail::parquet_write {
 namespace {
@@ -26,8 +27,24 @@ void I32(Compact& p, int16_t id, int32_t value) { p.writeFieldBegin("", T_I32, i
 void I64(Compact& p, int16_t id, int64_t value) { p.writeFieldBegin("", T_I64, id); p.writeI64(value); }
 void String(Compact& p, int16_t id, const std::string& value) { p.writeFieldBegin("", T_STRING, id); p.writeString(value); }
 void End(Compact& p) { p.writeFieldStop(); p.writeStructEnd(); }
+format::Encoding::type WireEncoding(ValueEncoding encoding) {
+  switch (encoding) {
+    case Delta:
+      return format::Encoding::DELTA_BINARY_PACKED;
+    case Dictionary:
+      return format::Encoding::RLE_DICTIONARY;
+    case DeltaLength:
+      return format::Encoding::DELTA_LENGTH_BYTE_ARRAY;
+    case DeltaBytes:
+      return format::Encoding::DELTA_BYTE_ARRAY;
+    default:
+      return format::Encoding::PLAIN;
+  }
+}
 format::Type::type PhysicalType(Type type) {
-  if (type == Type::Date32) return format::Type::INT32;
+  if (type == Type::Utf8) return format::Type::BYTE_ARRAY;
+  if (type == Type::Float64) return format::Type::DOUBLE;
+  if (type == Type::Int32 || type == Type::Date32) return format::Type::INT32;
   if (type.id() == TypeId::Decimal128) {
     if (type.precision() <= 9) return format::Type::INT32;
     if (type.precision() > 18) return format::Type::FIXED_LEN_BYTE_ARRAY;
@@ -36,15 +53,30 @@ format::Type::type PhysicalType(Type type) {
 }
 }
 
+void AppendDictionaryHeader(ByteBuffer& bytes, int32_t entries, int32_t raw, int32_t encoded) {
+  format::DictionaryPageHeader dictionary;
+  dictionary.__set_num_values(entries);
+  dictionary.__set_encoding(format::Encoding::PLAIN);
+  format::PageHeader header;
+  header.__set_type(format::PageType::DICTIONARY_PAGE);
+  header.__set_dictionary_page_header(dictionary);
+  header.__set_compressed_page_size(encoded);
+  header.__set_uncompressed_page_size(raw);
+  Compact protocol(std::make_shared<Output>(bytes));
+  header.write(&protocol);
+}
+
 void AppendPageHeader(ByteBuffer& bytes, int32_t rows, int32_t nulls, int32_t levels,
                       int32_t raw_values, int32_t encoded_values, bool compressed, ValueEncoding encoding) {
   format::DataPageHeaderV2 data;
   data.__set_num_values(rows); data.__set_num_nulls(nulls); data.__set_num_rows(rows);
-  data.__set_encoding(encoding == Delta ? format::Encoding::DELTA_BINARY_PACKED : format::Encoding::PLAIN);
+  data.__set_encoding(WireEncoding(encoding));
   data.__set_definition_levels_byte_length(levels); data.__set_repetition_levels_byte_length(0);
   data.__set_is_compressed(compressed);
   format::PageHeader header;
   header.__set_type(format::PageType::DATA_PAGE_V2);
+  if (raw_values > INT32_MAX - levels || encoded_values > INT32_MAX - levels)
+    throw EngineError(ErrorCode::ResourceLimit, "Parquet page exceeds format limit");
   header.__set_uncompressed_page_size(levels + raw_values);
   header.__set_compressed_page_size(levels + encoded_values);
   header.__set_data_page_header_v2(data);
@@ -68,6 +100,13 @@ void AppendFooter(ByteBuffer& bytes, const Schema& schema, ParquetCompression co
     if (field.type.id() == TypeId::Decimal128 && field.type.precision() > 18) I32(p, 2, 16);
     I32(p, 3, field.nullable ? format::FieldRepetitionType::OPTIONAL : format::FieldRepetitionType::REQUIRED);
     String(p, 4, field.name);
+    if (field.type == Type::Utf8) {
+      I32(p, 6, format::ConvertedType::UTF8);
+      p.writeFieldBegin("logicalType", T_STRUCT, 10);
+      format::LogicalType logical;
+      logical.__set_STRING(format::StringType{});
+      logical.write(&p);
+    }
     if (field.type == Type::Date32 || field.type.id() == TypeId::Decimal128) {
       const bool decimal = field.type.id() == TypeId::Decimal128;
       I32(p, 6, decimal ? format::ConvertedType::DECIMAL : format::ConvertedType::DATE);
@@ -101,17 +140,20 @@ void AppendFooter(ByteBuffer& bytes, const Schema& schema, ParquetCompression co
       p.writeStructBegin("ColumnChunk"); I64(p, 2, 0); // No out-of-footer ColumnMetaData.
       p.writeFieldBegin("meta_data", T_STRUCT, 3); p.writeStructBegin("ColumnMetaData");
       I32(p, 1, PhysicalType(schema.fields[c].type));
-      const unsigned encoding_count = bool(column.encodings & Plain) + bool(column.encodings & Delta);
+      const unsigned encoding_count = std::popcount(column.encodings);
       p.writeFieldBegin("encodings", T_LIST, 2); p.writeListBegin(T_I32, encoding_count + schema.fields[c].nullable);
-      if (column.encodings & Plain) p.writeI32(format::Encoding::PLAIN);
-      if (column.encodings & Delta) p.writeI32(format::Encoding::DELTA_BINARY_PACKED);
+      for (auto encoding : {Plain, Delta, Dictionary, DeltaLength, DeltaBytes})
+        if (column.encodings & encoding) p.writeI32(WireEncoding(encoding));
       if (schema.fields[c].nullable) p.writeI32(format::Encoding::RLE);
       p.writeListEnd();
       p.writeFieldBegin("path_in_schema", T_LIST, 3); p.writeListBegin(T_STRING, 1);
       p.writeString(schema.fields[c].name); p.writeListEnd();
       I32(p, 4, codec == ParquetCompression::Zstd ? format::CompressionCodec::ZSTD : format::CompressionCodec::UNCOMPRESSED);
       I64(p, 5, rows[r]); I64(p, 6, column.uncompressed); I64(p, 7, column.compressed);
-      I64(p, 9, column.offset); End(p); End(p);
+      I64(p, 9, column.offset + column.dictionary_bytes);
+      if (column.dictionary_bytes) I64(p, 11, column.offset);
+      End(p);
+      End(p);
     }
     p.writeListEnd(); I64(p, 2, uncompressed); I64(p, 3, rows[r]);
     I64(p, 5, columns[r * fields].offset); I64(p, 6, compressed); End(p);

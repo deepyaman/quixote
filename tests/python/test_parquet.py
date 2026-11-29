@@ -148,7 +148,7 @@ def test_projection_from_wide_flat_schema(tmp_path):
         count_only = session.scan_parquet(str(path), columns=[])
         assert pa.table(count_only.collect()).num_rows == 5
         assert pa.table(count_only.select(qe.count_rows().alias("rows")).collect()).to_pydict() == {"rows": [5]}
-        for columns in (["note"], ["price"], ["flag"], ["narrow"]):
+        for columns in (["note"], ["price"], ["flag"]):
             with pytest.raises(NotImplementedError):
                 session.scan_parquet(str(path), columns=columns).collect()
         with pytest.raises(NotImplementedError):
@@ -331,10 +331,10 @@ def test_errors_and_budget(tmp_path):
             bad.write_bytes(b"PAR1brokenPAR1")
             with pytest.raises(ValueError):
                 session.scan_parquet(str(bad))
-            pq.write_table(pa.table({"x": ["string"]}), bad, compression="zstd")
+            pq.write_table(pa.table({"x": [b"binary"]}), bad, compression="zstd")
             with pytest.raises(NotImplementedError):
                 session.scan_parquet(str(bad))
-            pq.write_table(pa.table({"x": pa.array([8766], type=pa.int32())}), bad)
+            pq.write_table(pa.table({"x": pa.array([8766], type=pa.uint32())}), bad)
             with pytest.raises(NotImplementedError):
                 session.scan_parquet(str(bad))
             pq.write_table(pa.table({"x": range(262144)}), bad, compression="NONE", use_dictionary=False)

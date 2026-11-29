@@ -45,6 +45,11 @@ class ColumnReader {
   template <class Word> Column ReadTyped(uint32_t count, std::pmr::vector<int16_t>& levels);
   template <class Word> Column ReadSelectedTyped(uint32_t count, std::span<const uint32_t> selection,
       std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices);
+  Column ReadStrings(uint32_t count, std::pmr::vector<int16_t>& levels);
+  Column DecodeStringPage(std::span<const uint8_t> data, uint32_t rows, int encoding);
+  Column strings_, string_dictionary_;
+  uint32_t string_index_ = 0, string_count_ = 0;
+  bool dictionary_indices_ = false;
   void ReadIndices(std::span<uint32_t> out);
   int ReadLevels(int count, std::pmr::vector<int16_t>& levels);
   uint8_t StorageWidth() const { return encoding_.bytes <= 4 ? 4 : encoding_.bytes <= 8 ? 8 : 16; }

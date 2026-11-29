@@ -50,7 +50,7 @@ endif()
 
 add_library(quixote_core STATIC src/error.cc src/memory.cc src/batch.cc src/decimal.cc src/runtime.cc
   src/expression.cc src/query.cc src/pipeline.cc src/sort.cc src/join.cc src/swiss_table.cc
-  src/kernels.cc src/grouping.cc
+  src/kernels.cc src/kernels_ext.cc src/grouping.cc
   src/filtered_collect.cc src/masked_projection.cc src/masked_reduce.cc)
 add_library(Quixote::core ALIAS quixote_core)
 set_target_properties(quixote_core PROPERTIES EXPORT_NAME core)
@@ -142,7 +142,7 @@ if(QUIXOTE_BUILD_PARQUET)
   add_library(quixote_parquet STATIC src/parquet/scan.cc src/parquet/column.cc src/parquet/write_file.cc
     src/parquet/write.cc src/parquet/write_metadata.cc
     src/parquet/page.cc src/parquet/file_metadata.cc src/parquet/rle.cc src/parquet/delta.cc
-    src/parquet/write_delta.cc src/vendor/parquet/parquet_types.cpp
+    src/parquet/write_values.cc src/parquet/write_delta.cc src/vendor/parquet/parquet_types.cpp
     src/vendor/thrift/protocol/TProtocol.cpp
     src/vendor/thrift/transport/TTransportException.cpp
     src/vendor/thrift/transport/TBufferTransports.cpp)

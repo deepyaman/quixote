@@ -54,14 +54,32 @@ Type ReadType(const format::SchemaElement& field, ValueEncoding& encoding) {
     if (precision > 38) Unsupported("Parquet decimal precision above 38 is unsupported");
     return Type::Decimal128(precision, scale);
   }
+  if (field.type == format::Type::DOUBLE && !field.__isset.converted_type &&
+      !field.__isset.logicalType) {
+    encoding = {8, false};
+    return Type::Float64;
+  }
+  if (field.type == format::Type::BYTE_ARRAY &&
+      (field.__isset.logicalType || field.__isset.converted_type) &&
+      (!field.__isset.logicalType || set.STRING) &&
+      (!field.__isset.converted_type || field.converted_type == format::ConvertedType::UTF8)) {
+    encoding = {0, false};
+    return Type::Utf8;
+  }
   if (field.type != format::Type::INT64 && field.type != format::Type::INT32)
-    Unsupported("Parquet scan supports flat signed int64, date32 and decimal columns");
+    Unsupported("unsupported Parquet scalar type");
   if (field.type == format::Type::INT32) {
+    if ((!field.__isset.converted_type || field.converted_type == format::ConvertedType::INT_32) &&
+        (!field.__isset.logicalType ||
+         (set.INTEGER && logical.INTEGER.isSigned && logical.INTEGER.bitWidth == 32))) {
+      encoding = {4, false};
+      return Type::Int32;
+    }
     const bool date = (field.__isset.converted_type && field.converted_type == format::ConvertedType::DATE) ||
                       (field.__isset.logicalType && set.DATE);
     if (!date || (field.__isset.converted_type && field.converted_type != format::ConvertedType::DATE) ||
         (field.__isset.logicalType && !set.DATE))
-      Unsupported("Parquet INT32 requires a DATE annotation");
+      Unsupported("unsupported Parquet INT32 annotation");
     encoding = {4, false};
     return Type::Date32;
   }
@@ -177,13 +195,18 @@ FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std:
       if (column.__isset.dictionary_page_offset) offset = std::min(offset, column.dictionary_page_offset);
       const auto codec = column.codec == format::CompressionCodec::UNCOMPRESSED ? Codec::Uncompressed :
                          column.codec == format::CompressionCodec::ZSTD ? Codec::Zstd : Codec::Unsupported;
-      const bool supported = std::all_of(column.encodings.begin(), column.encodings.end(), [&](auto encoding) {
-        return encoding == format::Encoding::PLAIN || encoding == format::Encoding::RLE ||
-               encoding == format::Encoding::BIT_PACKED || encoding == format::Encoding::RLE_DICTIONARY ||
-               encoding == format::Encoding::PLAIN_DICTIONARY ||
-               (encoding == format::Encoding::DELTA_BINARY_PACKED &&
-                (column.type == format::Type::INT32 || column.type == format::Type::INT64));
-      });
+      const bool supported =
+          std::all_of(column.encodings.begin(), column.encodings.end(), [&](auto encoding) {
+            return encoding == format::Encoding::PLAIN || encoding == format::Encoding::RLE ||
+                   encoding == format::Encoding::BIT_PACKED ||
+                   encoding == format::Encoding::RLE_DICTIONARY ||
+                   encoding == format::Encoding::PLAIN_DICTIONARY ||
+                   ((encoding == format::Encoding::DELTA_LENGTH_BYTE_ARRAY ||
+                     encoding == format::Encoding::DELTA_BYTE_ARRAY) &&
+                    column.type == format::Type::BYTE_ARRAY) ||
+                   (encoding == format::Encoding::DELTA_BINARY_PACKED &&
+                    (column.type == format::Type::INT32 || column.type == format::Type::INT64));
+          });
       out.columns.push_back({offset, column.total_compressed_size, column.num_values, codec,
           !chunk.file_path.empty(), encrypted, supported});
     }

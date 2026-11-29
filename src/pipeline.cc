@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "join.h"
+#include "kernels_ext.h"
 #include "task_trace.h"
 #include "grouping.h"
 #include "filtered_collect.h"
@@ -48,7 +49,7 @@ uint64_t ReductionWorkingBytes(const BoundPlan& plan, uint64_t scan_bytes,
     if (value->op != Op::CountRows)
       slots = std::max(slots, ScratchSlots(*value->left, slot_cap));
   const auto has_decimals = std::any_of(plan.values.begin(), plan.values.end(),
-      [](const auto& value) { return value->type.id() == TypeId::Decimal128; });
+      [](const auto& value) { return WideAggregate(*value); });
   WorkingBound per_context(limit);
   per_context.Add(slots, slot_bytes);
   if (!plan.predicates.empty()) per_context.Add(rows, 3 * sizeof(uint32_t));
@@ -90,13 +91,12 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         collected_(collected_resource_.get()) {
     locals_.reserve(contexts);
     has_decimal_sums_ = plan_->aggregate && std::any_of(plan_->values.begin(), plan_->values.end(),
-        [](const auto& value) { return value->type.id() == TypeId::Decimal128; });
+        [](const auto& value) { return WideAggregate(*value); });
     for (std::size_t i = 0; i < contexts; ++i) locals_.emplace_back(resource_.get());
     if (!plan_->keys.empty()) {
       groups_.reserve(contexts);
       for (std::size_t i = 0; i < contexts; ++i)
-        groups_.emplace_back(resource_.get(), plan_->keys.size(),
-            std::span<const Field>(plan_->schema.fields).subspan(plan_->keys.size()));
+        groups_.emplace_back(resource_.get(), *plan_);
     }
     if (input_->scan) scan_ = input_->scan->Open(budget_, projection, contexts);
     masked_reduction_ = SupportsMaskedReduction(*plan_);
@@ -465,8 +465,16 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       std::pmr::vector<Accumulator> merged(plan_->values.size(), resource_.get());
       std::pmr::vector<DecimalSum> decimals(resource_.get());
       if (has_decimal_sums_) decimals.resize(plan_->values.size());
+      StringPool strings(resource_.get());
       for (const auto& local : locals_) {
         for (std::size_t c = 0; c < local.accumulators.size(); ++c) {
+          const auto& expr = *plan_->values[c];
+          if (ExtendedAggregate(expr)) {
+            MergeExtended(expr, merged[c], WideAggregate(expr) ? &decimals[c] : nullptr, strings,
+                          local.accumulators[c], WideAggregate(expr) ? &local.decimals[c] : nullptr,
+                          local.scratch.strings);
+            continue;
+          }
           merged[c].sum += local.accumulators[c].sum;
           if (plan_->values[c]->type.id() == TypeId::Decimal128) {
             if (local.accumulators[c].count > UINT64_MAX - merged[c].count)
@@ -476,7 +484,10 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
           merged[c].count += local.accumulators[c].count;
         }
       }
-      auto batch = Reduce(budget_, resource_.get(), *plan_, merged, decimals);
+      // Final columns and their published descriptors overlap. Once all
+      // partials are merged, their scratch and accumulators can be released.
+      locals_.clear();
+      auto batch = Reduce(budget_, resource_.get(), *plan_, merged, decimals, strings);
       if (collect_) collected_.push_back(std::move(batch));
       else output_->batch.emplace(std::move(batch));
     }

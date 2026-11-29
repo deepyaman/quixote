@@ -49,9 +49,9 @@ and TBB components need their corresponding SDK/runtime installations.
 | --- | --- |
 | `runtime.h`: `RuntimeOptions`, `Runtime::Make`, `Close`, `stats` | Shared CPU/I/O capacity and admission; `MemoryStats` counters are in `memory.h` |
 | `runtime.h`: `Session` | Constructor takes a runtime and query budget; `FromTable`, `FromSource`, `Cancel`, `Close` |
-| `batch.h`: `TypeId`, `Type`, `Field`, `Schema`, `Metadata` | Int64, Boolean, Date32, Decimal128(precision, scale); descriptors and metadata |
+| `batch.h`: `TypeId`, `Type`, `Field`, `Schema`, `Metadata` | Int32, Int64, Float64, Utf8, Boolean, Date32 and Decimal128(precision, scale) descriptors and metadata |
 | `batch.h`: `Batch`, `Table` | `schema()`, `num_rows()`; `Table::FromBatches` and `batches()` |
-| `expression.h`: `Col`, `Lit`, `LitDecimal`, `CountRows`, `Expr` | `Add`, `Subtract`, `Multiply`, `Less`, `LessEqual`, `Equal`, `NotEqual`, `And`, `Or`, `Not`, null tests, `Sum`, `Count`, `Alias` |
+| `expression.h`: `Col`, `Lit`, `LitDecimal`, `LitUtf8`, `CountRows`, `Expr` | `Add`, `Subtract`, `Multiply`, `Divide`, `Negate`, `Cast`, `Less`, `LessEqual`, `Greater`, `GreaterEqual`, `Equal`, `NotEqual`, `And`, `Or`, `Not`, null tests, `Sum`, `Avg`, `Min`, `Max`, `Count`, `Alias` |
 | `query.h`: `Query`, `ExecutionOptions`, `SortKey`, `JoinType` | `Filter`, `Select`, `GroupBy`, `Join`, `Sort`, `Limit`, `schema`, `Explain`, `Collect`, `Stream`; memory/context overrides |
 | `query.h`: `ResultStream` | Move-only cursor: `Next`, `WaitFor`, `Close`, `schema`; one consumer |
 | `query.h`: `BatchSource` | Stable `schema`, serialized blocking `Next`, nonblocking `RequestCancel`; one admitted execution |

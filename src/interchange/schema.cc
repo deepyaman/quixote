@@ -48,6 +48,9 @@ Field ReadField(const ArrowSchema* schema, bool primitive) {
   auto view = View(schema);
   Type type;
   switch (view.type) {
+    case NANOARROW_TYPE_INT32: type = Type::Int32; break;
+    case NANOARROW_TYPE_DOUBLE: type = Type::Float64; break;
+    case NANOARROW_TYPE_STRING: type = Type::Utf8; break;
     case NANOARROW_TYPE_INT64: type = Type::Int64; break;
     case NANOARROW_TYPE_BOOL: type = Type::Boolean; break;
     case NANOARROW_TYPE_DATE32: type = Type::Date32; break;
@@ -55,7 +58,7 @@ Field ReadField(const ArrowSchema* schema, bool primitive) {
       if (view.decimal_scale < 0 || view.decimal_scale > view.decimal_precision)
         throw EngineError(ErrorCode::NotImplemented, "unsupported decimal scale");
       type = Type::Decimal128(view.decimal_precision, view.decimal_scale); break;
-    default: throw EngineError(ErrorCode::NotImplemented, "only flat int64, boolean, date32 and decimal128 columns are supported");
+    default: throw EngineError(ErrorCode::NotImplemented, "unsupported Arrow scalar type");
   }
   return {schema->name && schema->name[0] ? schema->name : (primitive ? "value" : ""), type,
           bool(schema->flags & ARROW_FLAG_NULLABLE), ReadMetadata(schema->metadata)};
@@ -112,6 +115,9 @@ void WriteSchema(const Schema& schema, ArrowSchema* out) {
       throw EngineError(ErrorCode::Invalid, "C Data column names cannot contain NUL");
     }
     switch (field.type.id()) {
+      case TypeId::Int32: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_INT32), error); break;
+      case TypeId::Float64: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_DOUBLE), error); break;
+      case TypeId::Utf8: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_STRING), error); break;
       case TypeId::Int64: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_INT64), error); break;
       case TypeId::Boolean: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_BOOL), error); break;
       case TypeId::Date32: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_DATE32), error); break;

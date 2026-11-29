@@ -8,6 +8,7 @@
 #include <bit>
 #include <cstring>
 #include "batch.h"
+#include "kernels_ext.h"
 #include "vendor/arrow/bit_util.h"
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -72,22 +73,12 @@ uint64_t SelectInt64(const std::byte* data, uint64_t count, int64_t value,
 // Raw views borrow the invocation's input or scratch. Integer loads use memcpy
 // because foreign Arrow buffers need not be aligned. Booleans in scratch use
 // int64 lanes; packing is confined to materialized Arrow output.
-struct Vector {
-  enum Kind { Scalar, Integers, Bitmap, Integers32, DecimalScalar, Decimal32, Decimal64, Decimal128 } kind = Scalar;
-  const std::byte* values = nullptr;
-  const uint8_t* validity = nullptr;
-  uint64_t offset = 0;
-  int64_t scalar = 0;
-  const uint8_t* errors = nullptr;
-  Int128 decimal = 0;
-};
-
 Vector ColumnVector(Type type, const Column& column, uint64_t begin = 0) {
-  auto kind = type == Type::Boolean ? Vector::Bitmap : type == Type::Date32 ? Vector::Integers32 : Vector::Integers;
+  auto kind = type == Type::Utf8 ? Vector::Scalar : type == Type::Boolean ? Vector::Bitmap : (type == Type::Date32 || type == Type::Int32) ? Vector::Integers32 : Vector::Integers;
   if (type.id() == TypeId::Decimal128)
     kind = column.value_width == 4 ? Vector::Decimal32 : column.value_width == 8 ? Vector::Decimal64 : Vector::Decimal128;
   return {kind, column.values.data(), column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr,
-          column.offset + begin};
+          column.offset + begin, 0, nullptr, 0, type == Type::Utf8 ? &column : nullptr};
 }
 
 template <class Fn>
@@ -255,7 +246,7 @@ Vector Evaluate(KernelScratch& scratch, const BoundExpr& expr, std::span<const C
                 uint64_t begin, uint64_t count, Selection selection) {
   if (expr.op == Op::Literal) {
     if (expr.type.id() == TypeId::Decimal128) return {.kind = Vector::DecimalScalar, .decimal = expr.decimal};
-    return {.scalar = expr.value};
+    return {.scalar = expr.value, .string_literal = expr.text};
   }
   if (expr.op == Op::Column) return ColumnVector(expr.type, batch[expr.column], begin);
   const auto slot = scratch.next++;
@@ -268,7 +259,7 @@ Vector Evaluate(KernelScratch& scratch, const BoundExpr& expr, std::span<const C
   if (decimal) output.decimals.resize(count); else output.values.resize(count);
   const bool checked = decimal && (expr.op == Op::Add || expr.op == Op::Subtract || expr.op == Op::Multiply);
   ArithmeticErrors errors;
-  if (checked || left.errors || right.errors) {
+  if (ExtendedOp(expr) || checked || left.errors || right.errors) {
     output.errors.assign((count + 7) / 8, 0);
     errors.rows = output.errors.data();
   }
@@ -278,7 +269,9 @@ Vector Evaluate(KernelScratch& scratch, const BoundExpr& expr, std::span<const C
     output.validity.resize((count + 7) / 8);
     validity = output.validity.data();
   }
-  if (null_test) {
+  if (ExtendedOp(expr)) {
+    EvaluateExtended(expr, left, right, count, selection, output, validity, errors.rows, errors.failed);
+  } else if (null_test) {
     for (uint64_t row = 0; row < count; ++row)
       output.values[row] = IsValid(left, row) == (expr.op == Op::IsNotNull);
   } else if (expr.op == Op::Not) {
@@ -367,7 +360,7 @@ void VisitExpression(KernelScratch& scratch, const BoundExpr& expr, std::span<co
                      uint64_t begin, uint64_t count, Selection selection, Fn fn) {
   scratch.next = 0;
   ArithmeticErrors errors;
-  if (expr.op == Op::Column || expr.op == Op::Literal || IsBooleanOperator(expr.op)) {
+  if (expr.op == Op::Column || expr.op == Op::Literal || IsBooleanOperator(expr.op) || ExtendedOp(expr)) {
     const auto vector = Evaluate(scratch, expr, batch, begin, count, selection);
     if (AnyErrors(vector, {}, count, selection, false))
       throw EngineError(ErrorCode::Invalid, "decimal arithmetic overflow");
@@ -384,6 +377,28 @@ void VisitExpression(KernelScratch& scratch, const BoundExpr& expr, std::span<co
     });
   }
   if (errors.failed) throw EngineError(ErrorCode::Invalid, "decimal arithmetic overflow");
+}
+
+// Lookups consume 64-bit lanes. Strings use context-local IDs and floats use
+// one representation for zero and one for NaN across every lookup backend.
+template <class Fn>
+void VisitGroupKey(GroupState& groups, KernelScratch& scratch, const BoundExpr& expr,
+                   std::span<const Column> batch, uint64_t begin, uint64_t count,
+                   Selection selection, Fn fn) {
+  if (expr.type != Type::Utf8 && expr.type != Type::Float64) {
+    VisitExpression(scratch, expr, batch, begin, count, selection, fn);
+    return;
+  }
+  scratch.next = 0;
+  const auto v = Evaluate(scratch, expr, batch, begin, count, selection);
+  if (AnyErrors(v, {}, count, selection, false))
+    throw EngineError(ErrorCode::Invalid, "group key overflow");
+  fn([&](uint64_t row) -> int64_t {
+    if (expr.type == Type::Utf8) return groups.strings.Intern(*ReadString(v, row));
+    const auto value = std::bit_cast<double>(static_cast<int64_t>(ReadLane(v, row)));
+    return std::bit_cast<int64_t>(std::isnan(value) ? std::numeric_limits<double>::quiet_NaN() :
+                                  value == 0 ? 0.0 : value);
+  }, [&](uint64_t row) { return IsValid(v, row); });
 }
 
 struct OutputColumn {
@@ -421,7 +436,7 @@ void Write(OutputColumn& output, Type type, uint64_t rows,
     for (uint64_t row = 0; row < rows; ++row) {
       bits::SetBitTo(reinterpret_cast<uint8_t*>(values), row, get(index(row)) != 0);
     }
-  } else if (type == Type::Date32) {
+  } else if (type == Type::Date32 || type == Type::Int32) {
     for (uint64_t row = 0; row < rows; ++row) {
       const int32_t value = get(index(row));
       std::memcpy(values + row * 4, &value, 4);
@@ -511,6 +526,8 @@ std::span<const uint32_t> SelectRows(KernelScratch& scratch, const BoundPlan& pl
 
 Column GatherColumn(const std::shared_ptr<QueryBudget>& budget, const Field& field,
                     const Column& column, std::span<const uint32_t> selection, bool preserve_storage) {
+  if (field.type == Type::Utf8)
+    return MakeStrings(budget, selection.size(), [&](size_t i) { return StringAt(column, selection[i]); });
   if (selection.empty()) return {};
   if (preserve_storage && column.value_width && field.type.precision() <= 18) {
     OutputColumn output(budget, field, selection.size(), column.value_width);
@@ -547,9 +564,13 @@ Batch Project(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resour
   columns.reserve(plan.values.size());
   for (std::size_t c = 0; c < plan.values.size(); ++c) {
     const auto& expr = *plan.values[c];
+    if (expr.type == Type::Utf8 && expr.op == Op::Literal) {
+      columns.push_back(MakeStrings(budget, rows, [&](size_t) { return StringValue(expr.text); }));
+      continue;
+    }
     const bool narrow = expr.op == Op::Column && preserve_storage &&
         input[expr.column].value_width && expr.type.precision() <= 18;
-    if (expr.op == Op::Column && ((!filtered && !input[expr.column].value_width) || narrow)) {
+    if (expr.op == Op::Column && (!input[expr.column].value_width || narrow)) {
       auto column = input[expr.column];
       column.offset += begin;
       columns.push_back(filtered ? GatherColumn(budget, plan.schema.fields[c], column, *selection, true) :
@@ -578,6 +599,15 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
     const auto& expr = *plan.values[c];
     if (expr.op == Op::CountRows) { state[c].count += rows; continue; }
     auto& accumulator = state[c];
+    if (ExtendedAggregate(expr)) {
+      scratch.next = 0;
+      auto v = Evaluate(scratch, *expr.left, input, begin, count, selection);
+      if (AnyErrors(v, {}, count, selection, false)) throw EngineError(ErrorCode::Invalid, "aggregate operand overflow");
+      for (size_t r = 0; r < rows; ++r)
+        AccumulateExtended(expr,v,selection ? (*selection)[r] : r, accumulator,
+                           WideAggregate(expr) ? &decimals[c] : nullptr, scratch.strings);
+      continue;
+    }
     VisitRows(filtered, selection.value_or(std::span<const uint32_t>{}), [&](auto index) {
       VisitExpression(scratch, *expr.left, input, begin, count, selection, [&](auto get, auto is_valid) {
         if (expr.op == Op::Count) {
@@ -625,7 +655,7 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
     auto* hashes = work.hashes.data();
     auto* group_ids = work.ids.data();
     VisitRows(selection.has_value(), selection.value_or(std::span<const uint32_t>{}), [&](auto index) {
-      VisitExpression(scratch, *plan.keys[0], input, begin, count, selection, [=, &groups](auto get, auto valid) {
+      VisitGroupKey(groups, scratch, *plan.keys[0], input, begin, count, selection, [=, &groups](auto get, auto valid) {
         for (uint64_t first = 0; first < rows; first += capacity) {
           const auto n = std::min(capacity, rows - first);
           for (uint64_t r = 0; r < n; ++r) {
@@ -649,7 +679,7 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
     auto* hashes = work.hashes.data();
     for (std::size_t c = 0; c < keys; ++c) {
       VisitRows(selection.has_value(), selection.value_or(std::span<const uint32_t>{}), [&](auto index) {
-        VisitExpression(scratch, *plan.keys[c], input, begin, count, selection, [=](auto get, auto valid) {
+        VisitGroupKey(groups, scratch, *plan.keys[c], input, begin, count, selection, [=](auto get, auto valid) {
           for (std::size_t r = 0; r < rows; ++r) {
             const auto row = index(r);
             const bool present = valid(row);
@@ -668,7 +698,7 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
   if (keys == 1) {
     auto* ids = work.ids.data();
     VisitRows(selection.has_value(), selection.value_or(std::span<const uint32_t>{}), [&](auto index) {
-      VisitExpression(scratch, *plan.keys[0], input, begin, count, selection, [&](auto get, auto valid) {
+      VisitGroupKey(groups, scratch, *plan.keys[0], input, begin, count, selection, [&](auto get, auto valid) {
         for (std::size_t r = 0; r < rows; ++r) {
           const auto row = index(r);
           const bool present = valid(row);
@@ -682,7 +712,7 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
     work.hashes.assign(rows, 0);
     for (std::size_t c = 0; c < keys; ++c) {
       VisitRows(selection.has_value(), selection.value_or(std::span<const uint32_t>{}), [&](auto index) {
-        VisitExpression(scratch, *plan.keys[c], input, begin, count, selection, [&](auto get, auto valid) {
+        VisitGroupKey(groups, scratch, *plan.keys[c], input, begin, count, selection, [&](auto get, auto valid) {
           for (std::size_t r = 0; r < rows; ++r) {
             const auto row = index(r);
             const bool present = valid(row);
@@ -704,6 +734,17 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
   const auto* ids = work.ids.data();
   for (std::size_t c = 0; c < aggregates; ++c) {
     const auto& expr = *plan.values[c];
+    if (ExtendedAggregate(expr)) {
+      scratch.next = 0;
+      auto v = Evaluate(scratch,*expr.left,input,begin,count,selection);
+      if (AnyErrors(v, {}, count, selection, false)) throw EngineError(ErrorCode::Invalid, "aggregate operand overflow");
+      for (size_t r = 0; r < rows; ++r) {
+        auto id = ids[r];
+        AccumulateExtended(expr,v,selection ? (*selection)[r] : r,state[size_t(id)*aggregates+c],
+                           WideAggregate(expr) ? &groups.Decimal(id,c) : nullptr, groups.strings);
+      }
+      continue;
+    }
     if (expr.op == Op::CountRows) {
       for (std::size_t r = 0; r < rows; ++r) ++state[std::size_t(ids[r]) * aggregates + c].count;
       continue;
@@ -743,6 +784,13 @@ Batch ReduceGroups(const std::shared_ptr<QueryBudget>& budget, BudgetResource* r
   std::pmr::vector<Column> columns(resource);
   columns.reserve(plan.schema.fields.size());
   for (std::size_t c = 0; c < plan.keys.size(); ++c) {
+    if (plan.keys[c]->type == Type::Utf8) {
+      columns.push_back(MakeStrings(budget,count,[&](size_t r) -> StringValue {
+        if (!groups.Valid(begin+r)[c]) return {};
+        return groups.strings.Get(groups.Key(begin+r)[c]);
+      }));
+      continue;
+    }
     OutputColumn output(budget, plan.schema.fields[c], count);
     Write(output, plan.schema.fields[c].type, count, [](auto r) { return r; },
         [&](auto r) { return groups.Key(begin + r)[c]; },
@@ -753,9 +801,21 @@ Batch ReduceGroups(const std::shared_ptr<QueryBudget>& budget, BudgetResource* r
   for (std::size_t c = 0; c < aggregates; ++c) {
     const auto& field = plan.schema.fields[plan.keys.size() + c];
     const bool sum = plan.values[c]->op == Op::Sum;
-    OutputColumn output(budget, field, count);
     const auto* state = groups.accumulators().data() + begin * aggregates + c;
-    if (field.type.id() == TypeId::Decimal128) {
+    const auto& expr = *plan.values[c];
+    if (field.type == Type::Utf8) {
+      columns.push_back(MakeStrings(budget,count,[&](size_t r) -> StringValue {
+        auto& a = state[r*aggregates];
+        return a.count ? StringValue(groups.strings.Get(a.sum)) : std::nullopt;
+      }));
+      continue;
+    }
+    OutputColumn output(budget, field, count);
+    if (ExtendedAggregate(expr)) {
+      Write(output,field.type,count,[](auto r){return r;},[&](auto r){
+        return FinishExtended(expr,state[r*aggregates],WideAggregate(expr) ? &groups.Decimal(begin+r,c) : nullptr);
+      },[&](auto r){return state[r*aggregates].count != 0;});
+    } else if (field.type.id() == TypeId::Decimal128) {
       bool failed = false;
       Write(output, field.type, count, [](auto r) { return r; },
           [&](auto r) {
@@ -775,14 +835,27 @@ Batch ReduceGroups(const std::shared_ptr<QueryBudget>& budget, BudgetResource* r
 }
 
 Batch Reduce(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
-    const BoundPlan& plan, std::span<const Accumulator> state, std::span<const DecimalSum> decimals) {
+    const BoundPlan& plan, std::span<const Accumulator> state, std::span<const DecimalSum> decimals, const StringPool& strings) {
   std::pmr::vector<Column> columns(resource);
   columns.reserve(plan.values.size());
   for (std::size_t c = 0; c < plan.values.size(); ++c) {
     const auto sum = plan.values[c]->op == Op::Sum;
     const bool valid = !sum || state[c].count != 0;
     const auto value = std::bit_cast<int64_t>(sum ? state[c].sum : state[c].count);
+    const auto& expr = *plan.values[c];
+    if (expr.type == Type::Utf8) {
+      columns.push_back(MakeStrings(budget,1,[&](size_t) -> StringValue {
+        return state[c].count ? StringValue(strings.Get(state[c].sum)) : std::nullopt;
+      }));
+      continue;
+    }
     OutputColumn output(budget, plan.schema.fields[c], 1);
+    if (ExtendedAggregate(expr)) {
+      auto result = FinishExtended(expr,state[c],WideAggregate(expr) ? &decimals[c] : nullptr);
+      Write(output,expr.type,1,[](auto r){return r;},[&](auto){return result;},[&](auto){return state[c].count != 0;});
+      columns.push_back(output.Finish());
+      continue;
+    }
     if (plan.values[c]->type.id() == TypeId::Decimal128) {
       Int128 decimal = 0;
       if (valid && !decimals[c].Get(plan.values[c]->type, decimal))

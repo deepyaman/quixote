@@ -38,6 +38,49 @@ void ImportAndExport() {
   CHECK(counts->arrays == 1 && counts->schemas == 1);
 }
 
+void StringSlices() {
+  const uint8_t validity[] = {0b1011};
+  int32_t offsets[] = {0, 4, 4, 4, 6};
+  const char bytes[] = "skipxy";
+  alignas(int32_t) std::byte storage[sizeof(offsets) + 1];
+  const void* buffers[] = {validity, storage + 1, bytes};
+  ArrowSchema schema{"u", "s", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr,
+    [](ArrowSchema* s) { s->release = nullptr; }, nullptr};
+  ArrowArray array{3, 1, 1, 3, 0, buffers, nullptr, nullptr,
+    [](ArrowArray* a) { a->release = nullptr; }, nullptr};
+  offsets[2] = 2;
+  std::memcpy(storage + 1, offsets, sizeof(offsets));
+  bool rejected = false;
+  try { ImportArray(&schema,&array); }
+  catch (const EngineError& e) { rejected = e.code() == ErrorCode::Invalid; }
+  CHECK(rejected && schema.release && array.release);
+  offsets[2] = 4;
+  std::memcpy(storage + 1, offsets, sizeof(offsets));
+  auto batch = ImportArray(&schema,&array);
+  CHECK(batch.schema().fields[0].type == Type::Utf8);
+  ArrowSchema out_schema{}; ArrowArray out{};
+  ExportArray(batch,&out_schema,&out);
+  CHECK(out.children[0]->offset == 1 && out.children[0]->n_buffers == 3);
+  for (int i = 0; i < 3; ++i) CHECK(out.children[0]->buffers[i] == buffers[i]);
+  auto runtime = Runtime::Make({1, 1, 2 << 20});
+  Session session(runtime, 1 << 20);
+  auto input = session.FromTable(Table::FromBatches(batch.schema(), {batch}));
+  auto grouped = input.GroupBy({Col("s")}, {CountRows().Alias("n")}).Sort({{"s"}}).Collect();
+  CHECK(Values(grouped, 1) == (std::vector<Cell>{1, 1, 1}));
+  auto filtered = input.Filter(Col("s").Greater(LitUtf8(""))).Select({
+      Lit(int64_t{7}).Cast(Type::Int32).Negate().Cast(Type::Float64).Divide(Lit(2.)).Avg().Alias("a")}).Collect();
+  ArrowSchema numeric_schema{}; ArrowArray numeric{};
+  ExportArray(filtered.batches().front(), &numeric_schema, &numeric);
+  CHECK(std::strcmp(numeric_schema.children[0]->format, "g") == 0);
+  double average;
+  std::memcpy(&average, numeric.children[0]->buffers[1], sizeof(average));
+  CHECK(average == -3.5);
+  numeric_schema.release(&numeric_schema);
+  numeric.release(&numeric);
+  out_schema.release(&out_schema);
+  out.release(&out);
+}
+
 void DateArrays() {
   int32_t values[]{17, INT32_MIN, -1, 0, 8766, INT32_MAX};
   const void* buffers[]{nullptr, values};
@@ -195,7 +238,7 @@ void FailedStreamImportAndClose() {
   ArrowArrayStream stream{}; ProduceStream(&stream, counts);
   const auto original = stream.get_schema;
   stream.get_schema = [](ArrowArrayStream*, ArrowSchema* out) {
-    static const char* unsupported = "u";
+    static const char* unsupported = "z";
     *out = {unsupported, "s", nullptr, 0, 0, nullptr, nullptr,
             [](ArrowSchema* p) { p->release = nullptr; }, nullptr};
     return 0;
@@ -422,7 +465,7 @@ void SortReleasesForeignInputOutsidePublication() {
 }
 
 int main() {
-  try { ImportAndExport(); DateArrays(); RejectedOwnership(); Streams(); PrimitiveAndEmpty();
+  try { ImportAndExport(); DateArrays(); StringSlices(); RejectedOwnership(); Streams(); PrimitiveAndEmpty();
         AliasesAndChildMove(); MetadataAndNames(); FailedStreamImportAndClose(); AllocationRollback(); ErrorMapping();
         CancelDuringForeignCall(); ThrowingReleaseIsContained(); PrivateSinkStorageDoesNotExport();
         SortReleasesForeignInputOutsidePublication(); }

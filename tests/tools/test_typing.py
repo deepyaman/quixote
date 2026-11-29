@@ -16,11 +16,11 @@ def test_query_typing():
 
 @pytest.mark.parametrize(("call", "diagnostic"), [
     ('qe.Runtime(cpu_threads="four")', 'invalid-argument-type'),
-    ('qe.lit(1.5)', 'invalid-argument-type'),
-    ('qe.col("x") - 1.5', 'unsupported-operator'),
+    ('qe.lit(object())', 'invalid-argument-type'),
+    ('qe.col("x") - object()', 'unsupported-operator'),
     ('qe.col("x") & 1', 'unsupported-operator'),
     ('qe.col("x") | 2.0', 'unsupported-operator'),
-    ('qe.Session(qe.Runtime()).from_arrow(object()).filter(qe.col("x") != "text")',
+    ('qe.Session(qe.Runtime()).from_arrow(object()).filter(qe.col("x") != object())',
      'invalid-argument-type'),
     ('qe.Session(qe.Runtime()).from_arrow(object()).limit("2")', 'invalid-argument-type'),
     ('qe.col("x").alias(12)', 'invalid-argument-type'),

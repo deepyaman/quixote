@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "write.h"
+#include "write_values.h"
+#include "utf8.h"
 #include "write_metadata.h"
 #include "write_delta.h"
 #include "pack_valid.h"
@@ -153,33 +155,36 @@ struct PageCursor {
 class ColumnEncoder {
  public:
   explicit ColumnEncoder(std::pmr::memory_resource* resource)
-      : chunk(resource), raw_(resource), levels_(resource), encoded_(resource), compressor_(resource) {}
+      : chunk(resource),
+        raw_(resource),
+        levels_(resource),
+        encoded_(resource),
+        compressor_(resource),
+        dictionary_(resource) {}
   void Start(std::size_t index) {
+    dictionary_.clear();
+    dictionary_bytes = 0;
     column_index = index; ready = false; uncompressed = 0; encodings = 0;
     column_rows_ = slice_index_ = slice_offset_ = 0;
   }
   bool Encode(std::span<const Slice> slices, uint64_t rows, const Schema& schema, const ParquetWriteOptions& options) {
     const auto type = schema.fields[*column_index].type;
+    if (type == Type::Int32 || type == Type::Float64 || type == Type::Utf8)
+      return EncodeDictionaryOrDelta(slices, rows, schema.fields[*column_index], options);
     if (type.id() == TypeId::Decimal128) {
       if (type.precision() <= 9) return EncodeValues<uint32_t, true>(slices, rows, schema, options);
       if (type.precision() <= 18) return EncodeValues<uint64_t, true>(slices, rows, schema, options);
       return EncodeValues<UInt128>(slices, rows, schema, options);
     }
-    return schema.fields[*column_index].type == Type::Date32 ? EncodeValues<uint32_t>(slices, rows, schema, options) :
-                                                             EncodeValues<uint64_t>(slices, rows, schema, options);
+    return type == Type::Date32 ? EncodeValues<uint32_t>(slices, rows, schema, options)
+                                : EncodeValues<uint64_t>(slices, rows, schema, options);
   }
   template <class Word, bool Decimal = false>
   bool EncodeValues(std::span<const Slice> slices, uint64_t rows, const Schema& schema, const ParquetWriteOptions& options) {
     const auto count = std::min<uint64_t>(options.page_rows, rows - column_rows_);
-    levels_.clear();
     const auto& field = schema.fields[*column_index];
     const bool nullable = field.nullable;
-    if (nullable) {
-      const auto groups = (count + 7) / 8;
-      Varint(levels_, (groups << 1) | 1);
-      const auto prefix = levels_.size(); levels_.resize(prefix + groups, std::byte{0});
-    }
-    const auto level_prefix = nullable ? levels_.size() - (count + 7) / 8 : 0;
+    const auto level_prefix = StartLevels(count, nullable);
     uint64_t row = 0, valid_rows = 0;
     std::span<const std::byte> input;
     ValueEncoding encoding = Plain;
@@ -278,11 +283,84 @@ class ColumnEncoder {
       }
     }
     std::span<const std::byte> values = encoding == Delta ? std::span<const std::byte>(encoded_) : input;
+    return FinishPage(rows, count, valid_rows, encoding, values, options.compression,
+                      encoding == Delta ? raw_ : encoded_);
+  }
+  std::optional<std::size_t> column_index;
+  bool ready = false;
+  int64_t uncompressed = 0, dictionary_bytes = 0;
+  uint8_t encodings = 0;
+  ByteBuffer chunk;
+
+ private:
+  size_t StartLevels(size_t count, bool nullable) {
+    levels_.clear();
+    if (nullable) {
+      const auto groups = (count + 7) / 8;
+      Varint(levels_, (groups << 1) | 1);
+      const auto prefix = levels_.size();
+      levels_.resize(prefix + groups, std::byte{0});
+    }
+    return nullable ? levels_.size() - (count + 7) / 8 : 0;
+  }
+
+  bool EncodeDictionaryOrDelta(std::span<const Slice> slices, uint64_t rows, const Field& field,
+                               const ParquetWriteOptions& options) {
+    const auto count = std::min<uint64_t>(options.page_rows, rows - column_rows_);
+    const bool nullable = field.nullable;
+    const auto level_prefix = StartLevels(count, nullable);
+    size_t row = 0, valid_rows = 0;
+    std::pmr::vector<std::string_view> values(raw_.get_allocator().resource());
+    while (row < count) {
+      const auto& slice = slices[slice_index_];
+      const auto& column = Columns(slice.batch)[*column_index];
+      auto index = column.offset + slice.begin + slice_offset_;
+      StringValue value;
+      if (field.type == Type::Utf8)
+        value = StringAt(column, slice.begin + slice_offset_);
+      else if (!column.validity.size() ||
+               bits::GetBit(reinterpret_cast<const uint8_t*>(column.validity.data()), index)) {
+        auto width = ValueBitWidth(field.type) / 8;
+        value =
+            std::string_view(reinterpret_cast<const char*>(column.values.data()) + index * width, width);
+      }
+      if (value) {
+        if (nullable) levels_[level_prefix + row / 8] |= std::byte(1u << (row % 8));
+        values.push_back(*value);
+        ++valid_rows;
+      }
+      ++row;
+      if (++slice_offset_ == slice.count) {
+        ++slice_index_;
+        slice_offset_ = 0;
+      }
+    }
+    Bytes dictionary(raw_.get_allocator().resource());
+    auto encoding = EncodePageValues(field.type, values, !column_rows_, dictionary_, dictionary, raw_);
+    if (!dictionary.empty()) {
+      std::span<const std::byte> payload = dictionary;
+      if (options.compression == ParquetCompression::Zstd)
+        payload = compressor_.Encode(dictionary, encoded_);
+      if (payload.size() > INT32_MAX)
+        throw EngineError(ErrorCode::ResourceLimit, "encoded Parquet dictionary exceeds format limit");
+      AppendDictionaryHeader(chunk, dictionary_.size(), dictionary.size(), payload.size());
+      uncompressed += chunk.size() + dictionary.size();
+      chunk.Append(payload);
+      dictionary_bytes = chunk.size();
+      encodings |= Plain;
+    }
+    return FinishPage(rows, count, valid_rows, encoding, raw_, options.compression, encoded_);
+  }
+
+  bool FinishPage(uint64_t rows, size_t count, size_t valid_rows, ValueEncoding encoding,
+                  std::span<const std::byte> values, ParquetCompression compression, Bytes& scratch) {
+    if (values.size() > size_t(INT32_MAX) - levels_.size())
+      throw EngineError(ErrorCode::ResourceLimit, "Parquet data page exceeds format size limit");
     const auto raw_values = values.size();
     bool compressed = false;
-    if (options.compression == ParquetCompression::Zstd && !values.empty()) {
+    if (compression == ParquetCompression::Zstd && !values.empty()) {
       // Delta consumed the native words. Reuse their owned buffer for Zstd.
-      auto encoded = compressor_.Encode(values, encoding == Delta ? raw_ : encoded_);
+      auto encoded = compressor_.Encode(values, scratch);
       if (encoded.size() < values.size()) { values = encoded; compressed = true; }
     }
     const auto before = chunk.size();
@@ -294,14 +372,9 @@ class ColumnEncoder {
     column_rows_ += count;
     return column_rows_ == rows;
   }
-  std::optional<std::size_t> column_index;
-  bool ready = false;
-  int64_t uncompressed = 0;
-  uint8_t encodings = 0;
-  ByteBuffer chunk;
- private:
   Bytes raw_, levels_, encoded_;
   Compressor compressor_;
+  WriteDictionary dictionary_;
   uint64_t column_rows_ = 0, slice_offset_ = 0;
   std::size_t slice_index_ = 0;
 };
@@ -370,7 +443,8 @@ class Writer final : public QuerySink {
           return encoder.ready && encoder.column_index == next_write_;
         });
         if (found == encoders_.end()) return InvokeResult::Waiting;
-        const ColumnSummary summary{offset_, static_cast<int64_t>(found->chunk.size()), found->uncompressed, found->encodings};
+        const ColumnSummary summary{offset_, static_cast<int64_t>(found->chunk.size()),
+                                    found->uncompressed, found->encodings, found->dictionary_bytes};
         chunk = TakeChunk(found->chunk, false);
         summaries_.push_back(summary); found->column_index.reset(); found->ready = false;
         if (++next_write_ == schema_.fields.size()) {
@@ -424,8 +498,8 @@ SinkExecution StartWrite(const Query& query, std::shared_ptr<WriteFile> file,
       (options.compression != ParquetCompression::Zstd && options.compression != ParquetCompression::Uncompressed))
     throw EngineError(ErrorCode::Invalid, "invalid Parquet writer options or schema");
   for (const auto& field : schema.fields)
-    if (field.type != Type::Int64 && field.type != Type::Date32 && field.type.id() != TypeId::Decimal128)
-      throw EngineError(ErrorCode::NotImplemented, "Parquet writer supports flat int64, date32 and decimal columns");
+    if (field.type == Type::Boolean)
+      throw EngineError(ErrorCode::NotImplemented, "Parquet writer does not support Boolean columns");
   return QueryAccess::StartSink(query, [file = std::move(file), options](const Schema& schema, std::shared_ptr<QueryBudget> budget, std::size_t preparations) {
     auto resource = std::make_shared<BudgetResource>(budget);
     return std::allocate_shared<Writer>(ResourceAllocator<Writer>(resource), resource, schema, file, options, preparations);

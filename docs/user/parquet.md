@@ -29,13 +29,14 @@ be selected. `columns=[]` preserves row counts without reading value columns.
 
 | File feature | Reader | Writer |
 | --- | --- | --- |
-| Flat signed int64, Date32 | Required/optional | Nullable output |
+| Flat signed Int32, Int64, Float64, Utf8, Date32 | Required/optional | Nullable output |
 | Decimal128 | INT32, INT64, fixed byte widths 1–16 with valid annotations | Exact decimal output |
-| PLAIN / dictionary | Supported, including transitions | PLAIN |
-| DELTA_BINARY_PACKED | INT32/INT64 storage, including dates/decimals | Not emitted |
+| PLAIN / dictionary | Supported, including transitions | PLAIN or dictionary for Int32, Float64 and Utf8 |
+| DELTA_BINARY_PACKED | INT32/INT64 storage, including dates/decimals | Adaptive integer encoding |
 | Data pages | V1 and V2 | V2 |
 | Compression | Uncompressed, Zstd | Uncompressed, Zstd |
-| Strings, booleans, floats, nested values | Unsupported selected columns | Unsupported |
+| DELTA_BYTE_ARRAY / DELTA_LENGTH_BYTE_ARRAY | UTF-8 strings | Adaptive string encoding |
+| Booleans, nested values | Unsupported selected columns | Unsupported |
 | Encryption, external column files, other codecs | Unsupported | Unsupported |
 
 There is no statistics-based skipping. Filtering can avoid hydrating discarded

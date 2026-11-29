@@ -84,6 +84,8 @@ uint32_t WriterRows(nb::handle input) {
   return static_cast<uint32_t>(value);
 }
 Expr Literal(nb::handle input) {
+  if (PyFloat_Check(input.ptr())) return Lit(PyFloat_AsDouble(input.ptr()));
+  if (PyUnicode_Check(input.ptr())) return LitUtf8(nb::cast<std::string>(input));
   if (PyBool_Check(input.ptr())) return Lit(input.ptr() == Py_True);
   if (PyLong_Check(input.ptr())) {
     auto value = PyLong_AsLongLong(input.ptr());
@@ -114,7 +116,7 @@ Expr Literal(nb::handle input) {
       throw EngineError(ErrorCode::Invalid, "decimal literal exceeds supported precision or scale");
     return LitDecimal(nb::cast<std::string>(decimal.attr("__format__")(input, "f")));
   }
-  throw nb::type_error("literal must be int64, bool, datetime.date or decimal.Decimal");
+  throw nb::type_error("literal must be int, float, str, bool, datetime.date or decimal.Decimal");
 }
 Expr Expression(nb::handle input) {
   return nb::isinstance<Expr>(input) ? nb::cast<Expr>(input) : Literal(input);
@@ -249,6 +251,13 @@ void Bind(nb::module_& module) {
     .def("__radd__", [](const Expr& self, nb::handle other) { return Expression(other).Add(self); }, nb::is_operator())
     .def("__sub__", [](const Expr& self, nb::handle other) { return self.Subtract(Expression(other)); }, nb::is_operator())
     .def("__rsub__", [](const Expr& self, nb::handle other) { return Expression(other).Subtract(self); }, nb::is_operator())
+    .def("__truediv__", [](const Expr& self, nb::handle other) { return self.Divide(Expression(other)); }, nb::is_operator())
+    .def("__rtruediv__", [](const Expr& self, nb::handle other) { return Expression(other).Divide(self); }, nb::is_operator())
+    .def("__neg__", &Expr::Negate, nb::is_operator())
+    .def("cast", &Expr::Cast, "type"_a)
+    .def("avg", &Expr::Avg)
+    .def("min", &Expr::Min)
+    .def("max", &Expr::Max)
     .def("__mul__", [](const Expr& self, nb::handle other) { return self.Multiply(Expression(other)); }, nb::is_operator())
     .def("__rmul__", [](const Expr& self, nb::handle other) { return Expression(other).Multiply(self); }, nb::is_operator())
     .def("__lt__", [](const Expr& self, nb::handle other) { return self.Less(Expression(other)); }, nb::is_operator())
@@ -265,11 +274,11 @@ void Bind(nb::module_& module) {
     .def("is_null", &Expr::IsNull, "Test for null; returns a non-null boolean expression. Argument failures propagate.")
     .def("is_not_null", &Expr::IsNotNull, "Test for a non-null value; returns a non-null boolean expression.")
     .def("__bool__", [](const Expr&) -> bool { throw nb::type_error("expressions have no truth value; pass them to filter or select"); })
-    .def("sum", &Expr::Sum, "Sum int64 or decimal values, ignoring nulls. Empty/all-null input returns null.")
+    .def("sum", &Expr::Sum, "Sum numeric values, ignoring nulls. Empty/all-null input returns null.")
     .def("count", &Expr::Count, "Count non-null values, including false booleans. Empty input returns zero.")
     .def("alias", &Expr::Alias, "name"_a, "Name this output expression.");
   module.def("col", Col, "name"_a, "Reference an input column by its exact name; binding validates it.");
-  module.def("lit", Literal, "value"_a, "Create an int64, bool, datetime.date or exact decimal.Decimal literal.\nFloats, datetime.datetime, nonfinite decimals and implicit numeric casts are unsupported.");
+  module.def("lit", Literal, "value"_a, "Create a numeric, UTF-8, boolean or datetime.date literal. Decimal literals must be finite.");
   module.def("count_rows", CountRows, "Count selected rows, including null values. Empty input returns zero.");
   nb::class_<PyQuery>(module, "Query", "Immutable bound query. Plan methods return new queries; collect/stream/sink execute them.\n\nArray inputs are reusable; imported stream inputs admit one execution. Inspect\nschema or explain without pulling source batches.")
     .def_prop_ro("schema", [](const PyQuery& self) -> Schema { return self.value->schema(); },
@@ -289,7 +298,7 @@ void Bind(nb::module_& module) {
       for (nb::handle key : expressions)
         keys.push_back(PyUnicode_Check(key.ptr()) ? Col(nb::cast<std::string>(key)) : Expression(key));
       return std::make_unique<PyGroupedQuery>(*self.value, self.session, std::move(keys));
-    }, "Group by one or more int64, boolean or Date32 names/expressions, then call agg.\nNull keys group together; output order is unspecified. Group state must fit the query budget.")
+    }, "Group by integer, Float64, UTF-8, boolean or Date32 expressions, then call agg.\nNull keys group together; output order is unspecified. Group state must fit the query budget.")
     .def("join", [](const PyQuery& self, const PyQuery& other, nb::object on, nb::object left_on,
                     nb::object right_on, std::string how, std::optional<Expr> filter, std::string suffix) {
       if (!on.is_none() && (!left_on.is_none() || !right_on.is_none()))

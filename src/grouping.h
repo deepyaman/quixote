@@ -61,7 +61,7 @@ struct GroupScratch {
 // Only the owning execution context mutates this state until final merging.
 class GroupState {
  public:
-  GroupState(std::pmr::memory_resource*, std::size_t keys, std::span<const Field> aggregates);
+  GroupState(std::pmr::memory_resource*, const BoundPlan& plan);
 #if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   void Map(std::span<const int64_t> keys, std::span<const uint8_t> valid,
            std::span<const uint32_t> hashes, std::span<uint32_t> ids);
@@ -112,7 +112,10 @@ class GroupState {
     return decimal_sums_[id * decimal_count_ + decimal_indices_[aggregate]];
   }
   GroupScratch scratch;
+  StringPool strings;
+  const BoundPlan& plan;
  private:
+  GroupHash RemapStrings(std::span<int64_t> key, std::span<const uint8_t> valid, const StringPool& source);
 #if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   struct Lookup {
     explicit Lookup(std::pmr::memory_resource* resource)

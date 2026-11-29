@@ -11,11 +11,11 @@
 
 namespace quixote {
 using Metadata = std::vector<std::pair<std::string, std::string>>;
-enum class TypeId : uint8_t { Int64, Boolean, Date32, Decimal128 };
+enum class TypeId : uint8_t { Int64, Boolean, Date32, Decimal128, Int32, Float64, Utf8 };
 class QUIXOTE_EXPORT Type {
  public:
   constexpr Type() = default;
-  static const Type Int64, Boolean, Date32;
+  static const Type Int64, Boolean, Date32, Int32, Float64, Utf8;
   static Type Decimal128(int precision, int scale);
   constexpr TypeId id() const noexcept { return id_; }
   constexpr int precision() const noexcept { return precision_; }
@@ -30,6 +30,9 @@ class QUIXOTE_EXPORT Type {
 inline constexpr Type Type::Int64{TypeId::Int64};
 inline constexpr Type Type::Boolean{TypeId::Boolean};
 inline constexpr Type Type::Date32{TypeId::Date32};
+inline constexpr Type Type::Int32{TypeId::Int32};
+inline constexpr Type Type::Float64{TypeId::Float64};
+inline constexpr Type Type::Utf8{TypeId::Utf8};
 struct Field {
   std::string name;
   Type type;

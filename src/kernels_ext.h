@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include "kernels.h"
+#include "utf8.h"
+#include <cmath>
+#include <map>
+
+namespace quixote::detail {
+// Views refer to the invocation's columns, literal nodes, or kernel scratch.
+struct Vector {
+  enum Kind { Scalar, Integers, Bitmap, Integers32, DecimalScalar, Decimal32, Decimal64, Decimal128 } kind = Scalar;
+  const std::byte* values = nullptr;
+  const uint8_t* validity = nullptr;
+  uint64_t offset = 0;
+  int64_t scalar = 0;
+  const uint8_t* errors = nullptr;
+  Int128 decimal = 0;
+  const Column* string_column = nullptr;
+  std::string_view string_literal;
+};
+inline int FloatCompare(double a, double b) {
+  if (std::isnan(a) || std::isnan(b)) return int(std::isnan(a)) - int(std::isnan(b));
+  return (a > b) - (a < b);
+}
+bool ExtendedOp(const BoundExpr&);
+void EvaluateExtended(const BoundExpr&, const Vector&, const Vector&, uint64_t, Selection,
+                      KernelScratch::Slot&, uint8_t* validity, uint8_t* errors, bool& failed);
+Int128 ReadLane(const Vector&, uint64_t);
+inline StringValue ReadString(const Vector& v, uint64_t i) {
+  return v.string_column ? StringAt(*v.string_column, v.offset - v.string_column->offset + i) :
+                           StringValue(v.string_literal);
+}
+inline bool WideAggregate(const BoundExpr& e) {
+  return e.type.id() == TypeId::Decimal128 || e.op == Op::Avg;
+}
+inline bool ExtendedAggregate(const BoundExpr& e) {
+  return e.op == Op::Avg || e.op == Op::Min || e.op == Op::Max ||
+         (e.op == Op::Sum && e.type == Type::Float64);
+}
+void AccumulateExtended(const BoundExpr&, const Vector&, uint64_t, Accumulator&, DecimalSum*, StringPool&);
+void MergeExtended(const BoundExpr&, Accumulator&, DecimalSum*, StringPool&, const Accumulator&,
+                   const DecimalSum*, const StringPool&);
+Int128 FinishExtended(const BoundExpr&, const Accumulator&, const DecimalSum*);
+}

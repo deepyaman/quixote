@@ -50,17 +50,27 @@ void ReleaseExport(ArrowArray* out) noexcept {
 Batch ReadArray(const ArrowSchema* schema, ArrowArray* array) {
   auto native_schema = ReadSchema(schema);
   const bool root = std::strcmp(schema->format, "+s") == 0;
-  CheckArray(array, root ? 1 : 2, root ? schema->n_children : 0,
-             root ? 1 : ValueBitWidth(native_schema.fields[0].type));
+  CheckArray(array,
+             root                                         ? 1
+             : native_schema.fields[0].type == Type::Utf8 ? 3
+                                                          : 2,
+             root ? schema->n_children : 0,
+             root                                         ? 1
+             : native_schema.fields[0].type == Type::Utf8 ? 32
+                                                          : ValueBitWidth(native_schema.fields[0].type));
   if (root) {
     for (int64_t i = 0; i < array->n_children; ++i) {
-      CheckArray(array->children[i], 2, 0, ValueBitWidth(native_schema.fields[i].type));
+      auto type = native_schema.fields[i].type;
+      CheckArray(array->children[i], type == Type::Utf8 ? 3 : 2, 0,
+                 type == Type::Utf8 ? 32 : ValueBitWidth(type));
     }
   }
   View view; ArrowError error{};
   Check(ArrowArrayViewInitFromSchema(&view.value, schema, &error), error);
-  Check(ArrowArrayViewSetArray(&view.value, array, &error), error);
-  Check(ArrowArrayViewValidate(&view.value, NANOARROW_VALIDATION_LEVEL_FULL, &error), error);
+  // Minimal validation checks buffer presence and child extents without
+  // dereferencing possibly unaligned foreign offsets. MakeBatch validates
+  // the entire selected string range with memcpy before taking ownership.
+  Check(ArrowArrayViewSetArrayMinimal(&view.value, array, &error), error);
   if (root && array->buffers[0]) {
     const auto* bits = static_cast<const uint8_t*>(array->buffers[0]);
     for (int64_t i = 0; i < array->length; ++i) {
@@ -90,6 +100,14 @@ Batch ReadArray(const ArrowSchema* schema, ArrowArray* array) {
     const uint64_t end = offset + array->length;
     const auto bitmap_bytes = end / 8 + (end % 8 != 0);
     const auto type = native_schema.fields[i].type;
+    if (type == Type::Utf8) {
+      int32_t last;
+      std::memcpy(&last, static_cast<const char*>(child->buffers[1]) + end * 4, 4);
+      if (last < 0) throw EngineError(ErrorCode::Invalid, "negative UTF-8 end offset");
+      columns.push_back({import(child->buffers[2], last), import(child->buffers[0], bitmap_bytes),
+                         offset, 0, import(child->buffers[1], CheckedSize(end + 1, 4))});
+      continue;
+    }
     const auto value_bytes = type == Type::Boolean ? bitmap_bytes : CheckedSize(end, ValueBitWidth(type) / 8);
     columns.push_back({import(child->buffers[1], value_bytes),
                        import(child->buffers[0], bitmap_bytes), offset});
@@ -116,9 +134,22 @@ void WriteArray(const Batch& batch, ArrowArray* out) {
     }
     auto child = std::make_unique<ExportedArray>(batch);
     child->buffers = {column.validity.data(), column.values.data()};
+    if (batch.schema().fields[i].type == Type::Utf8) {
+      static constexpr int32_t empty = 0;
+      child->buffers = {column.validity.data(),
+                        column.offsets.size() ? static_cast<const void*>(column.offsets.data()) : &empty,
+                        column.values.data()};
+    }
     state->child_values[i] = {static_cast<int64_t>(batch.num_rows()),
-      column.validity.size() ? -1 : 0, static_cast<int64_t>(column.offset), 2, 0,
-      child->buffers.data(), nullptr, nullptr, ReleaseExport, child.get()};
+                              column.validity.size() ? -1 : 0,
+                              static_cast<int64_t>(column.offset),
+                              static_cast<int64_t>(child->buffers.size()),
+                              0,
+                              child->buffers.data(),
+                              nullptr,
+                              nullptr,
+                              ReleaseExport,
+                              child.get()};
     child.release();
     state->children.push_back(&state->child_values[i]);
   }

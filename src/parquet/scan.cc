@@ -192,6 +192,7 @@ uint64_t State::ReductionWorkingBytes(uint64_t cap) const {
 uint64_t ReductionWorkingBytes(const FileMetadata& metadata,
     std::span<const std::size_t> selected, std::size_t eager_columns,
     std::size_t output_columns, std::size_t contexts, uint64_t cap) {
+  for (auto c : selected) if (metadata.schema.fields[c].type == Type::Utf8) return cap;
   uint64_t largest_group = 0;
   for (const auto& group : metadata.groups) {
     if (!group.rows) continue;

@@ -8,7 +8,7 @@
 
 namespace quixote::detail {
 enum class Op { Column, Literal, Add, Multiply, Less, Equal, Sum, Count, CountRows, Alias, LessEqual,
-                Subtract, NotEqual, And, Or, Not, IsNull, IsNotNull };
+                Divide, Negate, Cast, Avg, Min, Max, Subtract, NotEqual, And, Or, Not, IsNull, IsNotNull };
 struct ExprNode {
   Op op;
   std::string name;
@@ -29,6 +29,7 @@ struct BoundExpr {
   int64_t value = 0;
   std::shared_ptr<const BoundExpr> left, right;
   Int128 decimal = 0;
+  std::string text;
 };
 struct BoundPlan {
   Schema schema;

@@ -74,6 +74,14 @@ int main(int argc, char** argv) {
   using namespace quixote;
   CHECK(argc == 2);
   const std::filesystem::path root(argv[1]);
+  {
+    auto runtime = MakeTestRuntime({1, 1, 16 << 20});
+    Session session(runtime, 8 << 20);
+    auto scan = ScanParquet(session, (root.parent_path() / "tpch_q6.parquet").string());
+    auto result = scan.Filter(Col("l_comment").Equal(LitUtf8("synthetic Q6 boundary fixture")))
+                      .GroupBy({Col("l_returnflag"), Col("l_linestatus")}, {CountRows()}).Collect();
+    CHECK(Values(result, 2) == (std::vector<Cell>{11}));
+  }
   std::ifstream cases(root / "cases.txt");
   CHECK(cases.good());
   std::string name, outcome;

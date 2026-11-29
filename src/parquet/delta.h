@@ -12,6 +12,7 @@ class DeltaDecoder {
   void Read(std::span<int32_t> out);
   void Read(std::span<int64_t> out);
   void Skip(uint32_t count);
+  std::span<const uint8_t> tail() const { return input_; }
   uint32_t remaining() const { return remaining_; }
  private:
   uint64_t Varint(unsigned bits);

@@ -9,6 +9,12 @@ namespace quixote {
 Expr::Expr(std::shared_ptr<const detail::ExprNode> node) : node_(std::move(node)) {}
 Expr Col(std::string name) { return detail::ExprAccess::Make({detail::Op::Column, std::move(name)}); }
 Expr Lit(int64_t value) { return detail::ExprAccess::Make({detail::Op::Literal, {}, value}); }
+Expr Lit(double value) {
+  return detail::ExprAccess::Make({detail::Op::Literal, {}, std::bit_cast<int64_t>(value), Type::Float64});
+}
+Expr LitUtf8(std::string_view value) {
+  return detail::ExprAccess::Make({detail::Op::Literal, std::string(value), 0, Type::Utf8});
+}
 Expr Lit(bool value) { return detail::ExprAccess::Make({detail::Op::Literal, {}, value, Type::Boolean}); }
 Expr Lit(std::chrono::sys_days value) {
   const auto days = value.time_since_epoch().count();
@@ -32,6 +38,16 @@ Expr Expr::Subtract(Expr other) const {
 Expr Expr::Multiply(Expr other) const {
   return detail::ExprAccess::Make({detail::Op::Multiply, {}, 0, Type::Int64, node_, other.node_});
 }
+Expr Expr::Divide(Expr other) const {
+  return detail::ExprAccess::Make({detail::Op::Divide, {}, 0, Type::Float64, node_, other.node_});
+}
+Expr Expr::Greater(Expr other) const { return other.Less(*this); }
+Expr Expr::GreaterEqual(Expr other) const { return other.LessEqual(*this); }
+Expr Expr::Cast(Type type) const { return detail::ExprAccess::Make({detail::Op::Cast, {}, 0, type, node_}); }
+Expr Expr::Negate() const { return detail::ExprAccess::Make({detail::Op::Negate, {}, 0, Type::Int64, node_}); }
+Expr Expr::Avg() const { return detail::ExprAccess::Make({detail::Op::Avg, {}, 0, Type::Int64, node_}); }
+Expr Expr::Min() const { return detail::ExprAccess::Make({detail::Op::Min, {}, 0, Type::Int64, node_}); }
+Expr Expr::Max() const { return detail::ExprAccess::Make({detail::Op::Max, {}, 0, Type::Int64, node_}); }
 Expr Expr::Less(Expr other) const {
   return detail::ExprAccess::Make({detail::Op::Less, {}, 0, Type::Int64, node_, other.node_});
 }
@@ -84,28 +100,44 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction) {
     result->type = node.type;
     binding.field.type = node.type;
     binding.field.name = node.type == Type::Boolean ? (node.value ? "true" : "false") : std::to_string(node.value);
+    if (node.type == Type::Utf8) binding.field.name = result->text = node.name;
+    if (node.type == Type::Float64) binding.field.name = std::to_string(std::bit_cast<double>(node.value));
     if (node.type == Type::Date32) binding.field.name = "date32(" + binding.field.name + ")";
     if (node.type.id() == TypeId::Decimal128) binding.field.name = DecimalString(node.decimal, node.type.scale());
     return binding;
   }
-  if (node.op == Op::Sum || node.op == Op::Count || node.op == Op::CountRows) {
+  const auto numeric = [](Type t) { return t == Type::Int32 || t == Type::Int64 || t == Type::Float64 || t.id() == TypeId::Decimal128; };
+  if (node.op == Op::Avg || node.op == Op::Min || node.op == Op::Max || node.op == Op::Sum || node.op == Op::Count || node.op == Op::CountRows) {
     if (!reduction) throw EngineError(ErrorCode::Invalid, "reductions must be top-level select expressions");
     binding.aggregate = true;
     if (node.op == Op::CountRows) binding.field.name = "count_rows()";
     else {
       auto child = Bind(*node.left, input, false);
-      if (node.op == Op::Sum && child.field.type != Type::Int64 && child.field.type.id() != TypeId::Decimal128) {
-        throw EngineError(ErrorCode::Type, "sum requires int64 or decimal input");
+      if ((node.op == Op::Avg || node.op == Op::Sum) && !numeric(child.field.type)) {
+        throw EngineError(ErrorCode::Type, "sum and avg require numeric input");
       }
       if (node.op == Op::Sum && child.field.type.id() == TypeId::Decimal128)
         result->type = binding.field.type = Type::Decimal128(38, child.field.type.scale());
+      if (node.op == Op::Avg || (node.op == Op::Sum && child.field.type == Type::Float64))
+        result->type = binding.field.type = Type::Float64;
+      if (node.op == Op::Min || node.op == Op::Max) result->type = binding.field.type = child.field.type;
       result->left = child.expr;
-      binding.field.name = (node.op == Op::Sum ? "sum(" : "count(") + child.field.name + ")";
+      binding.field.name = (node.op == Op::Sum ? "sum(" : node.op == Op::Avg ? "avg(" : node.op == Op::Min ? "min(" : node.op == Op::Max ? "max(" : "count(") + child.field.name + ")";
     }
-    result->nullable = binding.field.nullable = node.op == Op::Sum;
+    result->nullable = binding.field.nullable = node.op != Op::Count && node.op != Op::CountRows;
     return binding;
   }
   auto left = Bind(*node.left, input, false);
+  if (node.op == Op::Negate || node.op == Op::Cast) {
+    if (node.op == Op::Cast && left.field.type == node.type) return left;
+    if (!numeric(left.field.type) || (node.op == Op::Cast && !numeric(node.type)))
+      throw EngineError(ErrorCode::Type, "numeric operand required");
+    result->left = left.expr;
+    result->type = binding.field.type = node.op == Op::Cast ? node.type : left.field.type;
+    result->nullable = binding.field.nullable = left.field.nullable;
+    binding.field.name = (node.op == Op::Cast ? "cast(" : "negate(") + left.field.name + ")";
+    return binding;
+  }
   if (node.op == Op::Not || node.op == Op::IsNull || node.op == Op::IsNotNull) {
     if (node.op == Op::Not && left.field.type != Type::Boolean)
       throw EngineError(ErrorCode::Type, "not requires a boolean operand");
@@ -127,19 +159,19 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction) {
     binding.field.name = "(" + left.field.name + (node.op == Op::And ? " & " : " | ") + right.field.name + ")";
     return binding;
   }
-  const bool arithmetic = node.op == Op::Add || node.op == Op::Subtract || node.op == Op::Multiply;
+  const bool arithmetic = node.op == Op::Divide || node.op == Op::Add || node.op == Op::Subtract || node.op == Op::Multiply;
   const bool decimals = left.field.type.id() == TypeId::Decimal128 && right.field.type.id() == TypeId::Decimal128;
   if (!decimals && (left.field.type != right.field.type ||
-      (arithmetic && left.field.type != Type::Int64) ||
+      (arithmetic && !numeric(left.field.type)) ||
       (!arithmetic && node.op != Op::Equal && node.op != Op::NotEqual &&
-       left.field.type != Type::Int64 && left.field.type != Type::Date32))) {
+       !numeric(left.field.type) && left.field.type != Type::Utf8 && left.field.type != Type::Date32))) {
     throw EngineError(ErrorCode::Type, "expression operand types do not match");
   }
   result->left = left.expr;
   result->right = right.expr;
   result->type = binding.field.type =
-      arithmetic ? Type::Int64 : Type::Boolean;
-  if (decimals && arithmetic) {
+      node.op == Op::Divide ? Type::Float64 : arithmetic ? left.field.type : Type::Boolean;
+  if (decimals && arithmetic && node.op != Op::Divide) {
     const auto lhs = left.field.type, rhs = right.field.type;
     const auto scale = node.op == Op::Multiply ? lhs.scale() + rhs.scale() : std::max(lhs.scale(), rhs.scale());
     if (scale > 38) throw EngineError(ErrorCode::NotImplemented, "decimal result scale exceeds38");
@@ -149,7 +181,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction) {
   }
   result->nullable = binding.field.nullable = left.field.nullable || right.field.nullable;
   const auto* symbol = node.op == Op::Add ? " + " : node.op == Op::Subtract ? " - " :
-                       node.op == Op::Multiply ? " * " : node.op == Op::NotEqual ? " != " :
+                       node.op == Op::Divide ? " / " : node.op == Op::Multiply ? " * " : node.op == Op::NotEqual ? " != " :
                        node.op == Op::Less ? " < " : node.op == Op::LessEqual ? " <= " : " == ";
   binding.field.name = "(" + left.field.name + symbol + right.field.name + ")";
   return binding;
@@ -176,9 +208,6 @@ BoundPlan BindInput(const Schema& schema) {
   BoundPlan plan{schema};
   for (std::size_t i = 0; i < schema.fields.size(); ++i) {
     const auto& field = schema.fields[i];
-    if (field.type != Type::Int64 && field.type != Type::Boolean && field.type != Type::Date32 && field.type.id() != TypeId::Decimal128) {
-      throw EngineError(ErrorCode::Type, "unsupported field type");
-    }
     plan.values.push_back(std::make_shared<BoundExpr>(BoundExpr{Op::Column, field.type, field.nullable, i}));
   }
   return plan;

@@ -371,3 +371,33 @@ def test_simd_build_audit_when_dev_build_present():
     if report.platform_arch in ("x86_64", "amd64"):
         assert len(report.avx2_objects) >= 3
         assert all(count > 0 for count in report.avx2_objects.values())
+
+
+def test_q1_cutoff_nulls_and_decimal_scales(tmp_path):
+    import os
+
+    if not os.getenv("QUIXOTE_TEST_PARQUET"):
+        pytest.skip("requires Parquet")
+    pa, _, execute, _, _ = _require_eval()
+    import pyarrow.parquet as pq
+    from benchmarks.tpch.queries import q01
+
+    amount = pa.decimal128(15, 2)
+    data = pa.table({
+        "l_shipdate": [dt.date(1998, 9, 2), dt.date(1998, 9, 1), dt.date(1998, 9, 3)],
+        "l_returnflag": ["R", "R", "A"], "l_linestatus": ["O", "O", "F"],
+        "l_quantity": pa.array([Decimal("2.00"), None, Decimal("1.00")], amount),
+        "l_extendedprice": pa.array([Decimal("10.00"), Decimal("20.00"), None], amount),
+        "l_discount": pa.array([Decimal("0.05"), None, None], amount),
+        "l_tax": pa.array([Decimal("0.07"), None, None], amount),
+    })
+    lineitem = tmp_path / "lineitem.parquet"
+    pq.write_table(data, lineitem, compression="zstd")
+    result, _, _ = execute(q01, tmp_path, {lineitem.resolve()}, cpu_threads=1, io_threads=1,
+                           memory_limit="64 MiB", query_memory_limit="32 MiB")
+    assert result.to_pydict() == {
+        "l_returnflag": ["R"], "l_linestatus": ["O"], "sum_qty": [Decimal("2")],
+        "sum_base_price": [Decimal("30")], "sum_disc_price": [Decimal("9.50")],
+        "sum_charge": [Decimal("10.165")], "avg_qty": [2.], "avg_price": [15.],
+        "avg_disc": [0.05], "count_order": [2]}
+    assert result.column("sum_charge").type == pa.decimal128(38, 6)

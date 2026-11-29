@@ -1,7 +1,7 @@
 # Queries
 
-Queries support flat nullable int64, boolean, Date32 and decimal128 columns, filtering, projection,
-and scalar or grouped sum/count reductions. **An empty or all-null sum returns null.**
+Queries support flat nullable Int32, Int64, Float64, Utf8, Boolean, Date32 and Decimal128 columns, filtering, projection,
+and scalar or grouped sum, count, average, minimum and maximum reductions. **An empty or all-null sum returns null.**
 Polars returns zero for that case. Counts return zero.
 
 Given an immutable input `Table`, the native API is:
@@ -40,9 +40,9 @@ without materializing an intermediate batch for each logical operator.
 `Query::schema()` returns the bound output schema without executing. The reference
 is valid for the query's lifetime.
 
-- `Add`, `Subtract`, `Multiply` and `Sum` accept int64 and decimals. `Less` and `LessEqual` accept
-  int64, Date32 or decimal operands. `Equal` and `NotEqual` also accept matching booleans. There are no
-  implicit casts.
+- Integer, Float64 and decimal operands support arithmetic, sum and average.
+  Division and average return Float64. Use `Cast` to convert numeric operands
+  before combining different types. UTF-8 comparisons and extrema use byte order.
 - Date32 stores signed 32-bit days since 1970-01-01. Use
   `Lit(std::chrono::sys_days{std::chrono::year{1994}/1/1})` for a C++ date literal.
   Dates support comparisons, grouping keys and counts; arithmetic and date sums
@@ -64,7 +64,7 @@ is valid for the query's lifetime.
   then interpret the resulting bits as int64. They do not invoke signed-overflow behavior.
 - `Count` counts non-null values, including false booleans. `CountRows` counts
   every selected row. Scalar reductions return one row, including on empty input.
-- `GroupBy` accepts one or more int64/boolean/Date32 key expressions. Null keys group
+- `GroupBy` accepts integer, Float64, Utf8, Boolean and Date32 key expressions. Null keys group
   together, separately from zero/false. Output contains keys then aggregates,
   with unspecified group order. Empty input returns zero groups; an empty
   aggregate list returns distinct keys. Each group's sum/count follows the
@@ -177,7 +177,7 @@ thread; bytes and embedded NUL characters are rejected.
 `query.schema`, `result.schema`, `batch.schema` and an open `stream.schema`
 return independent, read-only schema snapshots. Inspection does not pull input
 or import PyArrow. `schema.fields` is a tuple of `Field` values with `name`,
-`type`, `nullable` and `metadata`. Compare types with `qe.Type.int64`,
+`type`, `nullable` and `metadata`. Compare types with `qe.Type.int32`, `qe.Type.int64`, `qe.Type.float64`, `qe.Type.utf8`,
 `qe.Type.boolean`, `qe.Type.date32` or `qe.Type.decimal128(precision, scale)`;
 `type.id` uses `qe.TypeId`. Metadata is an ordered tuple of `(bytes, bytes)`
 pairs, preserving duplicate keys and binary values. Descriptors compare by value

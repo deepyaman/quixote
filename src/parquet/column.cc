@@ -2,6 +2,8 @@
 // Flat level/dictionary initialization adapted from Apache Arrow column_reader.cc,
 // pin 9b34c4a6a8856212b885f6a1e934795af04f3192. See docs/provenance.md.
 #include "column.h"
+#include "utf8.h"
+#include "kernels.h"
 #include "../task_trace.h"
 #include "decimal.h"
 #include "vendor/parquet/parquet_types.h"
@@ -87,7 +89,9 @@ ColumnReader::ColumnReader(std::shared_ptr<QueryBudget> budget, ZstdDecoder& dec
     Codec codec, ValueEncoding encoding)
     : budget_(std::move(budget)), decoder_(decoder), codec_(codec), type_(type), encoding_(encoding), rows_left_(rows),
       nullable_(nullable) {
-  if ((type != Type::Int64 && type != Type::Date32 && type.id() != TypeId::Decimal128) ||
+  if (type == Type::Utf8 && !encoding.bytes) return;
+  if ((type != Type::Int32 && type != Type::Float64 && type != Type::Int64 && type != Type::Date32 &&
+       type.id() != TypeId::Decimal128) ||
       !encoding.bytes || encoding.bytes > 16 ||
       (!encoding.big_endian && encoding.bytes != 4 && encoding.bytes != 8))
     throw EngineError(ErrorCode::Type, "unsupported Parquet column type");
@@ -163,6 +167,14 @@ void ColumnReader::FinishPage(Page page) {
   const auto* data = reinterpret_cast<const uint8_t*>(page_.data());
   const auto bytes = static_cast<int32_t>(page_.size());
   if (dictionary) {
+    if (type_ == Type::Utf8) {
+      string_dictionary_ =
+          DecodeStringPage({data, page_.size()}, page.num_values, format::Encoding::PLAIN);
+      if (string_count_ != uint32_t(page.num_values)) Invalid("string dictionary length mismatch");
+      dictionary_size_ = page.num_values;
+      seen_dictionary_ = true;
+      return;
+    }
     const auto dictionary_bytes = uint64_t(page.num_values) * encoding_.bytes;
     if (dictionary_bytes > page_.size()) Invalid("truncated Parquet dictionary");
     dictionary_ = page_.Slice(0, dictionary_bytes);
@@ -191,9 +203,19 @@ void ColumnReader::FinishPage(Page page) {
   }
   plain_ = nullptr;
   delta_active_ = false;
+  dictionary_indices_ = page.encoding == format::Encoding::RLE_DICTIONARY ||
+                        page.encoding == format::Encoding::PLAIN_DICTIONARY;
+  if (type_ == Type::Utf8 && !dictionary_indices_) {
+    strings_ = DecodeStringPage({data + levels_bytes, size_t(bytes - levels_bytes)}, page.num_values,
+                                page.encoding);
+    string_index_ = 0;
+    borrowed_ = false;
+    return;
+  }
   switch (page.encoding) {
     case format::Encoding::DELTA_BINARY_PACKED:
-      if (encoding_.big_endian || encoding_.bytes > 8) Invalid("Parquet delta encoding requires integer storage");
+      if (type_ == Type::Float64 || encoding_.big_endian || encoding_.bytes > 8)
+        Invalid("Parquet delta encoding requires integer storage");
       delta_.Reset({data + levels_bytes, std::size_t(bytes - levels_bytes)}, encoding_.bytes * 8, page.num_values);
       if (v2 && delta_.remaining() != uint32_t(page.num_values - page.num_nulls))
         Invalid("Parquet delta count disagrees with V2 null count");
@@ -268,6 +290,7 @@ int ColumnReader::ReadLevels(int count, std::pmr::vector<int16_t>& levels) {
 }
 
 Column ColumnReader::Read(uint32_t count, std::pmr::vector<int16_t>& levels) {
+  if (type_ == Type::Utf8) return ReadStrings(count, levels);
   switch (StorageWidth()) {
     case 4: return ReadTyped<int32_t>(count, levels);
     case 8: return ReadTyped<int64_t>(count, levels);
@@ -318,6 +341,8 @@ Column ColumnReader::ReadTyped(uint32_t count, std::pmr::vector<int16_t>& levels
 Column ColumnReader::ReadSelected(uint32_t count, std::span<const uint32_t> selection,
     std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices) {
   if (selection.size() == count) return Read(count, levels);
+  if (type_ == Type::Utf8)
+    return GatherColumn(budget_, {"", type_, nullable_}, ReadStrings(count, levels), selection);
   switch (StorageWidth()) {
     case 4: return ReadSelectedTyped<int32_t>(count, selection, levels, indices);
     case 8: return ReadSelectedTyped<int64_t>(count, selection, levels, indices);
@@ -394,5 +419,89 @@ Column ColumnReader::ReadSelectedTyped(uint32_t count, std::span<const uint32_t>
   page_left_ -= count;
   rows_left_ -= count;
   return {std::move(values).Freeze(), std::move(validity).Freeze(), 0, PrivateWidth()};
+}
+}  // namespace quixote::detail::parquet_scan
+
+namespace quixote::detail::parquet_scan {
+Column ColumnReader::DecodeStringPage(std::span<const uint8_t> data, uint32_t rows, int encoding) {
+  BudgetResource scratch(budget_);
+  if (encoding == format::Encoding::PLAIN) {
+    std::pmr::vector<StringValue> values(&scratch);
+    while (!data.empty()) {
+      if (values.size() == rows || data.size() < 4) Invalid("invalid PLAIN string count or length");
+      uint32_t size;
+      std::memcpy(&size, data.data(), 4);
+      if constexpr (std::endian::native == std::endian::big) size = __builtin_bswap32(size);
+      data = data.subspan(4);
+      if (size > data.size()) Invalid("truncated PLAIN string");
+      values.emplace_back(std::string_view(reinterpret_cast<const char*>(data.data()), size));
+      data = data.subspan(size);
+    }
+    string_count_ = values.size();
+    return MakeStrings(budget_, values.size(), [&](size_t i) { return values[i]; });
+  }
+  if (encoding != format::Encoding::DELTA_LENGTH_BYTE_ARRAY &&
+      encoding != format::Encoding::DELTA_BYTE_ARRAY)
+    throw EngineError(ErrorCode::NotImplemented, "unsupported Parquet string encoding");
+  auto lengths = [&] {
+    DeltaDecoder decoder;
+    decoder.Reset(data, 32, rows);
+    std::pmr::vector<int32_t> result(decoder.remaining(), &scratch);
+    decoder.Read(result);
+    data = decoder.tail();
+    return result;
+  };
+  std::pmr::vector<int32_t> prefixes(&scratch);
+  const bool prefix_encoded = encoding == format::Encoding::DELTA_BYTE_ARRAY;
+  if (prefix_encoded) prefixes = lengths();
+  auto suffixes = lengths();
+  string_count_ = suffixes.size();
+  if (prefix_encoded && prefixes.size() != suffixes.size()) Invalid("delta string count mismatch");
+  auto offsets = MutableBuffer::Allocate(budget_, CheckedSize(suffixes.size() + 1, 4));
+  auto* ends = reinterpret_cast<int32_t*>(offsets.data());
+  ends[0] = 0;
+  int64_t previous = 0, suffix_bytes = 0;
+  for (size_t i = 0; i < suffixes.size(); ++i) {
+    auto prefix = prefix_encoded ? prefixes[i] : 0;
+    auto suffix = suffixes[i];
+    if (prefix < 0 || prefix > previous || suffix < 0) Invalid("invalid delta string length");
+    previous = int64_t(prefix) + suffix;
+    if (previous > INT32_MAX - ends[i]) Invalid("delta string offsets overflow");
+    ends[i + 1] = ends[i] + previous;
+    suffix_bytes += suffix;
+  }
+  if (uint64_t(suffix_bytes) != data.size()) Invalid("delta string payload size mismatch");
+  auto values = MutableBuffer::Allocate(budget_, ends[suffixes.size()]);
+  for (size_t i = 0; i < suffixes.size(); ++i) {
+    auto prefix = prefix_encoded ? prefixes[i] : 0;
+    if (prefix) std::memcpy(values.data() + ends[i], values.data() + ends[i - 1], prefix);
+    if (suffixes[i]) std::memcpy(values.data() + ends[i] + prefix, data.data(), suffixes[i]);
+    data = data.subspan(suffixes[i]);
+  }
+  return {std::move(values).Freeze(), {}, 0, 0, std::move(offsets).Freeze()};
+}
+
+Column ColumnReader::ReadStrings(uint32_t count, std::pmr::vector<int16_t>& levels) {
+  if (!count || count > rows_left_ || count > page_left_) Invalid("invalid Parquet string row count");
+  auto present = ReadLevels(count, levels);
+  BudgetResource scratch(budget_);
+  std::pmr::vector<uint32_t> indices(&scratch);
+  if (dictionary_indices_) {
+    indices.resize(present);
+    ReadIndices(indices);
+  } else if (uint32_t(present) > string_count_ - string_index_ ||
+             (count == page_left_ && uint32_t(present) != string_count_ - string_index_)) {
+    Invalid("Parquet string count disagrees with definition levels");
+  }
+  uint32_t next = 0;
+  std::pmr::vector<StringValue> values(count, &scratch);
+  for (size_t i = 0; i < count; ++i) {
+    if (nullable_ && !levels[i]) continue;
+    values[i] = dictionary_indices_ ? StringAt(string_dictionary_, indices[next++])
+                                    : StringAt(strings_, string_index_++);
+  }
+  rows_left_ -= count;
+  page_left_ -= count;
+  return MakeStrings(budget_, count, [&](size_t i) { return values[i]; });
 }
 }  // namespace quixote::detail::parquet_scan

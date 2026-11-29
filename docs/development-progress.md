@@ -1,8 +1,21 @@
 # Development status
 
-Updated 2026-11-19. Development uses feature branches and PRs against `main`.
+Updated 2026-11-29. Development uses feature branches and PRs against `main`.
 Frozen source/binary manifests identify tested revisions. The
 [development goal](development-goal.md) remains active as `quixote#hmn6`.
+
+**TPC-H Q1.** On Linux x86-64, the lazy Parquet query returned the four ordered
+DuckDB reference rows at SF0.01. Q6 also passed. All eight tables matched
+PyArrow row for row, both after scanning and after a Quixote Parquet write.
+The development build passed 39 native tests, the installed wheel passed
+713 Python and tool tests, and six focused native suites passed under ASan
+and UBSan.
+
+At SF0.1, five runs with four threads took a median of 44.32 ms for Q1 and
+4.40 ms for Q6. The recorded DuckDB medians were 13.74 ms and 4.94 ms.
+Other builds were active on the host. These timings are exploratory.
+Apple Silicon and the separate experimental Acero grouping branch still
+need qualification with these types.
 
 **Hash joins (2026-11-29).** Both query APIs support inner, left, semi, anti
 and cross joins. A residual predicate can inspect both sides before a probe row
@@ -52,16 +65,15 @@ Linux loses on every tested shape. The home-probe revision still loses common
 single-key cases and gives up the earlier M4 gains. The
 [design and complete ratio table](design/group-index.md#owning-query-measurements)
 record both versions. Keep the original linear table in production and as the
-control for the Acero port. No project performance
-gate advances; UTF-8, averages and complete Q1 remain open.
+control for the Acero port. The investigation did not advance a project
+performance gate.
 
-**Current functional work.** Ordered results are the first Q1 increment:
+**Ordered results.** The first Q1 increment added sorting:
 C++ `Query::Sort` and Python `sort()` support named keys, per-key direction,
 explicit null placement and stable ties for all existing types. The stage
 retains budgeted indexes and sealed batches under the existing working-budget rules,
 then copies bounded canonical output through ordinary channels. Later operators
-stay after the sort. There is no spilling, top-k or sort-speed claim. UTF-8,
-averages and full Q1 execution remain open.
+stay after the sort. There is no spilling, top-k or sort-speed claim.
 
 The new Python tests cover offsets, signed/decimal extremes, stable ties,
 post-aggregate plans, source errors through C Stream, Parquet round trips and

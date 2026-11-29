@@ -49,11 +49,13 @@ class ByteBuffer {
   std::byte* data_ = nullptr;
   std::size_t size_ = 0, capacity_ = 0;
 };
-enum ValueEncoding : uint8_t { Plain = 1, Delta = 2 };
+enum ValueEncoding : uint8_t { Plain = 1, Delta = 2, Dictionary = 4, DeltaLength = 8, DeltaBytes = 16 };
 struct ColumnSummary {
   int64_t offset, compressed = 0, uncompressed = 0;
   uint8_t encodings = Plain;
+  int64_t dictionary_bytes = 0;
 };
+void AppendDictionaryHeader(ByteBuffer&, int32_t entries, int32_t raw_size, int32_t encoded_size);
 void AppendPageHeader(ByteBuffer&, int32_t rows, int32_t nulls, int32_t levels,
     int32_t raw_values, int32_t encoded_values, bool compressed, ValueEncoding);
 void AppendFooter(ByteBuffer&, const Schema&, ParquetCompression,

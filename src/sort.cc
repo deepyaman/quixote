@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "pipeline.h"
 #include "sort.h"
+#include "kernels_ext.h"
 
 #include <algorithm>
 #include <cstring>
@@ -25,6 +26,7 @@ Int128 Value(Type type, const Column& column, uint64_t row) {
   switch (type.id()) {
     case TypeId::Boolean:
       return bits::GetBit(reinterpret_cast<const uint8_t*>(column.values.data()), column.offset + row);
+    case TypeId::Int32:
     case TypeId::Date32: return Load<int32_t>(column, row);
     case TypeId::Decimal128:
       if (column.value_width == 4) return Load<int32_t>(column, row);
@@ -84,6 +86,12 @@ class SortState {
           if (va != vb) return key.nulls_first ? !va : va;
           if (!va) continue;
           const auto type = plan_->schema.fields[key.column].type;
+          if (type == Type::Utf8 || type == Type::Float64) {
+            auto cmp = type == Type::Utf8 ? StringAt(ca,left.row)->compare(*StringAt(cb,right.row)) :
+                      FloatCompare(Load<double>(ca,left.row), Load<double>(cb,right.row));
+            if (cmp) return key.descending ? cmp > 0 : cmp < 0;
+            continue;
+          }
           const auto av = Value(type, ca, left.row), bv = Value(type, cb, right.row);
           if (av != bv) return key.descending ? av > bv : av < bv;
         }
@@ -140,6 +148,13 @@ class SortState {
     std::pmr::vector<Column> columns(resource_.get());
     for (std::size_t c = 0; c < plan_->schema.fields.size(); ++c) {
       const auto& field = plan_->schema.fields[c];
+      if (field.type == Type::Utf8) {
+        columns.push_back(MakeStrings(budget_,count,[&](size_t i) {
+          const auto& row = order_.rows[position_+i];
+          return StringAt(Columns(batches_[row.batch])[c],row.row);
+        }));
+        continue;
+      }
       const auto width = ValueBitWidth(field.type) / 8;
       auto values = MutableBuffer::Allocate(budget_, field.type == Type::Boolean ?
           (count + 7) / 8 : CheckedSize(count, width));

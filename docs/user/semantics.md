@@ -9,6 +9,9 @@ all selected rows.
 
 | Type | Operations and limits |
 | --- | --- |
+| Int32 | Arithmetic wraps modulo 2³². Sum returns Int64. |
+| Float64 | Numeric arithmetic, comparisons and reductions. All NaNs compare equal and sort after numbers in ascending order. |
+| Utf8 | Bytewise comparisons, sorting, grouping, min, max and count. |
 | Int64 | Arithmetic/sum wrap modulo 2⁶⁴ and interpret the bits as signed int64 |
 | Boolean | Comparisons, null tests, three-valued `&`/`|`/`~`, grouping/counts |
 | Date32 | Signed days since 1970-01-01; comparisons, grouping/counts, no date arithmetic/sum |
@@ -16,8 +19,9 @@ all selected rows.
 
 Decimal operations derive precision/scale and fail on overflow; sum uses
 precision 38 and preserves the input scale. There are no implicit numeric casts.
-Strings, float arithmetic, division, average and spilling are
-not implemented.
+Division and average return Float64. Average, min and max ignore nulls and
+return null for an empty or all-null input. Use `cast(type)` to convert numeric
+operands explicitly. Reducing the scale truncates toward zero.
 
 Arithmetic and comparisons with a null return null. Filters keep only true,
 non-null values.
@@ -26,7 +30,7 @@ remain null. Boolean operations evaluate both arguments. A decisive boolean
 does not suppress an arithmetic failure in the other argument; null tests also
 preserve such failures.
 
-Group keys may be int64, boolean or Date32. Null keys form their own groups.
+Group keys may be integers, Float64, Utf8, Boolean or Date32. Null keys form their own groups.
 Group order is unspecified. Filter/project/limit preserve source order, subject
 to any earlier unordered grouping. Direct column aliases retain field metadata;
 computed expressions clear it. Schema metadata survives. Duplicate output names
@@ -43,7 +47,7 @@ top-k optimization; `sort(...).limit(n)` still sorts the whole input.
 
 Both inputs must come from the same session. Use `left.join(right, on="id")`
 for shared key names, or pass `left_on` and `right_on` for different names.
-Lists match keys in order. Key types must agree. A null in any key prevents a match.
+Lists match keys in order. Join keys support Int64, Boolean, Date32 and Decimal128. Key types must agree. A null in any key prevents a match.
 
 The default inner join returns every matching pair. A left join also returns
 each unmatched left row with null right fields. Both retain all input columns.
