@@ -312,7 +312,7 @@ struct RuntimeState : MemoryObserver {
           switch (result) {
             case InvokeResult::Ready: context.phase = ExecutionContext::Phase::Ready; break;
             case InvokeResult::Waiting:
-            case InvokeResult::OutputFull:
+            case InvokeResult::OutputBlocked:
               context.phase = context.wake_pending ? ExecutionContext::Phase::Ready : ExecutionContext::Phase::Waiting;
               break;
             case InvokeResult::Finished:

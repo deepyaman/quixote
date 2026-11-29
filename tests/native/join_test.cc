@@ -142,7 +142,8 @@ void LimitedBuildWithOutstandingIO() {
   CHECK(left->calls == 2 && runtime->stats().working_live_bytes == 0);
 }
 
-void DuplicateChainBeforeLeftEOF() {
+void DuplicateChainBeforeLeftEOF(std::size_t workers, std::size_t contexts,
+                                 std::size_t left_rows, std::size_t duplicates) {
   struct LeftSource final : BatchSource {
     explicit LeftSource(Batch value) : batch(std::move(value)) {}
     const Schema& schema() const override { return batch.schema(); }
@@ -161,29 +162,35 @@ void DuplicateChainBeforeLeftEOF() {
     std::once_flag once;
   };
   static thread_local Executor* created_cpu;
-  auto runtime = RuntimeAccess::Make({1, 1, 32 << 20}, [](std::size_t workers) {
-    auto pool = MakeTestExecutor(workers);
+  auto runtime = RuntimeAccess::Make({workers, 1, 32 << 20}, [](std::size_t threads) {
+    auto pool = MakeTestExecutor(threads);
     created_cpu = pool.get();
     return pool;
   });
   auto* cpu = std::exchange(created_cpu, nullptr);
   Session session(runtime, 16 << 20);
   const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
-  auto left = std::make_shared<LeftSource>(FixtureBatch(schema, {{1, 1}}));
+  const Schema left_schema{{{"k", Type::Int64, false, {}}, {"id", Type::Int64, false, {}}}, {}};
+  std::vector<Cell> ids(left_rows);
+  for (std::size_t i = 0; i < left_rows; ++i) ids[i] = i;
+  auto left = std::make_shared<LeftSource>(FixtureBatch(left_schema, {std::vector<Cell>(left_rows, 1), ids}));
   auto right = session.FromTable(Table::FromBatches(schema,
-      {FixtureBatch(schema, {std::vector<Cell>(12000, 1)})}));
-  auto stream = session.FromSource(left).Join(right, {"k"}, {"k"}).Stream({.max_contexts = 1});
+      {FixtureBatch(schema, {std::vector<Cell>(duplicates, 1)})}));
+  auto stream = session.FromSource(left).Join(right, {"k"}, {"k"}).Stream({.max_contexts = contexts});
   CHECK(stream.WaitFor(3s));
   // Leave the first public slot full until the producer runs out of CPU work.
   cpu->Drain();
   uint64_t rows = 0;
-  while (rows < 24000) {
+  while (rows < left_rows * duplicates) {
     CHECK(stream.WaitFor(3s));
     auto batch = stream.Next();
     CHECK(batch && batch->num_rows() > 0);
-    rows += batch->num_rows();
+    for (auto id : Values(Table::FromBatches(batch->schema(), {*batch}), 1)) {
+      CHECK(id == static_cast<int64_t>(rows / duplicates));
+      ++rows;
+    }
   }
-  CHECK(rows == 24000);
+  CHECK(rows == left_rows * duplicates);
   CHECK(left->reading_eof.get_future().wait_for(3s) == std::future_status::ready);
   left->AllowEOF();
   CHECK(stream.WaitFor(3s) && !stream.Next());
@@ -229,7 +236,11 @@ void DuplicateChainAcrossBatches() {
 int main() {
   CancelDuringBuild();
   LimitedBuildWithOutstandingIO();
-  DuplicateChainBeforeLeftEOF();
+  DuplicateChainBeforeLeftEOF(1, 1, 2, 12000);
+  // Two contexts take turns on the worker. The later range must wait while
+  // the earlier range emits several batches of matches.
+  DuplicateChainBeforeLeftEOF(1, 2, 65536, 8);
+  DuplicateChainBeforeLeftEOF(2, 2, 65536, 8);
   DuplicateChainAcrossBatches();
   const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, false, {}}}, {}};
   for (std::size_t workers : {1, 4}) {

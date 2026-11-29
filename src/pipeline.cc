@@ -160,12 +160,12 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
           return result;
         }
         Finish();
-        if (!finished_) return InvokeResult::OutputFull;
+        if (!finished_) return InvokeResult::OutputBlocked;
       }
       if (finished_) {
         std::lock_guard output_lock(output_->mutex);
         if (output_->failed) return InvokeResult::Cancelled;
-        if (collect_ || output_->batch) return InvokeResult::OutputFull;
+        if (collect_ || output_->batch) return InvokeResult::OutputBlocked;
         output_->finished = true;
         output_->Notify();
         return InvokeResult::Finished;
@@ -173,7 +173,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       if (!plan_->aggregate) {
         std::lock_guard output_lock(output_->mutex);
         if (!ordered_.available(index) || ordered_.full(output_->batch ? 1 : 0))
-          return output_->batch ? InvokeResult::OutputFull : InvokeResult::Waiting;
+          return output_->batch ? InvokeResult::OutputBlocked : InvokeResult::Waiting;
       }
       if (scan_) {
         if (locals_[index].finished) return InvokeResult::Waiting;
@@ -438,7 +438,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     }
     std::lock_guard output_lock(output_->mutex);
     if (output_->failed) return InvokeResult::Cancelled;
-    if (output_->batch) return InvokeResult::OutputFull;
+    if (output_->batch) return InvokeResult::OutputBlocked;
     const auto count = std::min<std::size_t>(32768, target.size() - group_output_);
     if (count) {
       auto batch = ReduceGroups(budget_, resource_.get(), *plan_, target, group_output_, count);
@@ -666,9 +666,9 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       if (result == InvokeResult::Ready || result == InvokeResult::Cancelled) return result;
       if (last && result == InvokeResult::Finished) return result;
       if (query.IsTerminal()) return InvokeResult::Cancelled;
-      // The consumer must drain this output before the stage needs more input.
-      // Starting an upstream read here could tie up its only runnable context.
-      if (result == InvokeResult::OutputFull) { i = stage.begin; continue; }
+      // A context waiting to publish must remain available when the output
+      // slot opens or the preceding range finishes. Skip its input stages.
+      if (result == InvokeResult::OutputBlocked) { i = stage.begin; continue; }
       // At a subtree boundary the next stage belongs to a sibling. A channel
       // wait can fall through, but a context with a pending read must yield.
       if (result == InvokeResult::Waiting && i == stage.begin && i != 0 &&

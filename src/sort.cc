@@ -96,7 +96,7 @@ class SortState {
     {
       std::lock_guard lock(output_->mutex);
       if (output_->failed) return InvokeResult::Cancelled;
-      if (output_->batch) return InvokeResult::OutputFull;
+      if (output_->batch) return InvokeResult::OutputBlocked;
     }
     if (position_ < order_.rows.size()) {
       const auto count = std::min<std::size_t>(32768, order_.rows.size() - position_);

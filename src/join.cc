@@ -259,10 +259,12 @@ class JoinState {
     {
       std::lock_guard lock(mutex_);
       if (local.left && (local.pending || local.lane == local.count)) {
-        if (local.ordinal != publish_) return InvokeResult::Waiting;
+        // This context owns the range until its turn to publish. Advancing
+        // publish_ wakes it, provided it hasn't started an unrelated read.
+        if (local.ordinal != publish_) return InvokeResult::OutputBlocked;
         if (local.pending) {
           std::lock_guard out(output.mutex);
-          if (output.batch) return InvokeResult::OutputFull;
+          if (output.batch) return InvokeResult::OutputBlocked;
           output.batch.swap(local.pending);
           output.Notify();
         }

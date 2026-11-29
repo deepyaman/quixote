@@ -281,8 +281,10 @@ a columnar batch store and a SwissTable with duplicate chains. The left child
 starts after the build completes. Probe contexts take left-row ranges in order,
 look up composite keys in minibatches and resume duplicate expansion across
 invocations. Each context can hold one pending output batch. A range ordinal
-orders publication even when probes complete out of order. Both children,
-the index and all probe contexts share the query's admission and budget.
+orders publication even when probes complete out of order. A context waiting
+for its ordinal or for output capacity keeps its pending range and yields
+without starting another input read. Both children, the index and all probe
+contexts share the query's admission and budget.
 A downstream limit stops the stages in its own input subtree.
 
 `Limit(uint64_t rows)` / Python `limit(n)` is an ordered stage boundary. Later

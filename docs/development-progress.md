@@ -10,12 +10,13 @@ qualifies for semi/anti output. The build and probe share admission with upstrea
 and downstream stages. The portable Acero table and its AVX2/NEON starting-block
 filters serve join lookup. Grouping keeps its existing production implementation.
 
-Linux x86-64 checks passed with the installed wheel (722 Python/tool tests),
-the native plain-pool build (40 tests), the oneTBB-enabled build (62 tests), and
-fatal ASan/UBSan on the join and query suites. SF0.01 Q6 matched its golden result
-at one and four workers. The build audit detected AVX2 in the SwissTable object
-and none in baseline objects. Join performance and native Apple execution remain
-unmeasured for this source.
+Linux x86-64 checks passed with the installed wheel (728 Python/tool tests) and
+the oneTBB-enabled build (62 native tests). With a blocked left read, two probe
+contexts delivered all 524,288 matches in order across 100 runs on each executor.
+SF0.01 Q6 matched its golden result with four workers. The build audit detected
+AVX2 in the SwissTable object and none in baseline objects. The earlier
+`ee02c12` join and query suites passed fatal ASan/UBSan. Join performance and
+native Apple execution remain unmeasured for this revision.
 
 **Grouping index investigation.** PR #3 merged as `1f7d1a9`. PRs #4, #5, #6
 and #8 are merged through `abe4d4c`, preserving the fingerprint/SSE2/NEON experiment,
