@@ -24,6 +24,8 @@ foreach(root IN LISTS quixote_tool_roots)
   list(APPEND quixote_mold_hints "${root}/prefix/mold/bin")
 endforeach()
 
+option(QUIXOTE_DEVELOPER_MODE "Check local build storage before development builds" OFF)
+
 # Cache compilation without changing optimization flags or debug paths.
 find_program(QUIXOTE_CCACHE NAMES ccache
   HINTS ${quixote_ccache_hints})
@@ -32,15 +34,24 @@ if(QUIXOTE_CCACHE)
   if("$ENV{GITHUB_ACTIONS}" STREQUAL "true")
     set(quixote_ccache_max_size 2GiB)
   endif()
+  set(quixote_ccache_launcher
+    "${QUIXOTE_CCACHE}"
+    "max_size=${quixote_ccache_max_size}"
+    "compiler_check=content")
+  if(QUIXOTE_DEVELOPER_MODE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    add_compile_options(
+      "-fdebug-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=."
+      "-fdebug-prefix-map=${CMAKE_CURRENT_BINARY_DIR}=build")
+    list(APPEND quixote_ccache_launcher
+      "hash_dir=false"
+      "base_dir=${CMAKE_CURRENT_SOURCE_DIR}")
+  endif()
   foreach(language C CXX)
     if(NOT DEFINED CMAKE_${language}_COMPILER_LAUNCHER)
-      set(CMAKE_${language}_COMPILER_LAUNCHER
-        "${QUIXOTE_CCACHE};max_size=${quixote_ccache_max_size};compiler_check=content;hash_dir=false;base_dir=${CMAKE_CURRENT_SOURCE_DIR}")
+      set(CMAKE_${language}_COMPILER_LAUNCHER "${quixote_ccache_launcher}")
     endif()
   endforeach()
 endif()
-
-option(QUIXOTE_DEVELOPER_MODE "Check local build storage before development builds" OFF)
 if(QUIXOTE_DEVELOPER_MODE)
   if(NOT QUIXOTE_CCACHE)
     message(FATAL_ERROR "Development builds require ccache; see docs/development.md")

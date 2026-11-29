@@ -8,25 +8,97 @@ import re
 import shutil
 import subprocess
 
-AVX2_REGISTER_RE = re.compile(r"\b[yz]mm\d+\b")
+# Match objdump -d x86-64 lines: "<addr>: <hex bytes> <mnemonic> <operands>"
+X86_INSN_LINE_RE = re.compile(
+    r"^\s*[0-9a-f]+:\s+(?:[0-9a-f]{2}\s+)+\s*([a-z][a-z0-9]*)\b(.*)$",
+    re.MULTILINE,
+)
+
+# Non-AVX legacy/VMX instructions whose mnemonics start with 'v'.
+NON_AVX_V_MNEMONICS = frozenset(
+    {
+        "verr",
+        "verw",
+        "vmcall",
+        "vmclear",
+        "vmfunc",
+        "vmlaunch",
+        "vmload",
+        "vmmcall",
+        "vmptrld",
+        "vmptrst",
+        "vmread",
+        "vmresume",
+        "vmrun",
+        "vmsave",
+        "vmwrite",
+        "vmxoff",
+        "vmxon",
+    }
+)
+
+# Mnemonics introduced by AVX2 even when operating on XMM registers.
+AVX2_EXPLICIT_PREFIXES = (
+    "vpbroadcast",
+    "vpgather",
+    "vgather",
+    "vperm2i128",
+    "vpermq",
+    "vpermd",
+    "vpermpd",
+    "vpermps",
+    "vextracti128",
+    "vinserti128",
+    "vpmaskmov",
+    "vpblendd",
+    "vpsllv",
+    "vpsrlv",
+    "vpsrav",
+)
+
+YMM_OR_ZMM_RE = re.compile(r"\b[yz]mm\d+\b")
 NEON_INSN_RE = re.compile(
     r"\b(?:cmeq|cmgt|cmge|cmhi|cmhs|addv|uaddlv|tbl|tbx|ld1|st1|zip1|zip2|uzp1|uzp2|bic|orr|and|eor)\s+v\d+\."
 )
 
-# Files that legitimately use baseline NEON or AVX2 dispatch pairs.
-# Every *_avx2.cc in src/ must have a paired NEON implementation in src/.
+# Every *_avx2.cc in src/ must have a paired ARM64 NEON implementation in src/.
 NEON_SOURCE_MARKERS = ("<arm_neon.h>", "__aarch64__")
 
 
 @dataclass(frozen=True)
 class SimdAuditReport:
     ok: bool
+    status: str  # "pass" | "fail" | "unverified"
     platform_arch: str
     avx2_objects: dict[str, int]
     baseline_leaks: dict[str, int]
     symmetry_gaps: list[str]
     neon_objects: dict[str, int]
     errors: list[str]
+
+
+def classify_x86_disassembly(asm: str) -> tuple[int, int]:
+    """Return (avx2_count, vex_or_evex_count) from objdump -d x86-64 disassembly.
+
+    - vex_or_evex_count catches ANY AVX/AVX2/AVX-512 instruction (including XMM-only
+      instructions such as vpbroadcastq %xmm0, %xmm1) that would violate the portable
+      baseline x86-64 (SSE2) ISA contract.
+    - avx2_count counts only genuine AVX2 instructions (AVX2-only opcodes or 256-bit
+      YMM integer vector `vp*` instructions), rejecting AVX1-only float ops.
+    """
+    avx2_count = 0
+    vex_count = 0
+    for match in X86_INSN_LINE_RE.finditer(asm):
+        mnemonic = match.group(1)
+        operands = match.group(2)
+        if not mnemonic.startswith("v") or mnemonic in NON_AVX_V_MNEMONICS:
+            continue
+        vex_count += 1
+        if mnemonic.startswith(AVX2_EXPLICIT_PREFIXES):
+            avx2_count += 1
+        elif mnemonic.startswith("vp") and YMM_OR_ZMM_RE.search(operands):
+            avx2_count += 1
+    return avx2_count, vex_count
 
 
 def _disassemble(obj_path: Path) -> str:
@@ -52,8 +124,6 @@ def audit_source_symmetry(repo_root: Path) -> tuple[list[str], list[str]]:
         errors.append("no *_avx2.cc files found in src/")
         return gaps, errors
 
-    # Known pairs where the NEON implementation lives in the paired dispatcher TU
-    # (e.g. selection_avx2.cc -> kernels.cc, masked_projection_avx2.cc -> masked_projection.cc).
     explicit_pairs = {
         "selection_avx2.cc": [src_dir / "kernels.cc", src_dir / "selection_neon.cc"],
     }
@@ -90,43 +160,58 @@ def audit_build_simd(repo_root: Path, build_dir: Path | None) -> SimdAuditReport
     baseline_leaks: dict[str, int] = {}
     neon_objects: dict[str, int] = {}
 
-    if build_dir is not None:
-        core_obj_dir = build_dir / "CMakeFiles" / "quixote_core.dir" / "src"
-        if not core_obj_dir.exists():
-            errors.append(f"core object directory not found: {core_obj_dir}")
-        else:
-            objects = sorted(core_obj_dir.rglob("*.o"))
-            if not objects:
-                errors.append(f"no object files found in {core_obj_dir}")
-            for obj in objects:
-                rel = obj.relative_to(core_obj_dir).as_posix()
-                asm = _disassemble(obj)
-                if arch in ("x86_64", "amd64"):
-                    ymm_hits = len(AVX2_REGISTER_RE.findall(asm))
-                    if rel.endswith("_avx2.cc.o"):
-                        avx2_objects[rel] = ymm_hits
-                        if ymm_hits == 0:
-                            errors.append(f"{rel}: expected AVX2 ymm instructions, found 0")
-                    else:
-                        if ymm_hits > 0:
-                            baseline_leaks[rel] = ymm_hits
-                            errors.append(
-                                f"{rel}: baseline object contains {ymm_hits} AVX2 ymm references "
-                                "(violates portable x86-64 baseline)"
-                            )
-                elif arch in ("aarch64", "arm64"):
-                    neon_hits = len(NEON_INSN_RE.findall(asm))
-                    if neon_hits > 0:
-                        neon_objects[rel] = neon_hits
+    if build_dir is None:
+        status = "fail" if (gaps or errors) else "unverified"
+        if not gaps and not errors:
+            errors.append("binary SIMD audit unverified: pass --build-dir to inspect compiled objects")
+        return SimdAuditReport(
+            ok=False,
+            status=status,
+            platform_arch=arch,
+            avx2_objects=avx2_objects,
+            baseline_leaks=baseline_leaks,
+            symmetry_gaps=gaps,
+            neon_objects=neon_objects,
+            errors=errors,
+        )
 
-            if arch in ("x86_64", "amd64") and not avx2_objects:
-                errors.append("no *_avx2.cc.o objects compiled in quixote_core")
-            if arch in ("aarch64", "arm64") and not neon_objects:
-                errors.append("no NEON vector instructions detected in quixote_core objects")
+    core_obj_dir = build_dir / "CMakeFiles" / "quixote_core.dir" / "src"
+    if not core_obj_dir.exists():
+        errors.append(f"core object directory not found: {core_obj_dir}")
+    else:
+        objects = sorted(core_obj_dir.rglob("*.o"))
+        if not objects:
+            errors.append(f"no object files found in {core_obj_dir}")
+        for obj in objects:
+            rel = obj.relative_to(core_obj_dir).as_posix()
+            asm = _disassemble(obj)
+            if arch in ("x86_64", "amd64"):
+                avx2_hits, vex_hits = classify_x86_disassembly(asm)
+                if rel.endswith("_avx2.cc.o"):
+                    avx2_objects[rel] = avx2_hits
+                    if avx2_hits == 0:
+                        errors.append(f"{rel}: expected AVX2 instructions, found 0")
+                else:
+                    if vex_hits > 0:
+                        baseline_leaks[rel] = vex_hits
+                        errors.append(
+                            f"{rel}: baseline object contains {vex_hits} VEX/EVEX AVX instructions "
+                            "(violates portable x86-64 SSE2 baseline)"
+                        )
+            elif arch in ("aarch64", "arm64"):
+                neon_hits = len(NEON_INSN_RE.findall(asm))
+                if neon_hits > 0:
+                    neon_objects[rel] = neon_hits
+
+        if arch in ("x86_64", "amd64") and not avx2_objects:
+            errors.append("no *_avx2.cc.o objects compiled in quixote_core")
+        if arch in ("aarch64", "arm64") and not neon_objects:
+            errors.append("no NEON vector instructions detected in quixote_core objects")
 
     ok = not gaps and not errors
     return SimdAuditReport(
         ok=ok,
+        status="pass" if ok else "fail",
         platform_arch=arch,
         avx2_objects=avx2_objects,
         baseline_leaks=baseline_leaks,

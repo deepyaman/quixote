@@ -18,8 +18,6 @@ import sys
 import tempfile
 import time
 
-import duckdb
-
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -32,6 +30,10 @@ def sha256_file(path: Path) -> str:
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
+def _sql_string_literal(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
 def generate_dataset(
     output_dir: Path,
     scale: Decimal,
@@ -40,6 +42,8 @@ def generate_dataset(
     timing_runs: int = 3,
     force: bool = False,
 ) -> dict:
+    import duckdb
+
     output_dir = output_dir.resolve()
     manifest_path = output_dir / "manifest.json"
     if manifest_path.exists() and not force:
@@ -101,8 +105,8 @@ def generate_dataset(
             },
         ) as pq_con:
             for table in TPCH_TABLES:
-                parquet_path = (tables_dir / f"{table}.parquet").as_posix()
-                pq_con.execute(f"CREATE VIEW {table} AS SELECT * FROM read_parquet('{parquet_path}')")
+                parquet_lit = _sql_string_literal((tables_dir / f"{table}.parquet").as_posix())
+                pq_con.execute(f"CREATE VIEW {table} AS SELECT * FROM read_parquet({parquet_lit})")
 
             for qid in sorted(TPCH_SPECS):
                 sql = queries[qid]
@@ -119,9 +123,10 @@ def generate_dataset(
                     pq_con.execute(sql).fetchall()
                     samples_ms.append((time.perf_counter() - t0) * 1000.0)
 
-                rel = pq_con.sql(f"SELECT * FROM read_parquet('{golden_file.as_posix()}')")
+                golden_lit = _sql_string_literal(golden_file.as_posix())
+                rel = pq_con.sql(f"SELECT * FROM read_parquet({golden_lit})")
                 rows = pq_con.execute(
-                    f"SELECT count(*) FROM read_parquet('{golden_file.as_posix()}')"
+                    f"SELECT count(*) FROM read_parquet({golden_lit})"
                 ).fetchone()[0]
                 schema = [[col, str(t)] for col, t in zip(rel.columns, rel.types)]
                 query_info[f"Q{qid:02d}"] = {

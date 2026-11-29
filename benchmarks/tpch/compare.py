@@ -49,7 +49,7 @@ def _canonicalize_value(val: Any, family: str) -> Any:
         return int(val)
     if family == "decimal":
         if isinstance(val, Decimal):
-            return val.normalize() if val != 0 else Decimal(0)
+            return Decimal(0) if val == 0 else val
         raise TypeError(f"expected Decimal, got {type(val).__name__}")
     if family == "float":
         return float(val)

@@ -16,7 +16,12 @@ if str(REPO_ROOT) not in sys.path:
 
 from benchmarks.tpch.compare import compare_tables
 from benchmarks.tpch.eval import _execute_query, verify_manifest
-from benchmarks.tpch.simd_audit import audit_build_simd, audit_source_symmetry
+from benchmarks.tpch.generate import _sql_string_literal
+from benchmarks.tpch.simd_audit import (
+    audit_build_simd,
+    audit_source_symmetry,
+    classify_x86_disassembly,
+)
 from benchmarks.tpch.spec import QuerySpec, TPCH_SPECS
 
 
@@ -40,6 +45,16 @@ def test_compare_exact_decimal_and_scalar_mutations():
     wrong_dec = pa.table({"revenue": pa.array([Decimal("19.0001")], type=pa.decimal128(38, 4))})
     res = compare_tables(wrong_dec, golden, spec)
     assert not res.ok
+
+    # Values differing beyond Python's default 28-digit Decimal context MUST fail.
+    big_a = pa.table(
+        {"revenue": pa.array([Decimal("1234567890123456789012345.0001")], type=pa.decimal128(38, 4))}
+    )
+    big_b = pa.table(
+        {"revenue": pa.array([Decimal("1234567890123456789012345.0002")], type=pa.decimal128(38, 4))}
+    )
+    assert not compare_tables(big_a, big_b, spec).ok
+    assert compare_tables(big_a, big_a, spec).ok
 
     # Float masquerading as decimal MUST fail!
     wrong_type = pa.table({"revenue": pa.array([19.0], type=pa.float64())})
@@ -149,11 +164,74 @@ def test_execute_query_rejects_non_quixote_bypass(tmp_path: Path):
         _execute_query(
             cheating_builder,
             tmp_path,
+            ("lineitem",),
             cpu_threads=1,
             io_threads=1,
             memory_limit="64 MiB",
             query_memory_limit="32 MiB",
         )
+
+
+def test_execute_query_rejects_from_arrow_and_golden_scan(tmp_path: Path):
+    golden_table = pa.table({"revenue": pa.array([Decimal("19.0000")], type=pa.decimal128(38, 4))})
+
+    def from_arrow_cheat(session, tables_dir):
+        return session.from_arrow(golden_table)
+
+    with pytest.raises(PermissionError, match="from_arrow"):
+        _execute_query(
+            from_arrow_cheat,
+            tmp_path,
+            ("lineitem",),
+            cpu_threads=1,
+            io_threads=1,
+            memory_limit="64 MiB",
+            query_memory_limit="32 MiB",
+        )
+
+    def golden_scan_cheat(session, tables_dir):
+        return session.scan_parquet(tables_dir.parent / "golden" / "q06.parquet")
+
+    with pytest.raises(PermissionError, match="disallowed scan path"):
+        _execute_query(
+            golden_scan_cheat,
+            tmp_path,
+            ("lineitem",),
+            cpu_threads=1,
+            io_threads=1,
+            memory_limit="64 MiB",
+            query_memory_limit="32 MiB",
+        )
+
+
+def test_sql_string_literal_escapes_apostrophes():
+    assert _sql_string_literal("/tmp/John's-data/lineitem.parquet") == (
+        "'/tmp/John''s-data/lineitem.parquet'"
+    )
+
+
+def test_simd_audit_unverified_without_build_dir():
+    report = audit_build_simd(REPO_ROOT, None)
+    assert not report.ok
+    assert report.status == "unverified"
+
+
+def test_classify_x86_disassembly_rejects_avx1_and_catches_xmm_avx2():
+    # XMM-only AVX2 instruction must be detected as both AVX2 and a baseline VEX leak.
+    xmm_avx2 = "  10:\tc4 e2 79 59 c0\tvpbroadcastq %xmm0,%xmm0\n"
+    avx2_hits, vex_hits = classify_x86_disassembly(xmm_avx2)
+    assert avx2_hits == 1
+    assert vex_hits == 1
+
+    # AVX1-only 256-bit float op must NOT satisfy the AVX2 check, but MUST flag baseline VEX leak.
+    avx1_only = "  20:\tc5 f5 58 c2\tvaddpd %ymm2,%ymm1,%ymm0\n"
+    avx2_hits, vex_hits = classify_x86_disassembly(avx1_only)
+    assert avx2_hits == 0
+    assert vex_hits == 1
+
+    # Baseline SSE2 must have zero AVX2 and zero VEX leaks.
+    sse2_only = "  30:\t66 0f fe c1\tpaddd  %xmm1,%xmm0\n"
+    assert classify_x86_disassembly(sse2_only) == (0, 0)
 
 
 def test_verify_manifest_detects_tampering(tmp_path: Path):

@@ -71,15 +71,41 @@ def verify_manifest(data_dir: Path) -> dict:
     return manifest
 
 
+class _AuditedSession:
+    """Restricts query builders to scanning verified input tables for the query spec."""
+
+    def __init__(self, inner: qe.Session, allowed_tables: set[Path]) -> None:
+        self._inner = inner
+        self._allowed = allowed_tables
+        self.scanned: list[Path] = []
+
+    def scan_parquet(self, path: str | Path, *, columns=None) -> qe.Query:
+        resolved = Path(path).resolve()
+        if resolved not in self._allowed:
+            raise PermissionError(
+                f"disallowed scan path {resolved}; expected one of "
+                f"{sorted(p.name for p in self._allowed)} in the verified tables directory"
+            )
+        self.scanned.append(resolved)
+        return self._inner.scan_parquet(resolved, columns=columns)
+
+    def from_arrow(self, *_args, **_kwargs):
+        raise PermissionError(
+            "session.from_arrow() is forbidden in TPC-H eval queries; scan the Parquet tables"
+        )
+
+
 def _execute_query(
     builder,
     tables_dir: Path,
+    allowed_tables: tuple[str, ...],
     *,
     cpu_threads: int,
     io_threads: int,
     memory_limit: str,
     query_memory_limit: str,
 ) -> tuple[pa.Table, float, float]:
+    allowed_paths = {(tables_dir / f"{name}.parquet").resolve() for name in allowed_tables}
     with (
         qe.Runtime(
             cpu_threads=cpu_threads,
@@ -88,12 +114,15 @@ def _execute_query(
         ) as runtime,
         qe.Session(runtime, query_memory_limit=query_memory_limit) as session,
     ):
-        query = builder(session, tables_dir)
+        audited = _AuditedSession(session, allowed_paths)
+        query = builder(audited, tables_dir)
         if not isinstance(query, qe.Query):
             raise TypeError(
                 f"query builder must return quixote.Query (got {type(query).__name__}); "
                 "all execution must stay inside Quixote"
             )
+        if not audited.scanned:
+            raise PermissionError("query builder did not scan any verified input table")
         t0 = time.perf_counter()
         c0 = time.process_time()
         result = query.collect()
@@ -146,6 +175,7 @@ def run_eval(
             table, wall_ms, cpu_ms = _execute_query(
                 builder,
                 tables_dir,
+                spec.tables,
                 cpu_threads=threads,
                 io_threads=io_threads,
                 memory_limit=memory_limit,
@@ -169,6 +199,7 @@ def run_eval(
                 table_1t, _, _ = _execute_query(
                     builder,
                     tables_dir,
+                    spec.tables,
                     cpu_threads=1,
                     io_threads=1,
                     memory_limit=memory_limit,
@@ -196,6 +227,7 @@ def run_eval(
                     t_res, w_ms, c_ms = _execute_query(
                         builder,
                         tables_dir,
+                        spec.tables,
                         cpu_threads=threads,
                         io_threads=io_threads,
                         memory_limit=memory_limit,
@@ -256,6 +288,7 @@ def run_eval(
             "unimplemented": unimpl,
             "total": len(records),
             "simd_ok": simd_report["ok"],
+            "simd_status": simd_report["status"],
         },
         "simd": simd_report,
         "queries": [asdict(r) for r in records],
@@ -264,10 +297,11 @@ def run_eval(
 
 def _print_report(report: dict) -> None:
     s = report["summary"]
+    simd_label = s["simd_status"].upper()
     print(
         f"TPC-H Eval (SF={report['scale']}, mode={report['mode']}, threads={report['threads']}): "
         f"{s['passed']}/{s['total']} passed, {s['failed']} failed, {s['unimplemented']} unimplemented | "
-        f"SIMD audit: {'PASS' if s['simd_ok'] else 'FAIL'}"
+        f"SIMD audit: {simd_label}"
     )
     print(f"{'Query':<6} {'Status':<14} {'Rows':>6} {'Med ms':>9} {'CPU ms':>9} {'DuckDB':>9} {'Ratio':>7}  Detail")
     for r in report["queries"]:
