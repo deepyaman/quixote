@@ -1,10 +1,18 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#   "duckdb==1.5.6",
+#   "pyarrow==26.0.0",
+# ]
+# ///
 """Generate DuckDB TPC-H Parquet tables and golden Q01-Q22 reference outputs.
 
 Usage:
-  uv run --no-project --with duckdb==1.5.6 python benchmarks/tpch/generate.py \\
-    build/tpch-data/sf0.01 --scale 0.01
+  uv run --no-project --with duckdb==1.5.6 --with pyarrow==26.0.0 \\
+    python benchmarks/tpch/generate.py build/tpch-data/sf0.01 --scale 0.01
 
-DuckDB is used strictly to generate input data, golden answers, and reference timings.
+DuckDB and PyArrow are used strictly to generate input data, golden answers, and
+Arrow-materialized reference timings.
 """
 from __future__ import annotations
 

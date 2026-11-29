@@ -15,7 +15,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from benchmarks.tpch.compare import compare_tables
-from benchmarks.tpch.eval import _execute_query, verify_manifest
+from benchmarks.tpch.eval import _execute_query, _verified_table_paths, verify_manifest
 from benchmarks.tpch.generate import _sql_string_literal
 from benchmarks.tpch.simd_audit import (
     audit_build_simd,
@@ -164,7 +164,7 @@ def test_execute_query_rejects_non_quixote_bypass(tmp_path: Path):
         _execute_query(
             cheating_builder,
             tmp_path,
-            ("lineitem",),
+            {(tmp_path / "lineitem.parquet").resolve()},
             cpu_threads=1,
             io_threads=1,
             memory_limit="64 MiB",
@@ -172,10 +172,11 @@ def test_execute_query_rejects_non_quixote_bypass(tmp_path: Path):
         )
 
 
-def test_execute_query_rejects_from_arrow_golden_and_discarded_scan(tmp_path: Path):
+def test_execute_query_rejects_from_arrow_golden_mutation_and_discarded_scan(tmp_path: Path):
     import quixote as qe
 
     golden_table = pa.table({"revenue": pa.array([Decimal("19.0000")], type=pa.decimal128(38, 4))})
+    allowed = {(tmp_path / "lineitem.parquet").resolve()}
 
     def from_arrow_cheat(session, tables_dir):
         return session.from_arrow(golden_table)
@@ -184,7 +185,7 @@ def test_execute_query_rejects_from_arrow_golden_and_discarded_scan(tmp_path: Pa
         _execute_query(
             from_arrow_cheat,
             tmp_path,
-            ("lineitem",),
+            allowed,
             cpu_threads=1,
             io_threads=1,
             memory_limit="64 MiB",
@@ -198,18 +199,18 @@ def test_execute_query_rejects_from_arrow_golden_and_discarded_scan(tmp_path: Pa
         _execute_query(
             golden_scan_cheat,
             tmp_path,
-            ("lineitem",),
+            allowed,
             cpu_threads=1,
             io_threads=1,
             memory_limit="64 MiB",
             query_memory_limit="32 MiB",
         )
 
-    # Discarding a legitimate scan and returning a query from a separate Session MUST fail.
     fixture = REPO_ROOT / "tests" / "fixtures" / "tpch_q6.parquet"
     tables = tmp_path / "tables"
     tables.mkdir()
     (tables / "lineitem.parquet").write_bytes(fixture.read_bytes())
+    allowed_tables = {(tables / "lineitem.parquet").resolve()}
 
     def discarded_scan_cheat(session, tables_dir):
         _ = session.scan_parquet(tables_dir / "lineitem.parquet", columns=["l_quantity"])
@@ -221,12 +222,43 @@ def test_execute_query_rejects_from_arrow_golden_and_discarded_scan(tmp_path: Pa
         _execute_query(
             discarded_scan_cheat,
             tables,
-            ("lineitem",),
+            allowed_tables,
             cpu_threads=1,
             io_threads=1,
             memory_limit="64 MiB",
             query_memory_limit="32 MiB",
         )
+
+    def wrapper_mutation_cheat(session, tables_dir):
+        q = session.scan_parquet(tables_dir / "lineitem.parquet", columns=["l_quantity"])
+        q._inner = None  # must be immutable and have no raw query handle
+        return q
+
+    with pytest.raises(AttributeError, match="immutable"):
+        _execute_query(
+            wrapper_mutation_cheat,
+            tables,
+            allowed_tables,
+            cpu_threads=1,
+            io_threads=1,
+            memory_limit="64 MiB",
+            query_memory_limit="32 MiB",
+        )
+
+
+def test_manifest_requires_selected_tables_and_matching_paths(tmp_path: Path):
+    tables = tmp_path / "tables"
+    tables.mkdir()
+    (tables / "lineitem.parquet").write_bytes(b"data")
+    # Missing required table entry must fail verification.
+    (tmp_path / "manifest.json").write_text(json.dumps({"scale": "0.01", "tables": {}, "queries": {}}))
+    with pytest.raises(ValueError, match="missing required table lineitem"):
+        verify_manifest(tmp_path, required_tables=("lineitem",))
+
+    # Manifest pointing a table to another file must fail path validation.
+    bad_manifest = {"tables": {"lineitem": {"file": "golden/q06.parquet"}}}
+    with pytest.raises(ValueError, match="path mismatch"):
+        _verified_table_paths(tmp_path, bad_manifest, ("lineitem",))
 
 
 def test_sql_string_literal_escapes_apostrophes():
@@ -296,7 +328,7 @@ def test_verify_manifest_detects_tampering(tmp_path: Path):
     }
     (tmp_path / "manifest.json").write_text(json.dumps(manifest))
     with pytest.raises(ValueError, match="corrupt table"):
-        verify_manifest(tmp_path)
+        verify_manifest(tmp_path, required_tables=("lineitem",))
 
 
 def test_simd_source_symmetry_passes_on_repo():

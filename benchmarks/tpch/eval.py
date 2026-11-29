@@ -28,7 +28,7 @@ import quixote as qe
 from benchmarks.tpch.compare import compare_tables
 from benchmarks.tpch.queries import TPCH_QUERIES
 from benchmarks.tpch.simd_audit import audit_build_simd
-from benchmarks.tpch.spec import TPCH_SPECS
+from benchmarks.tpch.spec import TPCH_SPECS, TPCH_TABLES
 
 
 @dataclass
@@ -50,20 +50,24 @@ def _sha256_file(path: Path) -> str:
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def verify_manifest(data_dir: Path) -> dict:
+def verify_manifest(data_dir: Path, *, required_tables: tuple[str, ...] = TPCH_TABLES) -> dict:
     manifest_path = data_dir / "manifest.json"
     if not manifest_path.exists():
         raise FileNotFoundError(f"missing manifest.json in {data_dir}")
     manifest = json.loads(manifest_path.read_text())
-    for name, info in manifest["tables"].items():
-        path = data_dir / info["file"]
+    tables_meta = manifest.get("tables", {})
+    for name in required_tables:
+        if name not in tables_meta:
+            raise ValueError(f"manifest missing required table {name}")
+    for name, info in tables_meta.items():
+        path = (data_dir / info["file"]).resolve()
         if not path.exists():
             raise FileNotFoundError(f"missing table {name}")
         digest = _sha256_file(path)
         if digest != info["sha256"]:
             raise ValueError(f"corrupt table {name}")
-    for qname, info in manifest["queries"].items():
-        path = data_dir / info["file"]
+    for qname, info in manifest.get("queries", {}).items():
+        path = (data_dir / info["file"]).resolve()
         if not path.exists():
             raise FileNotFoundError(f"missing reference result {qname}")
         digest = _sha256_file(path)
@@ -72,90 +76,148 @@ def verify_manifest(data_dir: Path) -> dict:
     return manifest
 
 
-class _TrackedGroupedQuery:
-    def __init__(self, inner: qe.GroupedQuery, session: _AuditedSession) -> None:
-        self._inner = inner
-        self._session = session
+def _verified_table_paths(data_dir: Path, manifest: dict, table_names: tuple[str, ...]) -> set[Path]:
+    tables_meta = manifest.get("tables", {})
+    allowed: set[Path] = set()
+    for name in table_names:
+        info = tables_meta.get(name)
+        if info is None or "file" not in info:
+            raise ValueError(f"manifest missing required table {name}")
+        expected_path = (data_dir / "tables" / f"{name}.parquet").resolve()
+        manifest_path = (data_dir / info["file"]).resolve()
+        if manifest_path != expected_path:
+            raise ValueError(f"manifest path mismatch for table {name}")
+        allowed.add(manifest_path)
+    return allowed
 
-    def agg(self, *expressions) -> _TrackedQuery:
-        return _TrackedQuery(self._inner.agg(*expressions), self._session)
 
+def _make_audited_context(
+    inner_session: qe.Session, allowed_paths: set[Path]
+):
+    """Build an unforgeable session/query capability pair backed by closure state.
 
-class _TrackedQuery:
-    """Preserves provenance from an _AuditedSession.scan_parquet() call through query transforms."""
+    Builders never receive a reference to the raw quixote.Session or raw quixote.Query.
+    Every returned query handle carries only an opaque token mapped inside this closure.
+    """
+    queries_by_token: dict[object, qe.Query] = {}
+    grouped_by_token: dict[object, qe.GroupedQuery] = {}
+    scanned_paths: list[Path] = []
 
-    def __init__(self, inner: qe.Query, session: _AuditedSession) -> None:
-        self._inner = inner
-        self._session = session
+    def _wrap_query(q: qe.Query) -> _TrackedQuery:
+        token = object()
+        queries_by_token[token] = q
+        return _TrackedQuery(token)
 
-    @property
-    def schema(self):
-        return self._inner.schema
+    def _wrap_grouped(g: qe.GroupedQuery) -> _TrackedGroupedQuery:
+        token = object()
+        grouped_by_token[token] = g
+        return _TrackedGroupedQuery(token)
 
-    def filter(self, predicate) -> _TrackedQuery:
-        return _TrackedQuery(self._inner.filter(predicate), self._session)
+    class _TrackedGroupedQuery:
+        __slots__ = ("_tok",)
 
-    def select(self, *expressions) -> _TrackedQuery:
-        return _TrackedQuery(self._inner.select(*expressions), self._session)
+        def __init__(self, tok: object) -> None:
+            object.__setattr__(self, "_tok", tok)
 
-    def group_by(self, *keys) -> _TrackedGroupedQuery:
-        return _TrackedGroupedQuery(self._inner.group_by(*keys), self._session)
+        def __setattr__(self, name: str, value: object) -> None:
+            raise AttributeError("_TrackedGroupedQuery is immutable")
 
-    def limit(self, n: int) -> _TrackedQuery:
-        return _TrackedQuery(self._inner.limit(n), self._session)
+        def agg(self, *expressions) -> _TrackedQuery:
+            return _wrap_query(grouped_by_token[self._tok].agg(*expressions))
 
-    def sort(self, *by, descending=False, nulls_first=False) -> _TrackedQuery:
-        return _TrackedQuery(
-            self._inner.sort(*by, descending=descending, nulls_first=nulls_first),
-            self._session,
-        )
+    class _TrackedQuery:
+        __slots__ = ("_tok",)
 
-    def join(self, other, *args, **kwargs) -> _TrackedQuery:
-        if not isinstance(other, _TrackedQuery) or other._session is not self._session:
-            raise PermissionError(
-                "join right-hand query must originate from the same audited session"
+        def __init__(self, tok: object) -> None:
+            object.__setattr__(self, "_tok", tok)
+
+        def __setattr__(self, name: str, value: object) -> None:
+            raise AttributeError("_TrackedQuery is immutable")
+
+        @property
+        def schema(self):
+            return queries_by_token[self._tok].schema
+
+        def filter(self, predicate) -> _TrackedQuery:
+            return _wrap_query(queries_by_token[self._tok].filter(predicate))
+
+        def select(self, *expressions) -> _TrackedQuery:
+            return _wrap_query(queries_by_token[self._tok].select(*expressions))
+
+        def group_by(self, *keys) -> _TrackedGroupedQuery:
+            return _wrap_grouped(queries_by_token[self._tok].group_by(*keys))
+
+        def limit(self, n: int) -> _TrackedQuery:
+            return _wrap_query(queries_by_token[self._tok].limit(n))
+
+        def sort(self, *by, descending=False, nulls_first=False) -> _TrackedQuery:
+            return _wrap_query(
+                queries_by_token[self._tok].sort(
+                    *by, descending=descending, nulls_first=nulls_first
+                )
             )
-        return _TrackedQuery(self._inner.join(other._inner, *args, **kwargs), self._session)
 
-    def explain(self) -> str:
-        return self._inner.explain()
-
-
-class _AuditedSession:
-    """Restricts query builders to scanning verified input tables for the query spec."""
-
-    def __init__(self, inner: qe.Session, allowed_tables: set[Path]) -> None:
-        self._inner = inner
-        self._allowed = allowed_tables
-        self.scanned: list[Path] = []
-
-    def scan_parquet(self, path: str | Path, *, columns=None) -> _TrackedQuery:
-        resolved = Path(path).resolve()
-        if resolved not in self._allowed:
-            raise PermissionError(
-                f"disallowed scan path {resolved}; expected one of "
-                f"{sorted(p.name for p in self._allowed)} in the verified tables directory"
+        def join(self, other, *args, **kwargs) -> _TrackedQuery:
+            if not isinstance(other, _TrackedQuery) or other._tok not in queries_by_token:
+                raise PermissionError(
+                    "join right-hand query must originate from the same audited session"
+                )
+            return _wrap_query(
+                queries_by_token[self._tok].join(queries_by_token[other._tok], *args, **kwargs)
             )
-        self.scanned.append(resolved)
-        return _TrackedQuery(self._inner.scan_parquet(resolved, columns=columns), self)
 
-    def from_arrow(self, *_args, **_kwargs):
-        raise PermissionError(
-            "session.from_arrow() is forbidden in TPC-H eval queries; scan the Parquet tables"
-        )
+        def explain(self) -> str:
+            return queries_by_token[self._tok].explain()
+
+    class _AuditedSession:
+        __slots__ = ()
+
+        def __setattr__(self, name: str, value: object) -> None:
+            raise AttributeError("_AuditedSession is immutable")
+
+        def scan_parquet(self, path: str | Path, *, columns=None) -> _TrackedQuery:
+            resolved = Path(path).resolve()
+            if resolved not in allowed_paths:
+                raise PermissionError(
+                    f"disallowed scan path {resolved}; expected one of "
+                    f"{sorted(p.name for p in allowed_paths)} in the verified tables directory"
+                )
+            scanned_paths.append(resolved)
+            return _wrap_query(inner_session.scan_parquet(resolved, columns=columns))
+
+        def from_arrow(self, *_args, **_kwargs):
+            raise PermissionError(
+                "session.from_arrow() is forbidden in TPC-H eval queries; scan the Parquet tables"
+            )
+
+    def resolve_query(handle: object) -> qe.Query:
+        if not isinstance(handle, _TrackedQuery) or handle._tok not in queries_by_token:
+            raise PermissionError(
+                "query builder must return a query constructed from the audited session's scan_parquet()"
+            )
+        if not scanned_paths:
+            raise PermissionError("query builder did not scan any verified input table")
+        native = queries_by_token[handle._tok]
+        plan_text = native.explain()
+        if "stream ->" in plan_text or "table ->" in plan_text:
+            raise PermissionError(
+                f"query plan contains non-Parquet source: {plan_text!r}"
+            )
+        return native
+
+    return _AuditedSession(), resolve_query
 
 
 def _execute_query(
     builder,
     tables_dir: Path,
-    allowed_tables: tuple[str, ...],
+    allowed_paths: set[Path],
     *,
     cpu_threads: int,
     io_threads: int,
     memory_limit: str,
     query_memory_limit: str,
 ) -> tuple[pa.Table, float, float]:
-    allowed_paths = {(tables_dir / f"{name}.parquet").resolve() for name in allowed_tables}
     with (
         qe.Runtime(
             cpu_threads=cpu_threads,
@@ -164,19 +226,11 @@ def _execute_query(
         ) as runtime,
         qe.Session(runtime, query_memory_limit=query_memory_limit) as session,
     ):
-        audited = _AuditedSession(session, allowed_paths)
+        audited, resolve_query = _make_audited_context(session, allowed_paths)
         t0 = time.perf_counter()
         c0 = time.process_time()
-        tracked = builder(audited, tables_dir)
-        if not isinstance(tracked, _TrackedQuery) or tracked._session is not audited:
-            raise PermissionError(
-                "query builder must return a query constructed from the audited session's scan_parquet()"
-            )
-        if not audited.scanned:
-            raise PermissionError("query builder did not scan any verified input table")
-        inner = tracked._inner
-        if not isinstance(inner, qe.Query):
-            raise TypeError(f"expected quixote.Query, got {type(inner).__name__}")
+        handle = builder(audited, tables_dir)
+        inner = resolve_query(handle)
         result = inner.collect()
         table = pa.table(result)
         cpu_ms = (time.process_time() - c0) * 1000.0
@@ -205,14 +259,15 @@ def run_eval(
     skip_hash_check: bool = False,
 ) -> dict:
     data_dir = data_dir.resolve()
+    selected = query_ids if query_ids is not None else sorted(TPCH_SPECS)
+    required_tables = tuple(sorted({t for qid in selected for t in TPCH_SPECS[qid].tables}))
     manifest = (
         json.loads((data_dir / "manifest.json").read_text())
         if skip_hash_check
-        else verify_manifest(data_dir)
+        else verify_manifest(data_dir, required_tables=required_tables)
     )
     tables_dir = data_dir / "tables"
     duckdb_threads = manifest.get("threads")
-    selected = query_ids if query_ids is not None else sorted(TPCH_SPECS)
 
     records: list[QueryEvalRecord] = []
     for qid in selected:
@@ -222,12 +277,13 @@ def run_eval(
         golden_info = manifest["queries"][qname]
         golden_table = pq.read_table(data_dir / golden_info["file"])
         duckdb_ms = golden_info.get("duckdb_median_ms")
+        allowed_paths = _verified_table_paths(data_dir, manifest, spec.tables)
 
         try:
             table, wall_ms, cpu_ms = _execute_query(
                 builder,
                 tables_dir,
-                spec.tables,
+                allowed_paths,
                 cpu_threads=threads,
                 io_threads=io_threads,
                 memory_limit=memory_limit,
@@ -251,7 +307,7 @@ def run_eval(
                 table_1t, _, _ = _execute_query(
                     builder,
                     tables_dir,
-                    spec.tables,
+                    allowed_paths,
                     cpu_threads=1,
                     io_threads=1,
                     memory_limit=memory_limit,
@@ -280,7 +336,7 @@ def run_eval(
                     t_res, w_ms, c_ms = _execute_query(
                         builder,
                         tables_dir,
-                        spec.tables,
+                        allowed_paths,
                         cpu_threads=threads,
                         io_threads=io_threads,
                         memory_limit=memory_limit,

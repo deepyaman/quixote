@@ -97,17 +97,13 @@ NEON_INSN_RE = re.compile(
 # Every *_avx2.cc in src/ must have a paired ARM64 NEON implementation in src/.
 NEON_SOURCE_MARKERS = ("<arm_neon.h>", "__aarch64__")
 
-# Baseline translation units that must be present in a complete quixote_core build.
-REQUIRED_BASELINE_OBJECTS = (
-    "batch.cc.o",
-    "expression.cc.o",
-    "kernels.cc.o",
-    "pipeline.cc.o",
-    "query.cc.o",
-)
-
 # Optional experimental AVX2 translation units not always compiled into quixote_core.
 OPTIONAL_AVX2_SOURCES = frozenset({"swiss_table_avx2.cc"})
+
+CORE_ADD_LIBRARY_RE = re.compile(
+    r"add_library\(\s*quixote_core\s+STATIC\s+([^)]+)\)",
+    re.MULTILINE,
+)
 
 
 @dataclass(frozen=True)
@@ -159,15 +155,31 @@ def _disassemble(obj_path: Path) -> str:
     return proc.stdout
 
 
-def audit_source_symmetry(repo_root: Path) -> tuple[list[str], list[str]]:
-    """Check that every *_avx2.cc kernel family in src/ has a matching ARM64 NEON path."""
+def _configured_core_baseline_objects(repo_root: Path) -> list[str]:
+    """Read all baseline quixote_core sources from CMakeLists.txt."""
+    cmake_path = repo_root / "CMakeLists.txt"
+    if not cmake_path.exists():
+        return []
+    match = CORE_ADD_LIBRARY_RE.search(cmake_path.read_text(encoding="utf-8"))
+    if not match:
+        return []
+    objects: list[str] = []
+    for token in match.group(1).split():
+        if token.startswith("src/") and token.endswith(".cc"):
+            objects.append(token.removeprefix("src/") + ".o")
+    return sorted(objects)
+
+
+def _find_neon_pairs(repo_root: Path) -> tuple[dict[str, Path], list[str], list[str]]:
+    """Map each *_avx2.cc in src/ to its paired ARM64 NEON source file."""
     src_dir = repo_root / "src"
+    pairs: dict[str, Path] = {}
     gaps: list[str] = []
     errors: list[str] = []
     avx2_files = sorted(src_dir.rglob("*_avx2.cc"))
     if not avx2_files:
         errors.append("no *_avx2.cc files found in src/")
-        return gaps, errors
+        return pairs, gaps, errors
 
     explicit_pairs = {
         "selection_avx2.cc": [src_dir / "kernels.cc", src_dir / "selection_neon.cc"],
@@ -183,24 +195,32 @@ def audit_source_symmetry(repo_root: Path) -> tuple[list[str], list[str]]:
                 avx2_file.with_name(f"{stem}.h"),
             ],
         )
-        found_neon = False
+        matched_candidate: Path | None = None
         for candidate in candidates:
             if candidate.exists():
                 text = candidate.read_text(encoding="utf-8", errors="ignore")
                 if all(marker in text for marker in NEON_SOURCE_MARKERS):
-                    found_neon = True
+                    matched_candidate = candidate
                     break
-        if not found_neon:
+        if matched_candidate is None:
             rel = avx2_file.relative_to(repo_root).as_posix()
             gaps.append(
                 f"{rel}: missing paired ARM64 NEON implementation (<arm_neon.h> + __aarch64__)"
             )
+        else:
+            pairs[avx2_file.relative_to(src_dir).as_posix()] = matched_candidate
+    return pairs, gaps, errors
+
+
+def audit_source_symmetry(repo_root: Path) -> tuple[list[str], list[str]]:
+    """Check that every *_avx2.cc kernel family in src/ has a matching ARM64 NEON path."""
+    _, gaps, errors = _find_neon_pairs(repo_root)
     return gaps, errors
 
 
 def audit_build_simd(repo_root: Path, build_dir: Path | None) -> SimdAuditReport:
     arch = platform.machine().lower()
-    gaps, errors = audit_source_symmetry(repo_root)
+    neon_pairs, gaps, errors = _find_neon_pairs(repo_root)
     avx2_objects: dict[str, int] = {}
     baseline_leaks: dict[str, int] = {}
     neon_objects: dict[str, int] = {}
@@ -226,19 +246,26 @@ def audit_build_simd(repo_root: Path, build_dir: Path | None) -> SimdAuditReport
     else:
         objects = sorted(core_obj_dir.rglob("*.o"))
         present = {obj.relative_to(core_obj_dir).as_posix() for obj in objects}
-        for req_base in REQUIRED_BASELINE_OBJECTS:
+        required_baseline = _configured_core_baseline_objects(repo_root)
+        if not required_baseline:
+            errors.append("could not determine required quixote_core objects from CMakeLists.txt")
+        for req_base in required_baseline:
             if req_base not in present:
                 errors.append(f"missing required baseline object: {req_base}")
 
-        if arch in ("x86_64", "amd64"):
-            expected_avx2 = {
-                f.relative_to(repo_root / "src").as_posix() + ".o"
-                for f in (repo_root / "src").glob("*_avx2.cc")
-                if f.name not in OPTIONAL_AVX2_SOURCES
-            }
-            for req_avx2 in sorted(expected_avx2):
+        required_neon_objects: set[str] = set()
+        for avx2_rel, neon_src in neon_pairs.items():
+            if Path(avx2_rel).name in OPTIONAL_AVX2_SOURCES:
+                continue
+            if arch in ("x86_64", "amd64"):
+                req_avx2 = avx2_rel + ".o"
                 if req_avx2 not in present:
                     errors.append(f"missing required AVX2 object: {req_avx2}")
+            elif arch in ("aarch64", "arm64") and neon_src.suffix == ".cc":
+                req_neon = neon_src.relative_to(repo_root / "src").as_posix() + ".o"
+                required_neon_objects.add(req_neon)
+                if req_neon not in present:
+                    errors.append(f"missing required ARM64 NEON object: {req_neon}")
 
         for obj in objects:
             rel = obj.relative_to(core_obj_dir).as_posix()
@@ -258,11 +285,13 @@ def audit_build_simd(repo_root: Path, build_dir: Path | None) -> SimdAuditReport
                         )
             elif arch in ("aarch64", "arm64"):
                 neon_hits = len(NEON_INSN_RE.findall(asm))
-                if neon_hits > 0:
+                if neon_hits > 0 or rel in required_neon_objects:
                     neon_objects[rel] = neon_hits
+                if rel in required_neon_objects and neon_hits == 0:
+                    errors.append(f"{rel}: expected ARM64 NEON instructions, found 0")
 
-        if arch in ("aarch64", "arm64") and not neon_objects:
-            errors.append("no NEON vector instructions detected in quixote_core objects")
+        if arch in ("aarch64", "arm64") and not required_neon_objects:
+            errors.append("no required ARM64 NEON objects identified")
 
     ok = not gaps and not errors
     return SimdAuditReport(
