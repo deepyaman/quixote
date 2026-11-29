@@ -33,6 +33,14 @@ std::string FilePath(nb::handle input) {
   return result;
 }
 
+std::vector<std::string> JoinKeys(nb::handle value) {
+  if (value.is_none()) return {};
+  if (nb::isinstance<nb::str>(value)) return {nb::cast<std::string>(value)};
+  std::vector<std::string> keys;
+  if (!nb::try_cast(value, keys)) throw nb::type_error("join keys must be names or sequences of names");
+  return keys;
+}
+
 uint64_t Bytes(nb::handle input) {
   uint64_t value = 0;
   if (PyLong_Check(input.ptr()) && !PyBool_Check(input.ptr())) {
@@ -282,6 +290,23 @@ void Bind(nb::module_& module) {
         keys.push_back(PyUnicode_Check(key.ptr()) ? Col(nb::cast<std::string>(key)) : Expression(key));
       return std::make_unique<PyGroupedQuery>(*self.value, self.session, std::move(keys));
     }, "Group by one or more int64, boolean or Date32 names/expressions, then call agg.\nNull keys group together; output order is unspecified. Group state must fit the query budget.")
+    .def("join", [](const PyQuery& self, const PyQuery& other, nb::object on, nb::object left_on,
+                    nb::object right_on, std::string how, std::optional<Expr> filter, std::string suffix) {
+      if (!on.is_none() && (!left_on.is_none() || !right_on.is_none()))
+        throw nb::value_error("use on or left_on and right_on");
+      JoinType type;
+      if (how == "inner") type = JoinType::Inner;
+      else if (how == "left") type = JoinType::Left;
+      else if (how == "semi") type = JoinType::LeftSemi;
+      else if (how == "anti") type = JoinType::LeftAnti;
+      else if (how == "cross") type = JoinType::Cross;
+      else throw nb::value_error("unknown join type");
+      auto left = JoinKeys(on.is_none() ? left_on : on);
+      auto right = JoinKeys(on.is_none() ? right_on : on);
+      return std::make_unique<PyQuery>(self.value->Join(*other.value, std::move(left), std::move(right),
+          type, std::move(filter), std::move(suffix)), self.session);
+    }, "other"_a, "on"_a = nb::none(), nb::kw_only(), "left_on"_a = nb::none(),
+       "right_on"_a = nb::none(), "how"_a = "inner", "filter"_a = nb::none(), "suffix"_a = "_right")
     .def("limit", [](const PyQuery& self, nb::handle rows) {
       if (!PyLong_Check(rows.ptr()) || PyBool_Check(rows.ptr()))
         throw nb::type_error("limit rows must be a nonnegative integer");

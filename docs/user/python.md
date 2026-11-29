@@ -63,7 +63,7 @@ and chained comparisons cannot build expression trees. Use `datetime.date` and
 | --- | --- |
 | `Runtime` | `cpu_threads`, `io_threads`, `memory_limit`, `cpu_executor`; `stats()`, `close()`, context manager |
 | `Session` | `from_arrow()`, `scan_parquet(path, columns=...)`, `cancel()`, `close()`; default `query_memory_limit` |
-| `Query` | `schema`, `explain()`, `filter()`, `select()`, `group_by()`, `sort()`, `limit()`, `collect()`, `stream()`, `sink_parquet()` |
+| `Query` | `schema`, `explain()`, `filter()`, `select()`, `group_by()`, `join()`, `sort()`, `limit()`, `collect()`, `stream()`, `sink_parquet()` |
 | `GroupedQuery` | `agg(*expressions)` returns a `Query` |
 | `Expr` | `+`, `-`, `*`, comparisons, `&`, `|`, `~`; `is_null()`, `is_not_null()`, `sum()`, `count()`, `alias()` |
 | `col`, `lit`, `count_rows` | Column references, typed int/bool/date/decimal literals, row count |

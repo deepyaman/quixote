@@ -27,6 +27,7 @@ struct ExecutionOptions {
   std::optional<uint64_t> memory_limit;
   std::optional<std::size_t> max_contexts;
 };
+enum class JoinType : uint8_t { Inner, Left, LeftSemi, LeftAnti, Cross };
 struct SortKey {
   std::string name;
   bool descending = false;
@@ -56,6 +57,9 @@ class QUIXOTE_EXPORT Query {
   Query Filter(Expr predicate) const;
   Query Select(std::vector<Expr> expressions) const;
   Query GroupBy(std::vector<Expr> keys, std::vector<Expr> aggregates) const;
+  Query Join(Query right, std::vector<std::string> left_keys, std::vector<std::string> right_keys,
+             JoinType type = JoinType::Inner, std::optional<Expr> residual_filter = std::nullopt,
+             std::string right_suffix = "_right") const;
   Query Limit(uint64_t rows) const;
   Query Sort(std::vector<SortKey> keys) const;
   const Schema& schema() const noexcept;

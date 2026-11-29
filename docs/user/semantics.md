@@ -16,7 +16,7 @@ all selected rows.
 
 Decimal operations derive precision/scale and fail on overflow; sum uses
 precision 38 and preserves the input scale. There are no implicit numeric casts.
-Strings, float arithmetic, division, average, joins and spilling are
+Strings, float arithmetic, division, average and spilling are
 not implemented.
 
 Arithmetic and comparisons with a null return null. Filters keep only true,
@@ -38,6 +38,23 @@ use `nulls_first=True` to put them first. Sorting consumes all input before
 producing output. Its index and engine-owned buffers must fit the query budget;
 foreign Arrow buffers retain the usual imported-buffer accounting. There is no spill or
 top-k optimization; `sort(...).limit(n)` still sorts the whole input.
+
+## Joining queries
+
+Both inputs must come from the same session. Use `left.join(right, on="id")`
+for shared key names, or pass `left_on` and `right_on` for different names.
+Lists match keys in order. Key types must agree. A null in any key prevents a match.
+
+The default inner join returns every matching pair. A left join also returns
+each unmatched left row with null right fields. Both retain all input columns.
+Right fields that share a left name get `suffix` (default `"_right"`).
+The resulting names must be unique. A cross join takes no keys and returns
+every pair. The right input and its index must fit in working memory.
+
+Use `how="semi"` to keep left rows with a match or `how="anti"` to keep
+those without one. The optional `filter` expression sees fields from both
+inputs, including suffixed names. Only pairs where it evaluates to true count
+as matches. Semi and anti joins return the original left columns.
 
 ## Execution and lifetimes
 

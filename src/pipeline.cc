@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "pipeline.h"
+#include "join.h"
 #include "task_trace.h"
 #include "grouping.h"
 #include "filtered_collect.h"
@@ -524,7 +524,7 @@ struct LazyPipeline {
 
 static PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,
-    OutputState* source_claim, bool restrict_memory) {
+    bool restrict_memory) {
   if (!plan->order.empty())
     return {MakeSortPipeline(std::move(input), std::move(plan), std::move(output), collect), limit};
   if (collect && input->table && !plan->predicates.empty() && !plan->aggregate && plan->keys.empty())
@@ -539,7 +539,7 @@ static PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::sha
   const auto reservation = restrict_memory ?
       Pipeline::InitialWorkingBytes(*input, *plan, lazy->projection, contexts, limit) : limit;
   return {[input = std::move(input), plan = std::move(plan), output = std::move(output),
-          collect, contexts, lazy = std::move(lazy), source_claim, restrict_memory](QueryState& query, std::size_t index) {
+          collect, contexts, lazy = std::move(lazy), restrict_memory](QueryState& query, std::size_t index) {
     std::shared_ptr<Pipeline> pipeline;
     {
       QUIXOTE_TRACE(task_trace::InitializationScope initialization(
@@ -556,7 +556,7 @@ static PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::sha
         if (restrict_memory && input->scan) query.RestrictWorkingMemory(created->ReductionWorkingBytes());
         if (input->source) {
           if (!input->ClaimSource()) throw EngineError(ErrorCode::Invalid, "stream input has already been executed");
-          source_claim->source_claimed = true;
+          output->source_claimed = true;
         }
         lazy->value = std::move(created);
         QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::initialization_built);
@@ -566,45 +566,77 @@ static PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::sha
     }
     // Internal output slots are not the public cancellation target. Recheck
     // after lazy initialization before starting any source I/O.
-    if (source_claim != output.get() && query.IsTerminal()) return InvokeResult::Cancelled;
+    if (output->internal_sink && query.IsTerminal()) return InvokeResult::Cancelled;
     return pipeline->Invoke(query, index);
   }, reservation};
 }
 
-PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
-    std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit) {
-  auto* source_claim = output.get();
-  auto source = input->source;
-  if (!plan->upstream)
-    return MakeStagePipeline(std::move(input), std::move(plan), std::move(output),
-                             collect, contexts, limit, source_claim, true);
+namespace {
+// A subtree occupies a contiguous range ending at its consumer. This lets a
+// limit stop exactly its own inputs, including either branch of a nested join.
+struct Stage {
+  Invocation invoke;
+  std::shared_ptr<OutputState> output;
+  std::size_t begin;
+  std::shared_ptr<BatchSource> source;
+  std::shared_ptr<std::atomic<bool>> build_gate;
+};
+std::shared_ptr<OutputState> Channel() {
+  auto channel = std::make_shared<OutputState>();
+  channel->internal_sink = true;
+  return channel;
+}
+void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
+    std::shared_ptr<const BoundPlan> plan, std::shared_ptr<OutputState> output,
+    bool collect, std::size_t contexts, uint64_t limit) {
+  const auto begin = stages.size();
+  if (auto join = input->join) {
+    auto left = Channel(), right = Channel(), joined = Channel();
+    auto built = std::make_shared<std::atomic<bool>>(false);
+    AppendStages(stages, join->left.input, join->left.plan, left, false, contexts, limit);
+    stages.back().build_gate = built;
+    AppendStages(stages, join->right.input, join->right.plan, right, false, contexts, limit);
+    stages.push_back({MakeJoinPipeline(join, left, right, joined, built, contexts), joined, begin});
+    input = std::make_shared<Input>(join->schema, joined);
+  }
   std::vector<std::shared_ptr<const BoundPlan>> plans;
   for (auto stage = plan; stage; stage = stage->upstream) plans.push_back(stage);
-  std::reverse(plans.begin(), plans.end());
-  std::size_t first_stage = 0;
-  for (std::size_t i = 0; i < plans.size(); ++i)
-    if (plans[i]->row_limit == 0) first_stage = i;
-  struct Stage {
-    PreparedPipeline pipeline;
-    std::shared_ptr<OutputState> output;
-  };
-  std::vector<Stage> stages;
-  stages.reserve(plans.size());
-  for (std::size_t i = 0; i < plans.size(); ++i) {
-    const bool last = i + 1 == plans.size();
-    auto destination = last ? output : std::make_shared<OutputState>();
-    if (!last) destination->internal_sink = true;
-    destination->stopped = i < first_stage;
-    auto prepared = MakeStagePipeline(input, plans[i], destination, last && collect,
-                                      contexts, limit, source_claim, false);
-    stages.push_back({std::move(prepared), destination});
-    if (!last) input = std::make_shared<Input>(plans[i]->schema, std::move(destination));
+  for (auto it = plans.rbegin(); it != plans.rend(); ++it) {
+    const bool last = *it == plan;
+    auto destination = last ? output : Channel();
+    if ((*it)->row_limit == 0)
+      for (auto j = begin; j < stages.size(); ++j) stages[j].output->stopped = true;
+    auto prepared = MakeStagePipeline(input, *it, destination, last && collect,
+                                      contexts, limit, false);
+    stages.push_back({std::move(prepared.invoke), destination, begin, input->source});
+    input = std::make_shared<Input>((*it)->schema, destination);
   }
-  return {[stages = std::move(stages), source = std::move(source), source_claim](QueryState& query, std::size_t index) {
+}
+}  // namespace
+
+PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
+    std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit) {
+  if (!plan->upstream && !input->join) {
+    auto pipeline = MakeStagePipeline(input, std::move(plan), output, collect, contexts, limit, true);
+    if (input->source) pipeline.cancel_sources = [source = input->source, output] {
+      if (output->source_claimed) source->RequestCancel();
+    };
+    return pipeline;
+  }
+  auto stages = std::make_shared<std::vector<Stage>>();
+  AppendStages(*stages, input, plan, output, collect, contexts, limit);
+  auto cancel = [graph = std::weak_ptr(stages)] {
+    const auto stages = graph.lock();
+    if (!stages) return;
+    for (const auto& stage : *stages)
+      if (stage.source && stage.output->source_claimed) stage.source->RequestCancel();
+  };
+  return {[stages](QueryState& query, std::size_t index) {
     if (query.IsTerminal()) return InvokeResult::Cancelled;
-    for (std::size_t i = stages.size(); i-- > 0;) {
-      const auto& stage = stages[i];
-      const bool last = i + 1 == stages.size();
+    for (auto i = stages->size(); i-- > 0;) {
+      const auto& stage = (*stages)[i];
+      const bool last = i + 1 == stages->size();
+      if (stage.build_gate && !*stage.build_gate) { i = stage.begin; continue; }
       if (stage.output->stopped) continue;
       {
         std::lock_guard lock(stage.output->mutex);
@@ -613,26 +645,29 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
           continue;
         }
       }
-      const auto result = stage.pipeline.invoke(query, index);
+      const auto result = stage.invoke(query, index);
       if (stage.output->limit_reached.exchange(false)) {
-        bool source_finished = false;
-        for (std::size_t j = 0; j < i; ++j) {
-          auto& previous = *stages[j].output;
-          previous.stopped = true;
-          std::lock_guard lock(previous.mutex);
-          if (!j) source_finished = previous.finished;
-          previous.batch.reset();
+        for (auto j = stage.begin; j < i; ++j) {
+          auto& previous = (*stages)[j];
+          previous.output->stopped = true;
+          std::optional<Batch> discard;
+          bool finished;
+          {
+            std::lock_guard lock(previous.output->mutex);
+            finished = previous.output->finished;
+            discard.swap(previous.output->batch);
+          }
+          if (previous.source && previous.output->source_claimed && !finished)
+            previous.source->RequestCancel();
         }
-        if (source && source_claim->source_claimed && !source_finished) source->RequestCancel();
         query.Wake();
       }
-      // Public output retains its existing consumer/finalization wake policy.
       if (!last && stage.output->sink_wake.exchange(false)) query.Wake();
       if (result == InvokeResult::Ready || result == InvokeResult::Cancelled) return result;
       if (last && result == InvokeResult::Finished) return result;
       if (query.IsTerminal()) return InvokeResult::Cancelled;
     }
     return InvokeResult::Waiting;
-  }, limit};
+  }, limit, false, std::move(cancel)};
 }
 }  // namespace quixote::detail

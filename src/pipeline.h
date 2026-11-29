@@ -10,6 +10,7 @@
 #include "quixote/query.h"
 
 namespace quixote::detail {
+struct JoinPlan;
 struct OutputState;
 struct Input {
   explicit Input(Table value) : schema(value.schema()), table(std::move(value)) {}
@@ -17,6 +18,9 @@ struct Input {
   explicit Input(std::shared_ptr<ScanPlan> value) : schema(value->schema()), scan(std::move(value)) {}
   Input(Schema value, std::shared_ptr<OutputState> previous)
       : schema(std::move(value)), channel(std::move(previous)) {}
+  Input(Schema value, std::shared_ptr<const JoinPlan> plan)
+      : schema(std::move(value)), join(std::move(plan)) {}
+  std::shared_ptr<const JoinPlan> join;
   bool ClaimSource() { return !source->used_.exchange(true); }
   Schema schema;
   std::optional<Table> table;
@@ -95,6 +99,7 @@ struct PreparedPipeline {
   uint64_t reservation;
   // Admit only context zero until shared initialization wakes its peers.
   bool serial_start = false;
+  std::function<void()> cancel_sources;
 };
 PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit);

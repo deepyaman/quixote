@@ -266,8 +266,8 @@ worker identity. Each invocation tries downstream stages first and stops after
 one pipeline reports progress, retaining the bounded work quantum. Waiting for
 a channel occupies no CPU or I/O worker. Taking a batch and publishing EOF wake
 the existing scheduler; finished stages are skipped to avoid notification loops.
-Only the original source can schedule I/O or acquire its one-shot claim, tracked
-on the final execution state so cancellation never cancels a competing owner.
+Each leaf tracks its own one-shot source claim so cancellation reaches only sources
+owned by this execution.
 
 All stages share the first-error and accepted-work drain contract. Cancellation
 discards unpublished channel data; delivered batches remain valid. A stage does
@@ -275,6 +275,15 @@ not reinterpret a failure from an already executed upstream stage as null.
 Staged execution initially reserves the declared Q rather than applying the
 single-stage scalar reduction's smaller bound to a multi-stage working set.
 The single-stage physical path and its measured optimizations remain available.
+
+A join binds its two child plans in the same session. The right child builds
+a columnar batch store and a SwissTable with duplicate chains. The left child
+starts after the build completes. Probe contexts take left-row ranges in order,
+look up composite keys in minibatches and resume duplicate expansion across
+invocations. Each context can hold one pending output batch. A range ordinal
+orders publication even when probes complete out of order. Both children,
+the index and all probe contexts share the query's admission and budget.
+A downstream limit stops the stages in its own input subtree.
 
 `Limit(uint64_t rows)` / Python `limit(n)` is an ordered stage boundary. Later
 filters/projections/reductions bind to its output, and cannot move ahead of it.

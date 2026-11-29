@@ -2,7 +2,7 @@
 
 An embeddable C++20 query engine with a small Python API and Arrow interchange.
 The first implementation supports nullable int64/boolean/Date32/decimal128 columns, filtering,
-projection, scalar and grouped sum/count reductions, stable sorting, bounded streaming and collection.
+projection, hash joins, scalar and grouped sum/count reductions, stable sorting, bounded streaming and collection.
 
 Start with the [user guide](docs/user/index.md), [installation](docs/user/installation.md)
 and [Python](docs/user/python.md) or [C++](docs/user/cpp.md) quickstart.

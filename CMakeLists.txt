@@ -49,7 +49,8 @@ if(QUIXOTE_TASK_TRACE)
 endif()
 
 add_library(quixote_core STATIC src/error.cc src/memory.cc src/batch.cc src/decimal.cc src/runtime.cc
-  src/expression.cc src/query.cc src/pipeline.cc src/sort.cc src/kernels.cc src/grouping.cc
+  src/expression.cc src/query.cc src/pipeline.cc src/sort.cc src/join.cc src/swiss_table.cc
+  src/kernels.cc src/grouping.cc
   src/filtered_collect.cc src/masked_projection.cc src/masked_reduce.cc)
 add_library(Quixote::core ALIAS quixote_core)
 set_target_properties(quixote_core PROPERTIES EXPORT_NAME core)
@@ -60,7 +61,6 @@ target_include_directories(quixote_core PUBLIC
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 if(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   target_compile_definitions(quixote_core PUBLIC $<BUILD_INTERFACE:QUIXOTE_EXPERIMENTAL_ACERO_GROUPING=1>)
-  target_sources(quixote_core PRIVATE src/swiss_table.cc)
 endif()
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND
    CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -78,12 +78,10 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND
   set_source_files_properties(src/masked_reduce_avx2.cc PROPERTIES COMPILE_OPTIONS "-mavx2")
   set_source_files_properties(src/masked_reduce.cc PROPERTIES
     COMPILE_DEFINITIONS QUIXOTE_HAS_MASKED_REDUCE_AVX2=1)
-  if(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-    target_sources(quixote_core PRIVATE src/swiss_table_avx2.cc)
-    set_source_files_properties(src/swiss_table_avx2.cc PROPERTIES COMPILE_OPTIONS "-mavx2")
-    set_source_files_properties(src/swiss_table.cc PROPERTIES
-      COMPILE_DEFINITIONS QUIXOTE_HAS_SWISS_AVX2=1)
-  endif()
+  target_sources(quixote_core PRIVATE src/swiss_table_avx2.cc)
+  set_source_files_properties(src/swiss_table_avx2.cc PROPERTIES COMPILE_OPTIONS "-mavx2")
+  set_source_files_properties(src/swiss_table.cc PROPERTIES
+    COMPILE_DEFINITIONS QUIXOTE_HAS_SWISS_AVX2=1)
 endif()
 
 if(QUIXOTE_BUILD_TBB)
@@ -446,14 +444,11 @@ if(BUILD_TESTING)
   add_test(NAME group_index COMMAND group_index_test)
   set_tests_properties(group_index PROPERTIES LABELS core TIMEOUT 20)
   add_executable(swiss_table_test tests/native/swiss_table_test.cc)
-  if(NOT QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-    target_sources(swiss_table_test PRIVATE src/swiss_table.cc)
-  endif()
   target_include_directories(swiss_table_test PRIVATE src tests/support)
   target_link_libraries(swiss_table_test PRIVATE Quixote::core)
   add_test(NAME swiss_table COMMAND swiss_table_test)
   set_tests_properties(swiss_table PROPERTIES LABELS core TIMEOUT 20)
-  foreach(name executor runtime submission completion_wait query sort cancellation lifecycle parallel scan grouping sink)
+  foreach(name executor runtime submission completion_wait query sort cancellation lifecycle parallel scan grouping join sink)
     add_executable(${name}_test tests/native/${name}_test.cc)
     target_include_directories(${name}_test PRIVATE src tests/support)
     target_link_libraries(${name}_test PRIVATE Quixote::core)

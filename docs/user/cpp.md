@@ -52,7 +52,7 @@ and TBB components need their corresponding SDK/runtime installations.
 | `batch.h`: `TypeId`, `Type`, `Field`, `Schema`, `Metadata` | Int64, Boolean, Date32, Decimal128(precision, scale); descriptors and metadata |
 | `batch.h`: `Batch`, `Table` | `schema()`, `num_rows()`; `Table::FromBatches` and `batches()` |
 | `expression.h`: `Col`, `Lit`, `LitDecimal`, `CountRows`, `Expr` | `Add`, `Subtract`, `Multiply`, `Less`, `LessEqual`, `Equal`, `NotEqual`, `And`, `Or`, `Not`, null tests, `Sum`, `Count`, `Alias` |
-| `query.h`: `Query`, `ExecutionOptions`, `SortKey` | `Filter`, `Select`, `GroupBy`, `Sort`, `Limit`, `schema`, `Explain`, `Collect`, `Stream`; memory/context overrides |
+| `query.h`: `Query`, `ExecutionOptions`, `SortKey`, `JoinType` | `Filter`, `Select`, `GroupBy`, `Join`, `Sort`, `Limit`, `schema`, `Explain`, `Collect`, `Stream`; memory/context overrides |
 | `query.h`: `ResultStream` | Move-only cursor: `Next`, `WaitFor`, `Close`, `schema`; one consumer |
 | `query.h`: `BatchSource` | Stable `schema`, serialized blocking `Next`, nonblocking `RequestCancel`; one admitted execution |
 | `interchange.h` | `ImportArray`, `ImportStream`, `ExportArray`, `ExportTable`, `ExportStream` |

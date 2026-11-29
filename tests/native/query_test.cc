@@ -1084,7 +1084,7 @@ void LimitDrainsAcceptedSourceIO() {
       return result;
     };
     auto state = RuntimeAccess::Start(RuntimeAccess::Bind(session), std::move(invocation), {},
-        [output, source] { output->Fail(); if (output->source_claimed) source->RequestCancel(); },
+        [output, cancel = prepared.cancel_sources] { output->Fail(); cancel(); },
         4, prepared.reservation);
     std::optional<Batch> retained;
     bool notified;

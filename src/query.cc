@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "query.h"
-#include "pipeline.h"
+#include "join.h"
 #include "task_trace.h"
 #include "quixote/error.h"
 #include <algorithm>
@@ -51,12 +51,12 @@ std::unique_ptr<StreamData> StartExecution(const QueryData& data, ExecutionOptio
   execution->output = std::make_shared<OutputState>();
   if (!collect) execution->schema = data.plan->schema;
   auto output = execution->output;
-  auto cancel = [output, source = data.input->source] {
-    output->Fail();
-    if (source && output->source_claimed) source->RequestCancel();
-  };
   auto pipeline = MakePipeline(data.input, data.plan, output, collect, contexts,
                               RuntimeAccess::MemoryLimit(data.binding, options.memory_limit));
+  auto cancel = [output, sources = std::move(pipeline.cancel_sources)] {
+    output->Fail();
+    if (sources) sources();
+  };
   execution->query = RuntimeAccess::Start(data.binding, std::move(pipeline.invoke),
       options.memory_limit, std::move(cancel), contexts, pipeline.reservation, pipeline.serial_start);
   return execution;
@@ -88,6 +88,16 @@ Query Query::GroupBy(std::vector<Expr> keys, std::vector<Expr> aggregates) const
   data->plan = std::make_shared<detail::BoundPlan>(detail::BindGroupBy(*data_->plan, keys, aggregates));
   return Query(std::move(data));
 }
+Query Query::Join(Query right, std::vector<std::string> left_keys, std::vector<std::string> right_keys,
+                  JoinType type, std::optional<Expr> residual_filter, std::string right_suffix) const {
+  if (data_->binding.session != right.data_->binding.session)
+    throw EngineError(ErrorCode::Invalid, "join inputs must belong to the same session");
+  auto join = detail::BindJoin({data_->input, data_->plan}, {right.data_->input, right.data_->plan},
+                               left_keys, right_keys, type, residual_filter, right_suffix);
+  auto input = std::make_shared<detail::Input>(join->schema, join);
+  auto plan = std::make_shared<detail::BoundPlan>(detail::BindInput(join->schema));
+  return Query(std::make_shared<detail::QueryData>(data_->binding, std::move(input), std::move(plan)));
+}
 Query Query::Limit(uint64_t rows) const {
   auto data = std::make_shared<detail::QueryData>(*data_);
   data->plan = std::make_shared<detail::BoundPlan>(detail::BindLimit(*data_->plan, rows));
@@ -100,10 +110,20 @@ Query Query::Sort(std::vector<SortKey> keys) const {
 }
 const Schema& Query::schema() const noexcept { return data_->plan->schema; }
 
-std::string Query::Explain() const {
-  std::string result = data_->input->table ? "table" : (data_->input->scan ? "scan" : "stream");
+namespace {
+std::string ExplainPlan(const detail::Input& input, const detail::BoundPlan& plan) {
+  std::string result;
+  if (input.join) {
+    const auto& join = *input.join;
+    constexpr std::string_view kinds[] = {"inner", "left", "semi", "anti", "cross"};
+    result = std::string(kinds[static_cast<unsigned>(join.type)]) + " join (";
+    result += ExplainPlan(*join.left.input, *join.left.plan) + ", ";
+    result += ExplainPlan(*join.right.input, *join.right.plan) + ")";
+  } else {
+    result = input.table ? "table" : (input.scan ? "scan" : "stream");
+  }
   std::vector<const detail::BoundPlan*> stages;
-  for (auto stage = data_->plan.get(); stage; stage = stage->upstream.get()) stages.push_back(stage);
+  for (auto stage = &plan; stage; stage = stage->upstream.get()) stages.push_back(stage);
   for (auto it = stages.rbegin(); it != stages.rend(); ++it) {
     const auto& stage = **it;
     if (!stage.order.empty()) {
@@ -133,6 +153,10 @@ std::string Query::Explain() const {
   }
   return result;
 }
+
+}  // namespace
+
+std::string Query::Explain() const { return ExplainPlan(*data_->input, *data_->plan); }
 
 Table Query::Collect(ExecutionOptions options) const {
   return detail::QueryAccess::StartCollect(*this, options).Finish();
@@ -218,7 +242,9 @@ SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, st
     bool cancelled = false;
   };
   auto lazy = std::make_shared<LazySink>();
-  auto cancel = [output, lazy, source = data.input->source] {
+  auto pipeline = MakePipeline(data.input, data.plan, output, false, producers,
+                              RuntimeAccess::MemoryLimit(data.binding, options.memory_limit));
+  auto cancel = [output, lazy, sources = std::move(pipeline.cancel_sources)] {
     output->Fail();
     std::shared_ptr<QuerySink> sink;
     {
@@ -227,10 +253,8 @@ SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, st
       sink = lazy->value;
     }
     if (sink) sink->RequestCancel();
-    if (source && output->source_claimed) source->RequestCancel();
+    if (sources) sources();
   };
-  auto pipeline = MakePipeline(data.input, data.plan, output, false, producers,
-                              RuntimeAccess::MemoryLimit(data.binding, options.memory_limit));
   execution->query = RuntimeAccess::Start(data.binding,
       [pipeline = std::move(pipeline.invoke), output, lazy, producers, preparations, schema = data.plan->schema,
        factory = std::move(factory)](QueryState& state, std::size_t index) {
