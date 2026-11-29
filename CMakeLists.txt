@@ -59,7 +59,7 @@ target_include_directories(quixote_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 if(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-  target_compile_definitions(quixote_core PRIVATE QUIXOTE_EXPERIMENTAL_ACERO_GROUPING=1)
+  target_compile_definitions(quixote_core PUBLIC $<BUILD_INTERFACE:QUIXOTE_EXPERIMENTAL_ACERO_GROUPING=1>)
   target_sources(quixote_core PRIVATE src/swiss_table.cc)
 endif()
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND
