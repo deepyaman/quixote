@@ -17,7 +17,7 @@ QueryBuilder = Callable[[qe.Session, Path], qe.Query]
 
 def _unimplemented(query_id: int, missing: str) -> QueryBuilder:
     def builder(session: qe.Session, tables_dir: Path) -> qe.Query:
-        raise NotImplementedError(f"Q{query_id:02d} requires: {missing}")
+        raise NotImplementedError(f"Requires: {missing}")
 
     return builder
 

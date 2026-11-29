@@ -4,7 +4,7 @@ Usage:
   uv run --no-sync python benchmarks/tpch/eval.py \\
     --data-dir build/tpch-data/sf0.01 --mode correctness --build-dir build/dev
   uv run --no-sync python benchmarks/tpch/eval.py \\
-    --data-dir build/tpch-data/sf0.1 --mode benchmark --runs 5 --threads 8 --build-dir build/dev
+    --data-dir build/tpch-data/sf0.1 --mode benchmark --runs 5 --threads 4 --build-dir build/dev
 """
 from __future__ import annotations
 
@@ -40,6 +40,7 @@ class QueryEvalRecord:
     min_ms: float | None = None
     cpu_ms: float | None = None
     duckdb_ms: float | None = None
+    duckdb_threads: int | None = None
     ratio_vs_duckdb: float | None = None
     error: str | None = None
 
@@ -57,18 +58,67 @@ def verify_manifest(data_dir: Path) -> dict:
     for name, info in manifest["tables"].items():
         path = data_dir / info["file"]
         if not path.exists():
-            raise FileNotFoundError(f"missing table {name}: {path}")
+            raise FileNotFoundError(f"missing table {name}")
         digest = _sha256_file(path)
         if digest != info["sha256"]:
-            raise ValueError(f"corrupt table {name}: expected {info['sha256']}, got {digest}")
+            raise ValueError(f"corrupt table {name}")
     for qname, info in manifest["queries"].items():
         path = data_dir / info["file"]
         if not path.exists():
-            raise FileNotFoundError(f"missing golden {qname}: {path}")
+            raise FileNotFoundError(f"missing reference result {qname}")
         digest = _sha256_file(path)
         if digest != info["sha256"]:
-            raise ValueError(f"corrupt golden {qname}: expected {info['sha256']}, got {digest}")
+            raise ValueError(f"corrupt reference result {qname}")
     return manifest
+
+
+class _TrackedGroupedQuery:
+    def __init__(self, inner: qe.GroupedQuery, session: _AuditedSession) -> None:
+        self._inner = inner
+        self._session = session
+
+    def agg(self, *expressions) -> _TrackedQuery:
+        return _TrackedQuery(self._inner.agg(*expressions), self._session)
+
+
+class _TrackedQuery:
+    """Preserves provenance from an _AuditedSession.scan_parquet() call through query transforms."""
+
+    def __init__(self, inner: qe.Query, session: _AuditedSession) -> None:
+        self._inner = inner
+        self._session = session
+
+    @property
+    def schema(self):
+        return self._inner.schema
+
+    def filter(self, predicate) -> _TrackedQuery:
+        return _TrackedQuery(self._inner.filter(predicate), self._session)
+
+    def select(self, *expressions) -> _TrackedQuery:
+        return _TrackedQuery(self._inner.select(*expressions), self._session)
+
+    def group_by(self, *keys) -> _TrackedGroupedQuery:
+        return _TrackedGroupedQuery(self._inner.group_by(*keys), self._session)
+
+    def limit(self, n: int) -> _TrackedQuery:
+        return _TrackedQuery(self._inner.limit(n), self._session)
+
+    def sort(self, *by, descending=False, nulls_first=False) -> _TrackedQuery:
+        return _TrackedQuery(
+            self._inner.sort(*by, descending=descending, nulls_first=nulls_first),
+            self._session,
+        )
+
+    def join(self, other, *args, **kwargs) -> _TrackedQuery:
+        if not isinstance(other, _TrackedQuery) or other._session is not self._session:
+            raise PermissionError(
+                "join right-hand query must originate from the same audited session"
+            )
+        return _TrackedQuery(self._inner.join(other._inner, *args, **kwargs), self._session)
+
+    def explain(self) -> str:
+        return self._inner.explain()
 
 
 class _AuditedSession:
@@ -79,7 +129,7 @@ class _AuditedSession:
         self._allowed = allowed_tables
         self.scanned: list[Path] = []
 
-    def scan_parquet(self, path: str | Path, *, columns=None) -> qe.Query:
+    def scan_parquet(self, path: str | Path, *, columns=None) -> _TrackedQuery:
         resolved = Path(path).resolve()
         if resolved not in self._allowed:
             raise PermissionError(
@@ -87,7 +137,7 @@ class _AuditedSession:
                 f"{sorted(p.name for p in self._allowed)} in the verified tables directory"
             )
         self.scanned.append(resolved)
-        return self._inner.scan_parquet(resolved, columns=columns)
+        return _TrackedQuery(self._inner.scan_parquet(resolved, columns=columns), self)
 
     def from_arrow(self, *_args, **_kwargs):
         raise PermissionError(
@@ -115,20 +165,22 @@ def _execute_query(
         qe.Session(runtime, query_memory_limit=query_memory_limit) as session,
     ):
         audited = _AuditedSession(session, allowed_paths)
-        query = builder(audited, tables_dir)
-        if not isinstance(query, qe.Query):
-            raise TypeError(
-                f"query builder must return quixote.Query (got {type(query).__name__}); "
-                "all execution must stay inside Quixote"
+        t0 = time.perf_counter()
+        c0 = time.process_time()
+        tracked = builder(audited, tables_dir)
+        if not isinstance(tracked, _TrackedQuery) or tracked._session is not audited:
+            raise PermissionError(
+                "query builder must return a query constructed from the audited session's scan_parquet()"
             )
         if not audited.scanned:
             raise PermissionError("query builder did not scan any verified input table")
-        t0 = time.perf_counter()
-        c0 = time.process_time()
-        result = query.collect()
+        inner = tracked._inner
+        if not isinstance(inner, qe.Query):
+            raise TypeError(f"expected quixote.Query, got {type(inner).__name__}")
+        result = inner.collect()
+        table = pa.table(result)
         cpu_ms = (time.process_time() - c0) * 1000.0
         wall_ms = (time.perf_counter() - t0) * 1000.0
-        table = pa.table(result)
         del result
         stats = runtime.stats()
         if stats["active_reserved_bytes"] != 0 or stats["working_live_bytes"] != 0:
@@ -159,6 +211,7 @@ def run_eval(
         else verify_manifest(data_dir)
     )
     tables_dir = data_dir / "tables"
+    duckdb_threads = manifest.get("threads")
     selected = query_ids if query_ids is not None else sorted(TPCH_SPECS)
 
     records: list[QueryEvalRecord] = []
@@ -171,7 +224,6 @@ def run_eval(
         duckdb_ms = golden_info.get("duckdb_median_ms")
 
         try:
-            # First run: verify correctness at configured thread count.
             table, wall_ms, cpu_ms = _execute_query(
                 builder,
                 tables_dir,
@@ -189,13 +241,13 @@ def run_eval(
                         status="fail",
                         rows=cmp_res.rows,
                         duckdb_ms=duckdb_ms,
+                        duckdb_threads=duckdb_threads,
                         error=cmp_res.error,
                     )
                 )
                 continue
 
             if mode == "correctness" and threads > 1:
-                # Also verify single-worker determinism and contract parity.
                 table_1t, _, _ = _execute_query(
                     builder,
                     tables_dir,
@@ -213,6 +265,7 @@ def run_eval(
                             status="fail",
                             rows=cmp_1t.rows,
                             duckdb_ms=duckdb_ms,
+                            duckdb_threads=duckdb_threads,
                             error=f"1-thread mismatch: {cmp_1t.error}",
                         )
                     )
@@ -242,7 +295,12 @@ def run_eval(
             med_ms = round(statistics.median(wall_samples), 3)
             min_ms = round(min(wall_samples), 3)
             med_cpu = round(statistics.median(cpu_samples), 3)
-            ratio = round(med_ms / duckdb_ms, 3) if duckdb_ms and duckdb_ms > 0 else None
+            # Only report a Quixote/DuckDB ratio when thread counts match.
+            ratio = (
+                round(med_ms / duckdb_ms, 3)
+                if (duckdb_ms and duckdb_ms > 0 and duckdb_threads == threads)
+                else None
+            )
             records.append(
                 QueryEvalRecord(
                     query=qname,
@@ -252,6 +310,7 @@ def run_eval(
                     min_ms=min_ms,
                     cpu_ms=med_cpu,
                     duckdb_ms=duckdb_ms,
+                    duckdb_threads=duckdb_threads,
                     ratio_vs_duckdb=ratio,
                 )
             )
@@ -261,6 +320,7 @@ def run_eval(
                     query=qname,
                     status="unimplemented",
                     duckdb_ms=duckdb_ms,
+                    duckdb_threads=duckdb_threads,
                     error=str(exc),
                 )
             )
@@ -270,6 +330,7 @@ def run_eval(
                     query=qname,
                     status="fail",
                     duckdb_ms=duckdb_ms,
+                    duckdb_threads=duckdb_threads,
                     error=f"{type(exc).__name__}: {exc}",
                 )
             )
@@ -282,6 +343,7 @@ def run_eval(
         "scale": manifest["scale"],
         "mode": mode,
         "threads": threads,
+        "duckdb_threads": duckdb_threads,
         "summary": {
             "passed": passed,
             "failed": failed,
@@ -298,8 +360,11 @@ def run_eval(
 def _print_report(report: dict) -> None:
     s = report["summary"]
     simd_label = s["simd_status"].upper()
+    ddb_t = report.get("duckdb_threads")
+    thread_note = f", duckdb_threads={ddb_t}" if ddb_t is not None else ""
     print(
-        f"TPC-H Eval (SF={report['scale']}, mode={report['mode']}, threads={report['threads']}): "
+        f"TPC-H Eval (SF={report['scale']}, mode={report['mode']}, "
+        f"threads={report['threads']}{thread_note}): "
         f"{s['passed']}/{s['total']} passed, {s['failed']} failed, {s['unimplemented']} unimplemented | "
         f"SIMD audit: {simd_label}"
     )

@@ -56,13 +56,58 @@ AVX2_EXPLICIT_PREFIXES = (
     "vpsrav",
 )
 
+# Packed integer vector opcodes promoted to 256-bit YMM by AVX2 (explicitly
+# excludes AVX1 float/test mnemonics such as vperm2f128, vpermilpd, vptest).
+AVX2_YMM_INT_PREFIXES = (
+    "vpcmpeq",
+    "vpcmpgt",
+    "vpadd",
+    "vpsub",
+    "vpand",
+    "vpor",
+    "vpxor",
+    "vpmul",
+    "vpshuf",
+    "vpmovmskb",
+    "vpsadbw",
+    "vpblend",
+    "vpsrl",
+    "vpsll",
+    "vpsra",
+    "vpack",
+    "vpunpck",
+    "vpmadd",
+    "vpmin",
+    "vpmax",
+    "vpabs",
+    "vpsign",
+    "vpavg",
+    "vpmovsx",
+    "vpmovzx",
+    "vpalignr",
+)
+
 YMM_OR_ZMM_RE = re.compile(r"\b[yz]mm\d+\b")
+# Matches both GNU objdump (`cmeq v0.2d, ...`) and Apple otool (`cmeq.2d v0, ...`, `ld1.16b { v0 }`).
 NEON_INSN_RE = re.compile(
-    r"\b(?:cmeq|cmgt|cmge|cmhi|cmhs|addv|uaddlv|tbl|tbx|ld1|st1|zip1|zip2|uzp1|uzp2|bic|orr|and|eor)\s+v\d+\."
+    r"\b(?:cmeq|cmgt|cmge|cmhi|cmhs|cmtst|addv|uaddlv|tbl|tbx|ld1|st1|zip1|zip2|uzp1|uzp2|bic|orr|and|eor|xtn|dup)"
+    r"(?:\.[0-9]+[bhsd])?\s+(?:\{\s*)?v\d+",
 )
 
 # Every *_avx2.cc in src/ must have a paired ARM64 NEON implementation in src/.
 NEON_SOURCE_MARKERS = ("<arm_neon.h>", "__aarch64__")
+
+# Baseline translation units that must be present in a complete quixote_core build.
+REQUIRED_BASELINE_OBJECTS = (
+    "batch.cc.o",
+    "expression.cc.o",
+    "kernels.cc.o",
+    "pipeline.cc.o",
+    "query.cc.o",
+)
+
+# Optional experimental AVX2 translation units not always compiled into quixote_core.
+OPTIONAL_AVX2_SOURCES = frozenset({"swiss_table_avx2.cc"})
 
 
 @dataclass(frozen=True)
@@ -84,7 +129,7 @@ def classify_x86_disassembly(asm: str) -> tuple[int, int]:
       instructions such as vpbroadcastq %xmm0, %xmm1) that would violate the portable
       baseline x86-64 (SSE2) ISA contract.
     - avx2_count counts only genuine AVX2 instructions (AVX2-only opcodes or 256-bit
-      YMM integer vector `vp*` instructions), rejecting AVX1-only float ops.
+      YMM integer vector opcodes), rejecting AVX1-only ops like vaddpd and vperm2f128.
     """
     avx2_count = 0
     vex_count = 0
@@ -96,7 +141,7 @@ def classify_x86_disassembly(asm: str) -> tuple[int, int]:
         vex_count += 1
         if mnemonic.startswith(AVX2_EXPLICIT_PREFIXES):
             avx2_count += 1
-        elif mnemonic.startswith("vp") and YMM_OR_ZMM_RE.search(operands):
+        elif mnemonic.startswith(AVX2_YMM_INT_PREFIXES) and YMM_OR_ZMM_RE.search(operands):
             avx2_count += 1
     return avx2_count, vex_count
 
@@ -180,8 +225,21 @@ def audit_build_simd(repo_root: Path, build_dir: Path | None) -> SimdAuditReport
         errors.append(f"core object directory not found: {core_obj_dir}")
     else:
         objects = sorted(core_obj_dir.rglob("*.o"))
-        if not objects:
-            errors.append(f"no object files found in {core_obj_dir}")
+        present = {obj.relative_to(core_obj_dir).as_posix() for obj in objects}
+        for req_base in REQUIRED_BASELINE_OBJECTS:
+            if req_base not in present:
+                errors.append(f"missing required baseline object: {req_base}")
+
+        if arch in ("x86_64", "amd64"):
+            expected_avx2 = {
+                f.relative_to(repo_root / "src").as_posix() + ".o"
+                for f in (repo_root / "src").glob("*_avx2.cc")
+                if f.name not in OPTIONAL_AVX2_SOURCES
+            }
+            for req_avx2 in sorted(expected_avx2):
+                if req_avx2 not in present:
+                    errors.append(f"missing required AVX2 object: {req_avx2}")
+
         for obj in objects:
             rel = obj.relative_to(core_obj_dir).as_posix()
             asm = _disassemble(obj)
@@ -203,8 +261,6 @@ def audit_build_simd(repo_root: Path, build_dir: Path | None) -> SimdAuditReport
                 if neon_hits > 0:
                     neon_objects[rel] = neon_hits
 
-        if arch in ("x86_64", "amd64") and not avx2_objects:
-            errors.append("no *_avx2.cc.o objects compiled in quixote_core")
         if arch in ("aarch64", "arm64") and not neon_objects:
             errors.append("no NEON vector instructions detected in quixote_core objects")
 
@@ -219,3 +275,23 @@ def audit_build_simd(repo_root: Path, build_dir: Path | None) -> SimdAuditReport
         neon_objects=neon_objects,
         errors=errors,
     )
+
+
+def main() -> None:
+    import argparse
+    import json
+    import sys
+    from dataclasses import asdict
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parents[2])
+    parser.add_argument("--build-dir", type=Path, required=True)
+    args = parser.parse_args()
+    report = audit_build_simd(args.repo_root.resolve(), args.build_dir.resolve())
+    print(json.dumps(asdict(report), indent=2))
+    if not report.ok:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

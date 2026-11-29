@@ -121,6 +121,11 @@ jobs:
             --work-dir build/release/sdk-qualified \
             --native-build-dir build/release/sdk-build \
             --workspace-build-directory build
+      - name: Audit native SIMD instruction emission
+        run: |
+          uv run --no-sync python -m benchmarks.tpch.simd_audit \
+            --repo-root . \
+            --build-dir build/release/sdk-build
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

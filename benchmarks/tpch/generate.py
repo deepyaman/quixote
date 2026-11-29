@@ -116,11 +116,12 @@ def generate_dataset(
                     f"COPY ({sql.strip().rstrip(';')}) TO ? (FORMAT PARQUET, COMPRESSION ZSTD)",
                     [str(golden_file)],
                 )
-                # Timed reference runs on the Parquet views
+                # Timed reference runs on the Parquet views (Arrow table materialization
+                # matches Quixote's pa.table(query.collect()) boundary).
                 samples_ms: list[float] = []
                 for _ in range(timing_runs):
                     t0 = time.perf_counter()
-                    pq_con.execute(sql).fetchall()
+                    pq_con.execute(sql).fetch_arrow_table()
                     samples_ms.append((time.perf_counter() - t0) * 1000.0)
 
                 golden_lit = _sql_string_literal(golden_file.as_posix())

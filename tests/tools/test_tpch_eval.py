@@ -160,7 +160,7 @@ def test_execute_query_rejects_non_quixote_bypass(tmp_path: Path):
     def cheating_builder(session, tables_dir):
         return pa.table({"revenue": [Decimal("19.0000")]})
 
-    with pytest.raises(TypeError, match="must return quixote.Query"):
+    with pytest.raises(PermissionError, match="audited session"):
         _execute_query(
             cheating_builder,
             tmp_path,
@@ -172,7 +172,9 @@ def test_execute_query_rejects_non_quixote_bypass(tmp_path: Path):
         )
 
 
-def test_execute_query_rejects_from_arrow_and_golden_scan(tmp_path: Path):
+def test_execute_query_rejects_from_arrow_golden_and_discarded_scan(tmp_path: Path):
+    import quixote as qe
+
     golden_table = pa.table({"revenue": pa.array([Decimal("19.0000")], type=pa.decimal128(38, 4))})
 
     def from_arrow_cheat(session, tables_dir):
@@ -203,6 +205,29 @@ def test_execute_query_rejects_from_arrow_and_golden_scan(tmp_path: Path):
             query_memory_limit="32 MiB",
         )
 
+    # Discarding a legitimate scan and returning a query from a separate Session MUST fail.
+    fixture = REPO_ROOT / "tests" / "fixtures" / "tpch_q6.parquet"
+    tables = tmp_path / "tables"
+    tables.mkdir()
+    (tables / "lineitem.parquet").write_bytes(fixture.read_bytes())
+
+    def discarded_scan_cheat(session, tables_dir):
+        _ = session.scan_parquet(tables_dir / "lineitem.parquet", columns=["l_quantity"])
+        rt2 = qe.Runtime(cpu_threads=1, io_threads=1)
+        s2 = qe.Session(rt2)
+        return s2.from_arrow(golden_table)
+
+    with pytest.raises(PermissionError, match="audited session"):
+        _execute_query(
+            discarded_scan_cheat,
+            tables,
+            ("lineitem",),
+            cpu_threads=1,
+            io_threads=1,
+            memory_limit="64 MiB",
+            query_memory_limit="32 MiB",
+        )
+
 
 def test_sql_string_literal_escapes_apostrophes():
     assert _sql_string_literal("/tmp/John's-data/lineitem.parquet") == (
@@ -216,22 +241,45 @@ def test_simd_audit_unverified_without_build_dir():
     assert report.status == "unverified"
 
 
+def test_simd_audit_rejects_incomplete_object_directory(tmp_path: Path):
+    # An incomplete build dir missing required baseline and AVX2 objects MUST fail.
+    obj_dir = tmp_path / "CMakeFiles" / "quixote_core.dir" / "src"
+    obj_dir.mkdir(parents=True)
+    report = audit_build_simd(REPO_ROOT, tmp_path)
+    assert not report.ok
+    assert report.status == "fail"
+    assert any("missing required baseline object" in e for e in report.errors)
+
+
 def test_classify_x86_disassembly_rejects_avx1_and_catches_xmm_avx2():
     # XMM-only AVX2 instruction must be detected as both AVX2 and a baseline VEX leak.
     xmm_avx2 = "  10:\tc4 e2 79 59 c0\tvpbroadcastq %xmm0,%xmm0\n"
-    avx2_hits, vex_hits = classify_x86_disassembly(xmm_avx2)
-    assert avx2_hits == 1
-    assert vex_hits == 1
+    assert classify_x86_disassembly(xmm_avx2) == (1, 1)
 
-    # AVX1-only 256-bit float op must NOT satisfy the AVX2 check, but MUST flag baseline VEX leak.
-    avx1_only = "  20:\tc5 f5 58 c2\tvaddpd %ymm2,%ymm1,%ymm0\n"
-    avx2_hits, vex_hits = classify_x86_disassembly(avx1_only)
-    assert avx2_hits == 0
-    assert vex_hits == 1
+    # AVX1-only 256-bit float and permute ops must NOT satisfy AVX2, but MUST flag baseline VEX leak.
+    avx1_only = (
+        "  20:\tc5 f5 58 c2\tvaddpd %ymm2,%ymm1,%ymm0\n"
+        "  24:\tc4 e3 75 06 c1 20\tvperm2f128 $0x20,%ymm1,%ymm1,%ymm0\n"
+        "  2a:\tc4 e3 7d 05 c1 05\tvpermilpd $0x5,%ymm1,%ymm0\n"
+    )
+    assert classify_x86_disassembly(avx1_only) == (0, 3)
+
+    # Genuine AVX2 256-bit integer op satisfies AVX2 and flags baseline VEX leak.
+    avx2_int = "  2e:\tc5 ed 76 c1\tvpcmpeqd %ymm1,%ymm2,%ymm0\n"
+    assert classify_x86_disassembly(avx2_int) == (1, 1)
 
     # Baseline SSE2 must have zero AVX2 and zero VEX leaks.
     sse2_only = "  30:\t66 0f fe c1\tpaddd  %xmm1,%xmm0\n"
     assert classify_x86_disassembly(sse2_only) == (0, 0)
+
+
+def test_neon_disassembly_matches_gnu_and_apple_otool():
+    from benchmarks.tpch.simd_audit import NEON_INSN_RE
+
+    gnu = "  40:\t4e218c00\tcmeq v0.2d, v0.2d, v1.2d\n"
+    apple = "0000000000000040\tcmeq.2d\tv0, v0, v1\n0000000000000044\tld1.16b\t{ v0 }, [x8]\n"
+    assert len(NEON_INSN_RE.findall(gnu)) == 1
+    assert len(NEON_INSN_RE.findall(apple)) == 2
 
 
 def test_verify_manifest_detects_tampering(tmp_path: Path):

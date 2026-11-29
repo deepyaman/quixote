@@ -39,9 +39,7 @@ if(QUIXOTE_CCACHE)
     "max_size=${quixote_ccache_max_size}"
     "compiler_check=content")
   if(QUIXOTE_DEVELOPER_MODE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    add_compile_options(
-      "-fdebug-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=."
-      "-fdebug-prefix-map=${CMAKE_CURRENT_BINARY_DIR}=build")
+    add_compile_options("-fdebug-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=.")
     list(APPEND quixote_ccache_launcher
       "hash_dir=false"
       "base_dir=${CMAKE_CURRENT_SOURCE_DIR}")
