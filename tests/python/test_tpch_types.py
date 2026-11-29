@@ -7,6 +7,20 @@ import pytest
 import quixote as qe
 
 
+def test_sliced_int32_range_with_cast_bounds():
+    values = [-(2**31), -2, -1, None, 0, 1, 2, 2**31 - 1] * 4096
+    batch = pa.record_batch({"i": pa.array([0] + values, pa.int32())}).slice(1)
+    with qe.Runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        q = session.from_arrow(batch)
+        i = qe.col("i")
+        lo, hi = (qe.lit(n).cast(qe.Type.int32) for n in (-1, 2))
+        # The selection fits this budget. Materializing both cast bounds per row does not.
+        selected = q.filter((i >= lo) & (i < hi)).select(qe.count_rows().alias("n"))
+        assert pa.table(selected.collect(memory_limit="256 KiB")).to_pydict() == {"n": [3 * 4096]}
+        with pytest.raises(ValueError, match="overflow"):
+            q.filter(i < qe.lit(2**31).cast(qe.Type.int32)).select(qe.count_rows()).collect()
+
+
 def test_sliced_types_group_and_sort():
     data = pa.record_batch({
         "s": ["skip", "é", "", None, "é"],

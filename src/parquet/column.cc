@@ -508,7 +508,8 @@ Column ColumnReader::DecodeStringPage(std::span<const uint8_t> data, uint32_t ro
 
 Column ColumnReader::ReadStrings(uint32_t count, std::pmr::vector<int16_t>& levels) {
   if (!count || count > rows_left_ || count > page_left_) Invalid("invalid Parquet string row count");
-  auto present = ReadLevels(count, levels);
+  const auto present = ReadLevels(count, levels);
+  const bool has_nulls = static_cast<uint32_t>(present) != count;
   BudgetResource scratch(budget_);
   std::pmr::vector<uint32_t> indices(&scratch);
   if (dictionary_indices_) {
@@ -521,7 +522,7 @@ Column ColumnReader::ReadStrings(uint32_t count, std::pmr::vector<int16_t>& leve
   uint32_t next = 0;
   std::pmr::vector<StringValue> values(count, &scratch);
   for (size_t i = 0; i < count; ++i) {
-    if (nullable_ && !levels[i]) continue;
+    if (has_nulls && !levels[i]) continue;
     values[i] = dictionary_indices_ ? StringAt(string_dictionary_, indices[next++])
                                     : StringAt(strings_, string_index_++);
   }

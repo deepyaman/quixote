@@ -12,7 +12,12 @@ bool AddComparison(const BoundExpr& expr, std::span<const Column> input, uint64_
   if (expr.op != Op::Less && expr.op != Op::LessEqual && expr.op != Op::Equal) return false;
   const bool reversed = expr.right->op == Op::Column;
   const auto& column = reversed ? *expr.right : *expr.left;
-  const auto& literal = reversed ? *expr.left : *expr.right;
+  const auto& operand = reversed ? *expr.left : *expr.right;
+  // Integer literals enter both public APIs as Int64. An explicit Int32 cast
+  // is exact when its literal fits the physical lane, checked below.
+  const bool int32_cast = operand.op == Op::Cast && operand.type == Type::Int32 &&
+                          operand.left->type == Type::Int64;
+  const auto& literal = int32_cast ? *operand.left : operand;
   if (column.op != Op::Column || literal.op != Op::Literal) return false;
   const auto& data = input[column.column];
   unsigned width;
@@ -28,7 +33,7 @@ bool AddComparison(const BoundExpr& expr, std::span<const Column> input, uint64_
   } else return false;
   const Int128 min = width == 4 ? INT32_MIN : INT64_MIN;
   const Int128 max = width == 4 ? INT32_MAX : INT64_MAX;
-  // Leave out-of-range literal conversion to the exact decimal comparator.
+  // Leave out-of-range literals to the expression evaluator, including cast errors.
   if (bound < min || bound > max) return false;
   Int128 lo = min, hi = max;
   if (expr.op == Op::Equal) lo = hi = bound;
