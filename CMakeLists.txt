@@ -50,7 +50,7 @@ endif()
 
 add_library(quixote_core STATIC src/error.cc src/memory.cc src/batch.cc src/decimal.cc src/runtime.cc
   src/expression.cc src/query.cc src/pipeline.cc src/sort.cc src/join.cc src/swiss_table.cc
-  src/kernels.cc src/kernels_ext.cc src/grouping.cc
+  src/kernels.cc src/kernels_ext.cc src/expr_ops.cc src/string_ops.cc src/grouping.cc
   src/range_selection.cc src/simd_filter.cc src/selection.cc src/decimal_reduce.cc
   src/filtered_collect.cc src/masked_projection.cc src/masked_reduce.cc)
 add_library(Quixote::core ALIAS quixote_core)
@@ -69,6 +69,9 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND
   target_sources(quixote_core PRIVATE src/simd_filter_avx2.cc)
   set_source_files_properties(src/simd_filter_avx2.cc PROPERTIES COMPILE_OPTIONS "-mavx2")
   set_source_files_properties(src/simd_filter.cc PROPERTIES COMPILE_DEFINITIONS QUIXOTE_HAS_RANGE_AVX2=1)
+  target_sources(quixote_core PRIVATE src/string_ops_avx2.cc)
+  set_source_files_properties(src/string_ops_avx2.cc PROPERTIES COMPILE_OPTIONS "-mavx2")
+  set_source_files_properties(src/string_ops.cc PROPERTIES COMPILE_DEFINITIONS QUIXOTE_HAS_STRING_AVX2=1)
   target_sources(quixote_core PRIVATE src/selection_avx2.cc)
   set_source_files_properties(src/selection_avx2.cc PROPERTIES
     COMPILE_OPTIONS "-mavx2;-mpopcnt")

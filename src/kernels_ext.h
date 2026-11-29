@@ -17,16 +17,25 @@ struct Vector {
   Int128 decimal = 0;
   const Column* string_column = nullptr;
   std::string_view string_literal;
+  const std::string_view* strings = nullptr;
 };
+inline int64_t FloatKey(double value) {
+  return std::bit_cast<int64_t>(std::isnan(value) ? std::numeric_limits<double>::quiet_NaN() :
+                               value == 0 ? 0.0 : value);
+}
+Vector EvaluateExprOp(const BoundExpr&, const Vector&, const Vector&, const Vector&, uint64_t,
+                      Selection, KernelScratch::Slot&);
 inline int FloatCompare(double a, double b) {
   if (std::isnan(a) || std::isnan(b)) return int(std::isnan(a)) - int(std::isnan(b));
   return (a > b) - (a < b);
 }
+bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result);
 bool ExtendedOp(const BoundExpr&);
 void EvaluateExtended(const BoundExpr&, const Vector&, const Vector&, uint64_t, Selection,
                       KernelScratch::Slot&, uint8_t* validity, uint8_t* errors, bool& failed);
 Int128 ReadLane(const Vector&, uint64_t);
 inline StringValue ReadString(const Vector& v, uint64_t i) {
+  if (v.strings) return v.strings[i];
   return v.string_column ? StringAt(*v.string_column, v.offset - v.string_column->offset + i) :
                            StringValue(v.string_literal);
 }

@@ -194,6 +194,11 @@ Vector Evaluate(KernelScratch& scratch, const BoundExpr& expr, std::span<const C
   if (slot == scratch.slots.size()) scratch.slots.emplace_back(scratch.slots.get_allocator().resource());
   const auto left = Evaluate(scratch, *expr.left, batch, begin, count, selection);
   const auto right = expr.right ? Evaluate(scratch, *expr.right, batch, begin, count, selection) : Vector{};
+  if (expr.op >= Op::IfElse) {
+    const auto other = expr.otherwise ? Evaluate(scratch, *expr.otherwise, batch, begin, count, selection) : Vector{};
+    scratch.next = slot + 1;
+    return EvaluateExprOp(expr, left, right, other, count, selection, scratch.slots[slot]);
+  }
   // Recursion may move descriptors, but never the payloads in their PMR vectors.
   auto& output = scratch.slots[slot];
   const bool decimal = expr.type.id() == TypeId::Decimal128;
@@ -301,7 +306,7 @@ void VisitExpression(KernelScratch& scratch, const BoundExpr& expr, std::span<co
                      uint64_t begin, uint64_t count, Selection selection, Fn fn) {
   scratch.next = 0;
   ArithmeticErrors errors;
-  if (expr.op == Op::Column || expr.op == Op::Literal || IsBooleanOperator(expr.op) || ExtendedOp(expr)) {
+  if (expr.op == Op::Column || expr.op == Op::Literal || IsBooleanOperator(expr.op) || expr.op >= Op::IfElse || ExtendedOp(expr)) {
     const auto vector = Evaluate(scratch, expr, batch, begin, count, selection);
     if (AnyErrors(vector, {}, count, selection, false))
       throw EngineError(ErrorCode::Invalid, "decimal arithmetic overflow");
@@ -337,8 +342,7 @@ void VisitGroupKey(GroupState& groups, KernelScratch& scratch, const BoundExpr& 
   fn([&](uint64_t row) -> int64_t {
     if (expr.type == Type::Utf8) return groups.strings.Intern(*ReadString(v, row));
     const auto value = std::bit_cast<double>(static_cast<int64_t>(ReadLane(v, row)));
-    return std::bit_cast<int64_t>(std::isnan(value) ? std::numeric_limits<double>::quiet_NaN() :
-                                  value == 0 ? 0.0 : value);
+    return FloatKey(value);
   }, [&](uint64_t row) { return IsValid(v, row); });
 }
 
@@ -493,8 +497,15 @@ Batch Project(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resour
   columns.reserve(plan.values.size());
   for (std::size_t c = 0; c < plan.values.size(); ++c) {
     const auto& expr = *plan.values[c];
-    if (expr.type == Type::Utf8 && expr.op == Op::Literal) {
-      columns.push_back(MakeStrings(budget, rows, [&](size_t) { return StringValue(expr.text); }));
+    if (expr.type == Type::Utf8 && expr.op != Op::Column) {
+      scratch.next = 0;
+      auto value = Evaluate(scratch, expr, input, begin, count, selection);
+      if (AnyErrors(value, {}, count, selection, false))
+        throw EngineError(ErrorCode::Invalid, "string expression operand overflow");
+      columns.push_back(MakeStrings(budget, rows, [&](size_t i) -> StringValue {
+        auto row = filtered ? (*selection)[i] : i;
+        return IsValid(value, row) ? ReadString(value, row) : std::nullopt;
+      }));
       continue;
     }
     const bool narrow = expr.op == Op::Column && preserve_storage &&

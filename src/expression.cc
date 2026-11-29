@@ -69,6 +69,43 @@ Expr Expr::Or(Expr other) const {
 Expr Expr::Not() const { return detail::ExprAccess::Make({detail::Op::Not, {}, 0, Type::Boolean, node_}); }
 Expr Expr::IsNull() const { return detail::ExprAccess::Make({detail::Op::IsNull, {}, 0, Type::Boolean, node_}); }
 Expr Expr::IsNotNull() const { return detail::ExprAccess::Make({detail::Op::IsNotNull, {}, 0, Type::Boolean, node_}); }
+Expr IfElse(Expr condition, Expr then_expr, Expr else_expr) {
+  detail::ExprNode node{detail::Op::IfElse, {}, 0, Type::Int64, condition.node_, then_expr.node_};
+  node.otherwise = else_expr.node_;
+  return detail::ExprAccess::Make(std::move(node));
+}
+Expr Expr::Year() const { return detail::ExprAccess::Make({detail::Op::Year, {}, 0, Type::Int64, node_}); }
+Expr Expr::IsIn(std::vector<InValue> values) const {
+  auto list = std::make_shared<detail::InList>();
+  for (auto& value : values) {
+    if (auto p = std::get_if<int64_t>(&value)) list->integers.push_back(*p);
+    else if (auto p = std::get_if<std::string>(&value)) list->strings.push_back(std::move(*p));
+    else list->has_null = true;
+  }
+  std::ranges::sort(list->integers);
+  std::ranges::sort(list->strings);
+  detail::ExprNode node{detail::Op::IsIn, {}, 0, Type::Boolean, node_};
+  node.membership = std::move(list);
+  return detail::ExprAccess::Make(std::move(node));
+}
+Expr Expr::StartsWith(std::string pattern) const {
+  return detail::ExprAccess::Make({detail::Op::StartsWith, std::move(pattern), 0, Type::Boolean, node_});
+}
+Expr Expr::EndsWith(std::string pattern) const {
+  return detail::ExprAccess::Make({detail::Op::EndsWith, std::move(pattern), 0, Type::Boolean, node_});
+}
+Expr Expr::Contains(std::string pattern) const {
+  return detail::ExprAccess::Make({detail::Op::Contains, std::move(pattern), 0, Type::Boolean, node_});
+}
+Expr Expr::Like(std::string pattern) const {
+  return detail::ExprAccess::Make({detail::Op::Like, std::move(pattern), 0, Type::Boolean, node_});
+}
+Expr Expr::Substr(int64_t start, int64_t length) const {
+  if (length < 0) throw EngineError(ErrorCode::Invalid, "substring length must be nonnegative");
+  detail::ExprNode node{detail::Op::Substr, {}, start, Type::Utf8, node_};
+  node.length = length;
+  return detail::ExprAccess::Make(std::move(node));
+}
 Expr Expr::Sum() const { return detail::ExprAccess::Make({detail::Op::Sum, {}, 0, Type::Int64, node_}); }
 Expr Expr::Count() const { return detail::ExprAccess::Make({detail::Op::Count, {}, 0, Type::Int64, node_}); }
 Expr Expr::Alias(std::string name) const {
@@ -128,6 +165,73 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction) {
     return binding;
   }
   auto left = Bind(*node.left, input, false);
+  if (node.op == Op::IfElse) {
+    if (left.field.type != Type::Boolean)
+      throw EngineError(ErrorCode::Type, "if_else condition must be boolean");
+    auto yes = Bind(*node.right, input, false), no = Bind(*node.otherwise, input, false);
+    auto a = yes.field.type, b = no.field.type;
+    auto type = a;
+    if (a != b) {
+      auto decimal_type = [](const Binding& arm) {
+        if (arm.field.type.id() == TypeId::Decimal128) return arm.field.type;
+        if (arm.field.type == Type::Int64 && arm.expr->op == Op::Literal)
+          return ParseDecimal(std::to_string(arm.expr->value)).type;
+        throw EngineError(ErrorCode::Type, "if_else requires compatible branch types");
+      };
+      if (a.id() == TypeId::Decimal128 || b.id() == TypeId::Decimal128) {
+        auto x = decimal_type(yes), y = decimal_type(no);
+        int scale = std::max(x.scale(), y.scale());
+        int precision = std::max(x.precision() - x.scale(), y.precision() - y.scale()) + scale;
+        type = Type::Decimal128(std::min(38, precision), scale);
+      } else if ((a == Type::Int64 && b == Type::Int32) || (a == Type::Int32 && b == Type::Int64)) {
+        type = Type::Int64;
+      } else throw EngineError(ErrorCode::Type, "if_else requires compatible branch types");
+    }
+    result->left = left.expr;
+    result->right = yes.expr;
+    result->otherwise = no.expr;
+    result->type = type;
+    result->nullable = yes.field.nullable || no.field.nullable;
+    return {result, {"if_else(" + left.field.name + ", " + yes.field.name + ", " + no.field.name + ")", type, result->nullable}};
+  }
+  if (node.op >= Op::Year && node.op <= Op::Substr) {
+    result->left = left.expr;
+    result->nullable = left.field.nullable;
+    result->type = node.type;
+    result->text = node.name;
+    result->value = node.value;
+    result->length = node.length;
+    const auto type = left.field.type;
+    std::string name;
+    switch (node.op) {
+      case Op::Year:
+        if (type != Type::Date32) throw EngineError(ErrorCode::Type, "year requires Date32");
+        name = "year"; break;
+      case Op::IsIn: {
+        const auto& list = *node.membership;
+        if ((type != Type::Int64 && type != Type::Int32 && type != Type::Utf8) ||
+            (type == Type::Utf8 ? !list.integers.empty() : !list.strings.empty()))
+          throw EngineError(ErrorCode::Type, "is_in requires matching integer or UTF-8 values");
+        result->membership = node.membership;
+        result->nullable |= list.has_null;
+        name = "is_in"; break;
+      }
+      case Op::StartsWith: name = "starts_with"; break;
+      case Op::EndsWith: name = "ends_with"; break;
+      case Op::Contains: name = "contains"; break;
+      case Op::Like: name = "like"; break;
+      case Op::Substr: name = "substr"; break;
+      default: throw EngineError(ErrorCode::Internal, "unknown scalar operation");
+    }
+    std::string arguments = left.field.name;
+    if (node.op >= Op::StartsWith) {
+      if (type != Type::Utf8) throw EngineError(ErrorCode::Type, "string operation requires UTF-8");
+      arguments += node.op == Op::Substr
+          ? ", " + std::to_string(node.value) + ", " + std::to_string(node.length)
+          : ", '" + node.name + "'";
+    }
+    return {result, {name + "(" + arguments + ")", result->type, result->nullable}};
+  }
   if (node.op == Op::Negate || node.op == Op::Cast) {
     if (node.op == Op::Cast && left.field.type == node.type) return left;
     if (!numeric(left.field.type) || (node.op == Op::Cast && !numeric(node.type)))
@@ -296,6 +400,7 @@ ScanProjection PruneInput(BoundPlan& plan) {
     }
     copy->left = self(self, expr->left, columns);
     copy->right = self(self, expr->right, columns);
+    copy->otherwise = self(self, expr->otherwise, columns);
     return copy;
   };
   for (auto& expr : plan.predicates) expr = remap(remap, expr, projection.filters);

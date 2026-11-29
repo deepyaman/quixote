@@ -30,7 +30,20 @@ remain null. Boolean operations evaluate both arguments. A decisive boolean
 does not suppress an arithmetic failure in the other argument; null tests also
 preserve such failures.
 
+`if_else(condition, yes, no)` selects `yes` for true and `no` for false or null.
+Decimal branches use a common scale and can include integer literals. A selected
+value that needs more than 38 digits at that scale raises an overflow error.
+`day.year()` returns the Gregorian year as Int64.
+For integer and string columns, `is_in(values)` returns null for null inputs.
+A missing value returns null if the list contains null, and false otherwise.
+
+String expressions support `starts_with`, `ends_with`, and `contains`.
+`like(pattern)` matches the whole string. Use `%` for any sequence and `_` for one
+Unicode code point. `substr(start_1based, length)` counts code points starting
+at one. These operations preserve nulls and match case exactly.
+
 Group keys may be integers, Float64, Utf8, Boolean or Date32. Null keys form their own groups.
+Use `group_by(*keys).agg()` or C++ `GroupBy(keys, {})` for one row per distinct tuple.
 Group order is unspecified. Filter/project/limit preserve source order, subject
 to any earlier unordered grouping. Direct column aliases retain field metadata;
 computed expressions clear it. Schema metadata survives. Duplicate output names
@@ -47,7 +60,7 @@ top-k optimization; `sort(...).limit(n)` still sorts the whole input.
 
 Both inputs must come from the same session. Use `left.join(right, on="id")`
 for shared key names, or pass `left_on` and `right_on` for different names.
-Lists match keys in order. Join keys support Int64, Boolean, Date32 and Decimal128. Key types must agree. A null in any key prevents a match.
+Lists match keys in order. Join keys support Int32, Int64, Float64, Utf8, Boolean, Date32 and Decimal128. Key types must agree. A null in any key prevents a match.
 
 The default inner join returns every matching pair. A left join also returns
 each unmatched left row with null right fields. Both retain all input columns.

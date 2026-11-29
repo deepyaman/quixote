@@ -131,6 +131,7 @@ class Buffer {
   Buffer() = default;
   const std::byte* data() const noexcept;
   std::size_t size() const noexcept { return length_; }
+  bool ChargedTo(const QueryBudget& budget) const noexcept;
   Buffer Slice(std::size_t offset, std::size_t length) const;
   void Export() const;
   Buffer ImportInto(const std::shared_ptr<MemoryLedger>& ledger,

@@ -8,7 +8,13 @@
 
 namespace quixote::detail {
 enum class Op { Column, Literal, Add, Multiply, Less, Equal, Sum, Count, CountRows, Alias, LessEqual,
-                Divide, Negate, Cast, Avg, Min, Max, Subtract, NotEqual, And, Or, Not, IsNull, IsNotNull };
+                Divide, Negate, Cast, Avg, Min, Max, Subtract, NotEqual, And, Or, Not, IsNull, IsNotNull,
+                IfElse, Year, IsIn, StartsWith, EndsWith, Contains, Like, Substr };
+struct InList {
+  std::vector<int64_t> integers;
+  std::vector<std::string> strings;
+  bool has_null = false;
+};
 struct ExprNode {
   Op op;
   std::string name;
@@ -16,6 +22,9 @@ struct ExprNode {
   Type type = Type::Int64;
   std::shared_ptr<const ExprNode> left, right;
   Int128 decimal = 0;
+  std::shared_ptr<const ExprNode> otherwise;
+  std::shared_ptr<const InList> membership;
+  int64_t length = 0;
 };
 struct ExprAccess {
   static Expr Make(ExprNode node) { return Expr(std::make_shared<ExprNode>(std::move(node))); }
@@ -30,6 +39,9 @@ struct BoundExpr {
   std::shared_ptr<const BoundExpr> left, right;
   Int128 decimal = 0;
   std::string text;
+  std::shared_ptr<const BoundExpr> otherwise;
+  std::shared_ptr<const InList> membership;
+  int64_t length = 0;
 };
 struct BoundPlan {
   Schema schema;

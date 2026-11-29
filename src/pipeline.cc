@@ -30,6 +30,7 @@ uint64_t ScratchSlots(const BoundExpr& expr, uint64_t cap) {
   count.Add(1);
   if (expr.left) count.Add(ScratchSlots(*expr.left, cap - count.bytes()));
   if (expr.right) count.Add(ScratchSlots(*expr.right, cap - count.bytes()));
+  if (expr.otherwise) count.Add(ScratchSlots(*expr.otherwise, cap - count.bytes()));
   return count.bytes();
 }
 
@@ -44,7 +45,7 @@ uint64_t ReductionWorkingBytes(const BoundPlan& plan, uint64_t scan_bytes,
   constexpr uint64_t rows = 32768;
   // A reused slot can retain integer and decimal payloads; include growth overlap.
   constexpr uint64_t slot_bytes = 3 * (sizeof(KernelScratch::Slot) +
-      rows * (sizeof(int64_t) + sizeof(Int128)) + 2 * ((rows + 7) / 8));
+      rows * (sizeof(int64_t) + sizeof(Int128) + sizeof(std::string_view)) + 2 * ((rows + 7) / 8));
   const auto slot_cap = limit / slot_bytes + 1;
   uint64_t slots = 0;
   for (const auto& predicate : plan.predicates)

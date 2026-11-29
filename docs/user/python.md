@@ -64,9 +64,9 @@ and chained comparisons cannot build expression trees. Use `datetime.date` and
 | `Runtime` | `cpu_threads`, `io_threads`, `memory_limit`, `cpu_executor`; `stats()`, `close()`, context manager |
 | `Session` | `from_arrow()`, `scan_parquet(path, columns=...)`, `cancel()`, `close()`; default `query_memory_limit` |
 | `Query` | `schema`, `explain()`, `filter()`, `select()`, `group_by()`, `join()`, `sort()`, `limit()`, `collect()`, `stream()`, `sink_parquet()` |
-| `GroupedQuery` | `agg(*expressions)` returns a `Query` |
-| `Expr` | `+`, `-`, `*`, `/`, unary `-`, comparisons, `&`, `|`, `~`; `is_null()`, `is_not_null()`, `cast(type)`, `sum()`, `avg()`, `min()`, `max()`, `count()`, `alias()` |
-| `col`, `lit`, `count_rows` | Column references, typed int/bool/date/decimal literals, row count |
+| `GroupedQuery` | `agg(*expressions)` reduces each group. Call `agg()` for distinct keys. |
+| `Expr` | `+`, `-`, `*`, `/`, unary `-`, comparisons, `&`, `|`, `~`; `is_null()`, `is_not_null()`, `cast(type)`, `year()`, `is_in()`, `starts_with()`, `ends_with()`, `contains()`, `like()`, `substr()`, `sum()`, `avg()`, `min()`, `max()`, `count()`, `alias()` |
+| `col`, `lit`, `if_else`, `count_rows` | Column references, typed literals, conditional values, row count |
 | `Result` | `num_rows`, `schema`, repeatable `iter_batches()`, Arrow C Stream export |
 | `Stream` | `schema`, single-consumer iteration, `close()`, context manager, Arrow C Stream export |
 | `Batch` | `num_rows`, `schema`, Arrow C Array export |

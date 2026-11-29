@@ -255,6 +255,26 @@ void Bind(nb::module_& module) {
     .def("__rtruediv__", [](const Expr& self, nb::handle other) { return Expression(other).Divide(self); }, nb::is_operator())
     .def("__neg__", &Expr::Negate, nb::is_operator())
     .def("cast", &Expr::Cast, "type"_a)
+    .def("year", &Expr::Year)
+    .def("starts_with", &Expr::StartsWith, "prefix"_a)
+    .def("ends_with", &Expr::EndsWith, "suffix"_a)
+    .def("contains", &Expr::Contains, "needle"_a)
+    .def("like", &Expr::Like, "pattern"_a)
+    .def("substr", &Expr::Substr, "start_1based"_a, "length"_a)
+    .def("is_in", [](const Expr& self, nb::sequence items) {
+      std::vector<InValue> values;
+      values.reserve(nb::len(items));
+      for (auto item : items) {
+        if (item.is_none()) values.emplace_back(std::monostate{});
+        else if (PyUnicode_Check(item.ptr())) values.emplace_back(nb::cast<std::string>(item));
+        else if (PyLong_Check(item.ptr()) && !PyBool_Check(item.ptr())) {
+          auto n = PyLong_AsLongLong(item.ptr());
+          if (PyErr_Occurred()) throw nb::python_error();
+          values.emplace_back(static_cast<int64_t>(n));
+        } else throw nb::type_error("is_in values must be integers, strings or None");
+      }
+      return self.IsIn(std::move(values));
+    }, "values"_a)
     .def("avg", &Expr::Avg)
     .def("min", &Expr::Min)
     .def("max", &Expr::Max)
@@ -277,6 +297,9 @@ void Bind(nb::module_& module) {
     .def("sum", &Expr::Sum, "Sum numeric values, ignoring nulls. Empty/all-null input returns null.")
     .def("count", &Expr::Count, "Count non-null values, including false booleans. Empty input returns zero.")
     .def("alias", &Expr::Alias, "name"_a, "Name this output expression.");
+  module.def("if_else", [](nb::handle cond, nb::handle then_expr, nb::handle else_expr) {
+    return IfElse(Expression(cond), Expression(then_expr), Expression(else_expr));
+  }, "cond"_a, "then_expr"_a, "else_expr"_a);
   module.def("col", Col, "name"_a, "Reference an input column by its exact name; binding validates it.");
   module.def("lit", Literal, "value"_a, "Create a numeric, UTF-8, boolean or datetime.date literal. Decimal literals must be finite.");
   module.def("count_rows", CountRows, "Count selected rows, including null values. Empty input returns zero.");

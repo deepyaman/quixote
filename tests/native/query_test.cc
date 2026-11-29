@@ -16,6 +16,7 @@
 #include "runtime.h"
 #include "kernels.h"
 #include "pipeline.h"
+#include "string_ops.h"
 
 using namespace quixote;
 using namespace std::chrono_literals;
@@ -1172,8 +1173,50 @@ void StagedSourceOwnershipAndCancellation() {
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
+void StringSearchParity() {
+  using namespace quixote::detail;
+  const auto native = NativeByteSearch();
+  for (size_t n = 0; n <= 128; ++n) {
+    for (size_t k = 0; k <= n; ++k) {
+      std::string storage(n + 1, 'a');
+      if (k < n) storage[k + 1] = 'x';
+      const auto text = std::string_view(storage).substr(1);
+      CHECK(FindByteScalar(text, 'x') == k);
+      CHECK(native(text, 'x') == k);
+      for (auto needle : {"", "x", "ax", "xa", "xx", "aaaaa"}) {
+        const bool found = text.find(needle) != text.npos;
+        CHECK(ContainsString(text, needle, FindByteScalar) == found);
+        CHECK(ContainsString(text, needle, native) == found);
+      }
+      const bool like = n >= 2 && k == n - 2;
+      CHECK(LikeString(text, "%x_", FindByteScalar) == like);
+      CHECK(LikeString(text, "%x_", native) == like);
+    }
+  }
+}
+
+void ConditionalProjection() {
+  const Schema schema{{{"day", Type::Date32}, {"k", Type::Int64}}};
+  auto runtime = MakeTestRuntime({2, 1, 4 << 20});
+  Session session(runtime, 2 << 20);
+  auto input = session.FromTable(Table::FromBatches(schema, {
+      FixtureBatch(schema, {{-1, 0, 10957}, {1, {}, 3}})}));
+  auto year = Col("day").Year();
+  auto test = Col("k").IsIn({int64_t{1}, std::monostate{}});
+  auto text = IfElse(test, LitUtf8("日本"), LitUtf8("ice"));
+  auto result = input.Select({IfElse(test, year, Lit(int64_t{-1})).Alias("year"),
+      text.Substr(2, 1).Like("_").Alias("one"), text.StartsWith("日").Alias("jp"),
+      text.EndsWith("ce").And(text.Contains("ic")).Alias("ice")}).Collect();
+  CHECK(Values(result, 0) == (std::vector<Cell>{1969, -1, -1}));
+  CHECK(Values(result, 1) == (std::vector<Cell>{1, 1, 1}));
+  CHECK(Values(result, 2) == (std::vector<Cell>{1, 0, 0}));
+  CHECK(Values(result, 3) == (std::vector<Cell>{0, 1, 1}));
+}
+
 int main() {
   try {
+    ConditionalProjection();
+    StringSearchParity();
     CompletedCollectionDoesNotNeedAnotherWorker();
     FiniteScalarReductionFitsWideBudget();
     FiniteScalarPublishesInDataInvocation();

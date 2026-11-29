@@ -5,10 +5,13 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <variant>
 #include "quixote/batch.h"
 
 namespace quixote {
 namespace detail { struct ExprNode; struct ExprAccess; }
+// std::monostate denotes SQL NULL in a membership list.
+using InValue = std::variant<std::monostate, int64_t, std::string>;
 class QUIXOTE_EXPORT Expr {
  public:
   Expr Add(Expr other) const;
@@ -31,10 +34,18 @@ class QUIXOTE_EXPORT Expr {
   Expr Not() const;
   Expr IsNull() const;
   Expr IsNotNull() const;
+  Expr Year() const;
+  Expr IsIn(std::vector<InValue> values) const;
+  Expr StartsWith(std::string prefix) const;
+  Expr EndsWith(std::string suffix) const;
+  Expr Contains(std::string needle) const;
+  Expr Like(std::string pattern) const;
+  Expr Substr(int64_t start_1based, int64_t length) const;
   Expr Sum() const;
   Expr Count() const;
   Expr Alias(std::string name) const;
  private:
+  friend QUIXOTE_EXPORT Expr IfElse(Expr, Expr, Expr);
   friend struct detail::ExprAccess;
   explicit Expr(std::shared_ptr<const detail::ExprNode> node);
   std::shared_ptr<const detail::ExprNode> node_;
@@ -46,5 +57,6 @@ QUIXOTE_EXPORT Expr LitUtf8(std::string_view value);
 QUIXOTE_EXPORT Expr Lit(bool value);
 QUIXOTE_EXPORT Expr Lit(std::chrono::sys_days value);
 QUIXOTE_EXPORT Expr LitDecimal(std::string_view value);
+QUIXOTE_EXPORT Expr IfElse(Expr condition, Expr then_expr, Expr else_expr);
 QUIXOTE_EXPORT Expr CountRows();
 }  // namespace quixote

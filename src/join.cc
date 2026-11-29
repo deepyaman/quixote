@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "join.h"
+#include "kernels_ext.h"
 #include "swiss_table.h"
 #include "utf8.h"
 #include "vendor/arrow/bit_util.h"
@@ -38,6 +39,9 @@ Int128 KeyValue(Type type, const Column& col, uint32_t row) {
   switch (type.id()) {
     case TypeId::Boolean: return bits::GetBit(
         reinterpret_cast<const uint8_t*>(col.values.data()), col.offset + row);
+    case TypeId::Utf8: break;  // Compared directly in the retained batch.
+    case TypeId::Float64: return FloatKey(Read<double>(col, row));
+    case TypeId::Int32:
     case TypeId::Date32: return Read<int32_t>(col, row);
     case TypeId::Int64: return Read<int64_t>(col, row);
     case TypeId::Decimal128:
@@ -78,6 +82,19 @@ class BuildStore {
       throw EngineError(ErrorCode::ResourceLimit, "right join input has too many rows or batches");
     const auto base = static_cast<uint32_t>(rows_.size());
     const auto which = static_cast<uint32_t>(batches_.size());
+    // Imported buffers normally remain caller-owned. Retain variable-width build
+    // keys inside the working budget, reusing keys produced by this query.
+    std::pmr::vector<Column> owned(batches_.get_allocator().resource());
+    const auto budget = query.budget();
+    for (auto key : plan_.right_keys) {
+      if (batch.schema().fields[key].type != Type::Utf8) continue;
+      const auto& col = owned.empty() ? Columns(batch)[key] : owned[key];
+      if (col.values.ChargedTo(*budget) && col.offsets.ChargedTo(*budget) &&
+          col.validity.ChargedTo(*budget)) continue;
+      if (owned.empty()) owned.assign(Columns(batch).begin(), Columns(batch).end());
+      owned[key] = MakeStrings(budget, batch.num_rows(), [&](size_t row) { return StringAt(col, row); });
+    }
+    if (!owned.empty()) batch = MakeSinkBatch(budget, batch.schema(), batch.num_rows(), owned);
     batches_.push_back(batch);
     for (uint32_t row = 0; row < batch.num_rows(); ++row) rows_.push_back({which, row});
     if (plan_.type == JoinType::Cross) return;
@@ -194,7 +211,8 @@ class BuildStore {
         const auto& b = Columns(store.batches_[ref.batch])[store.plan_.right_keys[k]];
         const auto type = keys.input.schema().fields[c].type;
         if (!Valid(a, keys.start + lane) ||
-            KeyValue(type, a, keys.start + lane) != KeyValue(type, b, ref.offset)) {
+            (type == Type::Utf8 ? StringAt(a, keys.start + lane) != StringAt(b, ref.offset) :
+             KeyValue(type, a, keys.start + lane) != KeyValue(type, b, ref.offset))) {
           out[(*mismatches)++] = lane;
           break;
         }
@@ -210,9 +228,12 @@ class BuildStore {
       for (auto key : input.keys) {
         const auto& col = Columns(batch)[key];
         if (!Valid(col, start + i)) { s.valid[i] = false; break; }
-        const UInt128 value = KeyValue(batch.schema().fields[key].type, col, start + i);
+        const auto type = batch.schema().fields[key].type;
+        const UInt128 value = type == Type::Utf8
+            ? std::hash<std::string_view>{}(*StringAt(col, start + i))
+            : static_cast<UInt128>(KeyValue(type, col, start + i));
         hash = Mix(hash + UINT64_C(0x9e3779b97f4a7c15) + static_cast<uint64_t>(value));
-        if (batch.schema().fields[key].type.id() == TypeId::Decimal128)
+        if (type.id() == TypeId::Decimal128)
           hash = Mix(hash + static_cast<uint64_t>(value >> 64));
       }
       s.hashes[i] = static_cast<uint32_t>(hash);
@@ -308,7 +329,7 @@ class JoinState {
         local.next = missing;
       }
     }
-    if (local.lane == 0 && local.next == missing) {
+    if (local.count && local.lane == 0 && local.next == missing) {
       store_.Probe(*local.left, local.begin, local.count, local.lookup);
       local.next = local.lookup.groups[0];
     }

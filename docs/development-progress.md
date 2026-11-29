@@ -31,6 +31,18 @@ passed under emulation. Apple Silicon performance remains unmeasured.
 The [grouping measurements](design/group-index.md#fused-single-key-lookup)
 cover both flag settings and the historical binaries.
 
+**TPC-H joins and expressions.** Hash joins accept all seven engine types as
+keys and payloads. The C++ and Python APIs support conditional values, civil
+year extraction, membership tests and UTF-8 predicates and substrings. Empty
+aggregate lists already produce distinct key tuples, including null keys.
+
+The Linux x86-64 development build passed 40 native tests. Scalar and native
+byte search agreed at every match position for lengths 0 through 128. The
+binary audit found AVX2 in the string search object and no VEX/EVEX in baseline
+objects. All 799 Python and tool tests passed with the installed wheel. Q1
+and Q6 matched their SF0.01 reference results. Native Apple Silicon
+verification is pending.
+
 **TPC-H Q1.** On Linux x86-64, the lazy Parquet query returned the four ordered
 DuckDB reference rows at SF0.01. Q6 also passed. All eight tables matched
 PyArrow row for row, both after scanning and after a Quixote Parquet write.

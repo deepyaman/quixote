@@ -15,7 +15,9 @@ double Number(Int128 v, Type t) {
   if (t == Type::Float64) return std::bit_cast<double>(static_cast<int64_t>(v));
   return static_cast<double>(v) / static_cast<double>(DecimalPower(t.scale()));
 }
-bool Convert(Int128 input, Type from, Type to, Int128& result) {
+}  // namespace
+
+bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result) {
   if (to == Type::Float64) {
     result = std::bit_cast<int64_t>(Number(input, from));
     return true;
@@ -33,6 +35,8 @@ bool Convert(Int128 input, Type from, Type to, Int128& result) {
   if (to == Type::Int32) return result >= INT32_MIN && result <= INT32_MAX;
   return result >= INT64_MIN && result <= INT64_MAX;
 }
+
+namespace {
 bool CompareResult(Op op, int cmp) {
   if (op == Op::Less) return cmp < 0;
   if (op == Op::LessEqual) return cmp <= 0;
@@ -105,7 +109,7 @@ void EvaluateExtended(const BoundExpr& e, const Vector& left, const Vector& righ
     Int128 v = 0;
     bool ok = true;
     if (e.op == Op::Cast) {
-      ok = Convert(a, type, e.type, v);
+      ok = ConvertNumeric(a, type, e.type, v);
     } else if (e.op == Op::Divide) {
       v = std::bit_cast<int64_t>(Number(a, type) / Number(b, e.right->type));
     } else if (type == Type::Utf8) {

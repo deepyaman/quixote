@@ -35,9 +35,10 @@ struct KernelScratch {
   explicit KernelScratch(std::pmr::memory_resource* resource) : slots(resource), extrema(resource) {}
   struct Slot {
     explicit Slot(std::pmr::memory_resource* resource)
-        : values(resource), decimals(resource), validity(resource), errors(resource) {}
+        : values(resource), decimals(resource), strings(resource), validity(resource), errors(resource) {}
     std::pmr::vector<int64_t> values;
     std::pmr::vector<Int128> decimals;
+    std::pmr::vector<std::string_view> strings;
     std::pmr::vector<uint8_t> validity;
     std::pmr::vector<uint8_t> errors;
   };
