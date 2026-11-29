@@ -550,6 +550,12 @@ void QueryState::StartIO(std::size_t index, std::function<void()> body) {
   runtime_->Pump();
 }
 
+bool QueryState::HasOutstandingIO(std::size_t index) const {
+  std::lock_guard lock(runtime_->mutex);
+  const auto& context = (*contexts_)[index];
+  return context.io_pending || context.io_running;
+}
+
 void QueryState::Cancel() noexcept {
   {
     std::lock_guard lock(runtime_->mutex);

@@ -74,7 +74,7 @@ class BuildStore {
 
   void Append(Batch batch, Lookup& scratch, QueryState& query) {
     if (batch.num_rows() > missing - rows_.size() || batches_.size() >= missing)
-      throw EngineError(ErrorCode::ResourceLimit, "join build side exceeds row index capacity");
+      throw EngineError(ErrorCode::ResourceLimit, "right join input has too many rows or batches");
     const auto base = static_cast<uint32_t>(rows_.size());
     const auto which = static_cast<uint32_t>(batches_.size());
     batches_.push_back(batch);

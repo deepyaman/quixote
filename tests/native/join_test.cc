@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <future>
 #include <latch>
+#include <semaphore>
 #include "array_fixture.h"
+#include "join.h"
 #include "quixote/error.h"
 #include "runtime_factory.h"
 #include "quixote/query.h"
@@ -9,6 +11,9 @@
 using namespace quixote;
 
 namespace {
+using namespace quixote::detail;
+using namespace std::chrono_literals;
+
 class BlockingBuild final : public BatchSource {
  public:
   const Schema& schema() const override { return schema_; }
@@ -39,6 +44,101 @@ void CancelDuringBuild() {
   catch (const EngineError& e) { cancelled = e.code() == ErrorCode::Cancelled; }
   CHECK(cancelled && source->stopped);
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
+// Context zero builds from one row. Context one has already submitted the
+// next read and pauses in Next until the join starts probing the left stream.
+struct SlowTailScan final : ScanPlan {
+  Batch batch;
+  mutable std::binary_semaphore reading{0}, left_consumed{0};
+  mutable std::mutex tail_invocation;
+  std::once_flag resume_tail;
+  explicit SlowTailScan(Batch value) : batch(std::move(value)) {}
+  const Schema& schema() const override { return batch.schema(); }
+  struct State : ScanState {
+    const SlowTailScan& plan;
+    bool emitted = false;
+    explicit State(const SlowTailScan& plan) : plan(plan) {}
+    ScanResult Next(QueryState& query, std::size_t index, uint64_t, ScanWork& work) override {
+      if (index == 1) {
+        query.StartIO(index, [this] {
+          plan.reading.release();
+          std::lock_guard wait(plan.tail_invocation);
+        });
+        CHECK(plan.left_consumed.try_acquire_for(3s));
+        return {ScanStatus::Waiting, {}, 0};
+      }
+      if (emitted) return {ScanStatus::Finished, {}, 0};
+      CHECK(plan.reading.try_acquire_for(3s));
+      emitted = true;
+      work.read_bytes = 0;
+      return {ScanStatus::Ready, Columns(plan.batch), 1, 0};
+    }
+    std::optional<std::span<const Column>> BorrowOutput(std::size_t, uint32_t) override {
+      return {};
+    }
+    ScanOutput Hydrate(std::size_t, uint32_t, std::span<const uint32_t>) override {
+      throw std::logic_error("unexpected filter on build input");
+    }
+  };
+  std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget>,
+      const ScanProjection&, std::size_t) const override {
+    return std::make_unique<State>(*this);
+  }
+};
+
+void LimitedBuildWithOutstandingIO() {
+  struct LeftSource final : BatchSource {
+    explicit LeftSource(Batch value) : batch(std::move(value)) {}
+    const Schema& schema() const override { return batch.schema(); }
+    std::optional<Batch> Next() override {
+      if (++calls == 1) return batch;
+      return {};
+    }
+    void RequestCancel() noexcept override {}
+    Batch batch;
+    std::atomic<int> calls{0};
+  };
+  const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
+  auto left = std::make_shared<LeftSource>(FixtureBatch(schema, {{1, 2, 1}}));
+  auto right = std::make_shared<SlowTailScan>(FixtureBatch(schema, {{1}}));
+  auto input = std::make_shared<BoundPlan>(BindInput(schema));
+  auto join = BindJoin({std::make_shared<Input>(left), input},
+      {std::make_shared<Input>(right), std::make_shared<BoundPlan>(BindLimit(*input, 1))},
+      {"k"}, {"k"}, JoinType::Inner, {}, "_right");
+  auto output = std::make_shared<OutputState>();
+  auto runtime = MakeTestRuntime({2, 2, 8 << 20});
+  Session session(runtime, 4 << 20);
+  auto state = [&] {
+    auto pipeline = MakePipeline(std::make_shared<Input>(join->schema, join),
+        std::make_shared<BoundPlan>(BindInput(join->schema)), output, true, 2, 4 << 20);
+    return RuntimeAccess::Start(session, [left, right, body = std::move(pipeline.invoke)](
+        QueryState& query, std::size_t index) {
+      // Keep the tail I/O outstanding through its submitting CPU invocation,
+      // even if that invocation throws. Let only it try the next left read.
+      if (index == 1) {
+        std::lock_guard lock(right->tail_invocation);
+        return body(query, index);
+      }
+      const auto result = body(query, index);
+      if (result == InvokeResult::Ready && left->calls) {
+        std::call_once(right->resume_tail, [&] {
+          right->left_consumed.release();
+          std::lock_guard wait(right->tail_invocation);
+        });
+      }
+      return result;
+    }, {}, [output] { output->Fail(); }, 2);
+  }();
+  {
+    std::unique_lock lock(output->mutex);
+    CHECK(output->changed.wait_for(lock, 5s, [&] { return output->table || output->failed; }));
+    if (output->table) state->TransferOutput(*output->table);
+  }
+  state->FinishOutput();
+  state->Wait();
+  CHECK(Values(*output->table) == (std::vector<Cell>{1, 1}));
+  CHECK(left->calls == 2 && runtime->stats().working_live_bytes == 0);
 }
 
 void DuplicateChainAcrossBatches() {
@@ -79,6 +179,7 @@ void DuplicateChainAcrossBatches() {
 
 int main() {
   CancelDuringBuild();
+  LimitedBuildWithOutstandingIO();
   DuplicateChainAcrossBatches();
   const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, false, {}}}, {}};
   for (std::size_t workers : {1, 4}) {

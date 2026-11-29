@@ -666,6 +666,10 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       if (result == InvokeResult::Ready || result == InvokeResult::Cancelled) return result;
       if (last && result == InvokeResult::Finished) return result;
       if (query.IsTerminal()) return InvokeResult::Cancelled;
+      // At a subtree boundary the next stage belongs to a sibling. A channel
+      // wait can fall through, but a context with a pending read must yield.
+      if (result == InvokeResult::Waiting && i == stage.begin && i != 0 &&
+          query.HasOutstandingIO(index)) return InvokeResult::Waiting;
     }
     return InvokeResult::Waiting;
   }, limit, false, std::move(cancel)};

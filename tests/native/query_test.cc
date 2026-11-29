@@ -1066,26 +1066,30 @@ void LimitDrainsAcceptedSourceIO() {
     auto runtime = MakeTestRuntime({1, 1, 8 << 20}); Session session(runtime, 4 << 20);
     auto source = std::make_shared<TailSource>(FixtureBatch(schema, {{1, 2, 3}}), fail);
     auto output = std::make_shared<OutputState>();
-    auto prepared = MakePipeline(std::make_shared<Input>(source),
-        std::make_shared<BoundPlan>(BindLimit(BindInput(schema), 1)), output, false, 4, 4 << 20);
-    // One CPU worker makes the gate deterministic: after the first data quantum,
-    // publishing its channel batch also submits the tail read. Hold that return
-    // until the real I/O worker has entered Next, before allowing Limit to run.
-    struct Gate { bool ready = false, gated = false; };
-    auto gate = std::make_shared<Gate>();
-    auto invocation = [body = std::move(prepared.invoke), source, gate](QueryState& query, std::size_t index) {
-      const auto result = body(query, index);
-      if (result == InvokeResult::Waiting && gate->ready && !gate->gated) {
-        gate->gated = true;
-        if (source->entered.wait_for(2s) != std::future_status::ready)
-          throw EngineError(ErrorCode::Internal, "tail read did not start");
-      }
-      gate->ready |= result == InvokeResult::Ready;
-      return result;
-    };
-    auto state = RuntimeAccess::Start(RuntimeAccess::Bind(session), std::move(invocation), {},
-        [output, cancel = prepared.cancel_sources] { output->Fail(); cancel(); },
-        4, prepared.reservation);
+    // A moved-from std::function can still own its pipeline. Release all
+    // submission-side captures before checking the runtime's drain.
+    auto state = [&] {
+      auto prepared = MakePipeline(std::make_shared<Input>(source),
+          std::make_shared<BoundPlan>(BindLimit(BindInput(schema), 1)), output, false, 4, 4 << 20);
+      // One CPU worker makes the gate deterministic: after the first data quantum,
+      // publishing its channel batch also submits the tail read. Hold that return
+      // until the real I/O worker has entered Next, before allowing Limit to run.
+      struct Gate { bool ready = false, gated = false; };
+      auto gate = std::make_shared<Gate>();
+      auto invocation = [body = std::move(prepared.invoke), source, gate](QueryState& query, std::size_t index) {
+        const auto result = body(query, index);
+        if (result == InvokeResult::Waiting && gate->ready && !gate->gated) {
+          gate->gated = true;
+          if (source->entered.wait_for(2s) != std::future_status::ready)
+            throw EngineError(ErrorCode::Internal, "tail read did not start");
+        }
+        gate->ready |= result == InvokeResult::Ready;
+        return result;
+      };
+      return RuntimeAccess::Start(RuntimeAccess::Bind(session), std::move(invocation), {},
+          [output, cancel = prepared.cancel_sources] { output->Fail(); cancel(); },
+          4, prepared.reservation);
+    }();
     std::optional<Batch> retained;
     bool notified;
     {
