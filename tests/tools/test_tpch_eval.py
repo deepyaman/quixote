@@ -7,15 +7,12 @@ import json
 from pathlib import Path
 import sys
 
-import pyarrow as pa
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from benchmarks.tpch.compare import compare_tables
-from benchmarks.tpch.eval import _execute_query, _verified_table_paths, verify_manifest
 from benchmarks.tpch.generate import _sql_string_literal
 from benchmarks.tpch.simd_audit import (
     audit_build_simd,
@@ -23,6 +20,21 @@ from benchmarks.tpch.simd_audit import (
     classify_x86_disassembly,
 )
 from benchmarks.tpch.spec import QuerySpec, TPCH_SPECS
+
+
+def _require_compare():
+    pa = pytest.importorskip("pyarrow")
+    from benchmarks.tpch.compare import compare_tables
+
+    return pa, compare_tables
+
+
+def _require_eval():
+    pa = pytest.importorskip("pyarrow")
+    qe = pytest.importorskip("quixote")
+    from benchmarks.tpch.eval import _execute_query, _verified_table_paths, verify_manifest
+
+    return pa, qe, _execute_query, _verified_table_paths, verify_manifest
 
 
 def test_all_22_specs_present():
@@ -33,6 +45,7 @@ def test_all_22_specs_present():
 
 
 def test_compare_exact_decimal_and_scalar_mutations():
+    pa, compare_tables = _require_compare()
     spec = TPCH_SPECS[6]
     golden = pa.table({"revenue": pa.array([Decimal("19.0000")], type=pa.decimal128(38, 4))})
     assert compare_tables(golden, golden, spec).ok
@@ -77,6 +90,7 @@ def test_compare_exact_decimal_and_scalar_mutations():
 
 
 def test_compare_float_tolerance_and_strict_rejection():
+    pa, compare_tables = _require_compare()
     spec = TPCH_SPECS[14]
     golden = pa.table({"promo_revenue": pa.array([16.3807786264], type=pa.float64())})
 
@@ -91,6 +105,7 @@ def test_compare_float_tolerance_and_strict_rejection():
 
 
 def test_compare_order_by_and_tie_groups():
+    pa, compare_tables = _require_compare()
     spec = QuerySpec(
         query_id=3,
         tables=("orders",),
@@ -129,6 +144,7 @@ def test_compare_order_by_and_tie_groups():
 
 
 def test_compare_hugeint_decimal38_0_matches_int64():
+    pa, compare_tables = _require_compare()
     spec = TPCH_SPECS[12]
     golden = pa.table(
         {
@@ -157,6 +173,8 @@ def test_compare_hugeint_decimal38_0_matches_int64():
 
 
 def test_execute_query_rejects_non_quixote_bypass(tmp_path: Path):
+    pa, _, _execute_query, _, _ = _require_eval()
+
     def cheating_builder(session, tables_dir):
         return pa.table({"revenue": [Decimal("19.0000")]})
 
@@ -173,7 +191,7 @@ def test_execute_query_rejects_non_quixote_bypass(tmp_path: Path):
 
 
 def test_execute_query_rejects_from_arrow_golden_mutation_and_discarded_scan(tmp_path: Path):
-    import quixote as qe
+    pa, qe, _execute_query, _, _ = _require_eval()
 
     golden_table = pa.table({"revenue": pa.array([Decimal("19.0000")], type=pa.decimal128(38, 4))})
     allowed = {(tmp_path / "lineitem.parquet").resolve()}
@@ -247,6 +265,7 @@ def test_execute_query_rejects_from_arrow_golden_mutation_and_discarded_scan(tmp
 
 
 def test_manifest_requires_selected_tables_and_matching_paths(tmp_path: Path):
+    _, _, _, _verified_table_paths, verify_manifest = _require_eval()
     tables = tmp_path / "tables"
     tables.mkdir()
     (tables / "lineitem.parquet").write_bytes(b"data")
@@ -315,6 +334,7 @@ def test_neon_disassembly_matches_gnu_and_apple_otool():
 
 
 def test_verify_manifest_detects_tampering(tmp_path: Path):
+    _, _, _, _, verify_manifest = _require_eval()
     tables = tmp_path / "tables"
     golden = tmp_path / "golden"
     tables.mkdir()
