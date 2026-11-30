@@ -3,6 +3,13 @@
 #include "pipeline.h"
 
 namespace quixote::detail {
+// Per execution. The join writes filters before opening the left stage gate.
+struct JoinKeyFilter {
+  size_t key, source_column;
+  std::shared_ptr<const RuntimeFilter> filter;
+};
+using JoinFilters = std::vector<JoinKeyFilter>;
+
 struct JoinChild {
   std::shared_ptr<Input> input;
   std::shared_ptr<const BoundPlan> plan;
@@ -20,5 +27,5 @@ std::shared_ptr<const JoinPlan> BindJoin(JoinChild left, JoinChild right,
 Invocation MakeJoinPipeline(std::shared_ptr<const JoinPlan> plan,
     std::shared_ptr<OutputState> left, std::shared_ptr<OutputState> right,
     std::shared_ptr<OutputState> output, std::shared_ptr<std::atomic<bool>> built,
-    std::size_t contexts);
+    std::size_t contexts, std::shared_ptr<JoinFilters> filters);
 }  // namespace quixote::detail

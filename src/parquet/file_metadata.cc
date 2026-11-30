@@ -171,6 +171,15 @@ std::optional<bool> Matches(const BoundExpr& expr, const FileMetadata& file,
 }
 }
 
+std::optional<std::pair<int64_t, int64_t>> IntegerBounds(const ColumnRange& stats, ValueEncoding encoding) {
+  if (!stats.lower || !stats.upper || stats.lower->size() != encoding.bytes ||
+      stats.upper->size() != encoding.bytes) return {};
+  const int64_t lo = DecodeBound(*stats.lower, encoding.big_endian);
+  const int64_t hi = DecodeBound(*stats.upper, encoding.big_endian);
+  if (lo > hi) return {};
+  return std::pair{lo, hi};
+}
+
 bool ContradictoryRanges(const ScanProjection& projection) {
   struct Endpoint { const BoundExpr* value = nullptr; bool open = false; };
   auto compare = [](const BoundExpr& a, const BoundExpr& b) {

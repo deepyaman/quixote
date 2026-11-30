@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "join.h"
+#include "runtime_filter.h"
 #include "sort.h"
 #include "kernels_ext.h"
 #include "task_trace.h"
@@ -101,11 +102,11 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   Pipeline(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,
       std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
       std::shared_ptr<OutputState> output, bool collect, std::size_t contexts,
-      const ScanProjection& projection)
+      ScanProjection& projection, const JoinFilters* filters)
       : resource_(std::move(resource)), budget_(std::move(budget)), input_(std::move(input)),
         plan_(std::move(plan)), output_(std::move(output)), collect_(collect),
         locals_(resource_.get()), groups_(plan_->keys.empty() ? 0 : contexts, resource_.get()),
-        ordered_(contexts, resource_.get()),
+        runtime_filters_(resource_.get()), ordered_(contexts, resource_.get()),
         collected_resource_(std::make_shared<BudgetResource>(budget_)),
         collected_(collected_resource_.get()) {
     locals_.reserve(contexts);
@@ -120,7 +121,16 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         allocations = &group.pool.emplace(std::pmr::pool_options{256, 128}, allocations);
       group.state.emplace(allocations, *plan_);
     }
-    if (input_->scan) scan_ = input_->scan->Open(budget_, projection, contexts);
+    if (filters) for (const auto& binding : *filters) {
+      const auto& filter = *binding.filter;
+      if (filter.empty()) { eof_ = true; break; }
+      if (!input_->scan->NeedsRuntimeFilter(binding.source_column, filter)) continue;
+      projection.filtering = true;
+      auto pos = std::ranges::find(projection.filters, binding.source_column);
+      runtime_filters_.push_back({size_t(pos - projection.filters.begin()), &filter});
+      if (pos == projection.filters.end()) projection.filters.push_back(binding.source_column);
+    }
+    if (input_->scan && !eof_) scan_ = input_->scan->Open(budget_, projection, contexts);
     decimal_product_ = BindDecimalProduct(*plan_);
     masked_reduction_ = SupportsMaskedReduction(*plan_);
     if (plan_->row_limit == 0) eof_ = true;
@@ -211,7 +221,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     auto& local = locals_[index];
     bool reduced = false;
     if (scan_) {
-      if (!plan_->predicates.empty()) {
+      if (!plan_->predicates.empty() || !runtime_filters_.empty()) {
+        scan_work.runtime_filters = runtime_filters_;
         scan_work.fused_reduction = decimal_product_.has_value() || masked_reduction_;
         scan_work.filter_plan = plan_.get();
         scan_work.scratch = &local.scratch;
@@ -266,7 +277,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
           borrowed_output = true;
         }
       }
-      if (!reduced && !borrowed_output && !plan_->predicates.empty()) {
+      if (!reduced && !borrowed_output && (next.selection || !plan_->predicates.empty())) {
         const auto selected = next.selection ? *next.selection :
             SelectRows(local.scratch, *plan_, columns, 0, count, local.selection);
         const auto hydrated = scan_->Hydrate(index, count, selected);
@@ -580,6 +591,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   std::size_t merge_source_ = 0, merge_offset_ = 0, group_output_ = 0;
   bool merged_ = false;
   std::unique_ptr<ScanState> scan_;
+  std::pmr::vector<ScanKeyFilter> runtime_filters_;
   OrderedBatches ordered_;
   std::shared_ptr<BudgetResource> collected_resource_;
   std::pmr::vector<Batch> collected_;
@@ -602,7 +614,7 @@ struct LazyPipeline {
 
 static PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,
-    bool restrict_memory) {
+    bool restrict_memory, std::shared_ptr<JoinFilters> filters = {}) {
   if (!plan->order.empty())
     return {MakeSortPipeline(std::move(input), std::move(plan), std::move(output), collect), limit};
   if (collect && input->table && !plan->predicates.empty() && !plan->aggregate && plan->keys.empty())
@@ -618,7 +630,7 @@ static PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::sha
   const auto reservation = restrict_memory ?
       Pipeline::InitialWorkingBytes(*input, *plan, lazy->projection, contexts, limit) : limit;
   return {[input = std::move(input), plan = std::move(plan), output = std::move(output),
-          collect, contexts, lazy = std::move(lazy), restrict_memory](QueryState& query, std::size_t index) {
+          collect, contexts, lazy = std::move(lazy), restrict_memory, filters = std::move(filters)](QueryState& query, std::size_t index) {
     std::shared_ptr<Pipeline> pipeline;
     {
       QUIXOTE_TRACE(task_trace::InitializationScope initialization(
@@ -630,7 +642,7 @@ static PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::sha
         auto resource = std::make_shared<BudgetResource>(budget);
         auto created = std::allocate_shared<Pipeline>(
             ResourceAllocator<Pipeline, Pipeline::AllocationBytes()>(resource),
-            resource, std::move(budget), input, plan, output, collect, contexts, lazy->projection);
+            resource, std::move(budget), input, plan, output, collect, contexts, lazy->projection, filters.get());
         QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::initialization_constructed);)
         if (restrict_memory && input->scan) query.RestrictWorkingMemory(created->ReductionWorkingBytes());
         if (input->source) {
@@ -665,17 +677,48 @@ std::shared_ptr<OutputState> Channel() {
   channel->internal_sink = true;
   return channel;
 }
+// Pruning can suppress evaluation of both predicates and projected payloads.
+// Cross only a single non-throwing projection/filter stage on the file input.
+bool SafeProbeExpression(const BoundExpr& e) {
+  switch (e.op) {
+    case Op::Column: case Op::Literal: return true;
+    case Op::And: case Op::Or: case Op::Equal: case Op::NotEqual: case Op::Less: case Op::LessEqual:
+    case Op::Not: case Op::IsNull: case Op::IsNotNull: case Op::IsIn:
+      return SafeProbeExpression(*e.left) && (!e.right || SafeProbeExpression(*e.right));
+    default: return false;
+  }
+}
+
+std::shared_ptr<JoinFilters> BindRuntimeFilters(const JoinPlan& join) {
+  const auto& plan = *join.left.plan;
+  if ((join.type != JoinType::Inner && join.type != JoinType::LeftSemi) ||
+      !join.left.input->scan || plan.upstream || plan.aggregate || plan.row_limit || !plan.order.empty())
+    return {};
+  for (const auto& expr : plan.predicates) if (!SafeProbeExpression(*expr)) return {};
+  for (const auto& expr : plan.values) if (!SafeProbeExpression(*expr)) return {};
+  std::shared_ptr<JoinFilters> filters;
+  for (size_t k = 0; k < join.left_keys.size(); ++k) {
+    const auto& e = *plan.values[join.left_keys[k]];
+    if (e.op != Op::Column || (e.type != Type::Int64 && e.type != Type::Int32 && e.type != Type::Date32))
+      continue;
+    if (!filters) filters = std::make_shared<JoinFilters>();
+    filters->push_back({k, e.column, {}});
+  }
+  return filters;
+}
+
 void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     std::shared_ptr<const BoundPlan> plan, std::shared_ptr<OutputState> output,
-    bool collect, std::size_t contexts, uint64_t limit) {
+    bool collect, std::size_t contexts, uint64_t limit, std::shared_ptr<JoinFilters> filters = {}) {
   const auto begin = stages.size();
   if (auto join = input->join) {
     auto left = Channel(), right = Channel(), joined = Channel();
     auto built = std::make_shared<std::atomic<bool>>(false);
-    AppendStages(stages, join->left.input, join->left.plan, left, false, contexts, limit);
+    auto probe_filters = BindRuntimeFilters(*join);
+    AppendStages(stages, join->left.input, join->left.plan, left, false, contexts, limit, probe_filters);
     stages.back().build_gate = built;
     AppendStages(stages, join->right.input, join->right.plan, right, false, contexts, limit);
-    stages.push_back({MakeJoinPipeline(join, left, right, joined, built, contexts), joined, begin});
+    stages.push_back({MakeJoinPipeline(join, left, right, joined, built, contexts, std::move(probe_filters)), joined, begin});
     input = std::make_shared<Input>(join->schema, joined);
   }
   std::vector<std::shared_ptr<const BoundPlan>> plans;
@@ -696,7 +739,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     if ((*it)->row_limit == 0)
       for (auto j = begin; j < stages.size(); ++j) stages[j].output->stopped = true;
     auto prepared = MakeStagePipeline(input, stage, destination, last && collect,
-                                      contexts, limit, false);
+                                      contexts, limit, false, filters);
     stages.push_back({std::move(prepared.invoke), destination, begin, input->source});
     input = std::make_shared<Input>((*it)->schema, destination);
   }

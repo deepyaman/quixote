@@ -7,10 +7,16 @@
 
 namespace quixote::detail {
 enum class ScanStatus { Ready, Waiting, Finished, Yield, Skipped };
+class RuntimeFilter;
+struct ScanKeyFilter {
+  size_t column;  // Index in the eager column list.
+  const RuntimeFilter* filter;
+};
 struct KernelScratch;
 struct ScanWork {
   // The pipeline owns these per-context filter buffers across I/O suspension.
   const BoundPlan* filter_plan = nullptr;
+  std::span<const ScanKeyFilter> runtime_filters{};
   bool fused_reduction = false;
   KernelScratch* scratch = nullptr;
   std::pmr::vector<uint32_t>* selection = nullptr;
@@ -71,6 +77,10 @@ class ScanPlan {
  public:
   virtual ~ScanPlan() = default;
   virtual const Schema& schema() const = 0;
+  // Distributed endpoints from ordered row groups, for estimating the cost of
+  // a second membership check. A scan may decline to supply a sample.
+  virtual size_t SampleKeyBounds(size_t, std::span<int64_t>) const { return 0; }
+  virtual bool NeedsRuntimeFilter(size_t, const RuntimeFilter&) const { return false; }
   // Complete charged scan storage, including Open. cap means no certificate.
   virtual uint64_t ReductionWorkingBytes(const ScanProjection&, std::size_t contexts,
                                          uint64_t cap) const { return cap; }

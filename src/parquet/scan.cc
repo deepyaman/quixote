@@ -5,6 +5,9 @@
 #include "column.h"
 #include "file_metadata.h"
 #include "range_selection.h"
+#include "runtime_filter.h"
+#include "simd_filter.h"
+#include <bit>
 #include "pipeline.h"
 #include "query.h"
 #include "quixote/error.h"
@@ -167,6 +170,27 @@ class Plan final : public ScanPlan {
     total.Add(selected.size(), 3 * sizeof(std::size_t));
     total.Add(projection.outputs.size(), 3 * sizeof(std::size_t));
     return total.bytes();
+  }
+  size_t SampleKeyBounds(size_t column, std::span<int64_t> sample) const override {
+    const auto groups = std::min(sample.size() / 2, metadata.groups.size());
+    if (groups < 8) return 0;
+    size_t n = 0;
+    for (size_t i = 0; i < groups; ++i) {
+      const auto& group = metadata.groups[i * (metadata.groups.size() - 1) / (groups - 1)];
+      const auto bounds = IntegerBounds(group.columns[column], metadata.encodings[column]);
+      // Overlapping group ranges repeatedly sample the same extremes.
+      if (!bounds || bounds->first == bounds->second || (n && bounds->first < sample[n - 1])) return 0;
+      sample[n++] = bounds->first;
+      sample[n++] = bounds->second;
+    }
+    return n;
+  }
+  bool NeedsRuntimeFilter(size_t column, const RuntimeFilter& filter) const override {
+    for (const auto& group : metadata.groups) {
+      const auto bounds = IntegerBounds(group.columns[column], metadata.encodings[column]);
+      if (!bounds || !filter.covers(bounds->first, bounds->second)) return true;
+    }
+    return false;
   }
   std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget> budget,
       const ScanProjection& projection, std::size_t contexts) const override {
@@ -334,6 +358,42 @@ std::optional<uint32_t> FirstRangeMatch(const BoundPlan& plan, std::span<const C
   return count;
 }
 
+// Intersect build-side membership with the scan's ordered predicate survivors.
+// The destination aliases the predicate selection, so consume each input index
+// before writing its compacted position.
+size_t SelectBuildKeys(std::span<const ScanKeyFilter> filters, std::span<const Column> columns,
+    std::span<const size_t> selected, const FileMetadata& metadata, uint32_t count,
+    std::optional<std::span<const uint32_t>> prior, std::pmr::vector<uint32_t>& rows) {
+  if (!prior && rows.size() < count) rows.resize(count);
+  size_t n = 0;
+  for (uint32_t start = 0; start < count; start += 64) {
+    const auto width = std::min(64u, count - start);
+    uint64_t mask = UINT64_MAX >> (64 - width);
+    for (const auto& binding : filters) {
+      const auto& column = columns[binding.column];
+      const auto bytes = metadata.encodings[selected[binding.column]].bytes;
+      const auto offset = column.offset + start;
+      mask &= binding.filter->Mask(column.values.data() + bytes * offset, bytes, width);
+      if (column.validity.size())
+        mask &= ValidityMask(reinterpret_cast<const uint8_t*>(column.validity.data()), offset, width);
+      if (!mask) break;
+    }
+    if (prior) {
+      while (!prior->empty() && prior->front() < start + width) {
+        const auto row = prior->front();
+        *prior = prior->subspan(1);
+        if ((mask >> (row - start)) & 1) rows[n++] = row;
+      }
+    } else {
+      while (mask) {
+        rows[n++] = start + std::countr_zero(mask);
+        mask &= mask - 1;
+      }
+    }
+  }
+  return n;
+}
+
 ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
                        ScanWork& work) {
   auto& context = contexts_[index];
@@ -355,6 +415,14 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
     const auto& group = plan_.metadata.groups[context.group];
     if (!MayMatch(plan_.metadata, group, selected_, predicates_))
       return {ScanStatus::Skipped, {}, static_cast<uint64_t>(group.rows), group.ordinal};
+    for (const auto& binding : work.runtime_filters) {
+      const auto c = selected_[binding.column];
+      const auto& stats = group.columns[c];
+      const auto bounds = IntegerBounds(stats, plan_.metadata.encodings[c]);
+      if (stats.null_count == group.rows || (bounds && (bounds->second < binding.filter->low ||
+                                                        bounds->first > binding.filter->high)))
+        return {ScanStatus::Skipped, {}, static_cast<uint64_t>(group.rows), group.ordinal};
+    }
     context.row = context.payload_row = 0;
 #if defined(__APPLE__)
     context.read_ahead = {};
@@ -447,7 +515,12 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
     if (!context.fused) {
       auto selected = SelectRows(*work.scratch, *work.filter_plan, context.filters, 0, count,
                                  *work.selection, first_matches);
-      context.matches = std::span(*work.selection).first(selected.size());
+      auto matches = selected.size();
+      if (!work.runtime_filters.empty()) {
+        matches = SelectBuildKeys(work.runtime_filters, context.filters, selected_, plan_.metadata, count,
+            work.filter_plan->predicates.empty() ? std::nullopt : std::optional{selected}, *work.selection);
+      }
+      context.matches = std::span(*work.selection).first(matches);
     }
     context.filter_rows = count;
     context.filter_offset = 0;

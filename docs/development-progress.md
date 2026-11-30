@@ -4,6 +4,85 @@ Updated 2026-11-29. Development uses feature branches and PRs against `main`.
 Frozen source/binary manifests identify tested revisions. The
 [development goal](development-goal.md) remains active as `quixote#hmn6`.
 
+**Parquet runtime filters for hash joins.** On Linux x86-64, the sum of the
+22 SF 1.0 query medians fell from 2,268 to 1,775 ms in one pair and from
+2,262 to 1,760 ms in the reverse pair. Q05 and Q08 each ran more than twice
+as fast across the two pairs. The control was `b3edf50`. Both modules used
+GCC 15, `-O2`, eight CPU threads and two I/O threads. Each ABBA block used
+one warm-up and three measured runs per query. Every timed result matched its
+DuckDB golden. The shared host had 128 logical CPUs and two compiler processes
+at the start of the 40-second window.
+
+The build side of an inner or left semi join can reject probe row groups and
+rows before the Parquet reader materializes payloads. Potentially throwing
+expressions, limits and aggregate stages on the probe side fence pushdown.
+A complete integer range needs only its bounds. On ordered row groups, the
+join samples up to 32 endpoints against its index. If all match, it keeps the
+bounds and omits the membership pass. The hash join still checks each surviving
+tuple and its residual predicate.
+
+The registered-worker CPU profiles cover twelve baseline collections per query.
+The CPU percentage includes all scans below Parquet `State::Next`. The row
+counts measure membership at the indicated join before residual predicates.
+Compressed pages with any surviving row may still need decompression.
+
+| Query | Probe / build keys | Probe rows | Matching rows | Rejected | CPU in Parquet Next |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Q02 | partsupp / part | 800,000 | 2,988 | 99.63% | 39.42% |
+| Q05 | lineitem / regional orders | 6,001,215 | 184,082 | 96.93% | 45.44% |
+| Q08 | lineitem / part | 6,001,215 | 43,693 | 99.27% | 44.09% |
+| Q09 | lineitem / partsupp | 6,001,215 | 319,404 | 94.68% | 40.16% |
+| Q12 | orders / qualifying lines | 1,500,000 | 29,099 | 98.06% | 60.66% |
+| Q17 | lineitem / part | 6,001,215 | 6,088 | 99.90% | 64.72% |
+| Q21 | lineitem / candidate orders | 6,001,215 | 356,794 | 94.05% | 28.25% |
+
+SF 1.0 wall times in milliseconds. Speedup divides the sum of the two
+control medians by the sum of the two candidate medians.
+
+| Query | Control A1 | Candidate B1 | Control A2 | Candidate B2 | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Q01 | 40.24 | 39.25 | 40.11 | 40.52 | 1.01 |
+| Q02 | 74.36 | 43.06 | 69.52 | 44.18 | 1.65 |
+| Q03 | 89.02 | 50.51 | 83.02 | 55.75 | 1.62 |
+| Q04 | 57.31 | 39.05 | 56.50 | 40.18 | 1.44 |
+| Q05 | 99.98 | 46.76 | 100.64 | 49.89 | 2.08 |
+| Q06 | 15.08 | 13.53 | 13.82 | 14.11 | 1.05 |
+| Q07 | 84.86 | 47.02 | 83.04 | 48.81 | 1.75 |
+| Q08 | 135.85 | 61.33 | 126.03 | 59.55 | 2.17 |
+| Q09 | 177.54 | 112.74 | 179.35 | 112.46 | 1.58 |
+| Q10 | 152.34 | 131.66 | 155.95 | 132.09 | 1.17 |
+| Q11 | 25.31 | 17.44 | 24.39 | 17.15 | 1.44 |
+| Q12 | 64.43 | 54.00 | 68.34 | 53.55 | 1.23 |
+| Q13 | 72.41 | 65.46 | 67.92 | 67.33 | 1.06 |
+| Q14 | 35.18 | 39.20 | 37.78 | 37.83 | 0.95 |
+| Q15 | 36.68 | 36.88 | 36.79 | 37.97 | 0.98 |
+| Q16 | 74.84 | 72.37 | 73.07 | 70.23 | 1.04 |
+| Q17 | 82.46 | 54.89 | 80.68 | 54.65 | 1.49 |
+| Q18 | 314.40 | 320.71 | 326.46 | 304.43 | 1.03 |
+| Q19 | 301.30 | 304.43 | 302.75 | 290.91 | 1.01 |
+| Q20 | 74.20 | 53.84 | 73.52 | 50.89 | 1.41 |
+| Q21 | 210.89 | 124.98 | 215.38 | 129.82 | 1.67 |
+| Q22 | 49.21 | 46.10 | 47.04 | 47.41 | 1.03 |
+| Total | 2267.88 | 1775.19 | 2262.13 | 1759.68 | 1.28 |
+
+Full-match semi joins over 6,001,215 lineitem rows used five timed repetitions
+per block. Dense part keys took 49.07 → 48.42 and 48.56 → 48.67 ms. Sparse
+order keys took 60.96 → 60.97 and 60.79 → 59.03 ms. Q14 regressed 4.02 ms in
+the first pair and 0.05 ms in the reverse pair. The preceding run with
+complete-range detection measured 37.79 → 37.79 and 37.21 → 37.49 ms.
+
+All 22 plans passed the DuckDB goldens at SF 0.01, 0.1 and 1.0 with one
+and eight CPU threads. The Linux x86 audit counted 34 AVX2 instructions in
+the new kernel, zero baseline leaks and zero NEON symmetry gaps. The ARM64
+kernel passed the membership and tail tests under QEMU. Native Apple Silicon
+timings remain open. The full native suite passed 45 of 46 tests with the
+optional Arrow reference enabled. The remaining Parquet nullable-buffer
+accounting assertion also failed with baseline libraries. The new read-count,
+overflow, cancellation, budget and SIMD tests passed.
+
+The verified local evidence capsule SHA256 is
+`c89a18fd8a752c46975a415bb26dd2d2791b9bdac80781a2f42f36d5b45fe3c8`.
+
 **Grouped decimals and bounded sorts.** With the Parquet changes from #19,
 Q01 took 40.66 ms at SF 1 on Linux x86-64 (seven-run median, eight CPU threads,
 two I/O threads, native `-O2`, source `3f2964a`). All seven results matched the

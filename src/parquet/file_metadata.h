@@ -28,6 +28,7 @@ struct FileMetadata {
   uint32_t footer_bytes;
 };
 bool ContradictoryRanges(const ScanProjection&);
+std::optional<std::pair<int64_t, int64_t>> IntegerBounds(const ColumnRange&, ValueEncoding);
 bool MayMatch(const FileMetadata&, const RowGroup&, std::span<const size_t> filters,
               std::span<const std::shared_ptr<const BoundExpr>> predicates);
 FileMetadata ReadMetadata(const File&, const std::optional<std::vector<std::string>>& columns);

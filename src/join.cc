@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "join.h"
+#include "runtime_filter.h"
 #include "group_hash.h"
 #include "simd_filter.h"
 #include "kernels_ext.h"
@@ -129,6 +130,34 @@ class IntegerIndex {
     paired_ = plan.right_keys.size() == 2;
   }
 
+  std::span<const int64_t> Values(size_t key) const { return key == 0 ? first_ : second_; }
+  KeyRange range() const { return range_; }
+  bool FullRange() const {
+    if (!enabled || paired_ || first_.empty()) return false;
+    uint64_t distinct = 0;
+    for (const auto& part : parts_) distinct += part.table.num_inserted();
+    return distinct - 1 == uint64_t(range_.high) - uint64_t(range_.low);
+  }
+  // This is a cost estimate only. The join still checks every probe key.
+  bool SampleMatches(const ScanPlan& scan, size_t column, Lookup& s) const {
+    if (!enabled || paired_ || first_.empty()) return false;
+    std::array<int64_t, 32> sample;
+    const auto count = scan.SampleKeyBounds(column, sample);
+    if (!count) return false;
+    swiss_util::TempVectorHolder<IntegerLanes> storage(&s.workspace, 1);
+    auto& lanes = *storage.mutable_data();
+    size_t hits = 0;
+    for (const auto& part : parts_) {
+      const auto n = Select(sample.data(), count, part.range, lanes.selection.data());
+      if (!n) continue;
+      Keys keys{*this, part, sample.data(), nullptr, lanes.selection.data()};
+      Find(keys, n, lanes, s);
+      for (uint32_t i = 0; i < n; ++i)
+        if (!swiss_util::GetBit(s.matches.data(), i)) return false;
+      hits += n;
+    }
+    return hits == count;
+  }
   bool enabled;
   bool membership() const { return membership_; }
 
@@ -386,6 +415,51 @@ class BuildStore {
           ? chains_[scratch.groups[i]].first : missing;
   }
 
+  void MakeFilters(JoinFilters& filters, const std::shared_ptr<BudgetResource>& resource,
+                   QueryState& query, Lookup& scratch) const {
+    // Divide the optional bitmap allowance across keys. Larger ranges use
+    // bounded Bloom storage. Descriptor and bitmap allocations charge the query.
+    const auto cap = std::min<uint64_t>(1 << 20, query.budget()->state()->limit / 64) / filters.size();
+    for (auto& binding : filters) {
+      const auto key = binding.key;
+      const auto column = plan_.right_keys[key];
+      const auto type = plan_.right.plan->schema.fields[column].type;
+      auto visit = [&](auto consume) {
+        if (integer_.enabled) {
+          auto values = integer_.Values(key);
+          while (!values.empty() && !query.IsTerminal()) {
+            const auto chunk = values.first(std::min<size_t>(values.size(), 32768));
+            for (auto value : chunk) consume(value);
+            values = values.subspan(chunk.size());
+          }
+        } else {
+          // Each chain starts with a complete, non-null composite key.
+          size_t i = 0;
+          for (const auto& chain : chains_) {
+            if ((i++ % 32768) == 0 && query.IsTerminal()) return;
+            const auto& row = rows_[chain.first];
+            const auto& col = key_columns_.empty() ? Columns(batches_[row.batch])[column] :
+                key_columns_[size_t(row.batch) * plan_.right_keys.size() + key];
+            consume(static_cast<int64_t>(KeyValue(type, col, row.offset)));
+          }
+        }
+      };
+      KeyRange range;
+      if (integer_.enabled && !key) range = integer_.range();
+      else visit([&](int64_t v) { range.Include(v); });
+      if (query.IsTerminal()) return;
+      const auto count = integer_.enabled ? integer_.Values(key).size() : chains_.size();
+      // Bounds still prune outlying groups when the sampled keys all match.
+      const bool range_only = integer_.FullRange() ||
+          integer_.SampleMatches(*plan_.left.input->scan, binding.source_column, scratch);
+      auto filter = std::allocate_shared<RuntimeFilter>(ResourceAllocator<RuntimeFilter>(resource),
+          range.low, range.high, count, range_only ? 0 : cap, resource.get());
+      if (!filter->words().empty()) visit([&](int64_t v) { filter->Insert(v); });
+      binding.filter = std::move(filter);
+      if (query.IsTerminal()) return;
+    }
+  }
+
   size_t Prepare(size_t contexts) { return integer_.Prepare(contexts); }
   void Build(size_t partition, Lookup& s, QueryState& query) {
     integer_.Build(partition, s, rows_, query);
@@ -590,8 +664,14 @@ class JoinState {
         store_(plan, resource_.get()), locals_(contexts, resource_.get()) {}
 
   InvokeResult Invoke(QueryState& query, std::size_t index, OutputState& left, OutputState& right,
-                      OutputState& output, std::atomic<bool>& built) {
+                      OutputState& output, std::atomic<bool>& built, JoinFilters* filters) {
     if (!built) {
+      // Publish only after the last partition has contributed its distinct count
+      // and all filter storage is initialized. The left subtree waits on built.
+      auto publish = [&] {
+        if (filters) store_.MakeFilters(*filters, resource_, query, Local(index).lookup);
+        if (!query.IsTerminal()) built = true;
+      };
       const auto partitions = partitions_.load();
       if (!partitions) {
         if (index) return InvokeResult::Waiting;
@@ -606,14 +686,14 @@ class JoinState {
         } else {
           const auto count = store_.Prepare(locals_.size());
           if (count) partitions_ = count;
-          else built = true;
+          else publish();
         }
       } else {
         auto task = next_partition_.load();
         while (task < partitions && !next_partition_.compare_exchange_weak(task, task + 1)) {}
         if (task >= partitions) return InvokeResult::Waiting;
         store_.Build(task, Local(index).lookup, query);
-        if (++completed_ == partitions) built = true;
+        if (++completed_ == partitions) publish();
       }
       query.Wake();
       return InvokeResult::Ready;
@@ -803,7 +883,7 @@ std::shared_ptr<const JoinPlan> BindJoin(JoinChild left, JoinChild right,
 
 Invocation MakeJoinPipeline(std::shared_ptr<const JoinPlan> plan, std::shared_ptr<OutputState> left,
     std::shared_ptr<OutputState> right, std::shared_ptr<OutputState> output,
-    std::shared_ptr<std::atomic<bool>> built, std::size_t contexts) {
+    std::shared_ptr<std::atomic<bool>> built, std::size_t contexts, std::shared_ptr<JoinFilters> filters) {
   struct Lazy { std::once_flag init; std::shared_ptr<JoinState> state; };
   return [=, lazy = std::make_shared<Lazy>()](QueryState& query, std::size_t index) {
     std::call_once(lazy->init, [&] {
@@ -811,7 +891,7 @@ Invocation MakeJoinPipeline(std::shared_ptr<const JoinPlan> plan, std::shared_pt
       lazy->state = std::allocate_shared<JoinState>(ResourceAllocator<JoinState>(r),
           r, query.budget(), *plan, contexts);
     });
-    return lazy->state->Invoke(query, index, *left, *right, *output, *built);
+    return lazy->state->Invoke(query, index, *left, *right, *output, *built, filters.get());
   };
 }
 }  // namespace quixote::detail
