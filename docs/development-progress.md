@@ -12,6 +12,13 @@ Across the ten new queries, three-run median wall times ranged from 11.73 to
 (eight CPU threads). These measurements used the wheel built from source
 identical to `958cdcf`.
 
+**TPC-H Q13–Q22.** On Linux x86-64, all ten Parquet plans matched every
+ordered DuckDB result value at SF 0.01, 0.1 and 1.0. The evaluator also passed
+Q1 and Q6 at each scale, including its single-thread replay. Three-run
+medians on the shared host ranged from 11.86 to 83.99 ms for Q13–Q22 at
+SF 0.1 with four threads and from 62.62 to 901.08 ms at SF 1 with eight.
+These runs used the retained wheel from the engine source in `958cdcf`.
+
 **TPC-H Q6 and SIMD, November 29.** The Linux x86-64 evaluator scanned
 DuckDB-generated Parquet through the installed Python module with eight CPU
 threads. Each entry shows two independent five-run medians. The second series

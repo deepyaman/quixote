@@ -13,15 +13,9 @@ from pathlib import Path
 import quixote as qe
 
 from benchmarks.tpch.queries_q02_q12 import q02, q03, q04, q05, q07, q08, q09, q10, q11, q12
+from benchmarks.tpch.queries_q13_q22 import q13, q14, q15, q16, q17, q18, q19, q20, q21, q22
 
 QueryBuilder = Callable[[qe.Session, Path], qe.Query]
-
-
-def _unimplemented(query_id: int, missing: str) -> QueryBuilder:
-    def builder(session: qe.Session, tables_dir: Path) -> qe.Query:
-        raise NotImplementedError(f"Requires: {missing}")
-
-    return builder
 
 
 def q01(session: qe.Session, tables_dir: Path) -> qe.Query:
@@ -73,14 +67,14 @@ TPCH_QUERIES: dict[int, QueryBuilder] = {
     10: q10,
     11: q11,
     12: q12,
-    13: _unimplemented(13, "Utf8, HashJoin (Left), string like"),
-    14: _unimplemented(14, "Utf8, Float64, HashJoin (Inner), case_when, string starts_with/like, division"),
-    15: _unimplemented(15, "Utf8, HashJoin (Inner/Cross), max()"),
-    16: _unimplemented(16, "Int32, Utf8, HashJoin (Inner/LeftAnti), distinct/count_distinct, like, is_in"),
-    17: _unimplemented(17, "Utf8, Float64, HashJoin (Inner), avg(), division"),
-    18: _unimplemented(18, "Utf8, HashJoin (Inner/LeftSemi), Utf8 grouping"),
-    19: _unimplemented(19, "Int32, Utf8, HashJoin (Inner), is_in"),
-    20: _unimplemented(20, "Int32, Utf8, HashJoin (Inner/LeftSemi), string starts_with/like"),
-    21: _unimplemented(21, "Int32, Utf8, HashJoin (Inner/LeftSemi/LeftAnti with residual filter)"),
-    22: _unimplemented(22, "Utf8, Float64, HashJoin (LeftAnti/Cross), substr(), avg(), is_in"),
+    13: q13,
+    14: q14,
+    15: q15,
+    16: q16,
+    17: q17,
+    18: q18,
+    19: q19,
+    20: q20,
+    21: q21,
+    22: q22,
 }
