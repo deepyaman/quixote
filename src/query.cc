@@ -110,7 +110,7 @@ std::string ExplainPlan(const detail::Input& input, const detail::BoundPlan& pla
   std::string result;
   if (input.join) {
     const auto& join = *input.join;
-    constexpr std::string_view kinds[] = {"inner", "left", "semi", "anti", "cross"};
+    constexpr std::string_view kinds[] = {"inner", "left", "semi", "anti", "cross", "right", "full"};
     result = std::string(kinds[static_cast<unsigned>(join.type)]) + " join (";
     result += ExplainPlan(*join.left.input, *join.left.plan) + ", ";
     result += ExplainPlan(*join.right.input, *join.right.plan) + ")";

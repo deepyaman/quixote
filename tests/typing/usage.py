@@ -20,6 +20,8 @@ def inspect_query(input: object, output: Path) -> None:
             assert_type(qe.if_else(label.is_in(["a", None]), qe.col("day").year(), 0), qe.Expr)
             selected = query.select("x", (qe.col("x") - 1).alias("previous"))
             assert_type(selected, qe.Query)
+            assert_type(query.join(selected, on="x", how="right"), qe.Query)
+            assert_type(query.join(selected, on="x", how="full"), qe.Query)
             assert_type(query.join(selected, on="x", how="semi", filter=qe.col("x") > qe.col("previous")), qe.Query)
             assert_type(selected.limit(3), qe.Query)
             assert_type(selected.sort("x", descending=True), qe.Query)

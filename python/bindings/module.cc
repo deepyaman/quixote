@@ -329,6 +329,8 @@ void Bind(nb::module_& module) {
       JoinType type;
       if (how == "inner") type = JoinType::Inner;
       else if (how == "left") type = JoinType::Left;
+      else if (how == "right") type = JoinType::Right;
+      else if (how == "full") type = JoinType::Full;
       else if (how == "semi") type = JoinType::LeftSemi;
       else if (how == "anti") type = JoinType::LeftAnti;
       else if (how == "cross") type = JoinType::Cross;

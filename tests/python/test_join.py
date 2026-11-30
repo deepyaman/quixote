@@ -438,3 +438,110 @@ def test_shared_projection_charges_retained_arrow_buffers():
         with pytest.raises(qe.ResourceLimitError):
             total.join(count, how="cross").collect(memory_limit="1 MiB")
         assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0
+
+
+@pytest.mark.parametrize("workers", [1, 8])
+@pytest.mark.parametrize("how", ["right", "full"])
+@pytest.mark.parametrize("dtype", [pa.int32(), pa.int64(), pa.float64(), pa.string(), pa.bool_(),
+                                   pa.date32(), pa.decimal128(10, 2)])
+def test_outer_join_against_duckdb(workers, how, dtype):
+    duckdb = pytest.importorskip("duckdb")
+    # The first group has passing, rejected and unknown residuals. The
+    # second group only has rejected pairs, despite having equal keys.
+    values = {pa.string(): ["", "雪"], pa.bool_(): [False, True],
+              pa.float64(): [float("nan"), -0.0]}.get(dtype, [1, 2])
+    a, b = values
+    left = pa.record_batch({"lk": pa.array([a, a, b, None, a], dtype),
+                     "tag": [1, 1, 2, 1, None], "i": [1, 3, 4, 5, 0]})
+    right = pa.record_batch({"rk": pa.array([a, a, a, b, None, a], dtype),
+                      "tag": [1, 1, 1, 2, 1, None], "j": [2, 4, None, 0, 6, 7]})
+    with duckdb.connect(config={"threads": workers}) as db:
+        db.register("l", left)
+        db.register("r", right)
+        expected = db.execute(f"""
+            SELECT lk, l.tag, i, rk, r.tag, j FROM l {how} JOIN r
+            ON lk = rk AND l.tag = r.tag AND i < j
+            ORDER BY i NULLS LAST, j NULLS LAST
+        """).to_arrow_table()
+    with make_runtime(cpu_threads=workers) as runtime, qe.Session(runtime) as session:
+        query = session.from_arrow(left).join(session.from_arrow(right), how=how,
+            left_on=["lk", "tag"], right_on=["rk", "tag"], filter=qe.col("i") < qe.col("j"))
+        query = query.sort("i", "j", nulls_first=False)
+        with query.stream() as stream:
+            streamed = pa.RecordBatchReader.from_stream(stream).read_all()
+        collected = pa.table(query.collect())
+        for table in (streamed, collected):
+            # Arrow considers NaNs unequal. Compare their normalized encoding.
+            for actual, reference in zip(table.columns, expected.columns, strict=True):
+                assert actual.type == reference.type
+                if pa.types.is_floating(actual.type):
+                    actual, reference = actual.cast(pa.string()), reference.cast(pa.string())
+                assert actual.equals(reference)
+
+
+@pytest.mark.parametrize("how", ["right", "full"])
+def test_outer_join_unmatched_tail(how):
+    size = 40000
+    with make_runtime(cpu_threads=8) as runtime, qe.Session(runtime) as session:
+        l = session.from_arrow(pa.record_batch({"k": [1] * size + [size - 1]}))
+        r = session.from_arrow(pa.record_batch({"id": range(size)}))
+        q = l.join(r, how=how, left_on="k", right_on="id")
+        result = pa.table(q.collect())
+        assert result["k"].to_pylist() == [1] * size + [size - 1] + [None] * (size - 2)
+        assert result["id"].to_pylist() == [1] * size + [size - 1, 0] + list(range(2, size - 1))
+        tail = l.limit(0).join(r, how=how, left_on="k", right_on="id")
+        assert pa.table(tail.limit(3).collect()).to_pydict() == {"k": [None] * 3, "id": [0, 1, 2]}
+        chained = tail.join(l.limit(2), left_on="id", right_on="k").group_by("id").agg(
+            qe.count_rows().alias("n")).sort("id").limit(1)
+        assert pa.table(chained.collect()).to_pydict() == {"id": [1], "n": [2]}
+        with pytest.raises(qe.ResourceLimitError):
+            tail.collect(memory_limit="256 KiB")
+        assert runtime.stats()["working_live_bytes"] == 0
+        assert runtime.stats()["active_reserved_bytes"] == 0
+        with tail.stream() as stream:
+            first = next(stream)
+            assert 0 < first.num_rows < size
+            session.cancel()
+            with pytest.raises(qe.CancelledError):
+                next(stream)
+        assert runtime.stats()["working_live_bytes"] == 0
+        assert runtime.stats()["active_reserved_bytes"] == 0
+
+
+@pytest.mark.parametrize("how", ["right", "full"])
+def test_outer_residual_across_output_batches(how):
+    size = 10001
+    with make_runtime(cpu_threads=8) as runtime, qe.Session(runtime) as session:
+        l = session.from_arrow(pa.record_batch({"k": [1, 1], "v": [size - 2, size]}))
+        r = session.from_arrow(pa.record_batch({"k": [1] * size, "v": range(size)}))
+        result = pa.table(l.join(r, "k", how=how, filter=qe.col("v") < qe.col("v_right")).collect())
+    unmatched_left = [size] if how == "full" else []
+    assert result["v"].to_pylist() == [size - 2] + unmatched_left + [None] * (size - 1)
+    assert result["v_right"].to_pylist() == [size - 1] + [None] * len(unmatched_left) + list(range(size - 1))
+
+
+def test_full_join_keeps_probe_rows_outside_parquet_build_range(tmp_path):
+    import os
+    import pyarrow.parquet as pq
+
+    if not os.environ.get("QUIXOTE_TEST_PARQUET"):
+        pytest.skip("Parquet component")
+    path = tmp_path / "keys.parquet"
+    pq.write_table(pa.table({"k": [None, 1, 2, 3]}), path, row_group_size=1)
+    with make_runtime(cpu_threads=8) as runtime, qe.Session(runtime) as session:
+        probe = session.scan_parquet(path)
+        build = session.from_arrow(pa.record_batch({"k": [2, 4]}))
+        result = pa.table(probe.join(build, "k", how="full").collect())
+    assert result.to_pydict() == {"k": [None, 1, 2, 3, None], "k_right": [None, None, 2, None, 4]}
+
+
+@pytest.mark.parametrize("how", ["right", "full"])
+def test_outer_join_gathers_only_projected_columns(how):
+    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        l = session.from_arrow(pa.record_batch({"k": [0, -1], "wide": ["x" * 4096, ""]}))
+        r = session.from_arrow(pa.record_batch({"id": [0] * 2048 + [1]}))
+        q = l.join(r, how=how, left_on="k", right_on="id")
+        result = pa.table(q.select("id").collect(memory_limit="2 MiB"))
+        assert result["id"].to_pylist() == [0] * 2048 + ([None] if how == "full" else []) + [1]
+        assert pa.table(q.select("k").collect(memory_limit="2 MiB"))["k"].to_pylist() == (
+            [0] * 2048 + ([-1] if how == "full" else []) + [None])

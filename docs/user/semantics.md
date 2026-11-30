@@ -63,7 +63,10 @@ can serve as join keys. Corresponding types must agree. A null in any key
 prevents a match.
 
 The default inner join returns every matching pair. A left join also returns
-each unmatched left row with null right fields. Both retain all input columns.
+each unmatched left row. Use `how="right"` for matching pairs and each unmatched right
+row, or `how="full"` to keep unmatched rows from both inputs.
+All four joins retain both sets of columns. On an unmatched row, every
+column from the missing side is null, including its join keys.
 Right fields that share a left name get `suffix` (default `"_right"`).
 The resulting names must be unique. A cross join takes no keys and considers
 every pair. The join build state must fit in the query budget.

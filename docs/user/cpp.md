@@ -34,8 +34,9 @@ an integer literal, `LitUtf8("west")` for text and `LitDecimal("0.05")` for
 an exact decimal. Dates use `std::chrono::sys_days`.
 
 `Query::Join` takes the right query, two lists of key names, a `JoinType`, an
-optional filter and a suffix for duplicate names. Key lists must be empty for
-`JoinType::Cross`.
+optional filter and a suffix for duplicate names. Use `JoinType::Right` to
+keep unmatched right rows or `JoinType::Full` to keep unmatched rows from
+both inputs. Key lists must be empty for `JoinType::Cross`.
 
 Use `query.Sort({{"key"}, {"total", true}})` to sort by ascending key and then
 descending total. Call `Collect()` for a table or `Stream()` for a move-only

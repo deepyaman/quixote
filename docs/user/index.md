@@ -17,7 +17,7 @@ Decimal128 and Utf8 columns.
 - Filter rows, select columns and compute expressions.
 - Compute sum, count, average, minimum and maximum across all rows or by group.
   Use the grouped result in another query, for example to filter by a total.
-- Join two queries with an inner, left, semi, anti or cross join. An optional
+- Join two queries with an inner, left, right, full, semi, anti or cross join. An optional
   filter on fields from both sides determines which candidate pairs match.
 - Sort rows by one or more keys and limit the result. Sorting preserves the
   input order of rows with equal keys.

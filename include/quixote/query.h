@@ -27,7 +27,7 @@ struct ExecutionOptions {
   std::optional<uint64_t> memory_limit;
   std::optional<std::size_t> max_contexts;
 };
-enum class JoinType : uint8_t { Inner, Left, LeftSemi, LeftAnti, Cross };
+enum class JoinType : uint8_t { Inner, Left, LeftSemi, LeftAnti, Cross, Right, Full };
 struct SortKey {
   std::string name;
   bool descending = false;

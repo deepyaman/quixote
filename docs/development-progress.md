@@ -575,6 +575,16 @@ Other builds were active on the host. These timings are exploratory.
 The experimental Acero lookup also passes the Q1 and Q6 golden checks on
 Linux with these types. Apple Silicon qualification is pending.
 
+**Right and full outer joins (2026-11-30).** Both APIs preserve unmatched
+build rows, including rows with null keys and rows for which every candidate
+fails the residual predicate. On Linux x86-64, the results agreed with DuckDB
+for all seven key types at one and eight workers. All 44 CTests, 1,009 staged
+pytest cases and ten fresh-process string-group release checks passed. All 22
+TPC-H queries matched their goldens at SF 0.1 and 1.0 with one and eight
+workers. The SIMD audit found zero baseline leaks and zero NEON symmetry gaps.
+Quiet-host timing of the final module remains open. Qualification capsule
+SHA-256: `2978e629017f7b794815ffa598a5e973190d497b99dc29c18a35f86653ccebc2`.
+
 **Hash joins (2026-11-29).** Both query APIs support inner, left, semi, anti
 and cross joins. A residual predicate can inspect both sides before a probe row
 qualifies for semi/anti output. The build and probe share admission with upstream

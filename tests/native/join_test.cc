@@ -377,7 +377,7 @@ int main() {
   DuplicateChainBeforeLeftEOF(2, 2, 65536, 8);
   DuplicateChainAcrossBatches();
   const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, false, {}}}, {}};
-  for (std::size_t workers : {1, 4}) {
+  for (std::size_t workers : {1, 8}) {
     auto runtime = MakeTestRuntime({workers, 1, 32 << 20});
     Session session(runtime, 16 << 20);
     auto left = session.FromTable(Table::FromBatches(schema,
@@ -391,6 +391,19 @@ int main() {
     auto outer = join(JoinType::Left).Sort({{"v"}, {"v_right"}}).Collect();
     CHECK(outer.schema().fields[3].nullable);
     CHECK(Values(outer, 3) == (std::vector<Cell>{10, 11, {}, {}, 10, 11}));
+    for (auto type : {JoinType::Right, JoinType::Full}) {
+      auto result = left.Join(right, {"k"}, {"k"}, type, Col("v").Less(Col("v_right"))).Collect();
+      CHECK(join(type).Explain().starts_with(type == JoinType::Right ? "right join" : "full join"));
+      CHECK(result.schema().fields[1].nullable);
+      CHECK(result.schema().fields[3].nullable == (type == JoinType::Full));
+      CHECK(Values(result, 1) == (type == JoinType::Full ? std::vector<Cell>{10, 20, 30, 40, {}, {}}
+                                                          : std::vector<Cell>{10, {}, {}}));
+      CHECK(Values(result, 3) == (type == JoinType::Full ? std::vector<Cell>{11, {}, {}, {}, 10, 12}
+                                                          : std::vector<Cell>{11, 10, 12}));
+      CHECK(left.Join(right.Limit(0), {"k"}, {"k"}, type).Collect().num_rows() ==
+            (type == JoinType::Full ? 4 : 0));
+      CHECK(left.Limit(0).Join(right.Limit(0), {"k"}, {"k"}, type).Collect().num_rows() == 0);
+    }
     CHECK(join(JoinType::LeftSemi).schema() == schema);
     CHECK(Values(join(JoinType::LeftAnti).Sort({{"v"}}).Collect(), 1) ==
           (std::vector<Cell>{20, 30}));

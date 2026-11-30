@@ -1172,8 +1172,8 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     AppendStages(stages, std::move(build_input), join->right.plan, right, false, contexts, limit);
     // Keep all inputs to residual evaluation. A filter-only semi join can
     // forward its probe batch directly, so keep its full schema as well.
-    if (!forward && !join->filter && (join->type == JoinType::Inner || join->type == JoinType::Left ||
-        join->type == JoinType::Cross) && plans.back()->order.empty()) {
+    if (!forward && !join->filter && join->type != JoinType::LeftSemi &&
+        join->type != JoinType::LeftAnti && plans.back()->order.empty()) {
       auto consumer = std::make_shared<BoundPlan>(*plans.back());
       auto columns = PruneJoinInput(*consumer, join->schema.fields.size());
       if (!columns.empty()) {

@@ -19,6 +19,25 @@ bool LeftOnly(JoinType type) {
   return type == JoinType::LeftSemi || type == JoinType::LeftAnti;
 }
 
+bool KeepUnmatchedLeft(JoinType type) {
+  return type == JoinType::Left || type == JoinType::Full;
+}
+bool KeepUnmatchedRight(JoinType type) {
+  return type == JoinType::Right || type == JoinType::Full;
+}
+
+Column NullColumn(const std::shared_ptr<QueryBudget>& budget, Type type, size_t count) {
+  const auto bitmap = (count + 7) / 8;
+  auto zeros = [&](size_t bytes) {
+    auto buffer = MutableBuffer::Allocate(budget, bytes);
+    std::memset(buffer.data(), 0, bytes);
+    return std::move(buffer).Freeze();
+  };
+  if (type == Type::Utf8) return {{}, zeros(bitmap), 0, 0, zeros((count + 1) * sizeof(int32_t))};
+  const auto width = ValueBitWidth(type) / 8;
+  return {zeros(width ? width * count : bitmap), zeros(bitmap)};
+}
+
 std::size_t KeyIndex(const Schema& schema, const std::string& name) {
   auto field = std::ranges::find(schema.fields, name, &Field::name);
   if (field == schema.fields.end()) throw EngineError(ErrorCode::Invalid, "unknown join key: " + name);
@@ -646,6 +665,31 @@ class BuildStore {
     integer_.Build(partition, s, rows_, query);
   }
 
+  size_t row_count() const { return rows_.size(); }
+
+  // Read at most one quantum from one retained build batch per invocation.
+  std::optional<Batch> GatherUnmatched(const std::shared_ptr<QueryBudget>& budget,
+      const std::pmr::vector<bool>& matched, size_t& position, std::pmr::vector<uint32_t>& offsets) const {
+    const auto ref = rows_[position];
+    const auto& batch = batches_[ref.batch];
+    const auto count = std::min<uint64_t>(kPairs, batch.num_rows() - ref.offset);
+    offsets.clear();
+    for (uint32_t i = 0; i < count; ++i)
+      if (!matched[position + i]) offsets.push_back(ref.offset + i);
+    position += count;
+    if (offsets.empty()) return {};
+
+    std::pmr::vector<Column> columns(offsets.get_allocator().resource());
+    const auto nleft = plan_.left.plan->schema.fields.size();
+    for (size_t i = 0; i < plan_.schema.fields.size(); ++i) {
+      const auto source = plan_.output_columns.empty() ? i : plan_.output_columns[i];
+      const auto& field = plan_.schema.fields[i];
+      columns.push_back(source < nleft ? NullColumn(budget, field.type, offsets.size())
+          : GatherColumn(budget, field, Columns(batch)[source - nleft], offsets, true));
+    }
+    return MakeSinkBatch(budget, plan_.schema, offsets.size(), columns);
+  }
+
   uint32_t Next(uint32_t row) const {
     if (plan_.type == JoinType::Cross) return row + 1 < rows_.size() ? row + 1 : missing;
     return rows_[row].next;
@@ -846,7 +890,7 @@ class JoinState {
   JoinState(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,
             const JoinPlan& plan, std::size_t contexts)
       : resource_(std::move(resource)), budget_(std::move(budget)), plan_(plan),
-        store_(plan, resource_.get()), locals_(contexts, resource_.get()) {}
+        store_(plan, resource_.get()), matched_build_(resource_.get()), locals_(contexts, resource_.get()) {}
 
   InvokeResult Invoke(QueryState& query, std::size_t index, OutputState& left, OutputState& right,
                       OutputState& output, std::atomic<bool>& built, JoinFilters* filters) {
@@ -880,6 +924,7 @@ class JoinState {
           store_.Append(std::move(*batch), Local(0).lookup, query);
           received_build_batch_.store(true, std::memory_order_relaxed);
         } else {
+          if (KeepUnmatchedRight(plan_.type)) matched_build_.resize(store_.row_count());
           filter_only_ = store_.TryScanMembership(filters, resource_, query);
           if (query.IsTerminal()) return InvokeResult::Cancelled;
           if (filter_only_) built = true;
@@ -924,6 +969,11 @@ class JoinState {
         if (local.pending) {
           std::lock_guard out(output.mutex);
           if (output.batch) return InvokeResult::OutputBlocked;
+          // Publication is serialized, and the residual has already selected the pairs.
+          if (!matched_build_.empty()) {
+            for (const auto pair : local.result)
+              if (pair.right != missing) matched_build_[pair.right] = true;
+          }
           output.batch.swap(local.pending);
           output.Notify();
         }
@@ -934,15 +984,12 @@ class JoinState {
       }
       if (!local.left) {
         if (!current_) {
-          std::lock_guard in(left.mutex);
-          current_.swap(left.batch);
-          if (!current_) {
-            if (!left.finished || publish_ != assigned_) return InvokeResult::Waiting;
-            std::lock_guard out(output.mutex);
-            output.finished = true;
-            output.Notify();
-            return InvokeResult::Finished;
+          {
+            std::lock_guard in(left.mutex);
+            current_.swap(left.batch);
+            if (!current_ && (!left.finished || publish_ != assigned_)) return InvokeResult::Waiting;
           }
+          if (!current_) return FinishProbe(query, local, output);
           position_ = 0;
           consumed = true;
         }
@@ -972,6 +1019,21 @@ class JoinState {
   }
 
  private:
+  // Called with mutex_ held after all probe output has been published.
+  InvokeResult FinishProbe(QueryState& query, ProbeContext& local, OutputState& output) {
+    std::lock_guard lock(output.mutex);
+    if (tail_position_ == matched_build_.size()) {
+      output.finished = true;
+      output.Notify();
+      return InvokeResult::Finished;
+    }
+    if (output.batch) return InvokeResult::OutputBlocked;
+    output.batch = store_.GatherUnmatched(budget_, matched_build_, tail_position_, local.selection);
+    if (output.batch) output.Notify();
+    query.Wake();
+    return InvokeResult::Ready;
+  }
+
   ProbeContext& Local(std::size_t i) {
     if (!locals_[i]) locals_[i] = std::allocate_shared<ProbeContext>(
         ResourceAllocator<ProbeContext>(resource_), resource_.get());
@@ -980,6 +1042,7 @@ class JoinState {
 
   void ExpandUnfiltered(ProbeContext& p) {
     p.result.clear();
+    const bool keep_left = KeepUnmatchedLeft(plan_.type);
     while (p.lane < p.count && p.result.size() < kPairs) {
       if (p.lane == p.probed) {
         const auto n = std::min(kLookup, p.count - p.lane);
@@ -995,7 +1058,7 @@ class JoinState {
         p.result.push_back({left, p.next});
         p.next = store_.Next(p.next);
         if (p.next != missing) continue;
-      } else if (plan_.type == JoinType::Left) {
+      } else if (keep_left) {
         p.result.push_back({left, missing});
       }
       ++p.lane;
@@ -1008,6 +1071,7 @@ class JoinState {
     auto& candidates = p.candidates;
     candidates.clear();
     p.result.clear();
+    const bool keep_left = KeepUnmatchedLeft(plan_.type);
     const auto first = p.lane;
     // The cursor advances over at most one minibatch of left rows and kPairs
     // matching build rows. Resume a long duplicate chain at its saved link.
@@ -1044,7 +1108,7 @@ class JoinState {
         if (p.lane < p.count) p.next = p.lookup.groups[p.lane];
       }
       if ((p.matched && plan_.type == JoinType::LeftSemi) ||
-          (!p.matched && (plan_.type == JoinType::Left || plan_.type == JoinType::LeftAnti)))
+          (!p.matched && (keep_left || plan_.type == JoinType::LeftAnti)))
         p.result.push_back({row, missing});
       p.matched = false;
     }
@@ -1055,6 +1119,8 @@ class JoinState {
   std::shared_ptr<QueryBudget> budget_;
   const JoinPlan& plan_;
   BuildStore store_;
+  std::pmr::vector<bool> matched_build_;
+  size_t tail_position_ = 0;
   std::pmr::vector<std::shared_ptr<ProbeContext>> locals_;
   std::atomic<bool> received_build_batch_{false};
   std::atomic<size_t> partitions_{0}, next_partition_{0}, completed_{0};
@@ -1069,7 +1135,7 @@ class JoinState {
 std::shared_ptr<const JoinPlan> BindJoin(JoinChild left, JoinChild right,
     const std::vector<std::string>& left_keys, const std::vector<std::string>& right_keys,
     JoinType type, const std::optional<Expr>& filter, const std::string& suffix) {
-  if (type > JoinType::Cross || left_keys.size() != right_keys.size() ||
+  if (type > JoinType::Full || left_keys.size() != right_keys.size() ||
       left_keys.empty() != (type == JoinType::Cross))
     throw EngineError(ErrorCode::Invalid, "join type and key counts are incompatible");
   auto plan = std::make_shared<JoinPlan>(std::move(left), std::move(right), type);
@@ -1087,9 +1153,11 @@ std::shared_ptr<const JoinPlan> BindJoin(JoinChild left, JoinChild right,
     return plan;
   }
   plan->combined = a;
+  if (KeepUnmatchedRight(type))
+    for (auto& field : plan->combined.fields) field.nullable = true;
   for (auto field : b.fields) {
     if (std::ranges::find(a.fields, field.name, &Field::name) != a.fields.end()) field.name += suffix;
-    if (type == JoinType::Left) field.nullable = true;
+    if (KeepUnmatchedLeft(type)) field.nullable = true;
     plan->combined.fields.push_back(std::move(field));
   }
   auto combined = BindInput(plan->combined);
