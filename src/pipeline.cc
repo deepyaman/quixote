@@ -772,13 +772,16 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   // speculative output to one batch per context and retains slice order.
   InvokeResult PublishGroupSlice(QueryState& query, size_t index, std::unique_lock<std::mutex>& lock) {
     if (group_slices_.empty() || !ordered_.available(index)) {
-      std::lock_guard output_lock(output_->mutex);
-      if (output_->batch) return InvokeResult::OutputBlocked;
-      if (!ordered_.empty()) return InvokeResult::Waiting;
-      if (collect_)
-        output_->table.emplace(MakeTable(prefix_ ? prefix_->schema : plan_->schema, collected_resource_, std::move(collected_)));
-      finished_ = true;
-      output_->Notify();
+      {
+        std::lock_guard output_lock(output_->mutex);
+        if (output_->batch) return InvokeResult::OutputBlocked;
+        if (!ordered_.empty()) return InvokeResult::Waiting;
+        if (collect_)
+          output_->table.emplace(MakeTable(prefix_ ? prefix_->schema : plan_->schema, collected_resource_, std::move(collected_)));
+        finished_ = true;
+        output_->Notify();
+      }
+      // Wake can run the cancellation hook inline, which locks the output.
       query.Wake();
       return InvokeResult::Ready;
     }

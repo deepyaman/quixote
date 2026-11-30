@@ -11,6 +11,7 @@
 #include <iostream>
 #include <latch>
 #include <limits>
+#include <thread>
 
 using namespace quixote;
 using Rows = std::vector<std::vector<Cell>>;
@@ -323,6 +324,59 @@ void IdleMergeContextSleeps() {
   CHECK(std::ranges::all_of(counts, [](Cell count) { return count == 2; }));
 }
 
+void FinalGroupWakeCanRunCancellationHook() {
+  using namespace quixote::detail;
+  static thread_local OutputState* publishing;
+  // Run one context at a time until the table appears. Its publishing worker
+  // then sees a second slot, whose submission fails inside Wake().
+  class RejectPublication final : public Executor {
+   public:
+    std::size_t capacity() const noexcept override { return publishing && publishing->table ? 2 : 1; }
+    bool Submit(std::function<void()> task) override {
+      if (publishing && publishing->table) return false;
+      return pool_->Submit(std::move(task));
+    }
+    std::size_t metadata_bytes() const noexcept override { return sizeof(*this) + pool_->metadata_bytes(); }
+    bool IsWorker() const noexcept override { return pool_->IsWorker(); }
+    void Drain() override { pool_->Drain(); }
+    void Close() override { pool_->Close(); }
+   private:
+    std::unique_ptr<Executor> pool_ = MakeTestExecutor(1);
+  };
+  auto runtime = RuntimeAccess::Make({2, 1, 32 << 20}, [](size_t) -> std::unique_ptr<Executor> {
+    return std::make_unique<RejectPublication>();
+  });
+  Session session(runtime, 24 << 20);
+  const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
+  std::vector<Cell> keys;
+  for (int64_t i = 0; i < 32768; ++i) keys.push_back(i);
+  auto input = std::make_shared<MergeInput>(FixtureBatch(schema, {keys}));
+  auto plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()}));
+  auto output = std::make_shared<OutputState>();
+  auto invoke = MakePipeline(std::make_shared<Input>(input), plan, output, true, 2, 24 << 20).invoke;
+  bool ran_at_publication = false;
+  auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
+    publishing = output.get();
+    const auto result = invoke(state, index);
+    publishing = nullptr;
+    return output->table ? InvokeResult::Finished : result;
+  }, {}, [&] {
+    ran_at_publication = publishing == output.get() && output->table && output->table->num_rows() == keys.size();
+    // Probe from a different thread so a regression fails without wedging Fail().
+    bool unlocked = false;
+    std::thread probe([&] { unlocked = std::unique_lock(output->mutex, std::try_to_lock).owns_lock(); });
+    probe.join();
+    if (unlocked) output->Fail();
+  }, 2);
+  bool rejected = false;
+  try { query->Wait(); }
+  catch (const EngineError& error) { rejected = error.code() == ErrorCode::Internal; }
+  CHECK(rejected && ran_at_publication);
+  CHECK(output->failed && !output->table);
+  invoke = {};
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
 // A physical int64 input starts one byte past alignment and one row into its buffer.
 void NarrowDecimalBoundaries() {
   using namespace quixote::detail;
@@ -366,5 +420,6 @@ int main() {
     GrowthStreamingAndBudget(); FailureAndCancellation();
     MergeYieldsAndCancels(false); MergeYieldsAndCancels(true);
     IdleMergeContextSleeps();
+    FinalGroupWakeCanRunCancellationHook();
   } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }
