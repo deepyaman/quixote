@@ -17,9 +17,9 @@
 #pragma once
 #include "kernels.h"
 #include <algorithm>
+#include "group_hash.h"
 #if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
 #include "swiss_table.h"
-#include "group_hash.h"
 #endif
 
 namespace quixote::detail {
@@ -92,9 +92,13 @@ class GroupState {
   bool ReuseDecimalColumn(size_t aggregate);
   void AddDecimals(size_t aggregate, const Vector&, std::span<const uint32_t> ids);
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+  bool MapFixedKeys(std::span<const Column>, uint64_t begin, uint64_t count, Selection);
   bool MapBytePairs(std::span<const Column>, uint64_t begin, uint64_t count, Selection);
 #endif
-  void Merge(const GroupState&, std::size_t begin, std::size_t count);
+  using Buckets = std::pmr::vector<std::pmr::vector<uint32_t>>;
+  void Partition(std::size_t begin, std::size_t count, Buckets&) const;
+  void Merge(const GroupState&, std::size_t begin, std::size_t count,
+             std::span<const uint32_t> selected = {});
   void Reset();
   void DropLookup();
 #if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)

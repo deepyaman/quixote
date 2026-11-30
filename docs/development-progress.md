@@ -107,6 +107,37 @@ Q01–Q12, Q18 and Q21 at SF 0.01, 0.1 and 1. The x86 audit found zero baseline 
 and zero NEON symmetry gaps. The decimal boundary tests passed under AArch64
 Linux emulation. Apple Silicon performance remains unmeasured.
 
+**Partitioned group merge, November 29.** On Linux x86-64, SF 1 Q18 fell
+from 344.66 to 139.20 ms with eight CPU threads. Median process CPU fell from
+650.61 to 611.98 ms. The control was `b3edf50`. Both native modules used GCC
+`-O2 -g1 -fno-omit-frame-pointer -DNDEBUG` and two I/O threads. The separate
+36.46 ms Q01 reference used the owning checkout's `-O3` build.
+
+| Query | Control wall ms | Candidate wall ms | Median paired change |
+| --- | ---: | ---: | ---: |
+| Q01 | 42.04 | 41.90 | +0.5% |
+| Q03 | 89.05 | 90.75 | +1.2% |
+| Q04 | 60.23 | 58.02 | −4.9% |
+| Q10 | 151.12 | 150.26 | −1.5% |
+| Q13 | 68.42 | 56.80 | −16.5% |
+| Q16 | 75.94 | 71.19 | −6.7% |
+| Q18 | 344.66 | 139.20 | −59.3% |
+| Q20 | 69.19 | 71.64 | +2.3% |
+| Q21 | 207.38 | 184.80 | −9.2% |
+
+Wall times are pooled medians from two seven-pair series. Each series
+alternated control/candidate order and used the same launch path. Q01's paired
+changes were +2.3% and −1.3%. Two single-core compilations were active when the
+window opened. One-minute host load rose from 4.83 to 5.66 on 128 logical CPUs.
+
+Registered per-thread profiles across ten Q18 executions attributed 236.2 ms
+of CPU per execution to the control's serial merge and 144.0 ms to worker
+accumulation. The candidate spent 166.2 ms in concurrent merges, 12.2 ms
+partitioning, and 182.8 ms accumulating. All 22 queries matched DuckDB at
+SF 0.01, 0.1 and 1 with one and eight CPU threads. The SIMD audit found zero
+baseline AVX leaks and zero NEON gaps. Native and portable guard-page tests
+passed under AArch64 Linux emulation. Apple Silicon timings remain open.
+
 **TPC-H Q1 through Q12.** All twelve Quixote plans passed the DuckDB 1.5.6
 golden comparison on Linux x86-64 at SF 0.01, 0.1 and 1.0. Q2 through Q5
 and Q7 through Q12 use the existing Parquet, join and aggregate operators.

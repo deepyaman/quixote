@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "group_hash.h"
+#include "group_probe.h"
 #if defined(__aarch64__) && defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
 
 namespace quixote::detail {
 #if defined(QUIXOTE_HAS_GROUP_HASH_AVX2) && !defined(QUIXOTE_MASKS_PORTABLE)
+size_t ProbeGroupSlotsAvx2(const uint32_t*, uint32_t, uint32_t*, size_t);
 size_t HashGroupKeysAvx2(const int64_t*, size_t, uint32_t*);
 #endif
 void HashGroupKeys(const int64_t* values, size_t count, uint32_t* hashes) {
@@ -27,4 +29,21 @@ void HashGroupKeys(const int64_t* values, size_t count, uint32_t* hashes) {
 #endif
   for (; i < count; ++i) hashes[i] = HashNumericGroupKey(values[i], true);
 }
+void ProbeGroupSlots(const uint32_t* slots, uint32_t mask, uint32_t* hashes, size_t count) {
+  size_t i = 0;
+#if defined(QUIXOTE_HAS_GROUP_HASH_AVX2) && !defined(QUIXOTE_MASKS_PORTABLE)
+  if (mask <= INT32_MAX && __builtin_cpu_supports("avx2"))
+    i = ProbeGroupSlotsAvx2(slots, mask, hashes, count);
+#elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(QUIXOTE_MASKS_PORTABLE)
+  const auto masks = vdupq_n_u32(mask);
+  for (; i + 4 <= count; i += 4) {
+    const auto indices = vandq_u32(vld1q_u32(hashes + i), masks);
+    const uint32x4_t ids{slots[vgetq_lane_u32(indices, 0)], slots[vgetq_lane_u32(indices, 1)],
+                         slots[vgetq_lane_u32(indices, 2)], slots[vgetq_lane_u32(indices, 3)]};
+    vst1q_u32(hashes + i, ids);
+  }
+#endif
+  for (; i < count; ++i) hashes[i] = slots[hashes[i] & mask];
+}
+
 }

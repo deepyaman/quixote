@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "grouping.h"
+#include "group_probe.h"
 #include "kernels_ext.h"
 #include "vendor/arrow/bit_util.h"
 #include "quixote/error.h"
@@ -132,6 +133,99 @@ void GroupState::MapMinibatch(std::span<const int64_t> keys, std::span<const uin
                      &input);
 }
 #else
+namespace {
+struct IntegerKeyLanes {
+  const std::byte* data;
+  const uint8_t* validity;
+  uint64_t offset;
+  size_t width;
+
+  void Load(size_t first, size_t count, Selection selection, int64_t* keys, uint8_t* valid) const {
+    if (!selection && !validity && width == 8) {
+      std::memcpy(keys, data + (offset + first) * 8, count * 8);
+      std::fill_n(valid, count, 1);
+      return;
+    }
+    for (size_t i = 0; i < count; ++i) {
+      const auto row = offset + (selection ? (*selection)[first + i] : first + i);
+      valid[i] = !validity || bits::GetBit(validity, row);
+      if (!valid[i]) keys[i] = 0;
+      else if (width == 8) std::memcpy(keys + i, data + row * 8, 8);
+      else {
+        int32_t value;
+        std::memcpy(&value, data + row * 4, 4);
+        keys[i] = value;
+      }
+    }
+  }
+};
+}  // namespace
+
+bool GroupState::MapFixedKeys(std::span<const Column> input, uint64_t begin, uint64_t count,
+                              Selection selection) {
+  if (key_count_ > 2) return false;
+  std::array<IntegerKeyLanes, 2> lanes;
+  for (size_t c = 0; c < key_count_; ++c) {
+    const auto& key = *plan.keys[c];
+    if (key.op != Op::Column ||
+        (key.type != Type::Int32 && key.type != Type::Int64 && key.type != Type::Date32))
+      return false;
+    const auto& col = input[key.column];
+    lanes[c] = {col.values.data(), col.validity.size() ?
+        reinterpret_cast<const uint8_t*>(col.validity.data()) : nullptr, begin + col.offset,
+        key.type == Type::Int64 ? 8u : 4u};
+  }
+  constexpr size_t tile = 128;
+  int64_t values[2][tile];
+  uint8_t valid[2][tile];
+  uint32_t hashes[2][tile];
+  const size_t rows = selection ? selection->size() : count;
+  for (size_t first = 0; first < rows; first += tile) {
+    const size_t n = std::min(tile, rows - first);
+    for (size_t c = 0; c < key_count_; ++c) {
+      lanes[c].Load(first, n, selection, values[c], valid[c]);
+      HashGroupKeys(values[c], n, hashes[c]);
+    }
+    if (key_count_ == 2) {
+      for (size_t i = 0; i < n; ++i) {
+        const auto a = hashes[0][i];
+        hashes[0][i] = a ^ (hashes[1][i] + 0x9e3779b9u + (a << 6) + (a >> 2));
+      }
+    }
+    // Grow() moves slots, but never changes an existing dense payload ID.
+    uint32_t candidates[tile]{};
+    if (!slots_.empty()) {
+      std::copy_n(hashes[0], n, candidates);
+      ProbeGroupSlots(slots_.data(), static_cast<uint32_t>(slots_.size() - 1), candidates, n);
+    }
+    if (key_count_ == 1) {
+      for (size_t i = 0; i < n; ++i) {
+        const auto id = candidates[i] - 1;
+        if (i && values[0][i] == values[0][i - 1] && valid[0][i] == valid[0][i - 1])
+          scratch.ids[first + i] = scratch.ids[first + i - 1];
+        else if (candidates[i] && keys_[id] == values[0][i] && valid_[id] == valid[0][i])
+          scratch.ids[first + i] = id;
+        else
+          scratch.ids[first + i] = FindOrInsert({values[0] + i, 1}, {valid[0] + i, 1}, hashes[0][i]);
+      }
+    } else {
+      for (size_t i = 0; i < n; ++i) {
+        const auto id = candidates[i] - 1;
+        const auto offset = size_t(id) * 2;
+        if (candidates[i] && keys_[offset] == values[0][i] && keys_[offset + 1] == values[1][i] &&
+            valid_[offset] == valid[0][i] && valid_[offset + 1] == valid[1][i]) {
+          scratch.ids[first + i] = id;
+        } else {
+          const int64_t tuple[]{values[0][i], values[1][i]};
+          const uint8_t presence[]{valid[0][i], valid[1][i]};
+          scratch.ids[first + i] = FindOrInsert(tuple, presence, hashes[0][i]);
+        }
+      }
+    }
+  }
+  return true;
+}
+
 bool GroupState::MapBytePairs(std::span<const Column> input, uint64_t begin, uint64_t count,
                               Selection selection) {
   for (const auto& key : plan.keys)
@@ -261,7 +355,31 @@ GroupHash GroupState::RemapStrings(std::span<int64_t> key, std::span<const uint8
   return hash;
 }
 
-void GroupState::Merge(const GroupState& other, std::size_t begin, std::size_t count) {
+void GroupState::Partition(std::size_t begin, std::size_t count, Buckets& buckets) const {
+  const bool strings_in_key = std::ranges::any_of(plan.keys,
+      [](const auto& key) { return key->type == Type::Utf8; });
+  for (size_t i = begin; i < begin + count; ++i) {
+    auto hash = static_cast<uint32_t>(hashes_[i]);
+    if (strings_in_key) {
+      // Context-local intern IDs can differ for the same text.
+      hash = 0;
+      for (size_t c = 0; c < key_count_; ++c) {
+        const auto key = Key(i)[c];
+        const uint32_t part = plan.keys[c]->type == Type::Utf8 && Valid(i)[c]
+            ? static_cast<uint32_t>(std::hash<std::string_view>{}(strings.Get(key)))
+            : HashNumericGroupKey(key, Valid(i)[c]);
+        hash ^= part + 0x9e3779b9u + (hash << 6) + (hash >> 2);
+      }
+    } else if (key_count_ == 1) {
+      // Keep nearby integer keys together for ordered inputs such as lineitem.
+      hash = HashNumericGroupKey(Key(i)[0] >> 8, true);
+    }
+    buckets[hash % buckets.size()].push_back(static_cast<uint32_t>(i));
+  }
+}
+
+void GroupState::Merge(const GroupState& other, std::size_t begin, std::size_t count,
+                       std::span<const uint32_t> selected) {
   if (!count) return;
   const bool remap = std::any_of(plan.keys.begin(), plan.keys.end(),
                                  [](const auto& key) { return key->type == Type::Utf8; });
@@ -270,11 +388,25 @@ void GroupState::Merge(const GroupState& other, std::size_t begin, std::size_t c
   for (std::size_t offset = 0; offset < count;) {
     const auto n = std::min<std::size_t>(SwissTable::kMiniBatchLength, count - offset);
     const auto first = begin + offset;
-    const auto valid = std::span(other.valid_).subspan(first * key_count_, n * key_count_);
+    auto valid = std::span(other.valid_).subspan(first * key_count_, n * key_count_);
     auto keys = std::span(other.keys_).subspan(first * key_count_, n * key_count_);
     auto hashes = std::span(other.hashes_).subspan(first, n);
+    if (!selected.empty()) {
+      scratch.keys.resize(n * key_count_);
+      scratch.valid.resize(n * key_count_);
+      scratch.hashes.resize(n);
+      for (size_t r = 0; r < n; ++r) {
+        const auto id = selected[offset + r];
+        std::ranges::copy(other.Key(id), scratch.keys.begin() + r * key_count_);
+        std::ranges::copy(other.Valid(id), scratch.valid.begin() + r * key_count_);
+        scratch.hashes[r] = other.hashes_[id];
+      }
+      keys = scratch.keys;
+      valid = scratch.valid;
+      hashes = scratch.hashes;
+    }
     if (remap) {
-      scratch.keys.assign(keys.begin(), keys.end());
+      if (selected.empty()) scratch.keys.assign(keys.begin(), keys.end());
       scratch.hashes.resize(n);
       for (std::size_t r = 0; r < n; ++r) {
         scratch.hashes[r] = RemapStrings(std::span(scratch.keys).subspan(r * key_count_, key_count_),
@@ -288,9 +420,10 @@ void GroupState::Merge(const GroupState& other, std::size_t begin, std::size_t c
   }
 #endif
   bool failed = false;
-  for (std::size_t i = begin; i < begin + count; ++i) {
+  for (std::size_t row = 0; row < count; ++row) {
+    const size_t i = selected.empty() ? begin + row : selected[row];
 #if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-    const auto id = scratch.ids[i - begin];
+    const auto id = scratch.ids[row];
 #else
     auto key = other.Key(i);
     auto valid = other.Valid(i);

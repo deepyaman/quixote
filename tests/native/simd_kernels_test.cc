@@ -2,6 +2,7 @@
 #include "simd_filter.h"
 #include "check.h"
 #include "group_hash.h"
+#include "group_probe.h"
 #if defined(QUIXOTE_TEST_SIMD_PARQUET)
 #include "parquet/rle.h"
 #if defined(QUIXOTE_TEST_DICTIONARY_AVX2)
@@ -146,6 +147,12 @@ void CheckGroupHashes() {
       keys[i] = std::bit_cast<int64_t>(0x92348765fedcba09ULL * i);
     HashGroupKeys(keys, n, hashes);
     for (unsigned i = 0; i < n; ++i) CHECK(hashes[i] == HashNumericGroupKey(keys[i], true));
+    std::array<uint32_t, 32> slots{};
+    for (size_t i = 0; i < slots.size(); ++i) slots[i] = i == 3 ? 0 : 40000 - i;
+    // The probe overwrites hashes in place, including a tail at the guard page.
+    ProbeGroupSlots(slots.data(), slots.size() - 1, hashes, n);
+    for (unsigned i = 0; i < n; ++i)
+      CHECK(hashes[i] == slots[HashNumericGroupKey(keys[i], true) & 31]);
   }
 }
 

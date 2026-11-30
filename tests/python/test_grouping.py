@@ -109,3 +109,49 @@ def test_grouped_stream_growth_budget_and_teardown():
             assert runtime.stats()["working_live_bytes"] == 0
     result = pa.Table.from_batches([pa.record_batch(b) for b in held]).sort_by("k")
     assert result.to_pydict() == {"k": list(range(98305)), "s": [1] * 98305}
+
+
+@pytest.mark.parametrize("threads", [1, 8])
+def test_overlapping_high_cardinality_groups(threads):
+    # Each repeated batch contributes to the same keys from a different morsel.
+    keys = list(range(-65536, 65537))
+    batch = pa.record_batch({
+        "k": pa.array(keys, type=pa.int32()),
+        "d": pa.array([None if k % 3 == 0 else k for k in keys], type=pa.date32()),
+        "v": pa.array([None if k == 0 else (1 << 62) for k in keys], type=pa.int64()),
+    })
+    data = pa.Table.from_batches([batch] * 4)
+    with make_runtime(cpu_threads=threads, memory_limit="256 MiB") as runtime:
+        with qe.Session(runtime, query_memory_limit="192 MiB") as session:
+            def aggregate():
+                return session.from_arrow(data).group_by("k", "d").agg(
+                    qe.col("v").sum().alias("s"), qe.count_rows().alias("n"))
+
+            with pytest.raises(qe.ResourceLimitError):
+                aggregate().collect(memory_limit="1 MiB")
+            assert runtime.stats()["active_reserved_bytes"] == runtime.stats()["working_live_bytes"] == 0
+            result = pa.table(aggregate().collect()).sort_by("k")
+            assert result["k"].combine_chunks().equals(batch["k"])
+            assert result["d"].combine_chunks().equals(batch["d"])
+            assert result["s"].to_pylist() == [None if k == 0 else 0 for k in keys]
+            assert result["n"].to_pylist() == [4] * len(keys)
+            distinct = pa.table(session.from_arrow(data).group_by("k", "d").agg().collect()).sort_by("k")
+            assert distinct.equals(pa.Table.from_batches([batch]).select(["k", "d"]))
+            assert runtime.stats()["active_reserved_bytes"] == runtime.stats()["working_live_bytes"] == 0
+
+
+def test_parallel_merge_uses_string_values_across_batches():
+    names = [f"group-{i}" for i in range(65537)]
+    # Reverse insertion order so local string IDs cannot identify a shared key.
+    a = pa.record_batch({"k": names, "v": ["beta"] * len(names)})
+    b = pa.record_batch({"k": names[::-1], "v": ["alpha"] * len(names)})
+    with make_runtime(cpu_threads=8, memory_limit="256 MiB") as runtime:
+        with qe.Session(runtime, query_memory_limit="192 MiB") as session:
+            source = session.from_arrow(pa.Table.from_batches([a, b, a, b]))
+            result = pa.table(source.group_by("k").agg(
+                qe.col("v").min().alias("first"), qe.count_rows().alias("n")).collect())
+            assert result.num_rows == len(names)
+            assert set(result["k"].to_pylist()) == set(names)
+            assert result["first"].to_pylist() == ["alpha"] * len(names)
+            assert result["n"].to_pylist() == [4] * len(names)
+            assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0

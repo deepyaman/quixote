@@ -22,4 +22,16 @@ size_t HashGroupKeysAvx2(const int64_t* values, size_t count, uint32_t* hashes) 
   }
   return i;
 }
+size_t ProbeGroupSlotsAvx2(const uint32_t* slots, uint32_t mask, uint32_t* hashes, size_t count) {
+  const auto masks = _mm256_set1_epi32(static_cast<int>(mask));
+  size_t i = 0;
+  for (; i + 8 <= count; i += 8) {
+    const auto hash = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(hashes + i));
+    const auto indices = _mm256_and_si256(hash, masks);
+    const auto ids = _mm256_i32gather_epi32(reinterpret_cast<const int*>(slots), indices, 4);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(hashes + i), ids);
+  }
+  return i;
+}
+
 }

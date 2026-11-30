@@ -77,10 +77,58 @@ struct GroupContext {
   std::optional<std::pmr::unsynchronized_pool_resource> pool;
   std::optional<GroupState> state;
 
+  void Init(std::pmr::memory_resource* resource, const BoundPlan& plan) {
+    if (std::ranges::any_of(plan.keys, [](const auto& key) { return key->type == Type::Utf8; }))
+      resource = &pool.emplace(std::pmr::pool_options{256, 128}, resource);
+    state.emplace(resource, plan);
+  }
   void Reset() {
     state.reset();
     pool.reset();
   }
+};
+
+// After input settles each context distributes its dense group IDs. A single
+// context then owns each destination table. Both phases yield every 32K IDs.
+struct ParallelGroupMerge {
+  struct Source {
+    Source(std::pmr::memory_resource* resource, size_t partitions)
+        : buckets(partitions, resource) {}
+    GroupState::Buckets buckets;
+    size_t offset = 0;
+    bool done = false;
+  };
+  struct Cursor { size_t source = 0, offset = 0; };
+  ParallelGroupMerge(std::pmr::memory_resource* resource, const BoundPlan& plan,
+                     size_t inputs, size_t partitions)
+      : sources(resource), targets(partitions, resource), cursors(partitions, resource) {
+    sources.reserve(inputs);
+    for (size_t i = 0; i < inputs; ++i) sources.emplace_back(resource, partitions);
+    for (auto& target : targets) target.Init(resource, plan);
+  }
+
+  void Merge(size_t partition, const std::pmr::vector<GroupContext>& groups) {
+    auto& cursor = cursors[partition];
+    auto& target = *targets[partition].state;
+    size_t remaining = 32768;
+    while (remaining && cursor.source < groups.size()) {
+      const auto& rows = sources[cursor.source].buckets[partition];
+      const auto count = std::min(remaining, rows.size() - cursor.offset);
+      target.Merge(*groups[cursor.source].state, 0, count,
+                   std::span(rows).subspan(cursor.offset, count));
+      remaining -= count;
+      cursor.offset += count;
+      if (cursor.offset == rows.size()) {
+        cursor.offset = 0;
+        ++cursor.source;
+      }
+    }
+    if (cursor.source == groups.size()) target.DropLookup();
+  }
+  std::pmr::vector<Source> sources;
+  std::pmr::vector<GroupContext> targets;
+  std::pmr::vector<Cursor> cursors;
+  size_t sources_done = 0, targets_done = 0;
 };
 
 class Pipeline : public std::enable_shared_from_this<Pipeline> {
@@ -113,14 +161,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     has_decimal_sums_ = plan_->aggregate && std::any_of(plan_->values.begin(), plan_->values.end(),
         [](const auto& value) { return WideAggregate(*value); });
     for (std::size_t i = 0; i < contexts; ++i) locals_.emplace_back(resource_.get());
-    const bool string_keys = std::any_of(plan_->keys.begin(), plan_->keys.end(),
-        [](const auto& key) { return key->type == Type::Utf8; });
-    for (auto& group : groups_) {
-      std::pmr::memory_resource* allocations = resource_.get();
-      if (string_keys)
-        allocations = &group.pool.emplace(std::pmr::pool_options{256, 128}, allocations);
-      group.state.emplace(allocations, *plan_);
-    }
+    for (auto& group : groups_) group.Init(resource_.get(), *plan_);
     if (filters) for (const auto& binding : *filters) {
       const auto& filter = *binding.filter;
       if (filter.empty()) { eof_ = true; break; }
@@ -176,7 +217,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     Selection selection;
     uint64_t begin = 0, count = 0;
     {
-      std::lock_guard lock(mutex_);
+      std::unique_lock lock(mutex_);
       if (output_->stopped) return InvokeResult::Finished;
       {
         std::lock_guard output_lock(output_->mutex);
@@ -185,6 +226,11 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       DrainOrdered();
       if (!finished_ && eof_ && active_ == 0 && ordered_.empty()) {
         if (!groups_.empty()) {
+          if (!merge_target_) PrepareMerge();
+          if (parallel_merge_) {
+            remaining = 0;
+            return MergePartition(query, index, lock);
+          }
           if (index != 0) return InvokeResult::Waiting;
           const auto result = FinishGroups();
           // Progress consumes this invocation; a full output queue must sleep.
@@ -476,22 +522,63 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     }
   }
 
-  InvokeResult FinishGroups() {
-    if (!merge_target_) {
-      std::size_t largest = 0;
-      for (std::size_t i = 1; i < groups_.size(); ++i)
-        if (groups_[i].state->size() > groups_[largest].state->size()) largest = i;
-      merge_target_ = largest;
-      // Expression/selection scratch is no longer used once all input settles.
-      for (auto& local : locals_) {
-        local.scratch = KernelScratch(resource_.get());
-        std::pmr::vector<uint32_t>(resource_.get()).swap(local.selection);
-      }
-      for (auto& group : groups_) {
-        auto& scratch = group.state->scratch;
-        scratch = GroupScratch(scratch.ids.get_allocator().resource());
-      }
+  void PrepareMerge() {
+    std::size_t largest = 0;
+    for (std::size_t i = 1; i < groups_.size(); ++i)
+      if (groups_[i].state->size() > groups_[largest].state->size()) largest = i;
+    merge_target_ = largest;
+    // Expression/selection scratch is no longer used once all input settles.
+    for (auto& local : locals_) {
+      local.scratch = KernelScratch(resource_.get());
+      std::pmr::vector<uint32_t>(resource_.get()).swap(local.selection);
     }
+    for (auto& group : groups_) {
+      auto& scratch = group.state->scratch;
+      scratch = GroupScratch(scratch.ids.get_allocator().resource());
+    }
+    size_t to_merge = 0;
+    for (size_t i = 0; i < groups_.size(); ++i)
+      if (i != largest) to_merge += groups_[i].state->size();
+    if (to_merge >= 32768) {
+      const auto partitions = std::min<size_t>({8, groups_.size(), 1 + to_merge / 32768});
+      parallel_merge_.emplace(resource_.get(), *plan_, groups_.size(), partitions);
+    }
+  }
+
+  InvokeResult MergePartition(QueryState& query, size_t index, std::unique_lock<std::mutex>& lock) {
+    auto& merge = *parallel_merge_;
+    if (merge.sources_done < groups_.size()) {
+      auto& source = merge.sources[index];
+      if (source.done) return InvokeResult::Waiting;
+      const auto& state = *groups_[index].state;
+      const auto count = std::min<size_t>(32768, state.size() - source.offset);
+      lock.unlock();
+      state.Partition(source.offset, count, source.buckets);
+      lock.lock();
+      source.offset += count;
+      if (source.offset == state.size()) {
+        source.done = true;
+        if (++merge.sources_done == groups_.size()) query.Wake();
+      }
+      return InvokeResult::Ready;
+    }
+    if (index >= merge.targets.size() || merge.cursors[index].source == groups_.size())
+      return InvokeResult::Waiting;
+    lock.unlock();
+    merge.Merge(index, groups_);
+    lock.lock();
+    if (merge.cursors[index].source == groups_.size() && ++merge.targets_done == merge.targets.size()) {
+      groups_.swap(merge.targets);
+      parallel_merge_.reset();
+      merge_target_ = 0;
+      publish_partitions_ = true;
+      merged_ = true;
+      query.Wake();
+    }
+    return InvokeResult::Ready;
+  }
+
+  InvokeResult FinishGroups() {
     auto& target = *groups_[*merge_target_].state;
     if (!merged_) {
       std::size_t remaining = 32768;
@@ -525,6 +612,12 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     }
     if (group_output_ == target.size()) {
       groups_[*merge_target_].Reset();
+      if (publish_partitions_ && *merge_target_ + 1 < groups_.size()) {
+        ++*merge_target_;
+        group_output_ = 0;
+        output_->Notify();
+        return InvokeResult::Ready;
+      }
       if (collect_) {
         output_->table.emplace(MakeTable(plan_->schema, collected_resource_, std::move(collected_)));
         QUIXOTE_TRACE(task_trace::MarkQuery(task_trace::Kind::output_publish);)
@@ -589,7 +682,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   std::pmr::vector<GroupContext> groups_;
   std::optional<std::size_t> merge_target_;
   std::size_t merge_source_ = 0, merge_offset_ = 0, group_output_ = 0;
-  bool merged_ = false;
+  std::optional<ParallelGroupMerge> parallel_merge_;
+  bool merged_ = false, publish_partitions_ = false;
   std::unique_ptr<ScanState> scan_;
   std::pmr::vector<ScanKeyFilter> runtime_filters_;
   OrderedBatches ordered_;

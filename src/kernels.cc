@@ -650,6 +650,8 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
 #else
   if (keys == 2 && groups.MapBytePairs(input, begin, count, selection)) {
     // The two key bytes identify an exact tuple in the batch cache.
+  } else if (groups.MapFixedKeys(input, begin, count, selection)) {
+    // Fixed-width column keys were mapped directly from their physical lanes.
   } else if (keys == 1) {
     auto* ids = work.ids.data();
     VisitRows(selection.has_value(), selection.value_or(std::span<const uint32_t>{}), [&](auto index) {
