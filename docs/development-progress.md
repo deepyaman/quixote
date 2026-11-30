@@ -4,6 +4,14 @@ Updated 2026-11-29. Development uses feature branches and PRs against `main`.
 Frozen source/binary manifests identify tested revisions. The
 [development goal](development-goal.md) remains active as `quixote#hmn6`.
 
+**TPC-H Q1 through Q12.** All twelve Quixote plans passed the DuckDB 1.5.6
+golden comparison on Linux x86-64 at SF 0.01, 0.1 and 1.0. Q2 through Q5
+and Q7 through Q12 use the existing Parquet, join and aggregate operators.
+Across the ten new queries, three-run median wall times ranged from 11.73 to
+53.18 ms at SF 0.1 (four CPU threads) and 99.16 to 402.11 ms at SF 1.0
+(eight CPU threads). These measurements used the wheel built from source
+identical to `958cdcf`.
+
 **TPC-H Q6 and SIMD, November 29.** The Linux x86-64 evaluator scanned
 DuckDB-generated Parquet through the installed Python module with eight CPU
 threads. Each entry shows two independent five-run medians. The second series

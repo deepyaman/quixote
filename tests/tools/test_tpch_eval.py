@@ -432,3 +432,36 @@ def test_q1_cutoff_nulls_and_decimal_scales(tmp_path):
         "sum_charge": [Decimal("10.165")], "avg_qty": [2.], "avg_price": [15.],
         "avg_disc": [0.05], "count_order": [2]}
     assert result.column("sum_charge").type == pa.decimal128(38, 6)
+
+
+def test_q11_strict_inventory_threshold(tmp_path):
+    import os
+
+    if not os.getenv("QUIXOTE_TEST_PARQUET"):
+        pytest.skip("requires Parquet")
+    pa, _, execute, _, _ = _require_eval()
+    import pyarrow.parquet as pq
+    from benchmarks.tpch.queries import TPCH_QUERIES
+
+    # German inventory totals 100,000.00. Include parts one cent either
+    # side of the threshold, an exact tie and stock at a foreign supplier.
+    tables = {
+        "nation": {"n_nationkey": [1, 2], "n_name": ["GERMANY", "BRAZIL"]},
+        "supplier": {"s_suppkey": [10, 20], "s_nationkey": [1, 2]},
+        "partsupp": {
+            "ps_partkey": [1, 2, 3, 4, 5],
+            "ps_suppkey": [10, 10, 10, 10, 20],
+            "ps_availqty": [1, 2, 1, 1, 100],
+            "ps_supplycost": pa.array(
+                [Decimal(x) for x in ("9.99", "5.00", "10.01", "99970.00", "100.00")],
+                pa.decimal128(15, 2),
+            ),
+        },
+    }
+    for name, fields in tables.items():
+        pq.write_table(pa.table(fields), tmp_path / f"{name}.parquet", compression="zstd")
+    result, _, _ = execute(
+        TPCH_QUERIES[11], tmp_path, set(tmp_path.glob("*.parquet")), cpu_threads=1,
+        io_threads=1, memory_limit="64 MiB", query_memory_limit="32 MiB",
+    )
+    assert result.to_pydict() == {"ps_partkey": [4, 3], "value": [Decimal("99970.00"), Decimal("10.01")]}

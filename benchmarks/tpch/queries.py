@@ -12,6 +12,8 @@ from pathlib import Path
 
 import quixote as qe
 
+from benchmarks.tpch.queries_q02_q12 import q02, q03, q04, q05, q07, q08, q09, q10, q11, q12
+
 QueryBuilder = Callable[[qe.Session, Path], qe.Query]
 
 
@@ -60,17 +62,17 @@ def q06(session: qe.Session, tables_dir: Path) -> qe.Query:
 
 TPCH_QUERIES: dict[int, QueryBuilder] = {
     1: q01,
-    2: _unimplemented(2, "Int32, Utf8, HashJoin (Inner), min(), string ends_with/like"),
-    3: _unimplemented(3, "Int32, Utf8, HashJoin (Inner), multi-key grouping"),
-    4: _unimplemented(4, "Utf8, HashJoin (LeftSemi)"),
-    5: _unimplemented(5, "Int32, Utf8, HashJoin (Inner)"),
+    2: q02,
+    3: q03,
+    4: q04,
+    5: q05,
     6: q06,
-    7: _unimplemented(7, "Int32, Utf8, HashJoin (Inner), year(date)"),
-    8: _unimplemented(8, "Int32, Utf8, Float64, HashJoin (Inner), year(date), case_when, division"),
-    9: _unimplemented(9, "Int32, Utf8, HashJoin (Inner), string contains/like, year(date)"),
-    10: _unimplemented(10, "Int32, Utf8, HashJoin (Inner), Utf8 grouping"),
-    11: _unimplemented(11, "Int32, Utf8, HashJoin (Inner/Cross), scalar broadcast"),
-    12: _unimplemented(12, "Utf8, HashJoin (Inner), case_when, is_in"),
+    7: q07,
+    8: q08,
+    9: q09,
+    10: q10,
+    11: q11,
+    12: q12,
     13: _unimplemented(13, "Utf8, HashJoin (Left), string like"),
     14: _unimplemented(14, "Utf8, Float64, HashJoin (Inner), case_when, string starts_with/like, division"),
     15: _unimplemented(15, "Utf8, HashJoin (Inner/Cross), max()"),
