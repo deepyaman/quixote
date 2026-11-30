@@ -109,19 +109,22 @@ def test_typed_navigation_and_extrema(values, dtype, fallback):
     assert list(zip(*(actual[c].to_pylist() for c in ("previous", "next", "low", "high")))) == expected
 
 
-def test_large_peer_crosses_batches_and_batches_remain_readable():
+@pytest.mark.parametrize("ordered", [False, True])
+def test_large_frame_crosses_batches_and_batches_remain_readable(ordered):
     size = 70001
-    t = pa.record_batch({"id": range(size), "k": [1] * (size - 1) + [2]})
+    t = pa.record_batch({"id": range(size), "k": [0, 0, 0] + [1] * (size - 4) + [2]})
     with make_runtime(cpu_threads=8) as runtime, qe.Session(runtime) as session:
-        q = session.from_arrow(t).window((qe.col("id") + 1).sum().alias("s"),
-            qe.col("id").lag(32770, default=-1).alias("prev"), order_by="k")
+        q = session.from_arrow(t).window(qe.col("id").lag(32770, default=-1).alias("prev"),
+            (qe.col("id") + 1).sum().alias("s"), qe.col("id").avg().alias("a"),
+            order_by="k" if ordered else None)
         with q.stream() as stream:
             batches = [pa.record_batch(b) for b in stream]
     assert max(b.num_rows for b in batches) <= 4096
-    actual = pa.Table.from_batches(batches).select(["s", "prev"])
+    actual = pa.Table.from_batches(batches).select(["prev", "s", "a"])
     with duckdb.connect(config={"threads": 1}) as db:
-        expected = db.sql("""select sum(id+1) over(order by k) s,
-          lag(id,32770,-1) over(order by k,id) prev from t order by id""").to_arrow_table()
+        frame = "order by k" if ordered else ""
+        expected = db.sql(f"""select lag(id,32770,-1) over(order by id) prev,
+          sum(id+1) over w s, avg(id) over w a from t window w as ({frame}) order by id""").to_arrow_table()
     assert actual.column_names == expected.column_names
     assert all(actual[name].equals(expected[name]) for name in actual.column_names)
 

@@ -85,7 +85,7 @@ class WindowState {
       : resource_(std::move(resource)), budget_(std::move(budget)), input_(input), plan_(plan),
         spec_(*plan.window), batches_(resource_.get()), starts_(resource_.get()),
         peers_(resource_.get()), partitions_(resource_.get()),
-        aggregates_(spec_.functions.size(), resource_.get()), cells_(resource_.get()) {}
+        aggregates_(spec_.functions.size(), resource_.get()), cells_(resource_.get()), columns_(resource_.get()) {}
 
   InvokeResult Invoke(QueryState& query, OutputState& output) {
     if (output.stopped) return InvokeResult::Finished;
@@ -121,10 +121,11 @@ class WindowState {
       query.Wake();
       return InvokeResult::Finished;
     }
-    auto batch = Emit(query);
+    auto batch = Emit();
+    if (!batch) return InvokeResult::Ready;
     std::lock_guard lock(output.mutex);
     if (output.failed) return InvokeResult::Cancelled;
-    output.batch.emplace(std::move(batch));
+    output.batch = std::move(batch);
     output.Notify();
     return InvokeResult::Ready;
   }
@@ -163,8 +164,8 @@ class WindowState {
     }
   }
 
-  size_t BatchIndex(size_t row) const {
-    return size_t(std::upper_bound(starts_.begin(), starts_.end(), row) - starts_.begin() - 1);
+  static size_t RangeIndex(std::span<const size_t> starts, size_t position) {
+    return size_t(std::upper_bound(starts.begin(), starts.end(), position) - starts.begin() - 1);
   }
 
   Cell Navigation(const WindowFunction& fn, Type type, size_t row, size_t start, size_t end) const {
@@ -175,24 +176,24 @@ class WindowState {
       return {type.id() == TypeId::Decimal128 ? v.decimal : v.value, v.text};
     }
     const size_t target = lag ? row - fn.offset : row + fn.offset;
-    const auto b = BatchIndex(target);
+    const auto b = RangeIndex(starts_, target);
     return Read(type, Columns(batches_[b])[fn.column], target - starts_[b]);
   }
 
-  Cell Aggregate(QueryState& query, const WindowFunction& fn, Type output,
-                 AggregateState& state, size_t start, size_t end) {
+  bool AccumulateFrame(const WindowFunction& fn, AggregateState& state,
+                       size_t start, size_t end, size_t& remaining) {
     if (state.partition != start) {
       state = {};
       state.partition = state.consumed = start;
     }
     const Type type = input_.schema.fields[fn.column].type;
     while (state.consumed < end) {
-      CheckCancelled(query);
-      const size_t b = BatchIndex(state.consumed);
+      if (!remaining) return false;
+      const size_t b = RangeIndex(starts_, state.consumed);
       const auto& batch = batches_[b];
       const auto& col = Columns(batch)[fn.column];
       const auto local = state.consumed - starts_[b];
-      const auto count = std::min({quantum, end - state.consumed, size_t(batch.num_rows() - local)});
+      const auto count = std::min({remaining, end - state.consumed, size_t(batch.num_rows() - local)});
       const auto view = ColumnVector(type, col);
       for (size_t i = local; i < local + count; ++i) {
         if (view.validity && !bits::GetBit(view.validity, view.offset + i)) continue;
@@ -211,61 +212,73 @@ class WindowState {
         ++state.acc.count;
       }
       state.consumed += count;
+      remaining -= count;
     }
+    return true;
+  }
+
+  Cell FrameValue(const WindowFunction& fn, Type output, const AggregateState& state) const {
     if (fn.op == Op::Count) return {state.acc.count};
     if (fn.op == Op::Min || fn.op == Op::Max) return state.extremum;
     if (!state.acc.count) return {.valid = false};
-    if (fn.op == Op::Avg || type == Type::Float64)
+    if (fn.op == Op::Avg || output == Type::Float64)
       return {FinishExtended(*fn.aggregate, state.acc, &state.wide)};
     Int128 sum;
     if (!state.wide.Get(output, sum)) throw EngineError(ErrorCode::Invalid, "window sum overflow");
     return {sum};
   }
 
-  Batch Emit(QueryState& query) {
-    const size_t b = BatchIndex(position_);
+  std::optional<Batch> Emit() {
+    const size_t b = RangeIndex(starts_, position_);
     const auto& batch = batches_[b];
     const auto offset = position_ - starts_[b];
     const auto count = std::min(quantum, size_t(batch.num_rows() - offset));
     const size_t original = plan_.schema.fields.size() - spec_.functions.size();
-    auto source = Columns(batch).first(original);
-    std::pmr::vector<Column> columns(source.begin(), source.end(), resource_.get());
-    for (auto& col : columns) col.offset += offset;
+    if (columns_.empty()) {
+      auto source = Columns(batch).first(original);
+      columns_.assign(source.begin(), source.end());
+      for (auto& col : columns_) col.offset += offset;
+    }
     cells_.resize(count);
-    for (size_t f = 0; f < spec_.functions.size(); ++f) {
-      CheckCancelled(query);
-      const auto& fn = spec_.functions[f];
-      const auto type = plan_.schema.fields[original + f].type;
-      size_t peer = peer_, partition = partition_;
-      for (size_t i = 0; i < count; ++i) {
-        size_t row = position_ + i;
-        if (row == peers_[peer + 1]) ++peer;
-        if (peer == partitions_[partition + 1]) ++partition;
-        const size_t start = peers_[partitions_[partition]], end = peers_[peer + 1];
-        switch (fn.op) {
-          case Op::RowNumber: cells_[i] = {row - start + 1}; break;
-          case Op::Rank: cells_[i] = {peers_[peer] - start + 1}; break;
-          case Op::DenseRank: cells_[i] = {peer - partitions_[partition] + 1}; break;
-          case Op::CountRows: cells_[i] = {end - start}; break;
-          case Op::Lag: case Op::Lead:
-            cells_[i] = Navigation(fn, type, row, start, peers_[partitions_[partition + 1]]);
-            break;
-          default: {
-            const auto value = Aggregate(query, fn, type, aggregates_[f], start, end);
-            const auto same_frame = std::min(count - i, end - row);
-            std::fill_n(cells_.begin() + i, same_frame, value);
-            i += same_frame - 1;
-          }
+    // Finish at most one output column and scan at most one input quantum.
+    // Earlier cells and packed columns stay private while a frame is incomplete.
+    const size_t f = columns_.size() - original;
+    const auto& fn = spec_.functions[f];
+    const auto type = plan_.schema.fields[original + f].type;
+    size_t peer = RangeIndex(peers_, position_ + next_cell_);
+    size_t partition = RangeIndex(partitions_, peer);
+    size_t remaining = quantum;
+    while (next_cell_ < count) {
+      const size_t row = position_ + next_cell_;
+      if (row == peers_[peer + 1]) ++peer;
+      if (peer == partitions_[partition + 1]) ++partition;
+      const size_t start = peers_[partitions_[partition]], end = peers_[peer + 1];
+      switch (fn.op) {
+        case Op::RowNumber: cells_[next_cell_] = {row - start + 1}; break;
+        case Op::Rank: cells_[next_cell_] = {peers_[peer] - start + 1}; break;
+        case Op::DenseRank: cells_[next_cell_] = {peer - partitions_[partition] + 1}; break;
+        case Op::CountRows: cells_[next_cell_] = {end - start}; break;
+        case Op::Lag: case Op::Lead:
+          cells_[next_cell_] = Navigation(fn, type, row, start, peers_[partitions_[partition + 1]]);
+          break;
+        default: {
+          auto& state = aggregates_[f];
+          if (!AccumulateFrame(fn, state, start, end, remaining)) return {};
+          const auto same_frame = std::min(count - next_cell_, end - row);
+          std::fill_n(cells_.begin() + next_cell_, same_frame, FrameValue(fn, type, state));
+          next_cell_ += same_frame;
+          continue;
         }
       }
-      columns.push_back(Pack(budget_, type, cells_));
-      if (f + 1 == spec_.functions.size()) {
-        peer_ = peer;
-        partition_ = partition;
-      }
+      ++next_cell_;
     }
+    columns_.push_back(Pack(budget_, type, cells_));
+    next_cell_ = 0;
+    if (columns_.size() < plan_.schema.fields.size()) return {};
+    auto result = MakeSinkBatch(budget_, plan_.schema, count, columns_);
+    columns_.clear();
     position_ += count;
-    return MakeSinkBatch(budget_, plan_.schema, count, columns);
+    return result;
   }
 
   static constexpr size_t quantum = 4096;
@@ -278,7 +291,8 @@ class WindowState {
   std::pmr::vector<size_t> starts_, peers_, partitions_;
   std::pmr::vector<AggregateState> aggregates_;
   std::pmr::vector<Cell> cells_;
-  size_t rows_ = 0, position_ = 0, peer_ = 0, partition_ = 0;
+  std::pmr::vector<Column> columns_;
+  size_t rows_ = 0, position_ = 0, next_cell_ = 0;
   bool sealed_ = false;
 };
 }  // namespace

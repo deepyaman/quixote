@@ -7,13 +7,16 @@ Frozen source/binary manifests identify tested revisions. The
 **Window functions.** C++ and Python queries can rank rows, read adjacent
 values and compute whole-partition or cumulative aggregates. Ordered aggregates
 include every peer of the current row. Windows retain their input within the
-query budget and emit at most 4,096 rows per batch.
+query budget and emit at most 4,096 rows per batch. Frame reductions scan at
+most 4,096 input rows per scheduler turn. On a single worker, another query
+can run while a partition or peer group is still being reduced.
 
-On Linux x86-64 the staged `-O2` engine passed 44 CTests and 1,094 pytest
+On Linux x86-64 the staged `-O2` engine passed 44 CTests and 1,095 pytest
 cases. All 22 SF 0.1 goldens generated with DuckDB 2.0.1 matched at one and
-eight threads. The string-group release check passed in ten fresh processes.
-The installed SDK consumer, guide examples, typing check and strict docs build
-passed. The SIMD audit found zero x86 baseline leaks and zero NEON symmetry gaps.
+eight threads. The SIMD audit found zero x86 baseline leaks and zero NEON
+symmetry gaps. On `392c088`, the string-group release check passed in ten fresh
+processes, along with the installed SDK consumer, guide examples, typing check
+and strict docs build.
 
 **Date and string expressions.** C++ and Python can extract Gregorian month
 and day, shift a Date32 by a checked integer offset, and compute signed Int64
