@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "join.h"
+#include "group_hash.h"
+#include "simd_filter.h"
 #include "kernels_ext.h"
 #include "swiss_table.h"
 #include "utf8.h"
@@ -59,6 +61,12 @@ uint64_t Mix(uint64_t word) {
   return word ^ (word >> 31);
 }
 
+struct IntegerLanes {
+  std::array<int64_t, kLookup> first, second, words;
+  std::array<uint32_t, kLookup> result;
+  std::array<uint16_t, kLookup> selection;
+};
+
 struct Lookup {
   explicit Lookup(std::pmr::memory_resource* r) : workspace(r, 64 * 1024) {}
   swiss_util::TempVectorStack workspace;
@@ -72,16 +80,248 @@ struct Row { uint32_t batch, offset, next = missing; };
 struct Chain { uint32_t first, last; };
 struct Pair { uint32_t left, right; };
 
+// Each partition owns its SwissTable and the duplicate links for keys in its
+// closed range. All partitions visit staged build rows in input order.
+struct KeyRange {
+  int64_t low = INT64_MAX, high = INT64_MIN;
+  void Include(int64_t value) { low = std::min(low, value); high = std::max(high, value); }
+};
+
+bool IntegerKey(Type type) {
+  return type == Type::Int32 || type == Type::Date32 || type == Type::Int64;
+}
+
+void LoadKey(const Column& col, Type type, uint32_t start, uint32_t n, int64_t* dest) {
+  const auto offset = col.offset + start;
+  if (type == Type::Int64) {
+    std::memcpy(dest, col.values.data() + offset * 8, n * 8);
+  } else {
+    const auto* values = col.values.data() + offset * 4;
+    for (uint32_t i = 0; i < n; ++i) dest[i] = swiss_util::SafeLoadAs<int32_t>(values + 4 * i);
+  }
+}
+
+class IntegerIndex {
+  struct Chunk { uint32_t start, count; KeyRange range; };
+  struct Partition {
+    Partition(std::pmr::memory_resource* r, KeyRange range)
+        : range(range), table(r), chains(r) {}
+    KeyRange range;
+    SwissTable table;
+    std::pmr::vector<Chain> chains;
+  };
+  struct Keys {
+    const IntegerIndex& index;
+    const Partition& part;
+    const int64_t* first;
+    const int64_t* second;
+    const uint16_t* lanes;
+    uint32_t build_start = 0;
+    std::pmr::vector<Chain>* new_groups = nullptr;
+  };
+ public:
+  IntegerIndex(const JoinPlan& plan, std::pmr::memory_resource* r)
+      : membership_(LeftOnly(plan.type) && !plan.filter), first_(r), second_(r),
+        payload_(r), chunks_(r), parts_(r) {
+    const auto& schema = plan.right.plan->schema;
+    enabled = !plan.right_keys.empty() && plan.right_keys.size() <= 2 &&
+        std::ranges::all_of(plan.right_keys, [&](auto k) { return IntegerKey(schema.fields[k].type); });
+    paired_ = plan.right_keys.size() == 2;
+  }
+
+  bool enabled;
+  bool membership() const { return membership_; }
+
+  void Append(const Batch& batch, const std::vector<std::size_t>& keys, uint32_t base,
+              Lookup& s, QueryState& query) {
+    swiss_util::TempVectorHolder<IntegerLanes> storage(&s.workspace, 1);
+    auto& lanes = *storage.mutable_data();
+    if (batch.num_rows() > missing - first_.size())
+      throw EngineError(ErrorCode::ResourceLimit, "right join input has too many keys");
+    for (uint64_t start = 0; start < batch.num_rows(); start += kLookup) {
+      if (query.IsTerminal()) return;
+      const auto n = static_cast<uint32_t>(std::min<uint64_t>(kLookup, batch.num_rows() - start));
+      Load(batch, keys, start, n, lanes, s);
+      Chunk chunk{static_cast<uint32_t>(first_.size()), 0, {}};
+      for (uint32_t i = 0; i < n; ++i) {
+        if (!s.valid[i]) continue;
+        first_.push_back(lanes.first[i]);
+        if (paired_) second_.push_back(lanes.second[i]);
+        if (!membership_) payload_.push_back(base + start + i);
+        chunk.range.Include(lanes.first[i]);
+        ++chunk.count;
+      }
+      if (!chunk.count) continue;
+      range_.Include(chunk.range.low);
+      range_.Include(chunk.range.high);
+      chunks_.push_back(chunk);
+    }
+  }
+
+  size_t Prepare(size_t contexts) {
+    if (first_.empty()) return 0;
+    const auto span = Int128(range_.high) - range_.low + 1;
+    const auto n = std::min<size_t>({contexts, 8, (first_.size() + 32767) / 32768});
+    const auto count = static_cast<size_t>(std::min<Int128>(n, span));
+    for (size_t i = 0; i < count; ++i) {
+      const auto lo = range_.low + span * i / count;
+      const auto hi = range_.low + span * (i + 1) / count - 1;
+      parts_.emplace_back(first_.get_allocator().resource(),
+                          KeyRange{static_cast<int64_t>(lo), static_cast<int64_t>(hi)});
+    }
+    return count;
+  }
+
+  void Build(size_t partition, Lookup& s, std::pmr::vector<Row>& rows, QueryState& query) {
+    swiss_util::TempVectorHolder<IntegerLanes> storage(&s.workspace, 1);
+    auto& lanes = *storage.mutable_data();
+    auto& part = parts_[partition];
+    for (const auto& chunk : chunks_) {
+      if (query.IsTerminal()) return;
+      if (chunk.range.high < part.range.low || chunk.range.low > part.range.high) continue;
+      auto* a = first_.data() + chunk.start;
+      auto* b = paired_ ? second_.data() + chunk.start : nullptr;
+      const auto n = Select(a, chunk.count, part.range, lanes.selection.data());
+      if (!n) continue;
+      Keys keys{*this, part, a, b, lanes.selection.data(), chunk.start, &part.chains};
+      Find(keys, n, lanes, s);
+      int absent;
+      swiss_util::bit_util::bits_to_indexes(0, n, s.matches.data(), &absent, s.absent.data());
+      part.table.map_new_keys(absent, s.absent.data(), s.hashes.data(), s.groups.data(),
+          &s.workspace, Compare, [](int count, const uint16_t* selection, void* opaque) {
+            const auto& keys = *static_cast<Keys*>(opaque);
+            for (int i = 0; i < count; ++i)
+              keys.new_groups->push_back({keys.build_start + keys.lanes[selection[i]], missing});
+          }, &keys);
+      if (membership_) continue;
+      for (uint32_t i = 0; i < n; ++i) {
+        auto& chain = part.chains[s.groups[i]];
+        const auto row = payload_[chunk.start + keys.lanes[i]];
+        if (chain.last == missing) chain.first = chunk.start + keys.lanes[i];
+        else rows[chain.last].next = row;
+        chain.last = row;
+      }
+    }
+  }
+
+  void Probe(const Batch& batch, const std::vector<std::size_t>& columns, uint32_t start,
+             uint32_t count, Lookup& s) const {
+    swiss_util::TempVectorHolder<IntegerLanes> storage(&s.workspace, 1);
+    auto& lanes = *storage.mutable_data();
+    std::fill_n(lanes.result.begin(), count, missing);
+    Load(batch, columns, start, count, lanes, s);
+    for (const auto& part : parts_) {
+      const auto n = Select(lanes.first.data(), count, part.range, lanes.selection.data());
+      if (!n) continue;
+      Keys keys{*this, part, lanes.first.data(), paired_ ? lanes.second.data() : nullptr,
+                lanes.selection.data()};
+      Find(keys, n, lanes, s);
+      swiss_util::bit_util::VisitIndexes(1, n, s.matches.data(), [&](int i) {
+        const auto lane = keys.lanes[i];
+        if (s.valid[lane]) lanes.result[lane] =
+            membership_ ? 0 : payload_[part.chains[s.groups[i]].first];
+      });
+    }
+    std::copy_n(lanes.result.begin(), count, s.groups.begin());
+  }
+
+ private:
+  static void Load(const Batch& batch, const std::vector<std::size_t>& keys, uint32_t start,
+                   uint32_t count, IntegerLanes& lanes, Lookup& s) {
+    std::fill_n(s.valid.begin(), count, 1);
+    for (size_t k = 0; k < keys.size(); ++k) {
+      const auto& col = Columns(batch)[keys[k]];
+      LoadKey(col, batch.schema().fields[keys[k]].type, start, count,
+              k ? lanes.second.data() : lanes.first.data());
+      if (col.validity.size()) {
+        const auto* bits = reinterpret_cast<const uint8_t*>(col.validity.data());
+        for (uint32_t i = 0; i < count; ++i) s.valid[i] &= bits::GetBit(bits, col.offset + start + i);
+      }
+    }
+  }
+  static uint32_t Select(const int64_t* first, uint32_t count, KeyRange range, uint16_t* lanes) {
+    RangeColumn column{reinterpret_cast<const std::byte*>(first), nullptr, 0, 8, range.low, range.high};
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < count; i += 64) {
+      const auto size = std::min(64u, count - i);
+      auto mask = RangeMask(column, i, size);
+      if (std::popcount(mask) == static_cast<int>(size)) {
+        for (uint32_t j = 0; j < size; ++j) lanes[n++] = i + j;
+      } else {
+        while (mask) {
+          lanes[n++] = i + std::countr_zero(mask);
+          mask &= mask - 1;
+        }
+      }
+    }
+    return n;
+  }
+  static void Compare(int n, const uint16_t* selection, const uint32_t* ids,
+                      uint32_t* mismatches, uint16_t* out, void* opaque) {
+    auto& k = *static_cast<Keys*>(opaque);
+    *mismatches = 0;
+    for (int i = 0; i < n; ++i) {
+      const auto slot = selection ? selection[i] : i;
+      const auto lane = k.lanes[slot];
+      const auto ref = k.part.chains[ids[slot]].first;
+      if (k.first[lane] != k.index.first_[ref] ||
+          (k.second && k.second[lane] != k.index.second_[ref])) out[(*mismatches)++] = slot;
+    }
+  }
+  static void Find(Keys& keys, uint32_t count, IntegerLanes& lanes, Lookup& s) {
+    for (uint32_t i = 0; i < count; ++i) {
+      const auto lane = keys.lanes[i];
+      auto word = static_cast<uint64_t>(keys.first[lane]);
+      if (keys.second)
+        word += std::rotl(static_cast<uint64_t>(keys.second[lane]) * UINT64_C(0x9e3779b97f4a7c15), 31);
+      lanes.words[i] = std::bit_cast<int64_t>(word);
+    }
+    HashGroupKeys(lanes.words.data(), count, s.hashes.data());
+    keys.part.table.prefetch_blocks(count, s.hashes.data());
+    keys.part.table.early_filter(count, s.hashes.data(), s.matches.data(), s.slots.data());
+    keys.part.table.find(count, s.hashes.data(), s.matches.data(), s.slots.data(), s.groups.data(),
+                         &s.workspace, Compare, &keys);
+  }
+
+  bool membership_, paired_;
+  KeyRange range_;
+  std::pmr::vector<int64_t> first_, second_;
+  std::pmr::vector<uint32_t> payload_;
+  std::pmr::vector<Chunk> chunks_;
+  std::pmr::vector<Partition> parts_;
+};
+
+// Raw views borrow the buffers owned by batches_. Resolve a row's buffers
+// once per column instead of calling Buffer::data for each value and bit.
+struct PayloadView {
+  explicit PayloadView(const Column& col)
+      : data(col.values.data()), valid(reinterpret_cast<const uint8_t*>(col.validity.data())),
+        offsets(col.offsets.data()), offset(col.offset), narrow(col.value_width) {}
+  const std::byte* data;
+  const uint8_t* valid;
+  const std::byte* offsets;
+  uint64_t offset;
+  uint8_t narrow;
+};
+
 class BuildStore {
  public:
   BuildStore(const JoinPlan& plan, std::pmr::memory_resource* r)
-      : plan_(plan), batches_(r), rows_(r), chains_(r), index_(r) {}
+      : integer_(plan, r), plan_(plan), batches_(r), views_(r), key_columns_(r),
+        rows_(r), chains_(r), index_(r) {}
 
   void Append(Batch batch, Lookup& scratch, QueryState& query) {
-    if (batch.num_rows() > missing - rows_.size() || batches_.size() >= missing)
+    if (!batch.num_rows()) return;
+    const bool keys_only = !integer_.enabled && integer_.membership();
+    const auto batch_count = keys_only ? key_columns_.size() / plan_.right_keys.size() : batches_.size();
+    if (batch.num_rows() > missing - rows_.size() || batch_count >= missing)
       throw EngineError(ErrorCode::ResourceLimit, "right join input has too many rows or batches");
     const auto base = static_cast<uint32_t>(rows_.size());
-    const auto which = static_cast<uint32_t>(batches_.size());
+    const auto which = static_cast<uint32_t>(batch_count);
+    if (integer_.enabled) {
+      integer_.Append(batch, plan_.right_keys, base, scratch, query);
+      if (integer_.membership()) return;
+    }
     // Imported buffers normally remain caller-owned. Retain variable-width build
     // keys inside the working budget, reusing keys produced by this query.
     std::pmr::vector<Column> owned(batches_.get_allocator().resource());
@@ -95,10 +335,16 @@ class BuildStore {
       owned[key] = MakeStrings(budget, batch.num_rows(), [&](size_t row) { return StringAt(col, row); });
     }
     if (!owned.empty()) batch = MakeSinkBatch(budget, batch.schema(), batch.num_rows(), owned);
-    batches_.push_back(batch);
+    if (keys_only) {
+      for (auto key : plan_.right_keys) key_columns_.push_back(Columns(batch)[key]);
+    } else {
+      batches_.push_back(batch);
+      for (const auto& col : Columns(batch)) views_.emplace_back(col);
+    }
     for (uint32_t row = 0; row < batch.num_rows(); ++row) rows_.push_back({which, row});
-    if (plan_.type == JoinType::Cross) return;
-    for (uint32_t start = 0; start < batch.num_rows(); start += kLookup) {
+    if (integer_.enabled || plan_.type == JoinType::Cross) return;
+    for (uint64_t offset = 0; offset < batch.num_rows(); offset += kLookup) {
+      const auto start = static_cast<uint32_t>(offset);
       if (query.IsTerminal()) return;
       const auto count = std::min<uint32_t>(kLookup, batch.num_rows() - start);
       KeyBatch keys{*this, batch, plan_.right_keys, start, base + start, &chains_};
@@ -129,11 +375,20 @@ class BuildStore {
       std::fill_n(scratch.groups.begin(), count, rows_.empty() ? missing : 0u);
       return;
     }
+    if (integer_.enabled) {
+      integer_.Probe(batch, plan_.left_keys, start, count, scratch);
+      return;
+    }
     KeyBatch keys{*this, batch, plan_.left_keys, start};
     Find(keys, count, scratch);
     for (uint32_t i = 0; i < count; ++i)
       scratch.groups[i] = scratch.valid[i] && swiss_util::GetBit(scratch.matches.data(), i)
           ? chains_[scratch.groups[i]].first : missing;
+  }
+
+  size_t Prepare(size_t contexts) { return integer_.Prepare(contexts); }
+  void Build(size_t partition, Lookup& s, QueryState& query) {
+    integer_.Build(partition, s, rows_, query);
   }
 
   uint32_t Next(uint32_t row) const {
@@ -145,46 +400,105 @@ class BuildStore {
                const Schema& schema, const Batch& left, std::span<const Pair> pairs) const {
     std::pmr::vector<Column> columns(&resource);
     const auto nleft = left.schema().fields.size();
-    for (std::size_t c = 0; c < schema.fields.size(); ++c) {
-      const auto& field = schema.fields[c];
+    columns.reserve(schema.fields.size());
+    std::pmr::vector<uint32_t> offsets(&resource);
+    offsets.reserve(pairs.size());
+    for (auto pair : pairs) offsets.push_back(pair.left);
+    const bool consecutive = std::adjacent_find(offsets.begin(), offsets.end(),
+        [](uint32_t a, uint32_t b) { return b != a + 1; }) == offsets.end();
+    auto gather = [&](const Field& field, const Column& col, bool contiguous) {
+      // A contiguous canonical fixed-width vector without nulls needs one copy.
+      if (contiguous && !col.value_width && !col.validity.size() &&
+          field.type != Type::Boolean && field.type != Type::Utf8) {
+        const auto width = ValueBitWidth(field.type) / 8;
+        const auto* data = col.values.data() + (col.offset + offsets.front()) * width;
+        return Column{Buffer::Copy(budget, {data, offsets.size() * width}), {}};
+      }
+      return GatherColumn(budget, field, col, offsets);
+    };
+    for (size_t c = 0; c < nleft; ++c)
+      columns.push_back(gather(schema.fields[c], Columns(left)[c], consecutive));
+    if (schema.fields.size() == nleft) return MakeBatch(budget, schema, pairs.size(), columns);
+
+    const auto first_batch = pairs.front().right == missing ? missing : rows_[pairs.front().right].batch;
+    bool same_batch = first_batch != missing;
+    for (size_t i = 0; i < pairs.size() && same_batch; ++i) {
+      const auto right = pairs[i].right;
+      same_batch = right != missing && rows_[right].batch == first_batch;
+      if (same_batch) offsets[i] = rows_[right].offset;
+    }
+    if (same_batch) {
+      const auto data = Columns(batches_[first_batch]);
+      const bool run = std::adjacent_find(offsets.begin(), offsets.end(),
+          [](uint32_t a, uint32_t b) { return b != a + 1; }) == offsets.end();
+      for (size_t c = 0; c < data.size(); ++c)
+        columns.push_back(gather(schema.fields[nleft + c], data[c], run));
+      return MakeBatch(budget, schema, pairs.size(), columns);
+    }
+    const auto nright = schema.fields.size() - nleft;
+    for (size_t c = 0; c < nright; ++c) {
+      const auto& field = schema.fields[nleft + c];
+      auto visit = [&](size_t i, auto get_value) {
+        const auto id = pairs[i].right;
+        if (id == missing) return false;
+        const auto& ref = rows_[id];
+        const auto& col = views_[size_t(ref.batch) * nright + c];
+        const auto row = col.offset + ref.offset;
+        if (col.valid && !bits::GetBit(col.valid, row)) return false;
+        get_value(col, row);
+        return true;
+      };
       if (field.type == Type::Utf8) {
-        columns.push_back(MakeStrings(budget, pairs.size(), [&](std::size_t i) -> StringValue {
-          const auto pair = pairs[i];
-          if (c < nleft) return StringAt(Columns(left)[c], pair.left);
-          if (pair.right == missing) return std::nullopt;
-          const auto& row = rows_[pair.right];
-          return StringAt(Columns(batches_[row.batch])[c - nleft], row.offset);
+        columns.push_back(MakeStrings(budget, pairs.size(), [&](size_t i) -> StringValue {
+          StringValue value;
+          visit(i, [&](const PayloadView& col, uint64_t row) {
+            const auto start = swiss_util::SafeLoadAs<int32_t>(col.offsets + row * 4);
+            const auto end = swiss_util::SafeLoadAs<int32_t>(col.offsets + (row + 1) * 4);
+            value = end == start ? std::string_view{} :
+                std::string_view(reinterpret_cast<const char*>(col.data + start), end - start);
+          });
+          return value;
         }));
         continue;
       }
-      const auto width = ValueBitWidth(field.type) / 8;
       const auto bitmap = (pairs.size() + 7) / 8;
+      const auto width = ValueBitWidth(field.type) / 8;
       auto values = MutableBuffer::Allocate(budget, width ? width * pairs.size() : bitmap);
-      std::memset(values.data(), 0, values.size());
-      MutableBuffer valid;
-      if (field.nullable) {
-        valid = MutableBuffer::Allocate(budget, bitmap);
-        std::memset(valid.data(), 0, bitmap);
-      }
-      for (std::size_t i = 0; i < pairs.size(); ++i) {
-        const auto pair = pairs[i];
-        if (c >= nleft && pair.right == missing) continue;
-        const auto& col = c < nleft ? Columns(left)[c] :
-            Columns(batches_[rows_[pair.right].batch])[c - nleft];
-        const auto row = c < nleft ? pair.left : rows_[pair.right].offset;
-        if (!Valid(col, row)) continue;
-        const auto mask = std::byte(1u << (i % 8));
-        if (field.nullable) valid.data()[i / 8] |= mask;
-        if (!width) {
-          if (KeyValue(field.type, col, row)) values.data()[i / 8] |= mask;
-        } else if (col.value_width) {
-          const auto value = KeyValue(field.type, col, row);
-          std::memcpy(values.data() + i * width, &value, width);
-        } else {
-          std::memcpy(values.data() + i * width, col.values.data() + (col.offset + row) * width, width);
+      auto* data = values.data();
+      std::memset(data, 0, values.size());
+      MutableBuffer validity;
+      if (field.nullable) validity = MutableBuffer::Allocate(budget, bitmap);
+      auto* valid = reinterpret_cast<uint8_t*>(validity.data());
+      if (valid) std::memset(valid, 0, bitmap);
+      auto copy = [&]<size_t Width>() {
+        for (size_t i = 0; i < pairs.size(); ++i) {
+          const bool present = visit(i, [&](const PayloadView& col, uint64_t row) {
+            if constexpr (Width == 0) {
+              if (bits::GetBit(reinterpret_cast<const uint8_t*>(col.data), row))
+                data[i / 8] |= std::byte(1u << (i % 8));
+            } else {
+              if constexpr (Width == 16) {
+                if (col.narrow) {
+                  Int128 wide = col.narrow == 4 ? swiss_util::SafeLoadAs<int32_t>(col.data + row * 4)
+                                                : swiss_util::SafeLoadAs<int64_t>(col.data + row * 8);
+                  std::memcpy(data + i * Width, &wide, Width);
+                  return;
+                }
+              }
+              std::memcpy(data + i * Width, col.data + row * Width, Width);
+            }
+          });
+          if (present && valid) valid[i / 8] |= uint8_t(1u << (i % 8));
         }
+      };
+      switch (width) {
+        case 0: copy.template operator()<0>(); break;
+        case 4: copy.template operator()<4>(); break;
+        case 8: copy.template operator()<8>(); break;
+        case 16: copy.template operator()<16>(); break;
+        default: throw EngineError(ErrorCode::Internal, "unsupported join payload width");
       }
-      columns.push_back({std::move(values).Freeze(), std::move(valid).Freeze()});
+      columns.push_back({std::move(values).Freeze(), std::move(validity).Freeze()});
     }
     return MakeBatch(budget, schema, pairs.size(), columns);
   }
@@ -208,7 +522,9 @@ class BuildStore {
       for (std::size_t k = 0; k < keys.keys.size(); ++k) {
         const auto c = keys.keys[k];
         const auto& a = Columns(keys.input)[c];
-        const auto& b = Columns(store.batches_[ref.batch])[store.plan_.right_keys[k]];
+        const auto& b = store.key_columns_.empty() ?
+            Columns(store.batches_[ref.batch])[store.plan_.right_keys[k]] :
+            store.key_columns_[size_t(ref.batch) * keys.keys.size() + k];
         const auto type = keys.input.schema().fields[c].type;
         if (!Valid(a, keys.start + lane) ||
             (type == Type::Utf8 ? StringAt(a, keys.start + lane) != StringAt(b, ref.offset) :
@@ -243,8 +559,11 @@ class BuildStore {
                 &s.workspace, Compare, &input);
   }
 
+  IntegerIndex integer_;
   const JoinPlan& plan_;
   std::pmr::vector<Batch> batches_;
+  std::pmr::vector<PayloadView> views_;
+  std::pmr::vector<Column> key_columns_;
   std::pmr::vector<Row> rows_;
   std::pmr::vector<Chain> chains_;
   SwissTable index_;
@@ -259,7 +578,7 @@ struct ProbeContext {
   KernelScratch scratch;
   std::optional<Batch> left, pending;
   uint64_t ordinal = 0;
-  uint32_t begin = 0, count = 0, lane = 0, next = missing;
+  uint32_t begin = 0, count = 0, lane = 0, probed = 0, next = missing;
   bool matched = false;
 };
 
@@ -272,24 +591,37 @@ class JoinState {
 
   InvokeResult Invoke(QueryState& query, std::size_t index, OutputState& left, OutputState& right,
                       OutputState& output, std::atomic<bool>& built) {
-    // Only context zero mutates the build side. Publishing built releases the
-    // index to all probe contexts and enables the left subtree.
     if (!built) {
-      if (index) return InvokeResult::Waiting;
-      std::optional<Batch> batch;
-      {
-        std::lock_guard lock(right.mutex);
-        batch.swap(right.batch);
-        if (!batch && !right.finished) return InvokeResult::Waiting;
+      const auto partitions = partitions_.load();
+      if (!partitions) {
+        if (index) return InvokeResult::Waiting;
+        std::optional<Batch> batch;
+        {
+          std::lock_guard lock(right.mutex);
+          batch.swap(right.batch);
+          if (!batch && !right.finished) return InvokeResult::Waiting;
+        }
+        if (batch) {
+          store_.Append(std::move(*batch), Local(0).lookup, query);
+        } else {
+          const auto count = store_.Prepare(locals_.size());
+          if (count) partitions_ = count;
+          else built = true;
+        }
+      } else {
+        auto task = next_partition_.load();
+        while (task < partitions && !next_partition_.compare_exchange_weak(task, task + 1)) {}
+        if (task >= partitions) return InvokeResult::Waiting;
+        store_.Build(task, Local(index).lookup, query);
+        if (++completed_ == partitions) built = true;
       }
-      if (batch) store_.Append(std::move(*batch), Local(0).lookup, query);
-      else built = true;
       query.Wake();
       return InvokeResult::Ready;
     }
     auto& local = Local(index);
-    {
-      std::lock_guard lock(mutex_);
+    bool consumed = false;
+    if (!local.left || local.pending || local.lane == local.count) {
+      std::unique_lock lock(mutex_);
       if (local.left && (local.pending || local.lane == local.count)) {
         // This context owns the range until its turn to publish. Advancing
         // publish_ wakes it, provided it hasn't started an unrelated read.
@@ -301,6 +633,7 @@ class JoinState {
           output.Notify();
         }
         if (local.lane == local.count) { local.left.reset(); ++publish_; }
+        lock.unlock();
         query.Wake();
         return InvokeResult::Ready;
       }
@@ -316,18 +649,24 @@ class JoinState {
             return InvokeResult::Finished;
           }
           position_ = 0;
-          query.Wake();
+          consumed = true;
         }
         local.ordinal = assigned_++;
         local.left = current_;
         local.begin = position_;
-        local.count = std::min<uint32_t>(kLookup, current_->num_rows() - position_);
+        const auto quantum = plan_.filter ? kLookup : kPairs;
+        local.count = std::min<uint64_t>(quantum, current_->num_rows() - position_);
         position_ += local.count;
         if (position_ == current_->num_rows()) current_.reset();
-        local.lane = 0;
+        local.lane = local.probed = 0;
         local.matched = false;
         local.next = missing;
       }
+    }
+    if (consumed) query.Wake();
+    if (!plan_.filter) {
+      ExpandUnfiltered(local);
+      return InvokeResult::Ready;
     }
     if (local.count && local.lane == 0 && local.next == missing) {
       store_.Probe(*local.left, local.begin, local.count, local.lookup);
@@ -344,6 +683,32 @@ class JoinState {
     return *locals_[i];
   }
 
+  void ExpandUnfiltered(ProbeContext& p) {
+    p.result.clear();
+    while (p.lane < p.count && p.result.size() < kPairs) {
+      if (p.lane == p.probed) {
+        const auto n = std::min(kLookup, p.count - p.lane);
+        store_.Probe(*p.left, p.begin + p.lane, n, p.lookup);
+        p.probed += n;
+        p.next = p.lookup.groups[0];
+      }
+      const auto left = p.begin + p.lane;
+      if (LeftOnly(plan_.type)) {
+        if ((p.next != missing) == (plan_.type == JoinType::LeftSemi))
+          p.result.push_back({left, missing});
+      } else if (p.next != missing) {
+        p.result.push_back({left, p.next});
+        p.next = store_.Next(p.next);
+        if (p.next != missing) continue;
+      } else if (plan_.type == JoinType::Left) {
+        p.result.push_back({left, missing});
+      }
+      ++p.lane;
+      if (p.lane < p.probed) p.next = p.lookup.groups[p.lane % kLookup];
+    }
+    if (!p.result.empty()) p.pending = store_.Gather(budget_, *resource_, plan_.schema, *p.left, p.result);
+  }
+
   void Expand(ProbeContext& p) {
     auto& candidates = p.candidates;
     candidates.clear();
@@ -354,7 +719,7 @@ class JoinState {
     while (p.lane < p.count && candidates.size() < kPairs) {
       if (p.next != missing) {
         candidates.push_back({p.begin + p.lane, p.next});
-        p.next = LeftOnly(plan_.type) && !plan_.filter ? missing : store_.Next(p.next);
+        p.next = store_.Next(p.next);
       }
       if (p.next == missing) {
         ++p.lane;
@@ -362,7 +727,7 @@ class JoinState {
       }
     }
     std::span<const uint32_t> selected;
-    if (plan_.filter && !candidates.empty()) {
+    if (!candidates.empty()) {
       auto batch = store_.Gather(budget_, *resource_, plan_.combined, *p.left, candidates);
       selected = SelectRows(p.scratch, *plan_.filter, Columns(batch), 0, candidates.size(), p.selection);
     }
@@ -370,7 +735,7 @@ class JoinState {
     for (auto lane = first; lane < p.count && lane <= p.lane; ++lane) {
       const auto row = p.begin + lane;
       while (i < candidates.size() && candidates[i].left == row) {
-        if (!plan_.filter || (selected_at < selected.size() && selected[selected_at] == i)) {
+        if (selected_at < selected.size() && selected[selected_at] == i) {
           ++selected_at;
           p.matched = true;
           if (!LeftOnly(plan_.type)) p.result.push_back(candidates[i]);
@@ -396,6 +761,7 @@ class JoinState {
   const JoinPlan& plan_;
   BuildStore store_;
   std::pmr::vector<std::shared_ptr<ProbeContext>> locals_;
+  std::atomic<size_t> partitions_{0}, next_partition_{0}, completed_{0};
   std::mutex mutex_;
   std::optional<Batch> current_;
   uint32_t position_ = 0;

@@ -19,6 +19,17 @@ medians on the shared host ranged from 11.86 to 83.99 ms for Q13–Q22 at
 SF 0.1 with four threads and from 62.62 to 901.08 ms at SF 1 with eight.
 These runs used the retained wheel from the engine source in `958cdcf`.
 
+**Integer hash joins.** On Linux x86-64, Q01–Q12 matched the DuckDB goldens
+at SF 0.01, 0.1 and 1.0 with one and eight CPU threads. A registered-worker
+CPU profile of the SF 1.0 control attributed 25% of Q09 samples to hash
+lookup and 19% to payload gather. Parquet string reads accounted for 26% of
+Q10 samples and 32% of Q12 samples. The join uses range-partitioned Swiss
+tables for one or two integer/date keys. At SF 1.0 (eight CPU threads,
+two I/O threads, native `-O2`), two pairs of five-run medians in opposite
+order gave Q05 speedups of 2.90× and 3.02×, Q09 speedups of 2.46× and
+2.29×, and Q12 speedups of 1.07× and 1.04× against `a8ab395`.
+Apple Silicon whole-query timings remain open.
+
 **TPC-H Q6 and SIMD, November 29.** The Linux x86-64 evaluator scanned
 DuckDB-generated Parquet through the installed Python module with eight CPU
 threads. Each entry shows two independent five-run medians. The second series

@@ -320,6 +320,15 @@ static int FilterBlocksNeon(int num_keys, const uint32_t* hashes, uint8_t* out_m
 }
 #endif
 
+void SwissTable::prefetch_blocks(int count, const uint32_t* hashes) const {
+  if (log_blocks_ < 10) return;
+  const auto stride = num_block_bytes_from_num_groupid_bits(num_groupid_bits_from_log_blocks(log_blocks_));
+  for (int i = 0; i < count; ++i) {
+    const auto id = (hashes[i] >> bits_shift_for_block_and_stamp_) >> bits_shift_for_block_;
+    __builtin_prefetch(block_data(id, stride), 0, 1);
+  }
+}
+
 void SwissTable::early_filter(const int num_keys, const uint32_t* hashes,
                               uint8_t* out_match_bitvector,
                               uint8_t* out_local_slots) const {

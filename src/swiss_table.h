@@ -53,6 +53,8 @@ class SwissTable {
 
   void cleanup();
 
+  void prefetch_blocks(int count, const uint32_t* hashes) const;
+
   void early_filter(const int num_keys, const uint32_t* hashes,
                     uint8_t* out_match_bitvector, uint8_t* out_local_slots) const;
 

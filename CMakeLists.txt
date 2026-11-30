@@ -50,7 +50,7 @@ endif()
 
 add_library(quixote_core STATIC src/error.cc src/memory.cc src/batch.cc src/decimal.cc src/runtime.cc
   src/expression.cc src/query.cc src/pipeline.cc src/sort.cc src/join.cc src/swiss_table.cc
-  src/kernels.cc src/kernels_ext.cc src/expr_ops.cc src/string_ops.cc src/grouping.cc
+  src/kernels.cc src/kernels_ext.cc src/expr_ops.cc src/string_ops.cc src/grouping.cc src/group_hash.cc
   src/range_selection.cc src/simd_filter.cc src/selection.cc src/decimal_reduce.cc
   src/filtered_collect.cc src/masked_projection.cc src/masked_reduce.cc)
 add_library(Quixote::core ALIAS quixote_core)
@@ -62,7 +62,6 @@ target_include_directories(quixote_core PUBLIC
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 if(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   target_compile_definitions(quixote_core PUBLIC $<BUILD_INTERFACE:QUIXOTE_EXPERIMENTAL_ACERO_GROUPING=1>)
-  target_sources(quixote_core PRIVATE src/group_hash.cc)
 endif()
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND
    CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -93,9 +92,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND
   set(group_hash_avx2_source src/group_hash_avx2.cc)
   set_source_files_properties(src/group_hash_avx2.cc PROPERTIES COMPILE_OPTIONS "-mavx2")
   set_source_files_properties(src/group_hash.cc PROPERTIES COMPILE_DEFINITIONS QUIXOTE_HAS_GROUP_HASH_AVX2=1)
-  if(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-    target_sources(quixote_core PRIVATE ${group_hash_avx2_source})
-  endif()
+  target_sources(quixote_core PRIVATE ${group_hash_avx2_source})
 endif()
 
 if(QUIXOTE_BUILD_TBB)

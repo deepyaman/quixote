@@ -222,3 +222,70 @@ def test_parquet_narrow_decimal_join_and_sink(tmp_path):
     assert streamed.equals(pq.read_table(dest))
     assert streamed["id_right"].to_pylist() == [1, None, 3]
     assert streamed["k_right"].to_pylist() == data["k"].to_pylist()
+
+
+@pytest.mark.parametrize("dtype", [pa.int32(), pa.int64(), pa.date32()])
+@pytest.mark.parametrize("composite", [False, True])
+def test_integer_join_slices_range_and_duplicates(dtype, composite):
+    low = -(1 << 31) if dtype != pa.int64() else -(1 << 63)
+    high = -(low + 1)
+    left = pa.table({
+        "k": pa.array([0] + [low] * 1024 + [7, None, 7, 42, high], dtype),
+        "b": pa.array([0] * 1025 + [2, 2, 1, 3, 2], dtype),
+        "i": range(1030),
+    }).slice(1)
+    right = pa.table({
+        "k": pa.array([0, 7, 7, 7, None], dtype),
+        "b": pa.array([0, 1, 2, 1, 2], dtype),
+        "j": [99, 10, 11, 12, 13],
+    }).slice(1)
+    keys = ["k", "b"] if composite else ["k"]
+    with make_runtime(cpu_threads=4) as runtime, qe.Session(runtime) as session:
+        result = pa.table(session.from_arrow(left).join(session.from_arrow(right), keys).collect())
+    assert result["i"].to_pylist() == ([1025, 1027, 1027] if composite else [1025] * 3 + [1027] * 3)
+    assert result["j"].to_pylist() == ([11, 10, 12] if composite else [10, 11, 12] * 2)
+
+
+def test_semi_build_discards_unused_payload():
+    batch = pa.record_batch({"k": range(1024), "unused": ["x" * 1024] * 1024})
+    right = pa.Table.from_batches([batch] * 16)
+    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        left = session.from_arrow(pa.record_batch({"k": [1, None, 1024]}))
+        # Filtering materializes the selected UTF-8 column in the working budget.
+        build = session.from_arrow(right).filter(qe.col("k") < 900)
+        result = left.join(build, "k", how="semi").collect(memory_limit="5 MiB")
+        assert pa.table(result)["k"].to_pylist() == [1]
+
+
+def test_parallel_integer_partitions_preserve_duplicate_order():
+    # Each batch spans every partition, including a duplicate at each end of
+    # the signed domain. One key differs only in its second 64-bit component.
+    lo, hi = -(1 << 63), (1 << 63) - 1
+    keys = [lo, hi, 0, -1] + list(range(1, 32769))
+    right = pa.Table.from_batches([
+        pa.record_batch({"k": keys, "b": [tag] * len(keys), "v": range(base, base + len(keys))})
+        for tag, base in [(lo, 0), (hi, 40000), (lo, 80000)]
+    ])
+    left = pa.table({"k": [hi, lo, 0, -1], "b": [lo, hi, lo, hi]})
+    with make_runtime(cpu_threads=4) as runtime, qe.Session(runtime) as session:
+        result = session.from_arrow(left).join(session.from_arrow(right), ["k", "b"]).collect()
+    assert pa.table(result)["v"].to_pylist() == [1, 80001, 40000, 2, 80002, 40003]
+
+
+def test_mixed_batch_gather_keeps_payloads_and_nulls():
+    from decimal import Decimal
+
+    right = pa.table({
+        "k": pa.array([8, 2, 7, 1], pa.int32()),
+        "flag": [False, True, True, None],
+        "value": [0.0, -0.25, 0.0, 8.5],
+        "amount": pa.array([None, Decimal("-1.01"), None, Decimal("100000000000000000000.00")],
+                           pa.decimal128(32, 2)),
+        "label": ["skip", "", "skip", "雪"],
+    })
+    right = pa.Table.from_batches([b.slice(1) for b in right.to_batches(max_chunksize=2)])
+    left = pa.table({"k": pa.array([1, 3, 2, 1], pa.int32())})
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+        result = pa.table(session.from_arrow(left).join(session.from_arrow(right), "k", how="left").collect())
+    matched = right.take(pa.array([1, None, 0, 1]))
+    assert result.select(["flag", "value", "amount", "label"]).equals(matched.drop(["k"]))
