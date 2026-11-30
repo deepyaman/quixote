@@ -1107,3 +1107,21 @@ def test_boolean_stream_across_batches(tmp_path, encoding):
         with query.stream(max_contexts=1) as stream:
             retained = pa.RecordBatchReader.from_stream(stream).read_all()
     assert retained.equals(source)
+
+
+def test_date_pair_after_integer_membership(tmp_path):
+    rows = range(269)
+    keys = [i % 5 for i in rows]
+    left = [None if i == 191 else i - 140 for i in rows]
+    right = [None if i == 216 else i - 140 + (i % 3 - 1) for i in rows]
+    table = pa.table({"row": rows, "key": keys, "a": pa.array(left, pa.date32()),
+                      "b": pa.array(right, pa.date32())})
+    path = tmp_path / "dates.parquet"
+    pq.write_table(table, path, row_group_size=131)
+
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+        query = (session.scan_parquet(path).filter(qe.col("key").is_in([1, 3]))
+                 .filter(qe.col("a") < qe.col("b")).filter(qe.col("row") != 8).select("row"))
+        assert pa.table(query.collect())["row"].to_pylist() == [
+            i for i in rows if keys[i] in (1, 3) and left[i] is not None
+            and right[i] is not None and left[i] < right[i] and i != 8]

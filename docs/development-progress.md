@@ -18,6 +18,76 @@ symmetry gaps. On `392c088`, the string-group release check passed in ten fresh
 processes, along with the installed SDK consumer, guide examples, typing check
 and strict docs build.
 
+**Grouped decimal sums and filtered date comparisons.** At TPC-H SF 1.0
+with eight CPU workers, Q01 fell from 32.39 to 30.42 ms on Linux x86-64
+and from 31.88 to 27.30 ms on Apple Silicon M4. Both candidates beat the
+saved DuckDB 2.0.1 median on every query. The strict per-query regression
+gate and a repeatable Linux Q21 improvement remain open.
+
+Grouped decimal accumulation accounted for 15.77% of the Linux Q01 CPU
+samples. On M4 it was the most frequent active leaf in the Q01 sample.
+Four independent partial sums and counts let adjacent rows update the
+same group independently. Each 512-row block sums 32-bit inputs in 64 bits
+and 64-bit inputs in 128 bits before merging into the wide group total.
+
+For a non-null Date32 comparison, the Parquet scan now intersects its mask
+with join membership before emitting selected row positions. A diagnostic
+build reached this path for 6,001,215 input rows in each of Q04 and Q21.
+Zstd sequence decoding remained the largest sampled Linux CPU cost for
+both queries (39.23% and 27.03%, respectively).
+
+The table gives wall time in milliseconds. The control was `131c24d`.
+Both engines used their native architectures. Both Quixote images used
+`-O2`, eight CPU workers and two I/O workers. The Quixote values are
+means of four block medians per image in ABBA/BAAB order. Each block
+warmed up once, then took 13 observations on Linux and seven on M4.
+
+| Query | Linux control | Linux candidate | Linux DuckDB | M4 control | M4 candidate | M4 DuckDB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q01 | 32.39 | 30.42 | 40.93 | 31.88 | 27.30 | 32.70 |
+| Q02 | 13.02 | 12.49 | 23.26 | 6.31 | 6.34 | 10.91 |
+| Q03 | 33.81 | 34.63 | 43.15 | 23.11 | 23.63 | 28.16 |
+| Q04 | 20.02 | 19.61 | 27.26 | 14.80 | 14.68 | 15.26 |
+| Q05 | 37.17 | 35.10 | 45.90 | 27.67 | 27.49 | 28.91 |
+| Q06 | 13.87 | 13.46 | 21.08 | 11.10 | 10.87 | 16.35 |
+| Q07 | 38.68 | 35.33 | 46.67 | 28.76 | 29.04 | 30.15 |
+| Q08 | 46.43 | 44.08 | 54.42 | 31.99 | 32.06 | 36.28 |
+| Q09 | 70.72 | 67.02 | 77.91 | 46.65 | 46.39 | 55.35 |
+| Q10 | 49.63 | 49.52 | 71.72 | 33.94 | 33.49 | 41.86 |
+| Q11 | 9.62 | 9.54 | 14.34 | 5.30 | 5.19 | 7.63 |
+| Q12 | 17.06 | 16.52 | 30.10 | 14.31 | 14.08 | 17.47 |
+| Q13 | 48.40 | 48.45 | 60.72 | 32.82 | 32.72 | 46.94 |
+| Q14 | 27.70 | 27.48 | 38.31 | 22.06 | 21.83 | 26.05 |
+| Q15 | 19.30 | 19.62 | 27.33 | 15.22 | 15.19 | 18.50 |
+| Q16 | 15.49 | 15.77 | 24.76 | 9.36 | 9.40 | 10.37 |
+| Q17 | 29.12 | 30.33 | 50.95 | 21.48 | 21.00 | 34.63 |
+| Q18 | 35.11 | 36.91 | 60.11 | 20.29 | 20.41 | 36.60 |
+| Q19 | 32.85 | 34.11 | 42.72 | 23.99 | 23.98 | 30.31 |
+| Q20 | 28.30 | 28.73 | 43.29 | 19.27 | 19.38 | 24.62 |
+| Q21 | 59.54 | 61.79 | 76.27 | 43.45 | 43.37 | 47.72 |
+| Q22 | 14.85 | 17.78 | 32.49 | 9.32 | 9.16 | 14.48 |
+| Total | 693.08 | 688.70 | 953.67 | 493.08 | 486.97 | 611.24 |
+
+The first Linux series used seven observations per block. Its sum fell
+from 733.47 to 711.93 ms. Q04 was 0.25 ms slower and Q21 was 3.38 ms
+faster. A 21-observation repeat put Q04 0.66 ms ahead and Q21 0.93 ms
+behind. Both queries also changed direction between the two full series.
+The Linux host had other workloads. CPU idle readings before the
+confirmation were 82–88%, and both readings afterward were 88%. Q22's
+confirmation includes a 24.09 ms candidate block. The first series put
+Q22 0.66 ms ahead. All observations are retained.
+
+On M4, a 21-observation repeat of the slower queries still put Q18
+0.03 ms and Q20 0.01 ms behind the control. Q03 and Q07 improved in
+that repeat. The M4 host reported no thermal or performance warnings.
+
+Both measured modules passed 44 CTests, 132 TPC-H comparisons at three
+scales and two worker counts, and 10 fresh-process string-group release
+tests. Linux passed 1,067 staged pytest cases. M4 passed 1,058 and
+skipped nine platform-specific cases. Both SIMD audits reported zero
+baseline leaks and zero NEON symmetry gaps. Verified evidence SHA-256
+`62cc52fc765c40ca68187ed90b669ccf94d3665cce6dcc6a09c8dbfab533e9f2`.
+
 **Date and string expressions.** C++ and Python can extract Gregorian month
 and day, shift a Date32 by a checked integer offset, and compute signed Int64
 day differences. String expressions count code points or bytes, trim Unicode

@@ -638,6 +638,32 @@ void GroupState::AddDecimals(size_t aggregate, const Vector& v, std::span<const 
       }
     };
     auto visit = [&]<class T>() {
+      if constexpr (sizeof(T) <= 8) {
+        // Independent partials let adjacent rows update the same group without
+        // waiting for the previous row's sum and count.
+        if (!v.validity) {
+          struct Partial {
+            std::conditional_t<sizeof(T) == 4, int64_t, Int128> sum{};
+            unsigned count{};
+          };
+          std::array<std::array<Partial, small_groups>, 4> partials{};
+          const auto* data = v.values + v.offset * sizeof(T);
+          for (size_t i = 0; i < ids.size(); ++i) {
+            T value;
+            std::memcpy(&value, data + i * sizeof(T), sizeof(T));
+            auto& partial = partials[i % partials.size()][ids[i]];
+            partial.sum += value;
+            ++partial.count;
+          }
+          for (const auto& stripe : partials) {
+            for (size_t id = 0; id < size(); ++id) {
+              sums[id] += stripe[id].sum;
+              counts[id] += stripe[id].count;
+            }
+          }
+          return;
+        }
+      }
       if (v.validity) accumulate.template operator()<T, true>();
       else accumulate.template operator()<T, false>();
     };
