@@ -129,10 +129,32 @@ struct ParallelGroupMerge {
     }
   }
 
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+  // A small partition can deduplicate its full tuples in one bounded sort.
+  bool TryCountPacked(size_t partition, const std::pmr::vector<GroupContext>& groups, size_t limit) {
+    auto& target = *targets[partition].state;
+    if (target.plan.keys.size() > 4) return false;
+    size_t rows = 0;
+    for (const auto& source : sources) rows += source.buckets[partition].size();
+    if (rows > limit) return false;
+    std::pmr::vector<uint64_t> tuples(sources.get_allocator().resource());
+    tuples.reserve(rows);
+    for (size_t i = 0; i < groups.size(); ++i) {
+      if (!target.PackDistinct(*groups[i].state, sources[i].buckets[partition], tuples)) return false;
+    }
+    counts[partition].CountPackedPrefixes(tuples, target.plan.keys.size());
+    return true;
+  }
+#endif
+
   void Merge(size_t partition, const std::pmr::vector<GroupContext>& groups) {
     auto& cursor = cursors[partition];
     auto& target = *targets[partition].state;
     size_t remaining = 32768;
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+    if (!counts.empty() && cursor.source == 0 && cursor.offset == 0 &&
+        TryCountPacked(partition, groups, remaining)) cursor.source = groups.size();
+#endif
     while (remaining && cursor.source < groups.size()) {
       const auto& rows = sources[cursor.source].buckets[partition];
       const auto count = std::min(remaining, rows.size() - cursor.offset);

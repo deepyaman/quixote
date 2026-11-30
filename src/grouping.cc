@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "grouping.h"
 #include "group_probe.h"
+#include "string_ops_view.h"
 #include "kernels_ext.h"
 #include "vendor/arrow/bit_util.h"
 #include "quixote/error.h"
@@ -193,6 +194,7 @@ bool MapColumnTuple(GroupState& group, std::span<const Column> input, uint64_t b
       const auto* bitmap = reinterpret_cast<const uint8_t*>(column.validity.data());
       const IntegerKeyLanes lanes{column.values.data(), bitmap, begin + column.offset,
                                   type == Type::Int64 ? 8u : 4u};
+      const StringColumnView strings(column);
       StringValue previous;
       int64_t previous_id = 0;
       for (size_t i = 0; i < n; ++i) {
@@ -200,7 +202,7 @@ bool MapColumnTuple(GroupState& group, std::span<const Column> input, uint64_t b
         bool present;
         int64_t value = 0;
         if (type == Type::Utf8) {
-          const auto text = StringAt(column, begin + r);
+          const auto text = strings.Get(begin + r);
           present = text.has_value();
           if (present) {
             if (text != previous) {
@@ -387,6 +389,67 @@ bool GroupState::MapBytePairs(std::span<const Column> input, uint64_t begin, uin
     scratch.ids[r] = entry.id;
   }
   return true;
+}
+
+// Equal-width lanes keep the prefix in the high bits. Reserve the largest
+// lane value for null. Intern IDs must be translated into this partition's
+// pool before comparing words from different source contexts.
+bool GroupState::PackDistinct(const GroupState& source, std::span<const uint32_t> rows,
+                              std::pmr::vector<uint64_t>& tuples) {
+  const unsigned bits = 64 / key_count_;
+  const uint64_t mask = (uint64_t{1} << bits) - 1;
+  std::array<int64_t, 256> translated;
+  translated.fill(-1);
+  const auto base = tuples.size();
+  tuples.resize(base + rows.size());
+  for (size_t c = 0; c < key_count_; ++c) {
+    const bool text = plan.keys[c]->type == Type::Utf8;
+    for (size_t r = 0; r < rows.size(); ++r) {
+      const size_t i = size_t(rows[r]) * key_count_ + c;
+      uint64_t lane = mask;
+      if (source.valid_[i]) {
+        lane = source.keys_[i];
+        if (text) {
+          if (lane < translated.size()) {
+            auto& id = translated[lane];
+            if (id < 0) id = strings.Intern(source.strings.Get(lane));
+            lane = id;
+          } else {
+            lane = strings.Intern(source.strings.Get(lane));
+          }
+        }
+        if (lane >= mask) return false;
+      }
+      tuples[base + r] = (tuples[base + r] << bits) | lane;
+    }
+  }
+  return true;
+}
+
+void GroupState::CountPackedPrefixes(std::span<uint64_t> tuples, size_t tuple_width) {
+  const unsigned bits = 64 / tuple_width;
+  const unsigned suffix_bits = bits * (tuple_width - key_count_);
+  const uint64_t mask = (uint64_t{1} << bits) - 1;
+  std::sort(tuples.begin(), tuples.end());
+  for (size_t i = 0; i < tuples.size();) {
+    const auto prefix = tuples[i] >> suffix_bits;
+    uint64_t count = 1;
+    while (++i < tuples.size() && (tuples[i] >> suffix_bits) == prefix)
+      count += tuples[i] != tuples[i - 1];
+    // Each run is a new group, and this partition is ready to publish.
+    // Append the dense payload directly without constructing a lookup index.
+    uint64_t hash = 0;
+    for (size_t c = 0; c < key_count_; ++c) {
+      const auto lane = (prefix >> (bits * (key_count_ - c - 1))) & mask;
+      const bool valid = lane != mask;
+      const int64_t key = valid ? static_cast<int64_t>(lane) : 0;
+      keys_.push_back(key);
+      valid_.push_back(valid);
+      hash = HashGroupKey(hash, key, valid);
+    }
+    hashes_.push_back(hash);
+    accumulators_.push_back({.count = count});
+  }
 }
 
 void GroupState::CountPrefixes(const GroupState& distinct, size_t begin) {
@@ -584,7 +647,18 @@ void GroupState::Partition(std::size_t begin, std::size_t count, Buckets& bucket
       // Keep nearby integer keys together for ordered inputs such as lineitem.
       hash = HashNumericGroupKey(Key(i)[0] >> 8, true);
     }
-    buckets[hash % buckets.size()].push_back(static_cast<uint32_t>(i));
+    auto& bucket = buckets[hash % buckets.size()];
+    bucket.push_back(static_cast<uint32_t>(i));
+    // Joined rows can have the same prefix and different distinct suffixes.
+    // Source-local intern IDs are sufficient for this adjacent equality check.
+    if (prefix) {
+      const auto key = Key(i).first(prefix);
+      const auto valid = Valid(i).first(prefix);
+      while (i + 1 < begin + count &&
+             std::equal(key.begin(), key.end(), Key(i + 1).begin()) &&
+             std::equal(valid.begin(), valid.end(), Valid(i + 1).begin()))
+        bucket.push_back(static_cast<uint32_t>(++i));
+    }
   }
 }
 

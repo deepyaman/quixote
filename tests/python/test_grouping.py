@@ -300,3 +300,18 @@ def test_wide_grouped_sum_cancels_intermediate_overflow():
         grouped = session.from_arrow(source).group_by("k").agg(qe.col("v").sum().alias("s"))
         assert rows(pa.table(grouped.collect())) == Counter([(0, 7), (1, -7)])
         assert rt.stats()["working_live_bytes"] == rt.stats()["active_reserved_bytes"] == 0
+
+
+@pytest.mark.parametrize("outlier", [65534, 65535, -1, 2**50])
+def test_distinct_prefix_count_with_late_integer_and_nullable_suffix(outlier):
+    keys = [("x" if i % 2 else "", None if i % 3 else "é", i % 13,
+             None if i % 7 == 0 else i % 101) for i in range(24001)]
+    keys.extend([("x", None, outlier, None), ("x", None, outlier, outlier)])
+    batch = pa.record_batch(dict(zip(("a", "b", "n", "v"), zip(*keys))))
+    data = pa.Table.from_batches([batch, batch, batch])
+    with make_runtime(cpu_threads=8) as rt, qe.Session(rt) as session:
+        for prefix in [("a", "b"), ("a", "b", "n")]:
+            expected = Counter(key[:len(prefix)] for key in set(keys))
+            distinct = session.from_arrow(data).group_by("a", "b", "n", "v").agg()
+            result = pa.table(distinct.group_by(*prefix).agg(qe.count_rows()).collect(max_contexts=8))
+            assert rows(result) == Counter((*key, count) for key, count in expected.items())

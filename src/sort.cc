@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "pipeline.h"
 #include "sort.h"
+#include "string_ops_view.h"
 #include "kernels_ext.h"
 
 #include <algorithm>
@@ -65,18 +66,56 @@ class SortRanks {
       const auto type = plan.schema.fields[c].type;
       const auto& column = Columns(batch)[c];
       auto& dictionary = fields_[k];
-      for (size_t row = 0; row < batch.num_rows(); ++row) {
-        unsigned code = 255;
-        if (Valid(column, row)) {
-          Key value;
-          if (type == Type::Utf8) value = *StringAt(column, row);
-          else value = static_cast<int64_t>(Value(type, column, row));
-          const auto [it, inserted] = dictionary.try_emplace(value, Entry{static_cast<uint8_t>(dictionary.size()), 0});
-          if (inserted && dictionary.size() > 254) return false;
-          ++it->second.count;
-          code = it->second.code;
+      const auto rows = batch.num_rows();
+      auto encode = [&](Key value) -> Entry* {
+        const auto [it, inserted] = dictionary.try_emplace(value, Entry{static_cast<uint8_t>(dictionary.size()), 0});
+        return inserted && dictionary.size() > 254 ? nullptr : &it->second;
+      };
+      auto append = [&](size_t row, Entry* entry) {
+        if (entry) ++entry->count;
+        codes_[base + row] = (codes_[base + row] << 8) | (entry ? entry->code : 255);
+      };
+      if (type == Type::Utf8) {
+        const StringColumnView view(column);
+        Entry* entry = nullptr;
+        StringValue previous;
+        for (size_t row = 0; row < rows; ++row) {
+          const auto value = view.Get(row);
+          if (value != previous) {
+            entry = value ? encode(*value) : nullptr;
+            if (value && !entry) return false;
+            previous = value;
+          }
+          append(row, entry);
         }
-        codes_[base + row] = (codes_[base + row] << 8) | code;
+      } else {
+        // Small integers often repeat throughout a batch. Cache their dictionary
+        // entries; unordered_map keeps references valid across rehashes.
+        std::array<Entry*, 256> small{};
+        const auto* data = column.values.data();
+        const auto* valid = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
+        auto integers = [&]<typename T>() {
+          for (size_t row = 0; row < rows; ++row) {
+            const auto index = column.offset + row;
+            Entry* entry = nullptr;
+            if (!valid || bits::GetBit(valid, index)) {
+              T value;
+              std::memcpy(&value, data + index * sizeof(T), sizeof(T));
+              const bool cached = static_cast<uint64_t>(value) < small.size();
+              entry = cached ? small[value] : nullptr;
+              if (!entry) {
+                entry = encode(static_cast<int64_t>(value));
+                if (!entry) return false;
+                if (cached) small[value] = entry;
+              }
+            }
+            append(row, entry);
+          }
+          return true;
+        };
+        const bool encoded = type == Type::Int64 ? integers.template operator()<int64_t>()
+                                                  : integers.template operator()<int32_t>();
+        if (!encoded) return false;
       }
     }
     return true;
@@ -318,33 +357,41 @@ class SortState {
     for (std::size_t c = 0; c < plan_->schema.fields.size(); ++c) {
       const auto& field = plan_->schema.fields[c];
       if (field.type == Type::Utf8) {
-        columns.push_back(MakeStrings(budget_,count,[&](size_t i) {
-          const auto& row = order_.rows[position_+i];
-          return StringAt(Columns(batches_[row.batch])[c],row.row);
+        std::pmr::vector<StringColumnView> views(resource_.get());
+        if (batches_.size() <= count) {
+          views.reserve(batches_.size());
+          for (const auto& batch : batches_) views.emplace_back(Columns(batch)[c]);
+        }
+        columns.push_back(MakeStrings(budget_, count, [&](size_t i) {
+          const auto& row = order_.rows[position_ + i];
+          return views.empty() ? StringAt(Columns(batches_[row.batch])[c], row.row)
+                               : views[row.batch].Get(row.row);
         }));
         continue;
       }
       const auto width = ValueBitWidth(field.type) / 8;
       auto values = MutableBuffer::Allocate(budget_, field.type == Type::Boolean ?
           (count + 7) / 8 : CheckedSize(count, width));
-      std::memset(values.data(), 0, values.size());
+      auto* out = values.data();
+      std::memset(out, 0, values.size());
       MutableBuffer validity;
       if (field.nullable) {
         validity = MutableBuffer::Allocate(budget_, (count + 7) / 8);
         std::memset(validity.data(), 0, validity.size());
       }
+      auto* valid = validity.data();
       for (std::size_t i = 0; i < count; ++i) {
         const auto& row = order_.rows[position_ + i];
         const auto& source = Columns(batches_[row.batch])[c];
         if (!Valid(source, row.row)) continue;
-        if (field.nullable) validity.data()[i / 8] |= std::byte(1 << (i % 8));
+        if (valid) valid[i / 8] |= std::byte(1 << (i % 8));
         if (field.type == Type::Boolean) {
-          if (Value(field.type, source, row.row)) values.data()[i / 8] |= std::byte(1 << (i % 8));
+          if (Value(field.type, source, row.row)) out[i / 8] |= std::byte(1 << (i % 8));
         } else if (field.type.id() == TypeId::Decimal128 && source.value_width) {
           const auto value = Value(field.type, source, row.row);
-          std::memcpy(values.data() + i * 16, &value, 16);
+          std::memcpy(out + i * 16, &value, 16);
         } else {
-          std::memcpy(values.data() + i * width, source.values.data() + (source.offset + row.row) * width, width);
+          std::memcpy(out + i * width, source.values.data() + (source.offset + row.row) * width, width);
         }
       }
       columns.push_back({std::move(values).Freeze(), std::move(validity).Freeze()});

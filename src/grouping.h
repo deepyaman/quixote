@@ -102,6 +102,9 @@ class GroupState {
         (!other.distinct_bits_.empty() && distinct_base_ == other.distinct_base_ &&
          distinct_bits_.size() >= other.distinct_bits_.size()));
   }
+  bool PackDistinct(const GroupState& source, std::span<const uint32_t> rows,
+                    std::pmr::vector<uint64_t>& tuples);
+  void CountPackedPrefixes(std::span<uint64_t> tuples, size_t tuple_width);
   void CountPrefixes(const GroupState& distinct, size_t begin);
   bool AccumulateNarrowSum(std::span<const Column>, uint64_t begin, uint64_t count);
   size_t DistinctWords() const { return distinct_bits_.size(); }
