@@ -87,7 +87,8 @@ void BlockCodecRoundtrip() {
   auto x = Col("x");
   auto mixed = query.Select({x, x.Cast(Type::Int32).Alias("i"), x.Cast(Type::Float64).Alias("f"),
       x.Cast(Type::Decimal128(24, 0)).Alias("d"), Lit(std::chrono::sys_days{}).Alias("day"),
-      IfElse(x.IsNull(), LitUtf8(""), LitUtf8("repeated text")).Alias("s")});
+      IfElse(x.IsNull(), LitUtf8(""), LitUtf8("repeated text")).Alias("s"),
+      x.Less(Lit(int64_t{0})).Alias("flag")});
 
   char pattern[] = "quixote-block-codecs-XXXXXX";
   CHECK(mkdtemp(pattern));
@@ -96,9 +97,20 @@ void BlockCodecRoundtrip() {
     ~Cleanup() { std::filesystem::remove_all(dir); }
   } cleanup{pattern};
   const auto path = (cleanup.dir / "roundtrip.parquet").string();
-  for (auto codec : {ParquetCompression::Snappy, ParquetCompression::Lz4Raw}) {
+  std::vector<Cell> flags;
+  for (auto value : values) flags.push_back(value ? Cell(*value < 0) : Cell{});
+  for (auto codec : {ParquetCompression::Uncompressed, ParquetCompression::Zstd,
+                     ParquetCompression::Snappy, ParquetCompression::Lz4Raw}) {
     WriteParquet(mixed, path, {.compression=codec, .row_group_rows=1024, .page_rows=257, .overwrite=true});
     auto result = ScanParquet(session, path).Collect();
+    CHECK(Values(result, 6) == flags);
+    auto scan = ScanParquet(session, path);
+    for (auto [predicate, value] : {std::pair{Col("flag"), Cell(1)},
+         std::pair{Col("flag").Not(), Cell(0)}, std::pair{Col("flag").IsNull(), Cell{}}}) {
+      std::vector<Cell> expected;
+      for (size_t i = 0; i < flags.size(); ++i) if (flags[i] == value) expected.push_back(values[i]);
+      CHECK(Values(scan.Filter(predicate).Select({Col("x")}).Collect()) == expected);
+    }
     CHECK(result.num_rows() == values.size());
     CHECK(Values(result, 0) == values && Values(result, 3) == values);
     CHECK(Values(result, 4) == std::vector<Cell>(values.size(), 0));

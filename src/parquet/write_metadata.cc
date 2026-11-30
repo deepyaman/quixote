@@ -51,6 +51,7 @@ format::Encoding::type WireEncoding(ValueEncoding encoding) {
   }
 }
 format::Type::type PhysicalType(Type type) {
+  if (type == Type::Boolean) return format::Type::BOOLEAN;
   if (type == Type::Utf8) return format::Type::BYTE_ARRAY;
   if (type == Type::Float64) return format::Type::DOUBLE;
   if (type == Type::Int32 || type == Type::Date32) return format::Type::INT32;

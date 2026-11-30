@@ -135,6 +135,7 @@ ColumnReader::ColumnReader(std::shared_ptr<QueryBudget> budget, ZstdDecoder& dec
     Codec codec, ValueEncoding encoding, DecodedPages* pages, bool save_pages)
     : budget_(std::move(budget)), decoder_(decoder), pages_(pages), save_pages_(save_pages), codec_(codec), type_(type), physical_(encoding), encoding_(encoding), rows_left_(rows),
       nullable_(nullable) {
+  if (type == Type::Boolean && encoding.bytes == 1) return;
   if (type == Type::Utf8 && !encoding.bytes) return;
   if ((type != Type::Int32 && type != Type::Float64 && type != Type::Int64 && type != Type::Date32 &&
        type.id() != TypeId::Decimal128) ||
@@ -179,6 +180,8 @@ void ColumnReader::LoadPage(Page page) {
   if (page.num_values < 0 || (!dictionary && page.num_values > rows_left_))
     Invalid("Parquet page exceeds its declared row count");
   if (dictionary) {
+    if (type_ == Type::Boolean)
+      throw EngineError(ErrorCode::NotImplemented, "unsupported Parquet Boolean dictionary");
     if (seen_dictionary_ || seen_data_) Invalid("invalid Parquet dictionary page order");
     if (page.encoding != format::Encoding::PLAIN &&
         page.encoding != format::Encoding::PLAIN_DICTIONARY)
@@ -304,6 +307,28 @@ void ColumnReader::FinishPage(Page page) {
                         page.encoding == format::Encoding::PLAIN_DICTIONARY;
   encoding_ = dictionary_indices_ && narrow_dictionary_ ? ValueEncoding{4, false} : physical_;
   plain_strings_.reset();
+  if (type_ == Type::Boolean) {
+    if (v2 && (page.repetition_bytes || (!nullable_ && page.definition_bytes)))
+      Invalid("unexpected Parquet Boolean levels");
+    boolean_rle_ = page.encoding == format::Encoding::RLE;
+    boolean_offset_ = 0;
+    expected_booleans_ = v2 ? page.num_values - page.num_nulls : -1;
+    borrowed_ = false;
+    plain_bytes_ = bytes - levels_bytes;
+    if (page.encoding == format::Encoding::PLAIN) {
+      plain_ = data + levels_bytes;
+    } else if (boolean_rle_) {
+      // Both V1 and V2 prefix Boolean values with their encoded byte length.
+      if (plain_bytes_ < 4) Invalid("truncated Parquet Boolean RLE length");
+      uint32_t length;
+      std::memcpy(&length, data + levels_bytes, 4);
+      if (length != uint32_t(plain_bytes_ - 4)) Invalid("invalid Parquet Boolean RLE length");
+      indices_.Reset({data + levels_bytes + 4, length}, 1);
+    } else {
+      throw EngineError(ErrorCode::NotImplemented, "unsupported Parquet Boolean encoding");
+    }
+    return;
+  }
   if (type_ == Type::Utf8 && page.encoding == format::Encoding::PLAIN) {
     plain_strings_.emplace(data + levels_bytes, size_t(bytes - levels_bytes));
     borrowed_ = false;
@@ -441,12 +466,68 @@ ColumnReader::ReadBuffers ColumnReader::ReserveRead(uint32_t count) const {
 }
 
 Column ColumnReader::Read(uint32_t count, std::pmr::vector<int16_t>& levels, ReadBuffers buffers) {
+  if (type_ == Type::Boolean) return ReadBooleans(count, levels);
   if (type_ == Type::Utf8) return ReadStrings(count, levels);
   switch (StorageWidth()) {
     case 4: return ReadTyped<int32_t>(count, levels, buffers);
     case 8: return ReadTyped<int64_t>(count, levels, buffers);
     default: return ReadTyped<Int128>(count, levels, buffers);
   }
+}
+
+Column ColumnReader::ReadBooleans(uint32_t count, std::pmr::vector<int16_t>& levels,
+                                  std::optional<std::span<const uint32_t>> selection) {
+  if (!count || count > rows_left_ || count > page_left_) Invalid("invalid Parquet read count");
+  const size_t output_rows = selection ? selection->size() : count;
+  const size_t bytes = (output_rows + 7) / 8;
+  MutableBuffer values, validity;
+  if (bytes) {
+    values = MutableBuffer::Allocate(budget_, bytes);
+    std::memset(values.data(), 0, bytes);
+  }
+  size_t output = 0;
+  std::array<int16_t, 256> unpacked;
+  for (uint32_t begin = 0; begin < count;) {
+    const int n = std::min<uint32_t>(count - begin, unpacked.size());
+    const int present = ReadLevels(n, levels);
+    if (!boolean_rle_) {
+      if (uint64_t(boolean_offset_) + present > uint64_t(plain_bytes_) * 8)
+        Invalid("truncated Parquet PLAIN Boolean values");
+    } else {
+      indices_.Read(std::span(unpacked).first(present));
+    }
+    int consumed = 0;
+    for (int i = 0; i < n; ++i) {
+      const bool valid = present == n || levels[i];
+      const int index = consumed;
+      consumed += valid;
+      if (selection && (output == output_rows || (*selection)[output] != begin + i)) continue;
+      const auto mask = std::byte(1U << (output % 8));
+      if (valid) {
+        const auto bit = boolean_offset_ + index;
+        if (boolean_rle_ ? unpacked[index] : ((plain_[bit / 8] >> (bit % 8)) & 1))
+          values.data()[output / 8] |= mask;
+      } else {
+        if (!validity.size()) {
+          validity = MutableBuffer::Allocate(budget_, bytes);
+          std::memset(validity.data(), 0xff, bytes);
+        }
+        validity.data()[output / 8] &= ~mask;
+      }
+      ++output;
+    }
+    boolean_offset_ += present;
+    begin += n;
+  }
+  rows_left_ -= count;
+  page_left_ -= count;
+  if (!page_left_) {
+    if (expected_booleans_ >= 0 && boolean_offset_ != uint32_t(expected_booleans_))
+      Invalid("Parquet Boolean count disagrees with V2 null count");
+    if (boolean_rle_ ? !indices_.finished() : (boolean_offset_ + 7) / 8 != uint32_t(plain_bytes_))
+      Invalid("excess Parquet Boolean values");
+  }
+  return {std::move(values).Freeze(), std::move(validity).Freeze()};
 }
 
 template <class Word>
@@ -493,7 +574,7 @@ Column ColumnReader::ReadTyped(uint32_t count, std::pmr::vector<int16_t>& levels
 
 void ColumnReader::Skip(uint32_t count, std::pmr::vector<int16_t>& levels,
                         std::pmr::vector<uint32_t>& indices) {
-  if (skipped_page_ || count == uint32_t(page_left_)) {
+  if (skipped_page_ || (type_ != Type::Boolean && count == uint32_t(page_left_))) {
     rows_left_ -= count;
     page_left_ -= count;
     return;
@@ -504,6 +585,7 @@ void ColumnReader::Skip(uint32_t count, std::pmr::vector<int16_t>& levels,
 Column ColumnReader::ReadSelected(uint32_t count, std::span<const uint32_t> selection,
     std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices) {
   if (selection.size() == count) return Read(count, levels);
+  if (type_ == Type::Boolean) return ReadBooleans(count, levels, selection);
   if (type_ == Type::Utf8)
     return ReadStrings(count, levels, selection);
   switch (StorageWidth()) {

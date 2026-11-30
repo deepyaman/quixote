@@ -29,15 +29,16 @@ In C++, use `ScanParquet(session, path, columns)` and
 
 ## Supported files
 
-Use a flat schema. The reader can omit an unsupported flat field, such as a
-Boolean, when you select other fields. A nested or repeated field anywhere in
-the schema prevents the scan.
+Use a flat schema. Select columns by name to omit unsupported fields such as
+unannotated binary columns. A nested or repeated field anywhere in the schema
+prevents the scan.
 
 | Feature | Reader | Writer |
 | --- | --- | --- |
-| Int32, Int64, Float64, Utf8, Date32 | Required or optional fields | Preserves field nullability |
+| Boolean, Int32, Int64, Float64, Utf8, Date32 | Required or optional fields | Preserves field nullability |
 | Decimal128 | Annotated INT32, INT64 or fixed-length bytes (1 to 16) | Chooses physical storage by precision |
-| PLAIN and dictionary | Reads both, including dictionary fallback | PLAIN for all supported types. Dictionary for Int32, Float64 and Utf8 when smaller |
+| Boolean encoding | PLAIN and RLE | PLAIN |
+| PLAIN and dictionary | Reads both for the other supported types, including dictionary fallback | PLAIN for all supported types. Dictionary for Int32, Float64 and Utf8 when smaller |
 | DELTA_BINARY_PACKED | INT32 and INT64 storage, including dates and integer-backed decimals | Can choose delta for integer storage |
 | DELTA_BYTE_ARRAY and DELTA_LENGTH_BYTE_ARRAY | Utf8 | Can choose either for Utf8 |
 | Data pages | V1 and V2 | V2 |
@@ -45,8 +46,8 @@ the schema prevents the scan.
 
 The `"lz4"` option uses raw LZ4 blocks. The reader rejects legacy Hadoop-framed LZ4.
 
-The writer requires at least one output field. Neither direction supports
-Boolean values, encryption or external column files for the columns it processes.
+The writer requires at least one output field. Encryption and external column
+files are unsupported.
 
 ## When a scan can skip data
 

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "parquet/write_file.h"
+#include "quixote/parquet.h"
+#include "array_fixture.h"
 #include "quixote/error.h"
 #include "check.h"
 #include <filesystem>
@@ -58,4 +60,20 @@ int main() {
     CHECK(failed);
   }
   CHECK(std::distance(std::filesystem::directory_iterator(dir), {}) == 1);
+  {
+    // Slices start at different bit offsets; pages and groups end mid-byte.
+    const Schema schema{{{"required", Type::Boolean, false, {}},
+                         {"optional", Type::Boolean, true, {}}}, {}};
+    const std::vector<Cell> required{1, 0, 0, 1, 1, 0}, optional{0, {}, 1, {}, 1, 0};
+    auto first = FixtureBatch(schema, {required, optional}, 3);
+    auto second = FixtureBatch(schema, {required, optional}, 7);
+    auto runtime = Runtime::Make({1, 1, 8 << 20});
+    Session session(runtime, 2 << 20);
+    WriteParquet(session.FromTable(Table::FromBatches(schema, {first, second})), path.string(),
+                 {.row_group_rows=7, .page_rows=3, .overwrite=true});
+    auto result = ScanParquet(session, path.string()).Collect();
+    CHECK(!result.schema().fields[0].nullable && result.schema().fields[1].nullable);
+    CHECK(Values(result, 0) == (std::vector<Cell>{1, 0, 0, 1, 1, 0, 1, 0, 0, 1, 1, 0}));
+    CHECK(Values(result, 1) == (std::vector<Cell>{0, {}, 1, {}, 1, 0, 0, {}, 1, {}, 1, 0}));
+  }
 }

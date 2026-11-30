@@ -204,6 +204,8 @@ class ColumnEncoder {
   }
   bool Encode(std::span<const Slice> slices, uint64_t rows, const Schema& schema, const ParquetWriteOptions& options) {
     const auto type = schema.fields[*column_index].type;
+    if (type == Type::Boolean)
+      return EncodeBooleans(slices, rows, schema.fields[*column_index].nullable, options);
     if (type == Type::Int32 || type == Type::Float64 || type == Type::Utf8)
       return EncodeDictionaryOrDelta(slices, rows, schema.fields[*column_index], options);
     if (type.id() == TypeId::Decimal128) {
@@ -337,6 +339,33 @@ class ColumnEncoder {
       levels_.resize(prefix + groups, std::byte{0});
     }
     return nullable ? levels_.size() - (count + 7) / 8 : 0;
+  }
+
+  bool EncodeBooleans(std::span<const Slice> slices, uint64_t rows, bool nullable,
+                      const ParquetWriteOptions& options) {
+    const auto count = std::min<uint64_t>(options.page_rows, rows - column_rows_);
+    const auto prefix = StartLevels(count, nullable);
+    raw_.assign((count + 7) / 8, std::byte{0});
+    auto* packed = reinterpret_cast<uint8_t*>(raw_.data());
+    uint64_t row = 0, present = 0;
+    while (row < count) {
+      const auto& slice = slices[slice_index_];
+      const auto& column = Columns(slice.batch)[*column_index];
+      const auto index = column.offset + slice.begin + slice_offset_;
+      const auto length = std::min(count - row, slice.count - slice_offset_);
+      const auto* values = reinterpret_cast<const uint8_t*>(column.values.data());
+      const auto* validity = reinterpret_cast<const uint8_t*>(column.validity.data());
+      for (uint64_t i = 0; i < length; ++i) {
+        if (nullable && column.validity.size() && !bits::GetBit(validity, index + i)) continue;
+        if (nullable) levels_[prefix + (row + i) / 8] |= std::byte(1U << ((row + i) % 8));
+        bits::SetBitTo(packed, present++, bits::GetBit(values, index + i));
+      }
+      row += length;
+      slice_offset_ += length;
+      if (slice_offset_ == slice.count) { ++slice_index_; slice_offset_ = 0; }
+    }
+    raw_.resize((present + 7) / 8);
+    return FinishPage(rows, count, present, Plain, raw_, options.compression, encoded_);
   }
 
   bool EncodeDictionaryOrDelta(std::span<const Slice> slices, uint64_t rows, const Field& field,
@@ -533,9 +562,6 @@ SinkExecution StartWrite(const Query& query, std::shared_ptr<WriteFile> file,
       (options.compression != ParquetCompression::Zstd && options.compression != ParquetCompression::Snappy &&
        options.compression != ParquetCompression::Lz4Raw && options.compression != ParquetCompression::Uncompressed))
     throw EngineError(ErrorCode::Invalid, "invalid Parquet writer options or schema");
-  for (const auto& field : schema.fields)
-    if (field.type == Type::Boolean)
-      throw EngineError(ErrorCode::NotImplemented, "Parquet writer does not support Boolean columns");
   return QueryAccess::StartSink(query, [file = std::move(file), options](const Schema& schema, std::shared_ptr<QueryBudget> budget, std::size_t preparations) {
     auto resource = std::make_shared<BudgetResource>(budget);
     return std::allocate_shared<Writer>(ResourceAllocator<Writer>(resource), resource, schema, file, options, preparations);

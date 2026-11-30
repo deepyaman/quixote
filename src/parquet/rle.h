@@ -13,6 +13,8 @@ class RleDecoder {
   void Reset(std::span<const uint8_t> data, unsigned width);
   void Read(std::span<uint32_t> out);
   void Read(std::span<int16_t> out);
+  // Only a final bit-packed group may pad the logical value count.
+  bool finished() const { return input_.empty() && (!remaining_ || (packed_ && remaining_ < 8)); }
   unsigned width() const { return width_; }
   bool ConsumeRepeated(uint32_t value, uint32_t count);
  private:

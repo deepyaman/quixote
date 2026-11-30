@@ -65,6 +65,11 @@ Type ReadType(const format::SchemaElement& field, ValueEncoding& encoding) {
     if (precision > 38) Unsupported("Parquet decimal precision above 38 is unsupported");
     return Type::Decimal128(precision, scale);
   }
+  if (field.type == format::Type::BOOLEAN && !field.__isset.converted_type &&
+      !field.__isset.logicalType) {
+    encoding = {1, false};  // Statistics use one byte per bound.
+    return Type::Boolean;
+  }
   if (field.type == format::Type::DOUBLE && !field.__isset.converted_type &&
       !field.__isset.logicalType) {
     encoding = {8, false};
@@ -125,6 +130,14 @@ const BoundExpr* LiteralBound(const BoundExpr* e) {
 // Conjuncts after that fence cannot be used to suppress evaluation.
 std::optional<bool> Matches(const BoundExpr& expr, const FileMetadata& file,
                             const RowGroup& group, std::span<const size_t> filters) {
+  const bool negated = expr.op == Op::Not;
+  const auto& term = negated ? *expr.left : expr;
+  if (term.op == Op::Column && term.type == Type::Boolean) {
+    const auto& stats = group.columns[filters[term.column]];
+    if (stats.null_count == group.rows) return false;
+    const auto& bound = negated ? stats.lower : stats.upper;
+    return !bound || bound->front() != (negated ? 1 : 0);
+  }
   if (expr.op == Op::Not) {
     // A negated string predicate still rejects nulls. Keep later bounds
     // available even when the footer cannot decide which strings match.
@@ -371,15 +384,25 @@ FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std:
           parsed.column_orders[index].__isset.TYPE_ORDER &&
           !parsed.column_orders[index].__isset.IEEE_754_TOTAL_ORDER &&
           !parsed.column_orders[index].__isset.INT96_TIMESTAMP_ORDER;
-      // Legacy bounds use signed physical order. That order agrees with the
-      // supported INT32/INT64 annotations, including integer-backed decimals.
-      const bool legacy = column.type == format::Type::INT32 || column.type == format::Type::INT64;
+      // Legacy signed order agrees with Boolean (0/1) and signed integer storage.
+      const bool legacy = column.type == format::Type::BOOLEAN ||
+                          column.type == format::Type::INT32 || column.type == format::Type::INT64;
       if (ordered && (stats.__isset.min_value || stats.__isset.max_value)) {
         if (stats.__isset.min_value) range.lower = stats.min_value;
         if (stats.__isset.max_value) range.upper = stats.max_value;
       } else if (legacy) {
         if (stats.__isset.min) range.lower = stats.min;
         if (stats.__isset.max) range.upper = stats.max;
+      }
+      if (column.type == format::Type::BOOLEAN) {
+        auto valid = [](const std::optional<std::string>& bound) {
+          return !bound || (bound->size() == 1 && uint8_t(bound->front()) <= 1);
+        };
+        if (!valid(range.lower) || !valid(range.upper) ||
+            (range.lower && range.upper && *range.lower > *range.upper)) {
+          range.lower.reset();
+          range.upper.reset();
+        }
       }
     }
     rows += group.num_rows;

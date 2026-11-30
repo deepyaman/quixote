@@ -80,6 +80,11 @@ class ColumnReader {
                                          ReadBuffers& buffers);
   template <class Word> Column ReadSelectedTyped(uint32_t count, std::span<const uint32_t> selection,
       std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices);
+  Column ReadBooleans(uint32_t count, std::pmr::vector<int16_t>& levels,
+                      std::optional<std::span<const uint32_t>> selection = {});
+  bool boolean_rle_ = false;
+  uint32_t boolean_offset_ = 0;
+  int32_t expected_booleans_ = -1;
   Column ReadStrings(uint32_t count, std::pmr::vector<int16_t>& levels,
                      std::optional<std::span<const uint32_t>> selection = {});
   Column DecodeStringPage(std::span<const uint8_t> data, uint32_t rows, int encoding);

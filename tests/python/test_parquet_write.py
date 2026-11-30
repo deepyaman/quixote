@@ -256,8 +256,8 @@ def test_writer_budget_and_validation(tmp_path):
                 query.sink_parquet(str(path), **options)
         with pytest.raises(qe.ResourceLimitError):
             query.sink_parquet(str(path), memory_limit="16 KiB")
-        with pytest.raises(NotImplementedError):
-            query.select((qe.col("x") < 2).alias("flag")).sink_parquet(str(path))
+        with pytest.raises(qe.ResourceLimitError):
+            query.select((qe.col("x") < 2).alias("flag")).sink_parquet(str(path), memory_limit="1 KiB")
         assert not list(tmp_path.iterdir())
         assert runtime.stats()["working_live_bytes"] == 0
         assert runtime.stats()["active_reserved_bytes"] == 0
@@ -331,3 +331,27 @@ def test_block_codec_duckdb(tmp_path, compression):
             assert pa.table(scan.collect()).equals(source)
             scan.sink_parquet(output, compression=compression, page_rows=257)
         assert db.read_parquet(str(output)).to_arrow_table().equals(source)
+
+
+@pytest.mark.parametrize("codec", ["uncompressed", "zstd", "snappy", "lz4"])
+def test_boolean_sink_interop(tmp_path, codec):
+    import duckdb
+
+    path = tmp_path / "out.parquet"
+    flags = [None if i < 257 or i % 11 == 0 else i % 3 == 0 for i in range(3111)]
+    array = pa.array([False] * 3 + flags).slice(3)
+    required = [i < 1061 or i % 5 < 3 for i in range(len(flags))]
+    schema = pa.schema([pa.field("flag", pa.bool_()), pa.field("required", pa.bool_(), nullable=False)])
+    source = pa.Table.from_arrays(
+        [pa.chunked_array([array.slice(0, 1501), array.slice(1501)]), required], schema=schema)
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        session.from_arrow(source).sink_parquet(path, compression=codec,
+                                                row_group_rows=1061, page_rows=257)
+    metadata = pq.read_metadata(path)
+    assert metadata.num_row_groups == 3
+    uniform = metadata.row_group(0).column(1)
+    assert uniform.physical_type == "BOOLEAN" and uniform.compression == codec.upper()
+    assert (uniform.total_compressed_size < uniform.total_uncompressed_size) == (codec != "uncompressed")
+    assert pq.read_table(path).equals(source)
+    with duckdb.connect() as db:
+        assert db.read_parquet(str(path)).fetchall() == list(zip(flags, required))

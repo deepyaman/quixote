@@ -131,7 +131,7 @@ def test_projection_from_wide_flat_schema(tmp_path):
         "price": pa.array([Decimal("1.20")] * 5, type=pa.decimal128(15, 2)),
         "day": pa.array(days, type=pa.date32()),
         "flag": [True, False, None, True, False],
-        "narrow": pa.array(range(5), type=pa.int32()),
+        "narrow": pa.array(range(5), type=pa.uint32()),
     }), path, row_group_size=2, use_dictionary=True,
         compression={"note": "gzip", "value": "zstd", "price": "gzip", "day": "NONE", "flag": "NONE", "narrow": "NONE"})
     with make_runtime(cpu_threads=1, io_threads=1) as runtime, qe.Session(runtime) as session:
@@ -148,7 +148,9 @@ def test_projection_from_wide_flat_schema(tmp_path):
         count_only = session.scan_parquet(str(path), columns=[])
         assert pa.table(count_only.collect()).num_rows == 5
         assert pa.table(count_only.select(qe.count_rows().alias("rows")).collect()).to_pydict() == {"rows": [5]}
-        for columns in (["note"], ["price"], ["flag"]):
+        assert pa.table(session.scan_parquet(path, columns=["flag"]).collect())["flag"].to_pylist() == [
+            True, False, None, True, False]
+        for columns in (["note"], ["price"], ["narrow"]):
             with pytest.raises(NotImplementedError):
                 session.scan_parquet(str(path), columns=columns).collect()
         with pytest.raises(NotImplementedError):
@@ -493,6 +495,9 @@ def corrupt_data_page(path, group, column):
 
 
 @pytest.mark.parametrize(("values", "predicate", "expected"), [
+    ([False, None, True, True, None, None], lambda x: x, [2, 3]),
+    ([False, None, True, True, None, None], lambda x: ~x, [0]),
+    ([False, None, True, True, None, None], lambda x: x.is_null(), [1, 4, 5]),
     ([-2**63, -1, 0, 1, 2**63-2, 2**63-1], lambda x: x >= 0, [2, 3, 4, 5]),
     ([0, 1, -2, -1, 1, 2], lambda x: (x >= 1) & (x <= 1), [1, 4]),
     (["é", "ÿ", "", "abc", "è", "é"], lambda x: x.is_in(["é", "ÿ"]), [0, 1, 5]),
@@ -1042,3 +1047,63 @@ def test_sparse_membership_intersects_only_selected_rows(tmp_path, key_type):
                  .filter(qe.col("k").is_in([-7, 0, 5, None])).select("i"))
         assert pa.table(query.collect())["i"].to_pylist() == [
             i for i in range(n) if flags[i] == "keep" and keys[i] in (-7, 0, 5)]
+
+
+@pytest.mark.parametrize("codec", ["NONE", "zstd", "snappy", "lz4"])
+@pytest.mark.parametrize("version", ["1.0", "2.0"])
+@pytest.mark.parametrize("encoding", ["PLAIN", "RLE"])
+@pytest.mark.parametrize("nullable", [False, True])
+def test_boolean_pages(tmp_path, codec, version, encoding, nullable):
+    path = tmp_path / "flags.parquet"
+    # Exercise all-null, uniform and mixed groups and end several pages mid-byte.
+    flags = [None if nullable and (i < 53 or i % 11 == 0) else
+             False if i < 106 else True if i < 159 else i % 5 < 2 for i in range(263)]
+    schema = pa.schema([pa.field("flag", pa.bool_(), nullable=nullable),
+                        pa.field("id", pa.int64(), nullable=False)])
+    table = pa.Table.from_arrays([flags, range(len(flags))], schema=schema)
+    pq.write_table(table, path, use_dictionary=False, data_page_version=version,
+                   compression=codec, column_encoding={"flag": encoding},
+                   row_group_size=53, max_rows_per_page=13, write_batch_size=13)
+    encodings = pq.read_metadata(path).row_group(4).column(0).encodings
+    assert ("PLAIN" in encodings) == (encoding == "PLAIN")
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+        scan = session.scan_parquet(path)
+        assert pa.table(scan.collect()).equals(table)
+        flag = qe.col("flag")
+        for pred, value in ((flag, True), (~flag, False), (flag.is_null(), None)):
+            assert pa.table(scan.filter(pred).select("id").collect()).column(0).to_pylist() == [
+                i for i, f in enumerate(flags) if f is value]
+        for ids in ([3, 163, 175, 262], range(50, 252), [999]):
+            selected = scan.filter(qe.col("id").is_in(list(ids))).select("flag")
+            assert pa.table(selected.collect()).column(0).to_pylist() == [
+                flags[i] for i in range(len(flags)) if i in ids]
+
+
+@pytest.mark.parametrize("codec", ["uncompressed", "snappy", "zstd", "lz4_raw"])
+def test_duckdb_boolean_pages(tmp_path, codec):
+    import duckdb
+
+    path = tmp_path / "duckdb.parquet"
+    flags = [None, True, False, True] * 2049
+    with duckdb.connect() as db:
+        db.from_arrow(pa.table({"flag": flags})).write_parquet(str(path), compression=codec)
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        assert pa.table(session.scan_parquet(path).collect()).column(0).to_pylist() == flags
+
+
+@pytest.mark.parametrize("encoding", ["PLAIN", "RLE"])
+def test_boolean_stream_across_batches(tmp_path, encoding):
+    path = tmp_path / "long-page.parquet"
+    flags = [None if i % 7 == 0 else i % 13 < 5 for i in range(65543)]
+    source = pa.table({"flag": flags})
+    pq.write_table(source, path, use_dictionary=False, column_encoding=encoding,
+                   data_page_version="2.0", compression="NONE", row_group_size=65539,
+                   max_rows_per_page=65539, write_batch_size=65539)
+    with make_runtime(cpu_threads=1, io_threads=1) as runtime, qe.Session(runtime) as session:
+        query = session.scan_parquet(path)
+        with pytest.raises(qe.ResourceLimitError):
+            query.collect(memory_limit="4 KiB")
+        assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0
+        with query.stream(max_contexts=1) as stream:
+            retained = pa.RecordBatchReader.from_stream(stream).read_all()
+    assert retained.equals(source)

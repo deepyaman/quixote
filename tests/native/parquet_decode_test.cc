@@ -6,6 +6,9 @@
 #include <memory>
 #include <vector>
 #include "check.h"
+#include "vendor/parquet/parquet_types.h"
+#include "vendor/thrift/protocol/TCompactProtocol.h"
+#include "vendor/thrift/transport/TBufferTransports.h"
 #include "parquet/rle.h"
 #include "parquet/block_codec.h"
 #include "parquet/column.h"
@@ -230,7 +233,103 @@ void BlockCodecs() {
   }
 }
 
+// Split a page after five rows. Gathering its endpoints must also consume
+// the intervening values and validate the end of the stream.
+void BooleanPages() {
+  using namespace quixote::detail;
+  using namespace quixote::detail::parquet_scan;
+  namespace format = parquet_format;
+  namespace thrift = quixote_thrift::thrift;
+  auto decode = [](bool v2, format::Encoding::type encoding, std::vector<uint8_t> values,
+                   int rows = 13, size_t limit = 16384, int nulls = -1) {
+    const bool nullable = nulls >= 0;
+    if (nullable) {
+      // A packed definition run with row 5 null. V1 prefixes its byte length.
+      values.insert(values.begin(), {5, 0xdf, 0x1f});
+      if (!v2) values.insert(values.begin(), {3, 0, 0, 0});
+    }
+    format::PageHeader header;
+    if (v2) {
+      format::DataPageHeaderV2 data;
+      data.__set_num_values(rows);
+      data.__set_num_rows(rows);
+      data.__set_num_nulls(std::max(0, nulls));
+      data.__set_definition_levels_byte_length(nullable ? 3 : 0);
+      data.__set_encoding(encoding);
+      header.__set_type(format::PageType::DATA_PAGE_V2);
+      header.__set_data_page_header_v2(data);
+    } else {
+      format::DataPageHeader data;
+      data.__set_num_values(rows);
+      data.__set_encoding(encoding);
+      data.__set_definition_level_encoding(format::Encoding::RLE);
+      data.__set_repetition_level_encoding(format::Encoding::RLE);
+      header.__set_type(format::PageType::DATA_PAGE);
+      header.__set_data_page_header(data);
+    }
+    header.__set_uncompressed_page_size(values.size());
+    header.__set_compressed_page_size(values.size());
+    using Transport = thrift::transport::TMemoryBuffer;
+    auto wire = std::make_shared<Transport>();
+    thrift::protocol::TCompactProtocolT<Transport> protocol(wire);
+    header.write(&protocol);
+    wire->write(values.data(), values.size());
+    uint8_t* bytes;
+    uint32_t size;
+    wire->getBuffer(&bytes, &size);
+    auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), limit);
+    BudgetResource resource(budget);
+    std::pmr::vector<int16_t> levels(&resource);
+    std::pmr::vector<uint32_t> indices(&resource);
+    ZstdDecoder decoder(budget);
+    ColumnReader reader(budget, decoder, Type::Boolean, nullable, rows, Codec::Uncompressed, {1, false});
+    PageInput input(budget, 0, size);
+    size_t quantum = SIZE_MAX;
+    while (!reader.Prepare(input, quantum)) {
+      auto dest = input.read_buffer();
+      std::memcpy(dest.data(), bytes + input.read_offset(), dest.size());
+      input.CompleteRead();
+    }
+    if (rows != 13) {
+      (void)reader.Read(rows, levels);
+      return;
+    }
+    auto first = reader.Read(5, levels);
+    auto last = reader.ReadSelected(8, std::array<uint32_t, 2>{0, 7}, levels, indices);
+    CHECK((uint8_t(first.values.data()[0]) & 31) == 31);
+    CHECK((uint8_t(last.values.data()[0]) & 3) == 2);
+    if (nullable) CHECK((uint8_t(last.validity.data()[0]) & 3) == 2);
+  };
+  using enum format::Encoding::type;
+  for (bool v2 : {false, true}) {
+    decode(v2, PLAIN, {31, 16});
+    decode(v2, RLE, {4, 0, 0, 0, 10, 1, 3, 128});  // five true, then one packed group
+    decode(v2, PLAIN, {31, 8}, 13, 16384, 1);
+    decode(v2, RLE, {4, 0, 0, 0, 10, 1, 3, 64}, 13, 16384, 1);
+    for (auto [encoding, bytes] : std::vector<std::pair<format::Encoding::type, std::vector<uint8_t>>>{
+             {PLAIN, {31}}, {PLAIN, {31, 16, 0}}, {RLE, {2, 0, 0}}, {RLE, {3, 0, 0, 0, 26, 1}},
+             {RLE, {1, 0, 0, 0, 5}}, {RLE, {2, 0, 0, 0, 26, 2}}, {RLE, {2, 0, 0, 0, 28, 1}},
+             {RLE, {4, 0, 0, 0, 26, 1, 2, 0}}, {RLE, {4, 0, 0, 0, 7, 31, 16, 0}}}) {
+      bool rejected = false;
+      try { decode(v2, encoding, bytes); }
+      catch (const EngineError& e) { rejected = e.code() == ErrorCode::Invalid; }
+      CHECK(rejected);
+    }
+    if (v2) {
+      bool rejected = false;
+      try { decode(true, PLAIN, {31, 8}, 13, 16384, 2); }
+      catch (const EngineError& e) { rejected = e.code() == ErrorCode::Invalid; }
+      CHECK(rejected);
+    }
+    bool exhausted = false;
+    try { decode(v2, RLE, {4, 0, 0, 0, 128, 128, 4, 1}, 32768, 2048); }
+    catch (const EngineError& e) { exhausted = e.code() == ErrorCode::ResourceLimit; }
+    CHECK(exhausted);
+  }
+}
+
 int main() {
+  BooleanPages();
   BlockCodecs();
   PageReuseChecksTheSecondRead();
   DeltaInputs();
