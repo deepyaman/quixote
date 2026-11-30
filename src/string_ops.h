@@ -11,6 +11,17 @@ using ByteSearch = size_t (*)(std::string_view, char);
 size_t FindByteScalar(std::string_view text, char byte);
 size_t FindByteAvx2(std::string_view text, char byte);
 ByteSearch NativeByteSearch();
+using LiteralSearch = size_t (*)(std::string_view, std::string_view);
+LiteralSearch NativeLiteralSearch();
+size_t FindLiteralAvx2(std::string_view, std::string_view);
+
+// A LIKE pattern with only percent wildcards between unanchored literals.
+// Views borrow the bound expression's text for one evaluation batch.
+struct LikeLiterals {
+  std::string_view first, rest;
+  static LikeLiterals Parse(std::string_view pattern);
+  bool Matches(std::string_view text, LiteralSearch search) const;
+};
 bool ContainsString(std::string_view text, std::string_view needle, ByteSearch search);
 bool LikeString(std::string_view text, std::string_view pattern, ByteSearch search);
 std::string_view Substring(std::string_view text, int64_t start, int64_t length);

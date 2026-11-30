@@ -4,6 +4,42 @@ Updated 2026-11-30. Development uses feature branches and PRs against `main`.
 Frozen source/binary manifests identify tested revisions. The
 [development goal](development-goal.md) remains active as `quixote#hmn6`.
 
+**UTF-8 filters and plain Parquet strings.** On Linux x86-64, Q13 fell
+from 54.77 to 43.39 ms at SF 1.0. Across all 22 queries, the sum of mean
+block medians fell from 878.33 to 858.07 ms. The control was `32a6ba7`.
+Both images used GCC 15.2, `-O2 -g0 -DNDEBUG`, eight CPU workers and two
+I/O workers. ABBA and BAAB each used one warm-up and five measured
+collections per query per block.
+
+| Query | Control wall ms | Candidate wall ms | Control CPU ms | Candidate CPU ms | DuckDB wall ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Q13 | 54.77 | 43.39 | 361.03 | 287.13 | 54.41 |
+| Q14 | 33.90 | 32.93 | 201.97 | 202.30 | 33.29 |
+| Q19 | 48.44 | 46.02 | 251.64 | 246.79 | 46.20 |
+
+In registered-worker profiles of 20 control collections, Q13 spent 21.1%
+of sampled CPU in LIKE matching and 11.9% reading Parquet strings.
+Unanchored percent-separated literals now use AVX2 or NEON to find
+candidate starts, confirm each full literal, and resume after its end.
+Dense PLAIN pages reuse output offsets to locate input strings during the
+copy. Q19 can compare a short membership list using two word loads and
+the byte length. Zstd sequence decoding accounted for 72.0% of Q14 and
+58.0% of Q19 control samples.
+
+The candidate beat the saved DuckDB 1.5.6 medians in all four Q13 blocks,
+three Q14 blocks and two Q19 blocks. Seventeen queries beat DuckDB on mean
+wall time, including the 14 previous winners. Eight of those 14 had higher
+means than the matched Quixote control. Q07 rose most, from 41.99 to
+43.14 ms (+2.8%). The zero-regression gate remains open. The saved
+SF 1.0 manifest sums to 961.19 ms for DuckDB.
+
+All 22 queries matched the DuckDB goldens at SF 0.01, 0.1 and 1.0 with
+one and eight workers. The x86 SIMD audit found zero baseline AVX leaks
+and zero NEON symmetry gaps. The new NEON search passed guard-page tests
+under AArch64 QEMU. Native Apple Silicon timing remains open. The verified
+evidence capsule SHA256 is
+`557d50c40143d074d0adc2a8ae4d627f8d589f45ff1218cdce8bb13d07f35f23`.
+
 **Shared query subplans.** At SF 1.0 the sum of the 22 query medians fell
 from 1,060.72 / 1,061.20 ms on `b639e6c` to 1,003.77 / 1,015.44 ms
 with reuse. The Linux x86-64 ABBA run used GCC 15.2, `-O2 -g0 -DNDEBUG`,

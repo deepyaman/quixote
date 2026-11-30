@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "simd_filter.h"
 #include "check.h"
+#include "string_ops.h"
 #include "group_hash.h"
 #include "group_probe.h"
 #if defined(QUIXOTE_TEST_SIMD_PARQUET)
@@ -31,6 +32,22 @@ class GuardPage {
  private:
   size_t size_;
 };
+
+void CheckLiteralSearch() {
+  GuardPage page;
+  const auto search = NativeLiteralSearch();
+  for (size_t length = 0; length <= 98; ++length) {
+    auto* begin = reinterpret_cast<char*>(page.end) - length;
+    std::string_view text(begin, length);
+    for (size_t position = 0; position <= length; ++position) {
+      std::memset(begin, 'a', length);
+      if (position < length) begin[position] = 'b';
+      for (std::string_view needle : {"", "b", "ba", "aba", "aaaaabaaaa", "aaaab"}) {
+        CHECK(search(text, needle) == text.find(needle));
+      }
+    }
+  }
+}
 
 template <class T> void CheckFilters() {
   GuardPage data, bits, indices;
@@ -228,6 +245,7 @@ void CheckDictionaryGathers() {
 #endif
 
 int main() {
+  CheckLiteralSearch();
 #if defined(QUIXOTE_TEST_SIMD_PARQUET)
   CheckPackedIndices();
 #endif

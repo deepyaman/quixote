@@ -13,6 +13,39 @@ bool Failed(const Vector& v, size_t row) {
   return v.errors && bits::GetBit(v.errors, row);
 }
 
+// For four to eight bytes two (possibly overlapping) loads cover the value.
+uint64_t ShortWord(std::string_view text) {
+  uint32_t head, tail;
+  std::memcpy(&head, text.data(), 4);
+  std::memcpy(&tail, text.data() + text.size() - 4, 4);
+  return (uint64_t(head) << 32) | tail;
+}
+
+struct ShortStringSet {
+  std::array<uint64_t, 4> words{};
+  std::array<unsigned, 4> lengths{};
+
+  explicit ShortStringSet(const BoundExpr& expr) {
+    if (expr.op != Op::IsIn || expr.left->type != Type::Utf8) return;
+    const auto& strings = expr.membership->strings;
+    if (strings.size() > words.size() || !std::ranges::all_of(strings, [](const auto& s) {
+          return s.size() >= 4 && s.size() <= 8;
+        })) return;
+    for (size_t i = 0; i < strings.size(); ++i) {
+      words[i] = ShortWord(strings[i]);
+      lengths[i] = strings[i].size();
+    }
+  }
+
+  bool Contains(std::string_view text) const {
+    if (text.size() < 4 || text.size() > 8) return false;
+    const auto word = ShortWord(text);
+    for (size_t i = 0; i < words.size(); ++i)
+      if (lengths[i] == text.size() && words[i] == word) return true;
+    return false;
+  }
+};
+
 // March-based Gregorian eras have 146097 days. Use wide day arithmetic
 // because Date32 extends beyond std::chrono::year's representable range.
 int64_t CivilYear(int64_t days) {
@@ -48,7 +81,21 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
     result.validity = out.validity.data();
   }
   if (decimal || left.errors || right.errors || other.errors) out.errors.assign((count + 7) / 8, 0);
+  // Borrow physical string buffers once. Arrow inputs can have unaligned
+  // offsets and sliced validity. Call this only after checking the lane.
+  const auto* offsets = left.string_column ? left.string_column->offsets.data() : nullptr;
+  const auto* bytes = left.string_column ? left.string_column->values.data() : nullptr;
+  auto text_at = [&](size_t row) -> std::string_view {
+    if (!offsets) return *ReadString(left, row);
+    int32_t bounds[2];
+    std::memcpy(bounds, offsets + (left.offset + row) * sizeof(int32_t), sizeof(bounds));
+    if (bounds[0] == bounds[1]) return {};
+    return {reinterpret_cast<const char*>(bytes) + bounds[0], size_t(bounds[1] - bounds[0])};
+  };
+  const ShortStringSet short_set(expr);
   const auto search = NativeByteSearch();
+  const auto literals = expr.op == Op::Like ? LikeLiterals::Parse(expr.text) : LikeLiterals{};
+  const auto literal_search = literals.first.empty() ? nullptr : NativeLiteralSearch();
   for (size_t j = 0; j < (selection ? selection->size() : count); ++j) {
     const auto row = selection ? (*selection)[j] : j;
     bool valid = Valid(left, row);
@@ -63,7 +110,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
         else if (decimal) {
           const auto input_type = then_arm ? expr.right->type : expr.otherwise->type;
           const auto value = ReadLane(arm, row);
-          if (input_type.scale() == expr.type.scale()) out.decimals[row] = value;
+          if (value == 0 || input_type.scale() == expr.type.scale()) out.decimals[row] = value;
           else failed = !ConvertNumeric(value, input_type, expr.type, out.decimals[row]);
         } else out.values[row] = static_cast<int64_t>(ReadLane(arm, row));
       }
@@ -72,18 +119,28 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
         case Op::Year: out.values[row] = CivilYear(static_cast<int64_t>(ReadLane(left, row))); break;
         case Op::IsIn: {
           const auto& list = *expr.membership;
-          const bool match = expr.left->type == Type::Utf8
-              ? std::ranges::binary_search(list.strings, *ReadString(left, row))
-              : std::ranges::binary_search(list.integers, static_cast<int64_t>(ReadLane(left, row)));
+          bool match;
+          if (expr.left->type == Type::Utf8) {
+            const auto text = text_at(row);
+            match = short_set.lengths[0] ? short_set.Contains(text)
+                                         : std::ranges::binary_search(list.strings, text);
+          } else {
+            match = std::ranges::binary_search(list.integers, static_cast<int64_t>(ReadLane(left, row)));
+          }
           out.values[row] = match;
           valid = match || !list.has_null;
           break;
         }
-        case Op::StartsWith: out.values[row] = ReadString(left, row)->starts_with(expr.text); break;
-        case Op::EndsWith: out.values[row] = ReadString(left, row)->ends_with(expr.text); break;
-        case Op::Contains: out.values[row] = ContainsString(*ReadString(left, row), expr.text, search); break;
-        case Op::Like: out.values[row] = LikeString(*ReadString(left, row), expr.text, search); break;
-        case Op::Substr: out.strings[row] = Substring(*ReadString(left, row), expr.value, expr.length); break;
+        case Op::StartsWith: out.values[row] = text_at(row).starts_with(expr.text); break;
+        case Op::EndsWith: out.values[row] = text_at(row).ends_with(expr.text); break;
+        case Op::Contains: out.values[row] = ContainsString(text_at(row), expr.text, search); break;
+        case Op::Like: {
+          const auto text = text_at(row);
+          out.values[row] = literal_search ? literals.Matches(text, literal_search)
+                                           : LikeString(text, expr.text, search);
+          break;
+        }
+        case Op::Substr: out.strings[row] = Substring(text_at(row), expr.value, expr.length); break;
         default: throw EngineError(ErrorCode::Internal, "unexpected scalar operation");
       }
     }

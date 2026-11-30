@@ -747,3 +747,19 @@ def test_join_intersects_range_and_column_pair_at_mask_tail(tmp_path, threads):
         build = session.from_arrow(pa.record_batch({"k": [0, 3, 8]}))
         rows = pa.table(scan.join(build, "k", how="semi").select("i").collect())
         assert rows["i"].to_pylist() == expected
+
+
+@pytest.mark.parametrize("threads", [1, 8])
+def test_plain_strings_across_batches_and_budget(tmp_path, threads):
+    values = ["", "PROMO雪", "abc\x00def", "a" * 79] * 9000
+    table = pa.table({"s": values, "id": range(len(values))})
+    path = tmp_path / "plain.parquet"
+    pq.write_table(table, path, use_dictionary=False, compression=None, row_group_size=len(values))
+    with make_runtime(cpu_threads=threads) as runtime, qe.Session(runtime) as session:
+        scan = session.scan_parquet(path)
+        assert pa.table(scan.select("s").collect())["s"].to_pylist() == values
+        with pytest.raises(qe.ResourceLimitError):
+            scan.select("s").collect(memory_limit="64 KiB")
+        assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0
+        projected = scan.filter(qe.col("id") >= len(values) - 5).select("s")
+        assert pa.table(projected.collect())["s"].to_pylist() == values[-5:]

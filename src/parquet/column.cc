@@ -642,6 +642,29 @@ Column ColumnReader::ReadStrings(uint32_t count, std::pmr::vector<int16_t>& leve
   const bool has_nulls = static_cast<uint32_t>(present) != count;
   BudgetResource scratch(budget_);
   const size_t rows = selection ? selection->size() : count;
+  if (plain_strings_ && !has_nulls && !selection) {
+    // For dense PLAIN rows the only bytes between strings are the four-byte
+    // lengths. Output offsets therefore also locate the input for the copy.
+    const auto* input = plain_strings_->data();
+    auto offsets = MutableBuffer::Allocate(budget_, (rows + 1) * sizeof(int32_t));
+    auto* ends = reinterpret_cast<int32_t*>(offsets.data());
+    ends[0] = 0;
+    for (size_t i = 0; i < rows; ++i) {
+      const auto value = TakePlainString(*plain_strings_);
+      // The entire uncompressed page already fits in an int32_t.
+      ends[i + 1] = ends[i] + static_cast<int32_t>(value.size());
+    }
+    if (count == page_left_ && !plain_strings_->empty()) Invalid("trailing PLAIN string data");
+    auto bytes = MutableBuffer::Allocate(budget_, ends[rows]);
+    auto* out = bytes.data();
+    for (size_t i = 0; i < rows; ++i) {
+      const auto length = ends[i + 1] - ends[i];
+      if (length) std::memcpy(out + ends[i], input + 4 * (i + 1) + ends[i], length);
+    }
+    rows_left_ -= count;
+    page_left_ -= count;
+    return {std::move(bytes).Freeze(), {}, 0, 0, std::move(offsets).Freeze()};
+  }
   if (plain_strings_) {
     std::pmr::vector<StringValue> values(rows, &scratch);
     size_t selected = 0;

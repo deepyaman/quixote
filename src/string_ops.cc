@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "string_ops.h"
+#include "string_search_block.h"
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -22,6 +23,56 @@ static size_t FindByteNeon(std::string_view text, char byte) {
   return i + FindByteScalar(text.substr(i), byte);
 }
 #endif
+
+#if defined(__aarch64__)
+static size_t FindLiteralNeon(std::string_view text, std::string_view needle) {
+  if (needle.empty()) return 0;
+  const auto first = vdupq_n_u8(needle.front());
+  const auto last = vdupq_n_u8(needle.back());
+  const uint8x16_t weights = {1,2,4,8,16,32,64,128,1,2,4,8,16,32,64,128};
+  return FindLiteralBlocks<16>(text, needle, [&](const char* a, const char* b) {
+    const auto x = vld1q_u8(reinterpret_cast<const uint8_t*>(a));
+    const auto y = vld1q_u8(reinterpret_cast<const uint8_t*>(b));
+    const auto bits = vandq_u8(weights, vandq_u8(vceqq_u8(x, first), vceqq_u8(y, last)));
+    return vaddv_u8(vget_low_u8(bits)) | (unsigned(vaddv_u8(vget_high_u8(bits))) << 8);
+  });
+}
+#endif
+
+LiteralSearch NativeLiteralSearch() {
+#if defined(QUIXOTE_HAS_STRING_AVX2)
+  if (__builtin_cpu_supports("avx2")) return FindLiteralAvx2;
+#elif defined(__aarch64__)
+  return FindLiteralNeon;
+#endif
+  return [](std::string_view text, std::string_view needle) { return text.find(needle); };
+}
+
+LikeLiterals LikeLiterals::Parse(std::string_view pattern) {
+  if (!pattern.starts_with('%') || !pattern.ends_with('%') ||
+      pattern.find('_') != pattern.npos) return {};
+  const auto start = pattern.find_first_not_of('%');
+  if (start == pattern.npos) return {};
+  pattern.remove_prefix(start);
+  const auto end = pattern.find('%');
+  return {pattern.substr(0, end), pattern.substr(end)};
+}
+
+bool LikeLiterals::Matches(std::string_view text, LiteralSearch search) const {
+  auto literal = first;
+  auto remaining = rest;
+  for (;;) {
+    const auto pos = search(text, literal);
+    if (pos == text.npos) return false;
+    text.remove_prefix(pos + literal.size());
+    auto start = remaining.find_first_not_of('%');
+    if (start == remaining.npos) return true;
+    remaining.remove_prefix(start);
+    auto end = remaining.find('%');
+    literal = remaining.substr(0, end);
+    remaining.remove_prefix(end);
+  }
+}
 
 ByteSearch NativeByteSearch() {
 #if defined(QUIXOTE_HAS_STRING_AVX2)

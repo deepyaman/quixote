@@ -201,3 +201,38 @@ def test_string_comparison_propagates_only_selected_errors(suppress_overflow):
         else:
             with pytest.raises(ValueError, match="overflow"):
                 q.collect(max_contexts=1)
+
+
+@pytest.mark.parametrize("threads", [1, 8])
+def test_ordered_like_literals_and_conditional_prefix(threads):
+    values = [None, "", "aba", "ababa", "abaaba", "雪aba雪aba", "aba\\aba",
+              "xxaba\x00aba", "aba%aba", "PR", "PROMO", "PROMOTION"]
+    data = pa.table({"s": ["ignored", *values]}).slice(1)
+    s = qe.col("s")
+    patterns = ["", "%", "%aba%aba%", "%雪%aba%", "%aba%%aba%", "%aba%_%aba%",
+                r"%aba%\%aba%", "%\x00%aba%", "%a%b%a%", "aba%aba"]
+    with make_runtime(cpu_threads=threads) as runtime, qe.Session(runtime) as session:
+        src = session.from_arrow(data)
+        query = src.select(*(s.like(p).alias(str(i)) for i, p in enumerate(patterns)),
+                           qe.if_else(s.starts_with("PROMO"), 17, 2).alias("amount"))
+        out = pa.table(query.collect(memory_limit="1 MiB"))
+        for i, pattern in enumerate(patterns):
+            regexp = "".join(".*" if c == "%" else "." if c == "_" else re.escape(c) for c in pattern)
+            assert out[str(i)].to_pylist() == [
+                None if v is None else bool(re.fullmatch(regexp, v, re.DOTALL)) for v in values]
+        assert out["amount"].to_pylist() == [17 if v and v.startswith("PROMO") else 2 for v in values]
+        assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0
+
+
+def test_short_string_membership_lengths_and_nulls():
+    values = ["", "\x00", "x", "xx", "xxx", "abcd", "abcdd", "abcddd", "abcdddd",
+              "abcddddd", "abcdddddd", "abcdZZZZ", "abcdZ", "雪", None]
+    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        src = session.from_arrow(pa.table({"s": ["ignored", *values]}).slice(1))
+        lists = [values[:4], values[4:8], values[6:10], values[8:12], ["abcddddd", "abcdd", "雪", None]]
+        out = pa.table(src.select(*(qe.col("s").is_in(m).alias(str(i))
+                                    for i, m in enumerate(lists))).collect())
+        for i, members in enumerate(lists):
+            assert out[str(i)].to_pylist() == [
+                None if v is None else True if v in members else None if None in members else False
+                for v in values]
