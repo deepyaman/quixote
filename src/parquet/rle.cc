@@ -124,6 +124,22 @@ void UnpackGroups(const uint8_t* data, T* out, std::size_t groups, unsigned widt
 }
 }
 
+bool DictionaryIdsValid(std::span<const uint32_t> ids, uint32_t size) noexcept {
+#if defined(QUIXOTE_HAS_RLE_AVX2) && !defined(QUIXOTE_MASKS_PORTABLE)
+  if (ids.size() >= 8 && __builtin_cpu_supports("avx2")) return DictionaryIdsValidAvx2(ids, size);
+#elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(QUIXOTE_MASKS_PORTABLE)
+  if (ids.size() >= 4) {
+    auto maximum = vdupq_n_u32(0);
+    do {
+      maximum = vmaxq_u32(maximum, vld1q_u32(ids.data()));
+      ids = ids.subspan(4);
+    } while (ids.size() >= 4);
+    if (vmaxvq_u32(maximum) >= size) return false;
+  }
+#endif
+  return std::ranges::all_of(ids, [size](auto id) { return id < size; });
+}
+
 void RleDecoder::Reset(std::span<const uint8_t> data, unsigned width) {
   if (width > 32) Invalid("invalid Parquet bit width");
   input_ = data;

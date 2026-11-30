@@ -524,6 +524,17 @@ def test_predicate_first_skips_unmatched_payload(tmp_path):
         assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0
 
 
+def test_negated_string_conjunct_preserves_group_pruning(tmp_path):
+    path = tmp_path / "negated-string.parquet"
+    pq.write_table(pa.table({"s": ["ok", "no"] * 2, "id": [0, 1, 2, 3]}), path,
+                   row_group_size=2, use_dictionary=False, compression="NONE")
+    corrupt_data_page(path, 0, 0)
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        scan = session.scan_parquet(str(path))
+        keep = (qe.col("id") >= 2) & ~qe.col("s").starts_with("n")
+        assert pa.table(scan.filter(keep).select("id").collect()).to_pydict() == {"id": [2]}
+
+
 @pytest.mark.parametrize("dictionary", [False, True])
 @pytest.mark.parametrize("width", [pa.int32(), pa.int64()])
 def test_deferred_mismatched_page_boundaries(tmp_path, dictionary, width):
@@ -571,7 +582,7 @@ def test_impossible_intersection_without_statistics(tmp_path):
 
 def test_checked_filter_error_precedes_pruning(tmp_path):
     path = tmp_path / "checked.parquet"
-    pq.write_table(pa.table({"x": [2**40, 0], "key": [7, 7]}), path, compression="NONE")
+    pq.write_table(pa.table({"x": [2**40, 0], "key": [7, 7], "s": ["run", "run"]}), path, compression="NONE")
     with make_runtime() as runtime, qe.Session(runtime) as session:
         scan = session.scan_parquet(str(path))
         checked = qe.col("x").cast(qe.Type.int32) == qe.lit(0).cast(qe.Type.int32)
@@ -580,6 +591,8 @@ def test_checked_filter_error_precedes_pruning(tmp_path):
             scan.filter(checked).filter(no_match).collect()
         with pytest.raises(ValueError):
             scan.filter(no_match & checked).collect()
+        with pytest.raises(ValueError):
+            scan.filter(((qe.col("s") == "skip") & no_match) & checked).collect()
         assert pa.table(scan.filter(no_match).filter(checked).collect()).num_rows == 0
 
 
@@ -619,3 +632,93 @@ def test_decimal_dictionary_falls_back_to_full_width_plain(tmp_path):
         assert pa.table(scan.collect()).column("d").to_pylist() == values
         keep = scan.filter(qe.col("d") >= Decimal(2**40))
         assert pa.table(keep.collect()).column("d").to_pylist() == values[16000:]
+
+
+@pytest.mark.parametrize("dictionary", [False, True, ["mode"]])
+def test_scan_string_conjuncts(tmp_path, dictionary):
+    path = tmp_path / "string-predicates.parquet"
+    n = 17003
+    mode = [None if i % 17 == 0 else "mode%03d" % (i % 123) for i in range(n)]
+    flag = [None if i % 7 == 0 else ("skip" if i % 3 else "keep") for i in range(n)]
+    pq.write_table(pa.table({"mode": mode, "flag": flag, "id": range(n)}), path,
+                   use_dictionary=dictionary, compression="NONE", row_group_size=9001,
+                   write_statistics=False, max_rows_per_page=317)
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime, query_memory_limit="4 MiB") as session:
+        scan = session.scan_parquet(str(path))
+        m, f = qe.col("mode"), qe.col("flag")
+        cases = [(m == "mode031", lambda s: s == "mode031"),
+                 (m != "mode092", lambda s: s != "mode092"),
+                 (m.is_in(["mode031", "mode092", None]), lambda s: s in ("mode031", "mode092")),
+                 (~m.is_in(["mode031", None]), lambda s: False),
+                 (m.starts_with("mode1"), lambda s: s.startswith("mode1")),
+                 (m.ends_with("7"), lambda s: s.endswith("7")),
+                 (m.contains("01"), lambda s: "01" in s),
+                 (~m.like("mode_2%"), lambda s: s[5] != "2")]
+        for expr, match in cases:
+            chosen = [i for i in range(n) if mode[i] is not None and match(mode[i]) and flag[i] == "keep"]
+            query = scan.filter(expr & (f == "keep")).select("mode", "flag", "id")
+            assert pa.table(query.collect(max_contexts=2)).to_pydict() == {
+                "mode": [mode[i] for i in chosen], "flag": [flag[i] for i in chosen], "id": chosen}
+
+
+@pytest.mark.parametrize("dictionary", [True, ["s"]])
+def test_dictionary_conjunction_fits_without_expanding_strings(tmp_path, dictionary):
+    path = tmp_path / "long-dictionary.parquet"
+    text = "y" * 2048
+    n = 32769
+    pq.write_table(pa.table({"s": [text, "other", None] * (n // 3), "f": ["keep"] * n,
+                             "id": range(n)}), path, compression="NONE", use_dictionary=dictionary,
+                   row_group_size=n, write_statistics=False)
+    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime, query_memory_limit="3 MiB") as session:
+        scan = session.scan_parquet(str(path))
+        query = scan.filter((qe.col("s") == text) & qe.col("f").starts_with("k")).select("id")
+        assert pa.table(query.collect(max_contexts=1)).column("id").to_pylist() == list(range(0, n, 3))
+
+
+def test_filtered_scan_channel_keeps_row_order_at_limit(tmp_path):
+    path = tmp_path / "ordered-filter.parquet"
+    ids = list(range(100003))
+    flags = ["keep" if i % 5 else "drop" for i in ids]
+    pq.write_table(pa.table({"flag": flags, "id": ids, "k": [i % 3 for i in ids]}), path, row_group_size=16001,
+                   max_rows_per_page=2001, use_dictionary=["flag"], compression="zstd")
+    with make_runtime(cpu_threads=4) as runtime, qe.Session(runtime, query_memory_limit="8 MiB") as session:
+        scan = session.scan_parquet(str(path))
+        keys = session.from_arrow(pa.record_batch({"k": [1, 2]}))
+        selected = scan.filter(qe.col("flag") == "keep").select("id", "k")
+        plan = selected.join(keys, "k", how="semi").limit(37119).select("id")
+        with plan.stream(max_contexts=4) as stream:
+            result = pa.RecordBatchReader.from_stream(stream).read_all()
+        assert result.column("id").to_pylist() == [i for i in ids if i % 5 and i % 3][:37119]
+        assert runtime.stats()["working_live_bytes"] == 0
+
+
+def test_filter_same_dictionary_column_twice(tmp_path):
+    path = tmp_path / "repeated-column.parquet"
+    long = "a" * 2048
+    strings = [long, "ab", "", None] * 8193
+    pq.write_table(pa.table({"s": strings, "id": range(len(strings))}), path,
+                   compression="NONE", use_dictionary=["s"], write_statistics=False)
+    with make_runtime() as runtime, qe.Session(runtime, query_memory_limit="3 MiB") as session:
+        s = qe.col("s")
+        selected = session.scan_parquet(str(path)).filter(s.starts_with("a") & ~s.ends_with("b"))
+        assert pa.table(selected.select("id").collect()).column("id").to_pylist() == list(range(0, len(strings), 4))
+
+
+@pytest.mark.parametrize("threads", [1, 8])
+def test_join_intersects_dictionary_conjuncts_before_payload(tmp_path, threads):
+    path = tmp_path / "join-predicates.parquet"
+    pq.write_table(pa.table({
+        "key": [2, 4, 6, 9, 7, 4, None, 7],
+        "mode": ["AIR", "ROAD", "RAIL", "AIR", "AIR", "AIR", "AIR", "AIR"],
+        "flag": ["yes", "yes", "yes", "no", "yes", None, "yes", "yes"],
+        "payload": list(range(8)),
+    }), path, row_group_size=4, use_dictionary=["mode", "flag"], compression="NONE")
+    # The first group passes the join's min/max test. Different rows pass
+    # the build-key and string predicates, so its payload must stay unread.
+    corrupt_data_page(path, 0, 3)
+    with make_runtime(cpu_threads=threads) as runtime, qe.Session(runtime) as session:
+        scan = session.scan_parquet(str(path))
+        selected = scan.filter(qe.col("mode").starts_with("A") & (qe.col("flag") == "yes"))
+        build = session.from_arrow(pa.record_batch({"key": [4, 7]}))
+        query = selected.join(build, "key", how="semi").select("payload")
+        assert pa.table(query.collect(max_contexts=threads)).column("payload").to_pylist() == [4, 7]

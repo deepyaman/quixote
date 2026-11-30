@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "range_selection.h"
+#include "scan_predicate.h"
+#include <algorithm>
 #include <bit>
+#include "string_ops.h"
+#include "quixote/error.h"
 
 namespace quixote::detail {
 namespace {
@@ -59,6 +62,88 @@ bool AddComparison(const BoundExpr& expr, std::span<const Column> input, uint64_
 }
 }
 
+std::optional<StringPredicate> StringPredicate::Bind(const BoundExpr& predicate) {
+  const auto* e = &predicate;
+  bool negate = false;
+  while (e->op == Op::Not) {
+    negate = !negate;
+    e = e->left.get();
+  }
+  if (!e->left) return {};
+  auto* column = e->left.get();
+  switch (e->op) {
+    case Op::Equal: case Op::NotEqual: {
+      auto* literal = e->right.get();
+      if (column->op == Op::Literal) std::swap(column, literal);
+      if (literal->op != Op::Literal) return {};
+      break;
+    }
+    case Op::IsIn: case Op::StartsWith: case Op::EndsWith: case Op::Contains: case Op::Like: break;
+    default: return {};
+  }
+  if (column->op != Op::Column || column->type != Type::Utf8) return {};
+  return StringPredicate{e, column->column, negate};
+}
+
+bool StringPredicate::Matches(std::string_view text) const {
+  bool match;
+  switch (expr->op) {
+    case Op::Equal: case Op::NotEqual:
+      match = text == (expr->right->op == Op::Literal ? expr->right : expr->left)->text;
+      if (expr->op == Op::NotEqual) match = !match;
+      break;
+    case Op::IsIn:
+      match = std::ranges::binary_search(expr->membership->strings, text);
+      if (!match && expr->membership->has_null) return false;
+      break;
+    case Op::StartsWith: match = text.starts_with(expr->text); break;
+    case Op::EndsWith: match = text.ends_with(expr->text); break;
+    case Op::Contains: match = ContainsString(text, expr->text, NativeByteSearch()); break;
+    case Op::Like: match = LikeString(text, expr->text, NativeByteSearch()); break;
+    default: throw EngineError(ErrorCode::Internal, "invalid dictionary predicate");
+  }
+  return match != negate;
+}
+
+// An AND evaluates both arms on every input row. Splitting it into filters
+// evaluates later arms on survivors only, so keep checked expressions intact.
+bool IsNonThrowingScanExpr(const BoundExpr& e) {
+  switch (e.op) {
+    case Op::Column: case Op::Literal: return true;
+    case Op::Cast:
+      return e.type == Type::Int32 && e.left->op == Op::Literal && e.left->type == Type::Int64 &&
+             e.left->value >= INT32_MIN && e.left->value <= INT32_MAX;
+    case Op::Equal: case Op::NotEqual: case Op::Less: case Op::LessEqual:
+    case Op::And: case Op::Or: case Op::Not: case Op::IsNull: case Op::IsNotNull:
+    case Op::StartsWith: case Op::EndsWith: case Op::Contains: case Op::Like: case Op::IsIn:
+      return IsNonThrowingScanExpr(*e.left) && (!e.right || IsNonThrowingScanExpr(*e.right));
+    default: return false;
+  }
+}
+
+void SplitScanConjunctions(BoundPlan& plan) {
+  auto split = [](const auto& expr) { return expr->op == Op::And && IsNonThrowingScanExpr(*expr); };
+  if (std::ranges::none_of(plan.predicates, split)) return;
+  auto predicates = std::move(plan.predicates);
+  plan.predicates.clear();
+  auto append = [&](auto&& self, const auto& expr) -> void {
+    if (expr->op == Op::And) {
+      self(self, expr->left);
+      self(self, expr->right);
+    } else plan.predicates.push_back(expr);
+  };
+  for (const auto& expr : predicates) {
+    if (!split(expr)) {
+      plan.predicates.push_back(expr);
+      continue;
+    }
+    auto begin = plan.predicates.size();
+    append(append, expr);
+    std::stable_partition(plan.predicates.begin() + begin, plan.predicates.end(),
+        [](const auto& term) { return StringPredicate::Bind(*term).has_value(); });
+  }
+}
+
 std::optional<size_t> SelectColumnPairs(const BoundExpr& expr, std::span<const Column> input,
     uint64_t begin, uint64_t count, std::span<uint32_t> output, bool all_rows) {
   struct Pair {
@@ -111,10 +196,11 @@ std::optional<size_t> SelectColumnPairs(const BoundExpr& expr, std::span<const C
   return used;
 }
 
-FilterRanges BindRanges(const BoundPlan& plan, std::span<const Column> input, uint64_t begin) {
+FilterRanges BindScanRanges(std::span<const std::shared_ptr<const BoundExpr>> predicates,
+                        std::span<const Column> input, uint64_t begin) {
   FilterRanges ranges;
   std::array<size_t, 4> indices{};
-  for (const auto& expr : plan.predicates) {
+  for (const auto& expr : predicates) {
     // An AND with an unsupported sibling must still evaluate the entire
     // expression, including any arithmetic errors, on its original input.
     if (expr->op == Op::And) {
@@ -125,5 +211,8 @@ FilterRanges BindRanges(const BoundPlan& plan, std::span<const Column> input, ui
     ++ranges.predicates;
   }
   return ranges;
+}
+FilterRanges BindRanges(const BoundPlan& plan, std::span<const Column> input, uint64_t begin) {
+  return BindScanRanges(plan.predicates, input, begin);
 }
 }

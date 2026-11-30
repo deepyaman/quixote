@@ -412,7 +412,7 @@ bool UsesInt32Lanes(Type type, const Column& column) {
 std::span<const uint32_t> SelectRows(KernelScratch& scratch, const BoundPlan& plan,
     std::span<const Column> input,
     uint64_t begin, uint64_t count, std::pmr::vector<uint32_t>& selection,
-    std::optional<size_t> first_predicate_matches) {
+    std::optional<SelectedPrefix> prefix) {
   if (plan.predicates.empty() || count == 0) return {};
   if (selection.size() < count) {
     // Discard old indices and reserve directly; growth must not double scratch capacity.
@@ -420,16 +420,16 @@ std::span<const uint32_t> SelectRows(KernelScratch& scratch, const BoundPlan& pl
     selection.reserve(count);
     selection.resize(count);
   }
-  uint64_t active = first_predicate_matches.value_or(count);
+  uint64_t active = prefix ? prefix->rows : count;
   if (!active) return {};
-  bool first = !first_predicate_matches;
+  bool first = !prefix;
   const auto ranges = first ? BindRanges(plan, input, begin) : FilterRanges{};
   if (ranges.size) {
     active = SelectRanges(ranges.view(), count, reinterpret_cast<std::byte*>(selection.data()));
     if (!active) return {};
     first = false;
   }
-  for (const auto& predicate : std::span(plan.predicates).subspan(first_predicate_matches ? 1 : ranges.predicates)) {
+  for (const auto& predicate : std::span(plan.predicates).subspan(prefix ? prefix->predicates : ranges.predicates)) {
     if (auto matched = SelectColumnPairs(*predicate, input, begin, count,
                                         std::span(selection).first(active), first)) {
       active = *matched;

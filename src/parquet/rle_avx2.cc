@@ -32,6 +32,19 @@ void UnpackIndicesAvx2(const uint8_t* input, uint32_t* output, size_t groups, un
   }
 }
 
+bool DictionaryIdsValidAvx2(std::span<const uint32_t> ids, uint32_t size) noexcept {
+  auto maximum = _mm256_setzero_si256();
+  while (ids.size() >= 8) {
+    maximum = _mm256_max_epu32(maximum, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ids.data())));
+    ids = ids.subspan(8);
+  }
+  const auto bound = _mm256_set1_epi32(size);
+  auto invalid = _mm256_cmpeq_epi32(_mm256_max_epu32(maximum, bound), maximum);
+  if (_mm256_movemask_epi8(invalid)) return false;
+  for (auto id : ids) if (id >= size) return false;
+  return true;
+}
+
 void GatherAvx2(const std::byte* dictionary, const uint32_t* indices, std::byte* output,
                 size_t count, unsigned width) {
   size_t i = 0;

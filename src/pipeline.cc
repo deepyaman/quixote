@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "join.h"
 #include "runtime_filter.h"
+#include "scan_predicate.h"
 #include "sort.h"
 #include "kernels_ext.h"
 #include "task_trace.h"
@@ -106,7 +107,10 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       : resource_(std::move(resource)), budget_(std::move(budget)), input_(std::move(input)),
         plan_(std::move(plan)), output_(std::move(output)), collect_(collect),
         locals_(resource_.get()), groups_(plan_->keys.empty() ? 0 : contexts, resource_.get()),
-        runtime_filters_(resource_.get()), ordered_(contexts, resource_.get()),
+        runtime_filters_(resource_.get()),
+        scan_ahead_(contexts > 1 && input_->scan && projection.filtering && output_->internal_sink &&
+                    !plan_->aggregate && !plan_->row_limit),
+        ordered_(scan_ahead_ ? CheckedSize(contexts, 2) : contexts, resource_.get()),
         collected_resource_(std::make_shared<BudgetResource>(budget_)),
         collected_(collected_resource_.get()) {
     locals_.reserve(contexts);
@@ -172,6 +176,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   InvokeResult InvokeBatch(QueryState& query, std::size_t index, uint64_t& remaining,
                            ScanWork& scan_work) {
     std::optional<Work> work;
+    size_t slot = index;
     std::span<const Column> columns;
     Selection selection;
     uint64_t begin = 0, count = 0;
@@ -205,7 +210,10 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       }
       if (!plan_->aggregate) {
         std::lock_guard output_lock(output_->mutex);
-        if (!ordered_.available(index) || ordered_.full(output_->batch ? 1 : 0))
+        // A later row group may finish its first page before the preceding
+        // group. Allow one more filtered batch per context in a staged scan.
+        if (scan_ahead_ && !ordered_.available(slot)) slot += locals_.size();
+        if (!ordered_.available(slot) || ordered_.full(output_->batch ? 1 : 0))
           return output_->batch ? InvokeResult::OutputBlocked : InvokeResult::Waiting;
       }
       if (scan_) {
@@ -213,7 +221,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       } else {
         work = Acquire(query, index);
         if (!work) return eof_ && active_ == 0 ? InvokeResult::Ready : InvokeResult::Waiting;
-        if (!plan_->aggregate) ordered_.Reserve(index, next_ordinal_++, 1);
+        if (!plan_->aggregate) ordered_.Reserve(slot, next_ordinal_++, 1);
       }
       ++active_;
     }
@@ -232,8 +240,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       if (next.status == ScanStatus::Skipped) {
         std::lock_guard lock(mutex_);
         if (!plan_->aggregate) {
-          ordered_.Reserve(index, next.ordinal, next.rows);
-          ordered_.Publish(index, {});
+          ordered_.Reserve(slot, next.ordinal, next.rows);
+          ordered_.Publish(slot, {});
         }
         --active_;
         remaining -= std::min(remaining, next.rows);
@@ -261,7 +269,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       columns = next.columns;
       if (!plan_->aggregate) {
         std::lock_guard lock(mutex_);
-        ordered_.Reserve(index, next.ordinal, count);
+        ordered_.Reserve(slot, next.ordinal, count);
       }
       remaining -= count;
       bool borrowed_output = false;
@@ -314,7 +322,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     }
     {
       std::lock_guard lock(mutex_);
-      if (!plan_->aggregate) ordered_.Publish(index, std::move(result));
+      if (!plan_->aggregate) ordered_.Publish(slot, std::move(result));
       --active_;
       // Finite scalar input needs no later invocation to discover EOF.
       if (collect_ && input_->table && plan_->aggregate && groups_.empty() &&
@@ -592,6 +600,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   bool merged_ = false;
   std::unique_ptr<ScanState> scan_;
   std::pmr::vector<ScanKeyFilter> runtime_filters_;
+  const bool scan_ahead_;
   OrderedBatches ordered_;
   std::shared_ptr<BudgetResource> collected_resource_;
   std::pmr::vector<Batch> collected_;
@@ -622,6 +631,7 @@ static PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::sha
   auto lazy = std::make_shared<LazyPipeline>();
   if (input->scan) {
     auto bound = std::make_shared<BoundPlan>(*plan);
+    SplitScanConjunctions(*bound);
     lazy->projection = PruneInput(*bound);
     lazy->projection.predicates = bound->predicates;
     lazy->projection.preserve_storage = output->internal_sink;
@@ -679,23 +689,13 @@ std::shared_ptr<OutputState> Channel() {
 }
 // Pruning can suppress evaluation of both predicates and projected payloads.
 // Cross only a single non-throwing projection/filter stage on the file input.
-bool SafeProbeExpression(const BoundExpr& e) {
-  switch (e.op) {
-    case Op::Column: case Op::Literal: return true;
-    case Op::And: case Op::Or: case Op::Equal: case Op::NotEqual: case Op::Less: case Op::LessEqual:
-    case Op::Not: case Op::IsNull: case Op::IsNotNull: case Op::IsIn:
-      return SafeProbeExpression(*e.left) && (!e.right || SafeProbeExpression(*e.right));
-    default: return false;
-  }
-}
-
 std::shared_ptr<JoinFilters> BindRuntimeFilters(const JoinPlan& join) {
   const auto& plan = *join.left.plan;
   if ((join.type != JoinType::Inner && join.type != JoinType::LeftSemi) ||
       !join.left.input->scan || plan.upstream || plan.aggregate || plan.row_limit || !plan.order.empty())
     return {};
-  for (const auto& expr : plan.predicates) if (!SafeProbeExpression(*expr)) return {};
-  for (const auto& expr : plan.values) if (!SafeProbeExpression(*expr)) return {};
+  for (const auto& expr : plan.predicates) if (!IsNonThrowingScanExpr(*expr)) return {};
+  for (const auto& expr : plan.values) if (!IsNonThrowingScanExpr(*expr)) return {};
   std::shared_ptr<JoinFilters> filters;
   for (size_t k = 0; k < join.left_keys.size(); ++k) {
     const auto& e = *plan.values[join.left_keys[k]];

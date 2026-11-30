@@ -5,12 +5,15 @@
 #include <span>
 
 namespace quixote::detail::parquet_scan {
+bool DictionaryIdsValid(std::span<const uint32_t> ids, uint32_t size) noexcept;
+
 // Parquet hybrid RLE, with non-owning input retained by the column's page lease.
 class RleDecoder {
  public:
   void Reset(std::span<const uint8_t> data, unsigned width);
   void Read(std::span<uint32_t> out);
   void Read(std::span<int16_t> out);
+  unsigned width() const { return width_; }
   bool ConsumeRepeated(uint32_t value, uint32_t count);
  private:
   void NextRun();

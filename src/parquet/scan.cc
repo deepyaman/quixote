@@ -3,6 +3,7 @@
 #include "batch.h"
 #include "file.h"
 #include "column.h"
+#include "utf8.h"
 #include "file_metadata.h"
 #include "range_selection.h"
 #include "runtime_filter.h"
@@ -89,11 +90,12 @@ struct ColumnCursor {
 };
 struct Context {
   Context(const std::shared_ptr<QueryBudget>& budget, std::pmr::memory_resource* resource)
-      : decoder(budget), columns(resource), levels(resource), indices(resource), filters(resource), output(resource) {}
+      : decoder(budget), columns(resource), levels(resource), indices(resource), mask(resource), filters(resource), output(resource) {}
   ZstdDecoder decoder;
   std::pmr::vector<ColumnCursor> columns;
   std::pmr::vector<int16_t> levels;
   std::pmr::vector<uint32_t> indices;
+  std::pmr::vector<uint64_t> mask;
   std::pmr::vector<Column> filters, output;
   std::size_t group = 0;
   int64_t row = 0, payload_row = 0;
@@ -127,6 +129,7 @@ class State final : public ScanState {
   }
 #endif
  private:
+  SelectedPrefix SelectDictionaryRows(Context&, uint32_t count, std::pmr::vector<uint32_t>&);
   ScanStatus Prepare(QueryState&, Context&, std::size_t index, std::span<ColumnCursor>, ScanWork&, uint64_t skip_rows = 0);
   std::span<const Column> ReadOutput(Context&, uint32_t rows, std::span<ColumnReader::ReadBuffers> = {});
 #if defined(__APPLE__)
@@ -140,7 +143,11 @@ class State final : public ScanState {
   BudgetResource resource_;
   std::pmr::vector<std::size_t> selected_, output_columns_;
   std::size_t eager_columns_;
-  const BoundExpr* membership_ = nullptr;
+  std::pmr::vector<StringPredicate> dictionary_filters_;
+  std::pmr::vector<std::span<const StringPredicate>> column_terms_;
+  bool EncodedFilter(const Context& ctx, size_t c) const {
+    return !column_terms_[c].empty() && ctx.columns[c].reader.HasDictionaryIds();
+  }
   std::pmr::vector<Context> contexts_;
   bool preserve_storage_;
   std::atomic<std::size_t> next_group_{0};
@@ -204,7 +211,7 @@ class Plan final : public ScanPlan {
 State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
     const ScanProjection& projection, std::size_t contexts)
     : plan_(plan), predicates_(projection.predicates), budget_(std::move(budget)), resource_(budget_),
-      selected_(&resource_), output_columns_(&resource_), contexts_(&resource_),
+      selected_(&resource_), output_columns_(&resource_), dictionary_filters_(&resource_), column_terms_(&resource_), contexts_(&resource_),
       preserve_storage_(projection.preserve_storage) {
   const auto& eager = projection.filtering ? projection.filters : projection.outputs;
   selected_.assign(eager.begin(), eager.end());
@@ -214,19 +221,32 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
     output_columns_.push_back(found - selected_.begin());
     if (found == selected_.end()) selected_.push_back(c);
   }
-  // Keep the leading membership column as dictionary IDs until hydration.
-  // Other predicates on that column need the ordinary UTF-8 view.
-  if (!projection.predicates.empty()) {
-    const auto& first = *projection.predicates.front();
-    if (first.op == Op::IsIn && first.left->op == Op::Column && first.left->type == Type::Utf8) {
-      auto uses_column = [&](auto&& self, const BoundExpr* e) -> bool {
-        if (!e) return false;
-        if (e->op == Op::Column) return e->column == first.left->column;
-        return self(self, e->left.get()) || self(self, e->right.get()) || self(self, e->otherwise.get());
-      };
-      if (std::ranges::none_of(projection.predicates.subspan(1),
-            [&](const auto& e) { return uses_column(uses_column, e.get()); })) membership_ = &first;
+  // Encoded columns can remain IDs through selection only when the remaining
+  // predicates do not need a UTF-8 view of them.
+  for (const auto& expr : predicates_) {
+    auto filter = StringPredicate::Bind(*expr);
+    if (!filter) break;
+    dictionary_filters_.push_back(*filter);
+  }
+  if (!dictionary_filters_.empty()) {
+    std::ranges::sort(dictionary_filters_, {}, &StringPredicate::column);
+    column_terms_.resize(eager_columns_);
+    for (size_t first = 0; first < dictionary_filters_.size();) {
+      const auto c = dictionary_filters_[first].column;
+      size_t end = first + 1;
+      while (end < dictionary_filters_.size() && dictionary_filters_[end].column == c) ++end;
+      column_terms_[c] = std::span(dictionary_filters_).subspan(first, end - first);
+      first = end;
     }
+    auto need_strings = [&](auto&& self, const BoundExpr* e) -> void {
+      if (!e) return;
+      if (e->op == Op::Column) column_terms_[e->column] = {};
+      self(self, e->left.get());
+      self(self, e->right.get());
+      self(self, e->otherwise.get());
+    };
+    for (const auto& expr : predicates_.subspan(dictionary_filters_.size()))
+      need_strings(need_strings, expr.get());
   }
   if (ContradictoryRanges(projection)) next_group_ = plan.metadata.groups.size();
   contexts_.reserve(contexts);
@@ -490,20 +510,19 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
     if (status != ScanStatus::Ready) return {status, {}, 0};
     const auto count = page_rows(eager, std::min<uint64_t>(max_rows, group.rows - context.row));
     context.filters.reserve(filters.size());
-    std::optional<size_t> first_matches;
-    context.dictionary_filter = deferred && membership_ && filters[membership_->left->column].reader.SmallStringDictionary();
+    std::optional<SelectedPrefix> prefix;
+    context.dictionary_filter = deferred &&
+        std::ranges::any_of(dictionary_filters_, [&](const auto& p) {
+          return EncodedFilter(context, p.column);
+        });
+    if (context.dictionary_filter) context.mask.assign((count + 63) / 64, UINT64_MAX);
     for (size_t i = 0; i < filters.size(); ++i) {
       auto& reader = filters[i].reader;
-      if (context.dictionary_filter && i == membership_->left->column) {
-        if (work.selection->size() < count) {
-          work.selection->clear();
-          work.selection->reserve(count);
-          work.selection->resize(count);
-        }
-        context.filters.push_back(reader.ReadMembership(count, *membership_->membership,
-            context.levels, *work.selection, first_matches.emplace()));
-      } else context.filters.push_back(reader.Read(count, context.levels));
+      if (context.dictionary_filter && EncodedFilter(context, i))
+        context.filters.push_back(reader.FilterDictionary(count, column_terms_[i], context.levels, context.mask));
+      else context.filters.push_back(reader.Read(count, context.levels));
     }
+    if (context.dictionary_filter) prefix = SelectDictionaryRows(context, count, *work.selection);
     if (!deferred) {
       context.row += count;
       return {ScanStatus::Ready, context.filters, count, group.ordinal + context.row - count};
@@ -514,7 +533,7 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
     context.matches = {};
     if (!context.fused) {
       auto selected = SelectRows(*work.scratch, *work.filter_plan, context.filters, 0, count,
-                                 *work.selection, first_matches);
+                                 *work.selection, prefix);
       auto matches = selected.size();
       if (!work.runtime_filters.empty()) {
         matches = SelectBuildKeys(work.runtime_filters, context.filters, selected_, plan_.metadata, count,
@@ -571,6 +590,42 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
     return {ScanStatus::Ready, context.filters, count, ordinal, survivors};
   }
   return {ScanStatus::Ready, context.filters, count, ordinal, selected};
+}
+
+SelectedPrefix State::SelectDictionaryRows(Context& context, uint32_t count,
+    std::pmr::vector<uint32_t>& selection) {
+  if (selection.size() < count) {
+    selection.clear();
+    selection.reserve(count);
+    selection.resize(count);
+  }
+  // Dictionary encoding can fall back to plain independently by column
+  // and page. Evaluate the remaining prefix terms on the surviving rows.
+  for (const auto& p : dictionary_filters_) {
+    if (EncodedFilter(context, p.column)) continue;
+    const auto& values = context.filters[p.column];
+    for (size_t i = 0; i < context.mask.size(); ++i) {
+      auto word = context.mask[i];
+      while (word) {
+        const auto bit = std::countr_zero(word);
+        auto text = StringAt(values, i * 64 + bit);
+        if (!text || !p.Matches(*text)) context.mask[i] &= ~(uint64_t{1} << bit);
+        word &= word - 1;
+      }
+    }
+  }
+  auto ranges = BindScanRanges(predicates_.subspan(dictionary_filters_.size()), context.filters, 0);
+  size_t matches = 0;
+  for (size_t i = 0; i < context.mask.size(); ++i) {
+    auto word = context.mask[i];
+    const auto lanes = std::min<size_t>(64, count - 64 * i);
+    for (const auto& range : ranges.view()) word &= RangeMask(range, 64 * i, lanes);
+    while (word) {
+      selection[matches++] = 64 * i + std::countr_zero(word);
+      word &= word - 1;
+    }
+  }
+  return {dictionary_filters_.size() + ranges.predicates, matches};
 }
 
 ScanStatus State::Prepare(QueryState& query, Context& context, std::size_t index,
@@ -704,7 +759,7 @@ ScanOutput State::Hydrate(std::size_t index, uint32_t rows,
   }
   if (context.dictionary_filter) compact = true;
   for (auto c : output_columns_) {
-    if (context.dictionary_filter && c == membership_->left->column) {
+    if (context.dictionary_filter && c < eager_columns_ && EncodedFilter(context, c)) {
       output.push_back(context.columns[c].reader.GatherDictionary(context.filters[c], selection));
     } else if (c < eager_columns_) {
       output.push_back(!compact || selection.size() == rows ? context.filters[c] :

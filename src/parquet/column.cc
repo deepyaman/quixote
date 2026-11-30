@@ -331,12 +331,8 @@ void ColumnReader::ReadValues(Word* out, int count) {
 
 void ColumnReader::ReadIndices(std::span<uint32_t> out) {
   indices_.Read(out);
-  const auto size = dictionary_size_;
-  // Reduce all lanes before branching, so valid packed runs can be checked
-  // with the compiler's native unsigned vector comparison.
-  uint32_t invalid = 0;
-  for (auto id : out) invalid |= uint32_t(id >= size);
-  if (invalid)
+  // The RLE decoder validates its bit width, including repeated runs.
+  if ((uint64_t{1} << indices_.width()) > dictionary_size_ && !DictionaryIdsValid(out, dictionary_size_))
     Invalid("Parquet dictionary index out of bounds");
 }
 
@@ -478,6 +474,16 @@ Column ColumnReader::ReadSelectedTyped(uint32_t count, std::span<const uint32_t>
   }
   uint32_t consumed = 0;
   VisitDecoder<Word>(encoding_, [&](auto decode) {
+    if (!has_nulls && !delta_active_) {
+      const auto width = encoding_.bytes;
+      if (plain_) {
+        const auto* base = reinterpret_cast<const std::byte*>(plain_);
+        for (auto row : selection) decoded[selected++] = decode(base + size_t(row) * width);
+      } else {
+        for (auto row : selection) decoded[selected++] = decode(dictionary + size_t(indices[row]) * width);
+      }
+      return;
+    }
     auto gather = [&](uint32_t row, int packed, bool valid) {
       if (selected == selection.size() || selection[selected] != row) return;
       Word value = 0;
@@ -574,8 +580,8 @@ Column ColumnReader::DecodeStringPage(std::span<const uint8_t> data, uint32_t ro
   return {std::move(values).Freeze(), {}, 0, 0, std::move(offsets).Freeze()};
 }
 
-Column ColumnReader::ReadMembership(uint32_t rows, const InList& list, std::pmr::vector<int16_t>& levels,
-    std::span<uint32_t> selection, size_t& matches) {
+Column ColumnReader::FilterDictionary(uint32_t rows, std::span<const StringPredicate> predicates,
+    std::pmr::vector<int16_t>& levels, std::span<uint64_t> matches) {
   const uint32_t present = ReadLevels(rows, levels);
   auto values = MutableBuffer::Allocate(budget_, rows * sizeof(uint32_t));
   auto* ids = reinterpret_cast<uint32_t*>(values.data());
@@ -584,17 +590,22 @@ Column ColumnReader::ReadMembership(uint32_t rows, const InList& list, std::pmr:
     auto packed = present;
     for (auto i = rows; i-- > 0;) ids[i] = levels[i] ? ids[--packed] : UINT32_MAX;
   }
-  uint32_t members = 0;
-  for (uint32_t i = 0; i < dictionary_size_; ++i)
-    if (std::ranges::binary_search(list.strings, *StringAt(string_dictionary_, i))) members |= 1u << i;
-  matches = 0;
-  for (uint32_t i = 0; i < rows; i += 64) {
-    auto mask = DictionaryMask(values.data() + 4*i, std::min(64u, rows - i), members);
-    while (mask) {
-      selection[matches++] = i + std::countr_zero(mask);
-      mask &= mask - 1;
+  // Each reader owns one dictionary for this column in its row group.
+  const size_t words = std::max<size_t>(1, (uint64_t(dictionary_size_) + 31) / 32);
+  if (!dictionary_matches_.size()) {
+    auto bits = MutableBuffer::Allocate(budget_, words * sizeof(uint32_t));
+    auto* set = reinterpret_cast<uint32_t*>(bits.data());
+    std::fill_n(set, words, 0);
+    for (uint32_t i = 0; i < dictionary_size_; ++i) {
+      const auto text = *StringAt(string_dictionary_, i);
+      if (std::ranges::all_of(predicates, [text](const auto& p) { return p.Matches(text); }))
+        set[i >> 5] |= 1u << (i & 31);
     }
+    dictionary_matches_ = std::move(bits).Freeze();
   }
+  std::span members(reinterpret_cast<const uint32_t*>(dictionary_matches_.data()), words);
+  for (uint32_t i = 0; i < rows; i += 64)
+    matches[i / 64] &= DictionaryMask(values.data() + 4*i, std::min(64u, rows - i), members);
   page_left_ -= rows;
   rows_left_ -= rows;
   return {std::move(values).Freeze()};
@@ -602,7 +613,26 @@ Column ColumnReader::ReadMembership(uint32_t rows, const InList& list, std::pmr:
 
 Column ColumnReader::GatherDictionary(const Column& column, std::span<const uint32_t> selected) {
   const auto* ids = reinterpret_cast<const uint32_t*>(column.values.data()) + column.offset;
-  return MakeStrings(budget_, selected.size(), [&](size_t i) { return StringAt(string_dictionary_, ids[selected[i]]); });
+  // Every survivor has a valid ID. Use dictionary offsets directly in both
+  // passes so materializing a survivor does not repeat validity checks.
+  const auto* offsets = reinterpret_cast<const int32_t*>(string_dictionary_.offsets.data());
+  auto ends_buffer = MutableBuffer::Allocate(budget_, (selected.size() + 1) * sizeof(int32_t));
+  auto* ends = reinterpret_cast<int32_t*>(ends_buffer.data());
+  ends[0] = 0;
+  for (size_t i = 0; i < selected.size(); ++i) {
+    const auto id = ids[selected[i]];
+    const auto length = offsets[id + 1] - offsets[id];
+    if (length > INT32_MAX - ends[i]) throw EngineError(ErrorCode::ResourceLimit, "UTF-8 data exceeds 32-bit offsets");
+    ends[i + 1] = ends[i] + length;
+  }
+  auto bytes = MutableBuffer::Allocate(budget_, ends[selected.size()]);
+  auto* dest = bytes.data();
+  const auto* source = string_dictionary_.values.data();
+  for (size_t i = 0; i < selected.size(); ++i) {
+    const auto length = ends[i + 1] - ends[i];
+    if (length) std::memcpy(dest + ends[i], source + offsets[ids[selected[i]]], length);
+  }
+  return {std::move(bytes).Freeze(), {}, 0, 0, std::move(ends_buffer).Freeze()};
 }
 
 Column ColumnReader::ReadStrings(uint32_t count, std::pmr::vector<int16_t>& levels,

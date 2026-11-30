@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "file_metadata.h"
 #include "file.h"
+#include "scan_predicate.h"
 #include "quixote/error.h"
 #include "vendor/parquet/parquet_types.h"
 #include "vendor/thrift/protocol/TCompactProtocol.h"
@@ -114,6 +115,13 @@ const BoundExpr* LiteralBound(const BoundExpr* e) {
 // Conjuncts after that fence cannot be used to suppress evaluation.
 std::optional<bool> Matches(const BoundExpr& expr, const FileMetadata& file,
                             const RowGroup& group, std::span<const size_t> filters) {
+  if (expr.op == Op::Not) {
+    // A negated string predicate still rejects nulls. Keep later bounds
+    // available even when the footer cannot decide which strings match.
+    if (auto term = StringPredicate::Bind(expr))
+      return group.columns[filters[term->column]].null_count != group.rows;
+    return {};
+  }
   if (expr.op == Op::And || expr.op == Op::Or) {
     auto a = Matches(*expr.left, file, group, filters);
     auto b = Matches(*expr.right, file, group, filters);

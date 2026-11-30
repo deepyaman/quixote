@@ -2,6 +2,7 @@
 #pragma once
 #include "file_metadata.h"
 #include "rle.h"
+#include "scan_predicate.h"
 #include "delta.h"
 #include "batch.h"
 #include "page.h"
@@ -42,9 +43,9 @@ class ColumnReader {
   Column Read(uint32_t count, std::pmr::vector<int16_t>& levels, ReadBuffers buffers = {});
   Column ReadSelected(uint32_t count, std::span<const uint32_t> selection,
                       std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices);
-  bool SmallStringDictionary() const { return type_ == Type::Utf8 && dictionary_indices_ && dictionary_size_ <= 32; }
-  Column ReadMembership(uint32_t rows, const InList&, std::pmr::vector<int16_t>& levels,
-                        std::span<uint32_t> selection, size_t& matches);
+  bool HasDictionaryIds() const { return dictionary_indices_; }
+  Column FilterDictionary(uint32_t rows, std::span<const StringPredicate>, std::pmr::vector<int16_t>& levels,
+                          std::span<uint64_t> matches);
   Column GatherDictionary(const Column& ids, std::span<const uint32_t> selected);
   void Skip(uint32_t rows, std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices);
   uint32_t BatchSize() const { return std::min<int32_t>(32768, page_left_); }
@@ -62,6 +63,7 @@ class ColumnReader {
                      std::optional<std::span<const uint32_t>> selection = {});
   Column DecodeStringPage(std::span<const uint8_t> data, uint32_t rows, int encoding);
   Column strings_, string_dictionary_;
+  Buffer dictionary_matches_;
   std::optional<std::span<const uint8_t>> plain_strings_;
   uint32_t string_index_ = 0, string_count_ = 0;
   bool dictionary_indices_ = false, single_byte_dictionary_ = false;

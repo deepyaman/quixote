@@ -68,7 +68,7 @@ uint64_t ValidityMask(const uint8_t* validity, uint64_t bit, unsigned count) noe
 
 #if defined(QUIXOTE_HAS_RANGE_AVX2)
 uint64_t PairMaskAvx2(const std::byte*, const std::byte*, unsigned, unsigned, bool) noexcept;
-uint64_t DictionaryMaskAvx2(const std::byte*, unsigned, uint32_t) noexcept;
+uint64_t DictionaryMaskAvx2(const std::byte*, unsigned, std::span<const uint32_t>) noexcept;
 #endif
 
 uint64_t PairMask(const std::byte* a, const std::byte* b, unsigned width, unsigned n, bool less) noexcept {
@@ -113,7 +113,7 @@ uint64_t PairMask(const std::byte* a, const std::byte* b, unsigned width, unsign
   return mask;
 }
 
-uint64_t DictionaryMask(const std::byte* ids, unsigned n, uint32_t members) noexcept {
+uint64_t DictionaryMask(const std::byte* ids, unsigned n, std::span<const uint32_t> members) noexcept {
   unsigned i = 0;
   uint64_t mask = 0;
 #if defined(QUIXOTE_HAS_RANGE_AVX2) && !defined(QUIXOTE_MASKS_PORTABLE)
@@ -126,15 +126,21 @@ uint64_t DictionaryMask(const std::byte* ids, unsigned n, uint32_t members) noex
   for (; i + 4 <= n; i += 4) {
     int32x4_t indices;
     std::memcpy(&indices, ids + i*4, 16);
+    auto words = vdupq_n_u32(members.front());
+    if (members.size() > 1) {
+      auto word = [&](uint32_t id) { return id == UINT32_MAX ? 0u : members[id >> 5]; };
+      words = {word(indices[0]), word(indices[1]), word(indices[2]), word(indices[3])};
+      indices = vandq_s32(indices, vdupq_n_s32(31));
+    }
     const auto flags = vshlq_u32(vdupq_n_u32(1), indices);
-    auto bits = vtstq_u32(flags, vdupq_n_u32(members));
+    auto bits = vtstq_u32(flags, words);
     mask |= uint64_t(vaddvq_u32(vandq_u32(bits, weights))) << i;
   }
 #endif
   for (; i < n; ++i) {
     uint32_t id;
     std::memcpy(&id, ids + 4*i, 4);
-    if (id < 32) mask |= uint64_t((members >> id) & 1) << i;
+    if (id != UINT32_MAX) mask |= uint64_t((members[id >> 5] >> (id & 31)) & 1) << i;
   }
   return mask;
 }

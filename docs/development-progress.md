@@ -1,8 +1,47 @@
 # Development status
 
-Updated 2026-11-29. Development uses feature branches and PRs against `main`.
+Updated 2026-11-30. Development uses feature branches and PRs against `main`.
 Frozen source/binary manifests identify tested revisions. The
 [development goal](development-goal.md) remains active as `quixote#hmn6`.
+
+**Parquet string predicates.** On standalone candidate `7046624`, Q19 took 48.76 and 50.27 ms at SF 1.0, down
+from 302.77 and 316.43 ms on `b3edf50`. Q10 fell from 160.38 / 157.94 to
+76.18 / 76.70 ms. Summed across all 22 queries, median wall times fell from
+2,257.99 / 2,287.68 to 1,669.94 / 1,679.81 ms. Each pair gives five-run
+medians from opposite-order blocks on Linux x86-64, with eight CPU workers,
+two I/O workers and matching `-O2` builds.
+
+| Query | Control wall ms | Candidate wall ms | Control / candidate effective cores |
+| --- | ---: | ---: | ---: |
+| Q01 | 40.38 / 39.75 | 34.08 / 35.37 | 7.53 / 7.45 |
+| Q02 | 72.19 / 75.36 | 52.76 / 53.24 | 3.80 / 4.63 |
+| Q06 | 13.37 / 13.95 | 12.89 / 12.35 | 7.34 / 7.28 |
+| Q10 | 160.38 / 157.94 | 76.18 / 76.70 | 3.72 / 4.60 |
+| Q12 | 65.11 / 65.21 | 33.42 / 34.94 | 3.98 / 5.67 |
+| Q16 | 73.91 / 75.37 | 64.93 / 63.75 | 2.55 / 2.78 |
+| Q19 | 302.77 / 316.43 | 48.76 / 50.27 | 2.72 / 5.19 |
+| Q22 | 46.99 / 48.82 | 47.50 / 47.12 | 3.09 / 3.05 |
+
+Q19's two dictionary filters keep 214,377 of 6,001,215 lineitem rows. Testing
+the dictionary entries before decoding payloads reduced row selection from
+47.85% to 17.46% of registered-worker CPU samples. Q12 already tested ship-mode
+membership by dictionary ID. Q22's country code comes from a substring of
+plain-encoded phone numbers, and its two wall-time pairs moved in opposite
+directions.
+
+Allowing each filtered scan context to queue two batches for the next stage
+reduced Q19 from 64.88 / 67.30 to 49.25 / 47.63 ms on otherwise identical
+images. A three-slot experiment reached 42.37 / 44.40 ms in the full suite,
+ahead of the saved 46.20 ms DuckDB reference. Its Q06 medians were 13.23 /
+13.14 ms, above the 13.10 ms limit. Q06 uses an aggregate scan and does not
+enter this buffering path. In a separate Q01/Q06-only run, the two-slot image
+also measured 14.39 / 13.86 ms on Q06. The absolute limits above apply to the
+full-suite measurement.
+
+All 22 queries matched the DuckDB goldens at SF 0.01, 0.1 and 1.0 with one
+and eight CPU workers. The x86 audit found zero baseline AVX leaks and zero
+NEON symmetry gaps. The portable and NEON guard-page kernels passed under
+AArch64 Linux emulation. Native Apple Silicon timings remain open.
 
 **Parquet runtime filters for hash joins.** On Linux x86-64, the sum of the
 22 SF 1.0 query medians fell from 2,268 to 1,775 ms in one pair and from

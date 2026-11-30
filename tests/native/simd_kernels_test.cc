@@ -105,7 +105,27 @@ template<class T> void CheckPairMasks() {
         std::memcpy(lhs + 4*i, &id, 4);
         members |= uint64_t(id == 31 || id == 0) << i;
       }
-      CHECK(DictionaryMask(lhs, n, 0x80000001u) == members);
+      const uint32_t small = 0x80000001u;
+      CHECK(DictionaryMask(lhs, n, {&small, 1}) == members);
+      const uint32_t words[]{0x80000000u, 1, 0, 0x10};
+      members = 0;
+      for (unsigned i = 0; i < n; ++i) {
+        constexpr uint32_t ids[]{UINT32_MAX, 0, 31, 32, 64, 100, 99};
+        const auto id = ids[i % 7];
+        std::memcpy(lhs + 4*i, &id, 4);
+        members |= uint64_t(id == 31 || id == 32 || id == 100) << i;
+      }
+      CHECK(DictionaryMask(lhs, n, words) == members);
+#if defined(QUIXOTE_TEST_SIMD_PARQUET)
+      auto* ids = reinterpret_cast<uint32_t*>(lhs);
+      for (unsigned i = 0; i < n; ++i) ids[i] = i % 13;
+      CHECK(parquet_scan::DictionaryIdsValid({ids, n}, 13));
+      for (unsigned i = 0; i < n; ++i) {
+        ids[i] = i % 2 ? UINT32_MAX : 13;
+        CHECK(!parquet_scan::DictionaryIdsValid({ids, n}, 13));
+        ids[i] = i % 13;
+      }
+#endif
     }
   }
 }

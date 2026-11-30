@@ -40,11 +40,19 @@ uint64_t PairMaskAvx2(const std::byte* a, const std::byte* b, unsigned width, un
   return mask;
 }
 
-uint64_t DictionaryMaskAvx2(const std::byte* ids, unsigned n, uint32_t members) noexcept {
+uint64_t DictionaryMaskAvx2(const std::byte* ids, unsigned n, std::span<const uint32_t> members) noexcept {
   uint64_t mask = 0;
   for (unsigned i = 0; i + 8 <= n; i += 8) {
     auto index = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ids + 4*i));
-    auto flags = _mm256_srlv_epi32(_mm256_set1_epi32(members), index);
+    auto words = _mm256_set1_epi32(members.front());
+    auto shift = index;
+    if (members.size() > 1) {
+      auto valid = _mm256_cmpgt_epi32(index, _mm256_set1_epi32(-1));
+      words = _mm256_mask_i32gather_epi32(_mm256_setzero_si256(),
+          reinterpret_cast<const int*>(members.data()), _mm256_srli_epi32(index, 5), valid, 4);
+      shift = _mm256_and_si256(index, _mm256_set1_epi32(31));
+    }
+    auto flags = _mm256_srlv_epi32(words, shift);
     mask |= uint64_t(_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_slli_epi32(flags, 31)))) << i;
   }
   return mask;
