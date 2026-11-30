@@ -47,8 +47,8 @@ class SelectedRows {
   bool Matches(const RuntimeFilter& filter, const Field& key) const {
     return remaining_ >= 0 && key == key_ && filter_.same_members(filter);
   }
-  void Save(size_t group, int64_t begin, uint32_t rows, std::span<const uint32_t> selection,
-            std::span<const Column> columns) {
+  void Save(const std::shared_ptr<QueryBudget>& budget, size_t group, int64_t begin, uint32_t rows,
+            std::span<const uint32_t> selection, std::span<const Column> columns) {
     if (selection.empty() || remaining_.load(std::memory_order_relaxed) < 0) return;
     size_t bytes = sizeof(Slice) + selection.size() * sizeof(int64_t) + columns.size_bytes();
     for (const auto& c : columns) bytes += c.values.size() + c.validity.size();
@@ -58,6 +58,11 @@ class SelectedRows {
       slice.positions.reserve(selection.size());
       for (auto lane : selection) slice.positions.push_back(begin + lane);
       slice.columns.assign(columns.begin(), columns.end());
+      // A full batch can borrow part of a much larger PLAIN page.
+      for (auto& column : slice.columns) {
+        column.values.Compact(budget);
+        column.validity.Compact(budget);
+      }
       groups[group].push_back(std::move(slice));
     } catch (const EngineError& e) {
       if (e.code() != ErrorCode::ResourceLimit) throw;

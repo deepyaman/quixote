@@ -945,6 +945,33 @@ def test_grouped_semi_join_reads_shared_columns_once(tmp_path, workers):
         assert joined < one_scan * 1.1
 
 
+@pytest.mark.parametrize(("group_count", "expected_qty"), [(2, 98304), (4, 327680)])
+def test_grouped_semi_join_full_batches_in_large_pages(tmp_path, group_count, expected_qty):
+    path = tmp_path / "fact.parquet"
+    batch_rows = 32768
+    group_rows = 1 << 20
+    # Only the first batch of each 8 MiB PLAIN key page matches. The 2 MiB
+    # reuse allowance fits two groups of compact selections. Four require a rescan.
+    keys = pa.concat_arrays([pa.repeat(7, batch_rows - 1), pa.array([127]),
+                             pa.repeat(0, group_rows - batch_rows)])
+    schema = pa.schema([("k", pa.int64()), ("qty", pa.int64())])
+    with pq.ParquetWriter(path, schema, compression="zstd", use_dictionary=False,
+                          max_rows_per_page=group_rows, data_page_size=16 << 20) as writer:
+        for qty in range(1, group_count + 1):
+            group = pa.table({"k": keys, "qty": pa.repeat(qty, group_rows)})
+            writer.write_table(group, row_group_size=group_rows)
+
+    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime, query_memory_limit="32 MiB") as session:
+        parts = session.from_arrow(pa.table({"k": [7, 127]}))
+        matched = session.scan_parquet(path).join(parts, "k", how="semi")
+        groups = matched.group_by("k").agg(qe.col("qty").min().alias("minimum"))
+        joined = session.scan_parquet(path).join(groups, "k")
+        total = joined.select(qe.col("qty").sum().alias("qty"), qe.col("minimum").sum().alias("minimum"))
+        assert pa.table(total.collect(max_contexts=1)).to_pydict() == {
+            "qty": [expected_qty], "minimum": [group_count * batch_rows],
+        }
+
+
 @pytest.mark.parametrize("matches", [False, True])
 def test_grouped_semi_join_corrupt_outer_page(tmp_path, matches):
     path = tmp_path / "fact.parquet"

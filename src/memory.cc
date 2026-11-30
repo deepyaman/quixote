@@ -266,6 +266,12 @@ Buffer Buffer::Slice(std::size_t offset, std::size_t length) const {
   return Buffer(owner_, offset_ + offset, length);
 }
 
+void Buffer::Compact(const std::shared_ptr<QueryBudget>& budget) {
+  if (owner_ && owner_->size > length_) {
+    *this = length_ ? Copy(budget, {data(), length_}) : Buffer{};
+  }
+}
+
 void Buffer::Export() const { if (owner_) owner_->Export(); }
 
 Buffer Buffer::ImportInto(const std::shared_ptr<MemoryLedger>& ledger,

@@ -919,7 +919,7 @@ ScanOutput State::Hydrate(std::size_t index, uint32_t rows,
                                 reader.Read(rows, context.levels));
     }
   }
-  if (saving_) saving_->Save(context.group, context.row - rows, rows, selection, output);
+  if (saving_) saving_->Save(budget_, context.group, context.row - rows, rows, selection, output);
   return {output, compact};
 }
 }  // namespace

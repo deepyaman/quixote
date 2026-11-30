@@ -133,6 +133,8 @@ class Buffer {
   std::size_t size() const noexcept { return length_; }
   bool ChargedTo(const QueryBudget& budget) const noexcept;
   Buffer Slice(std::size_t offset, std::size_t length) const;
+  // Detach a view from a larger allocation before retaining it by visible size.
+  void Compact(const std::shared_ptr<QueryBudget>& budget);
   void Export() const;
   Buffer ImportInto(const std::shared_ptr<MemoryLedger>& ledger,
                     std::pmr::unordered_map<const void*, Buffer>& owners) const;
