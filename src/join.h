@@ -8,7 +8,11 @@ struct JoinKeyFilter {
   size_t key, source_column;
   std::shared_ptr<const RuntimeFilter> filter;
 };
-using JoinFilters = std::vector<JoinKeyFilter>;
+struct JoinFilters {
+  std::shared_ptr<const ScanPlan> scan;
+  std::vector<JoinKeyFilter> keys;
+  std::shared_ptr<const JoinFilters> downstream;
+};
 
 struct JoinChild {
   std::shared_ptr<Input> input;

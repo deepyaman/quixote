@@ -46,6 +46,20 @@ int main() {
       }
     }
   }
+  // Keys differing by the padded bitmap domain or by 2^32 must not alias.
+  for (int64_t low : {INT64_MIN, int64_t{-73}, INT64_MAX - 511}) {
+    RuntimeFilter filter(low, low + 511, 13, 64, resource);
+    filter.Insert(low);
+    filter.Insert(low + 255);
+    filter.Insert(low + 511);
+    const std::array<uint64_t, 8> delta{0, 511, 255, 256, 512, 0x100000000, UINT64_MAX, 510};
+    std::array<int64_t, 64> keys;
+    for (size_t i = 0; i < keys.size(); ++i)
+      keys[i] = std::bit_cast<int64_t>(uint64_t(low) + delta[i % 8]);
+    for (unsigned n = 1; n <= 64; ++n)
+      CHECK(filter.Mask(std::as_bytes(std::span(keys)).data(), 8, n) ==
+            (UINT64_C(0x0707070707070707) & (UINT64_MAX >> (64 - n))));
+  }
   RuntimeFilter empty(INT64_MAX, INT64_MIN, 0, 0, resource);
   CHECK(empty.empty() && !empty.Contains(0));
 }

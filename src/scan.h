@@ -80,6 +80,9 @@ class ScanPlan {
   // Distributed endpoints from ordered row groups, for estimating the cost of
   // a second membership check. A scan may decline to supply a sample.
   virtual size_t SampleKeyBounds(size_t, std::span<int64_t>) const { return 0; }
+  // A true result commits this scan to dropping null keys and applying Mask
+  // to every delivered row for this binding. An exact bitmap can settle a
+  // single-key semi join when the scan enforces it.
   virtual bool NeedsRuntimeFilter(size_t, const RuntimeFilter&) const { return false; }
   // Complete charged scan storage, including Open. cap means no certificate.
   virtual uint64_t ReductionWorkingBytes(const ScanProjection&, std::size_t contexts,

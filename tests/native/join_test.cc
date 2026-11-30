@@ -144,6 +144,13 @@ void SharedLeafKeepsProbeFilters() {
   auto candidates = lines.Filter(Col("k").Less(Lit(int64_t{7})))
       .Join(empty, {"k"}, {"k"}, JoinType::LeftSemi);
   CHECK(lines.Join(candidates, {"k"}, {"k"}).Collect().num_rows() == 0);
+
+  auto keys = session.FromTable(Table::FromBatches(scan->schema(),
+      {FixtureBatch(scan->schema(), {{1, 2}})}));
+  // The first build is nonempty. Only the second join can skip opening the file.
+  auto nested = lines.Join(keys, {"k"}, {"k"}, JoinType::LeftSemi)
+      .Select({Col("k").Alias("probe")});
+  CHECK(nested.Join(empty, {"probe"}, {"k"}).Collect().num_rows() == 0);
 }
 
 // Context zero builds from one row. Context one has already submitted the

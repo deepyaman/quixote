@@ -196,7 +196,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         plan_(std::move(plan)), output_(std::move(output)), collect_(collect), sum_filter_(sum_filter), prefix_(std::move(prefix)),
         locals_(resource_.get()), groups_(plan_->keys.empty() ? 0 : contexts, resource_.get()),
         runtime_filters_(resource_.get()),
-        scan_ahead_(contexts > 1 && input_->scan && projection.filtering && output_->internal_sink &&
+        scan_ahead_(contexts > 1 && input_->scan && (projection.filtering || filters) && output_->internal_sink &&
                     !plan_->aggregate && !plan_->row_limit),
         ordered_(scan_ahead_ ? CheckedSize(contexts, 2) : contexts, resource_.get()),
         collected_resource_(std::make_shared<BudgetResource>(budget_)),
@@ -206,14 +206,16 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         [](const auto& value) { return WideAggregate(*value); });
     for (std::size_t i = 0; i < contexts; ++i) locals_.emplace_back(resource_.get());
     for (auto& group : groups_) group.Init(resource_.get(), *plan_);
-    if (filters) for (const auto& binding : *filters) {
-      const auto& filter = *binding.filter;
-      if (filter.empty()) { eof_ = true; break; }
-      if (!input_->scan->NeedsRuntimeFilter(binding.source_column, filter)) continue;
-      projection.filtering = true;
-      auto pos = std::ranges::find(projection.filters, binding.source_column);
-      runtime_filters_.push_back({size_t(pos - projection.filters.begin()), &filter});
-      if (pos == projection.filters.end()) projection.filters.push_back(binding.source_column);
+    for (auto group = filters; group && !eof_; group = group->downstream.get()) {
+      for (const auto& binding : group->keys) {
+        const auto& filter = *binding.filter;
+        if (filter.empty()) { eof_ = true; break; }
+        if (!input_->scan->NeedsRuntimeFilter(binding.source_column, filter)) continue;
+        projection.filtering = true;
+        auto pos = std::ranges::find(projection.filters, binding.source_column);
+        runtime_filters_.push_back({size_t(pos - projection.filters.begin()), &filter});
+        if (pos == projection.filters.end()) projection.filters.push_back(binding.source_column);
+      }
     }
     if (input_->scan && !eof_) scan_ = input_->scan->Open(budget_, projection, contexts);
     decimal_product_ = BindDecimalProduct(*plan_);
@@ -962,22 +964,40 @@ std::shared_ptr<OutputState> Channel() {
   channel->internal_sink = true;
   return channel;
 }
-// Pruning can suppress evaluation of both predicates and projected payloads.
-// Cross only a single non-throwing projection/filter stage on the file input.
+bool CanFilterProbe(JoinType type) {
+  return type == JoinType::Inner || type == JoinType::LeftSemi;
+}
+
+// Follow a probe key through projections and left-side join outputs. Removing
+// a row early must preserve every expression that would have run on that row.
 std::shared_ptr<JoinFilters> BindRuntimeFilters(const JoinPlan& join) {
-  const auto& plan = *join.left.plan;
-  if ((join.type != JoinType::Inner && join.type != JoinType::LeftSemi) ||
-      !join.left.input->scan || plan.upstream || plan.aggregate || plan.row_limit || !plan.order.empty())
-    return {};
-  for (const auto& expr : plan.predicates) if (!IsNonThrowingScanExpr(*expr)) return {};
-  for (const auto& expr : plan.values) if (!IsNonThrowingScanExpr(*expr)) return {};
+  if (!CanFilterProbe(join.type)) return {};
   std::shared_ptr<JoinFilters> filters;
   for (size_t k = 0; k < join.left_keys.size(); ++k) {
-    const auto& e = *plan.values[join.left_keys[k]];
-    if (e.op != Op::Column || (e.type != Type::Int64 && e.type != Type::Int32 && e.type != Type::Date32))
-      continue;
-    if (!filters) filters = std::make_shared<JoinFilters>();
-    filters->push_back({k, e.column, {}});
+    const JoinChild* probe = &join.left;
+    auto column = join.left_keys[k];
+    for (;;) {
+      const auto& plan = *probe->plan;
+      if (plan.upstream || plan.aggregate || plan.row_limit || !plan.order.empty()) break;
+      const auto safe = [](const auto& e) { return IsNonThrowingScanExpr(*e); };
+      if (!std::ranges::all_of(plan.predicates, safe) || !std::ranges::all_of(plan.values, safe)) break;
+      const auto& e = *plan.values[column];
+      if (e.op != Op::Column || (e.type != Type::Int64 && e.type != Type::Int32 && e.type != Type::Date32))
+        break;
+      column = e.column;
+      if (probe->input->scan) {
+        if (!filters) {
+          filters = std::make_shared<JoinFilters>();
+          filters->scan = probe->input->scan;
+        }
+        filters->keys.push_back({k, column, {}});
+        break;
+      }
+      const auto& nested = probe->input->join;
+      if (!nested || !CanFilterProbe(nested->type) || nested->filter ||
+          column >= nested->left.plan->schema.fields.size()) break;
+      probe = &nested->left;
+    }
   }
   return filters;
 }
@@ -990,7 +1010,10 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     auto left = Channel(), right = Channel(), joined = Channel();
     auto built = std::make_shared<std::atomic<bool>>(false);
     auto probe_filters = BindRuntimeFilters(*join);
-    AppendStages(stages, join->left.input, join->left.plan, left, false, contexts, limit, probe_filters);
+    if (probe_filters) probe_filters->downstream = filters;
+    AppendStages(stages, join->left.input, join->left.plan, left, false, contexts, limit,
+                 probe_filters ? probe_filters : filters);
+    filters.reset();
     // A replay can feed its branch while the other reader builds the join.
     // File probes still wait for the build-side filter before opening.
     if (!join->left.input->shared) stages.back().build_gate = built;

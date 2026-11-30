@@ -12,7 +12,7 @@ namespace quixote::detail {
 class RuntimeFilter {
  public:
   RuntimeFilter(int64_t low, int64_t high, size_t rows, size_t max_bytes,
-                std::pmr::memory_resource*);
+                std::pmr::memory_resource*, bool ordered_probe = false);
   void Insert(int64_t key);
   bool Contains(int64_t key) const;
   uint64_t Mask(const std::byte* values, unsigned width, unsigned count) const;

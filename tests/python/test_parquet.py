@@ -763,3 +763,83 @@ def test_plain_strings_across_batches_and_budget(tmp_path, threads):
         assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0
         projected = scan.filter(qe.col("id") >= len(values) - 5).select("s")
         assert pa.table(projected.collect())["s"].to_pylist() == values[-5:]
+
+
+@pytest.mark.parametrize("workers", [1, 8])
+def test_nested_parquet_probe_filters(tmp_path, workers):
+    path = tmp_path / "probe.parquet"
+    rows = pa.table({"a": [1, None, 3, 2] * 128, "b": [2, 2, 1, None] * 128})
+    pq.write_table(rows, path, row_group_size=32, compression="zstd")
+    with make_runtime(cpu_threads=workers) as runtime, qe.Session(runtime) as session:
+        probe = session.scan_parquet(path)
+
+        def query():
+            build = session.from_arrow(pa.table({"a": [1, 1, 2, None, 3]}))
+            nested = probe.join(build, "a").select(qe.col("b").alias("key"), "a")
+            keys = session.from_arrow(pa.table({"key": [2, None]}))
+            return nested.join(keys, "key", how="semi")
+
+        with pytest.raises(qe.ResourceLimitError):
+            query().collect(memory_limit="32 KiB")
+        assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0
+        assert pa.table(query().collect())["a"].to_pylist() == [1] * 256
+
+
+def test_nested_probe_preserves_throwing_residual(tmp_path):
+    path = tmp_path / "probe.parquet"
+    pq.write_table(pa.table({"k": [1], "v": [Decimal("9" * 38)]}), path, compression="zstd")
+    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        probe = session.scan_parquet(path)
+        keys = session.from_arrow(pa.table({"k": [1]}))
+        residual = (qe.col("v") + Decimal("1")) > Decimal("0")
+        nested = probe.join(keys, "k", filter=residual)
+        with pytest.raises(ValueError, match="decimal arithmetic overflow"):
+            nested.join(session.from_arrow(pa.table({"k": [3]})), "k", how="semi").collect()
+
+
+@pytest.mark.parametrize("workers", [1, 8])
+def test_sparse_ordered_join_with_unsorted_probe_groups(tmp_path, workers):
+    # Group bounds increase, but a group can move backwards and repeat keys.
+    probes, expected = [], []
+    for start in range(0, 8192, 32):
+        lanes = [start + n for n in (7, 1, 30, 1, 0)]
+        probes.extend([key * 64 for key in lanes] + [None, start * 64 + 1])
+        expected.extend(value for key in lanes for value in (2 * key, 2 * key + 1))
+    path = tmp_path / "sparse.parquet"
+    pq.write_table(pa.table({"k": probes}), path, row_group_size=7, compression="zstd")
+    keys = [i * 64 for i in range(8192) for _ in range(2)]
+    with make_runtime(cpu_threads=workers) as runtime, qe.Session(runtime) as session:
+        build = session.from_arrow(pa.table({"k": keys, "v": range(len(keys))}))
+        result = session.scan_parquet(path).join(build, "k").collect()
+        assert pa.table(result)["v"].to_pylist() == expected
+
+
+@pytest.mark.parametrize("workers", [1, 8])
+def test_join_preserves_narrow_decimal_payload(tmp_path, workers):
+    probe = pa.table({
+        "k": [2, 1, 2, 3],
+        "amount": pa.array([Decimal("-3.99"), None, Decimal("1.03"), Decimal("0.00")],
+                           pa.decimal128(15, 2)),
+    })
+    path = tmp_path / "decimal.parquet"
+    pq.write_table(probe, path, compression="zstd", row_group_size=2, store_decimal_as_integer=True)
+    with make_runtime(cpu_threads=workers) as runtime, qe.Session(runtime) as session:
+        keys = session.from_arrow(pa.table({"k": [1, 2, 2]}))
+        result = pa.table(session.scan_parquet(path).join(keys, "k").collect())
+        assert result["amount"].equals(probe["amount"].take([0, 0, 1, 2, 2]))
+
+
+@pytest.mark.parametrize("workers", [1, 8])
+def test_exact_scan_semi_join_repeated_build_and_null_probe(tmp_path, workers):
+    path = tmp_path / "semi.parquet"
+    probe = pa.table({"k": [7, None, 1, 3, 8, 1] * 512, "v": range(3072)})
+    pq.write_table(probe, path, row_group_size=128, compression="zstd")
+    with make_runtime(cpu_threads=workers) as runtime, qe.Session(runtime) as session:
+        scan = session.scan_parquet(path)
+        for build_keys in ([1, None, 7, 1], list(range(9))):
+            keys = session.from_arrow(pa.table({"k": build_keys}))
+            kept = {k for k in build_keys if k is not None}
+            indices = [i for i, k in enumerate(probe["k"].to_pylist()) if k in kept]
+            retained = pa.table(scan.join(keys, "k", how="semi").stream())
+            assert retained.equals(probe.take(indices))
+            assert runtime.stats()["active_reserved_bytes"] == runtime.stats()["working_live_bytes"] == 0

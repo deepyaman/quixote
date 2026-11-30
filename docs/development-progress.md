@@ -40,6 +40,58 @@ under AArch64 QEMU. Native Apple Silicon timing remains open. The verified
 evidence capsule SHA256 is
 `557d50c40143d074d0adc2a8ae4d627f8d589f45ff1218cdce8bb13d07f35f23`.
 
+**Integer joins over Parquet probes.** The sum of the 22 TPC-H query medians fell
+from 900.60 to 855.41 ms (5.0%) at SF 1.0. Summed CPU time fell from 5,024.10 to
+4,793.20 ms.
+
+| Query | Control wall ms | Candidate wall ms | Control CPU ms | Candidate CPU ms | DuckDB ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Q03 | 43.98 | 38.48 | 252.61 | 227.91 | 36.79 |
+| Q05 | 45.85 | 41.40 | 271.36 | 251.83 | 40.73 |
+| Q08 | 54.39 | 49.72 | 332.95 | 315.92 | 48.04 |
+| Q09 | 99.69 | 92.43 | 527.34 | 490.67 | 87.92 |
+| Q17 | 46.67 | 43.34 | 302.95 | 276.46 | 39.70 |
+
+Linux x86-64 timings used matching GCC 15.2 `-O2 -g0 -DNDEBUG` images, eight CPU
+workers and two I/O workers. In each of the ABBA and BAAB series, every block
+used a fresh module copy at the same path, one warm-up and five measured
+collections per query. A is `32a6ba7`. B is the candidate. Wall and CPU
+comparisons use the mean of four block medians per image. The DuckDB times come
+from the SF 1.0 dataset manifest and sum to 961.19 ms.
+
+Fourteen of 22 queries beat their saved DuckDB 1.5.6 times. Q05, Q08, Q09 and
+Q17 still trail DuckDB. Of the 14 queries ahead of DuckDB on the earlier
+scoreboard, Q02 (+6.7%) and Q06 (+0.6%) took longer than on the matched control.
+
+An inner or semi join can pass integer bounds through earlier joins to its
+Parquet probe. The planner follows projected keys back to file columns and stops
+at an intervening residual or a potentially throwing expression. A direct semi
+join can use the file scan's exact membership check as its result, including null
+rejection. For a sparse integer build with verified key order, ordered lookup
+avoids a second hash index and preserves duplicate order. Private join batches
+retain narrow decimal payloads until projection.
+
+Per-thread control profiles put Zstd sequence decompression at 49% of sampled CPU
+in Q09 and 82% in Q17. Q09 spent another 7% gathering join output. Each of the
+seven inspected lineitem columns had one data page in each of 92 row groups.
+Q17's 204 selected parts matched 6,088 lineitems, at least 26 in every group.
+Even the intersection of Q08's part and order filters retained at least 16 rows
+in every group. These inputs leave little opportunity to skip whole payload
+pages.
+
+On Q03 the customer-and-orders subquery alone took 10.93 ms on the control and
+9.07 ms on the candidate. Q17's grouped lineitem-and-part subquery took 16.58 and
+13.74 ms. These standalone medians include result collection and exclude the
+parent join build.
+
+All 22 queries matched the DuckDB goldens at SF 0.01, 0.1 and 1.0 with one and
+eight workers. All 44 CTests and 608 installed-wheel Python tests passed. The x86
+SIMD audit found zero baseline AVX leaks and zero NEON symmetry gaps. The AArch64
+runtime mask tests passed under QEMU. Native Apple Silicon timings remain open.
+
+Verified measurement capsule SHA-256
+`17967e7121c8ce2256a066dabbdc5bcc40206464a367f13b96af3bf6d58a9f51`.
+
 **Shared query subplans.** At SF 1.0 the sum of the 22 query medians fell
 from 1,060.72 / 1,061.20 ms on `b639e6c` to 1,003.77 / 1,015.44 ms
 with reuse. The Linux x86-64 ABBA run used GCC 15.2, `-O2 -g0 -DNDEBUG`,
