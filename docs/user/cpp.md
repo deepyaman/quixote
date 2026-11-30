@@ -31,7 +31,11 @@ Start with `Session::FromTable`, `Session::FromSource` or
 `ScanParquet`. Use `Filter` to keep rows and `Select` to compute columns, or
 `GroupBy(keys, aggregates)` to reduce rows by key. Use `Lit(int64_t{10})` for
 an integer literal, `LitUtf8("west")` for text and `LitDecimal("0.05")` for
-an exact decimal. Dates use `std::chrono::sys_days`.
+an exact decimal. For opaque bytes, pass a length-aware `std::string_view` to
+`LitBinary`. Use `LitTimestamp({micros, true})` for UTC and
+`LitTimestamp({micros, false})` for a naive timestamp. Check their types with
+`Type::Binary()`, `Type::TimestampUtc()` and `Type::TimestampUs()`.
+Dates use `std::chrono::sys_days`.
 
 Use `Col("shipped").DateDiffDays(Col("ordered"))` for elapsed days or
 `Col("ordered").DateAddDays(Lit(int64_t{7}))` for a date one week later.

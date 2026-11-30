@@ -35,6 +35,7 @@ Int128 Value(Type type, const Column& column, uint64_t row) {
       if (column.value_width == 4) return Load<int32_t>(column, row);
       if (column.value_width == 8) return Load<int64_t>(column, row);
       return Load<Int128>(column, row);
+    case TypeId::Timestamp:
     case TypeId::Int64: return Load<int64_t>(column, row);
   }
   throw EngineError(ErrorCode::Internal, "unsupported sort type");
@@ -53,7 +54,7 @@ class SortRanks {
     return plan.order.size() >= 2 && plan.order.size() <= 8 &&
         std::ranges::all_of(plan.order, [&](const auto& key) {
           const auto type = plan.schema.fields[key.column].type;
-          return type == Type::Int64 || type == Type::Int32 || type == Type::Date32 || type == Type::Utf8;
+          return type == Type::Int64 || type.id() == TypeId::Timestamp || type == Type::Int32 || type == Type::Date32 || type.has_byte_offsets();
         });
   }
 
@@ -75,7 +76,7 @@ class SortRanks {
         if (entry) ++entry->count;
         codes_[base + row] = (codes_[base + row] << 8) | (entry ? entry->code : 255);
       };
-      if (type == Type::Utf8) {
+      if (type.has_byte_offsets()) {
         const StringColumnView view(column);
         Entry* entry = nullptr;
         StringValue previous;
@@ -113,8 +114,8 @@ class SortRanks {
           }
           return true;
         };
-        const bool encoded = type == Type::Int64 ? integers.template operator()<int64_t>()
-                                                  : integers.template operator()<int32_t>();
+        const bool wide = type == Type::Int64 || type.id() == TypeId::Timestamp;
+        const bool encoded = wide ? integers.template operator()<int64_t>() : integers.template operator()<int32_t>();
         if (!encoded) return false;
       }
     }
@@ -331,8 +332,8 @@ class SortState {
       if (va != vb) return key.nulls_first ? !va : va;
       if (!va) continue;
       const auto type = plan_->schema.fields[key.column].type;
-      if (type == Type::Utf8 || type == Type::Float64) {
-        auto cmp = type == Type::Utf8 ? StringAt(ca,left)->compare(*StringAt(cb,right)) :
+      if (type.has_byte_offsets() || type == Type::Float64) {
+        auto cmp = type.has_byte_offsets() ? StringAt(ca,left)->compare(*StringAt(cb,right)) :
                   FloatCompare(Load<double>(ca,left), Load<double>(cb,right));
         if (cmp) return key.descending ? cmp > 0 : cmp < 0;
         continue;
@@ -375,7 +376,7 @@ class SortState {
     if (row < end) {
       const auto& key = plan_->order.front();
       const auto type = plan_->schema.fields[key.column].type;
-      if (plan_->order.size() == 1 && type != Type::Boolean && type != Type::Float64 && type != Type::Utf8) {
+      if (plan_->order.size() == 1 && type != Type::Boolean && type != Type::Float64 && !type.has_byte_offsets()) {
         // Compare against one cached cutoff until a candidate displaces it.
         // An equal value arrives later than every row in the heap.
         const auto& incoming = columns[key.column];
@@ -403,7 +404,7 @@ class SortState {
         };
         if (type == Type::Int32 || type == Type::Date32 || incoming.value_width == 4)
           screen.template operator()<int32_t>();
-        else if (type == Type::Int64 || incoming.value_width == 8)
+        else if (type == Type::Int64 || type.id() == TypeId::Timestamp || incoming.value_width == 8)
           screen.template operator()<int64_t>();
         else screen.template operator()<Int128>();
       } else {
@@ -427,7 +428,7 @@ class SortState {
     std::pmr::vector<Column> columns(resource_.get());
     for (std::size_t c = 0; c < plan_->schema.fields.size(); ++c) {
       const auto& field = plan_->schema.fields[c];
-      if (field.type == Type::Utf8) {
+      if (field.type.has_byte_offsets()) {
         std::pmr::vector<StringColumnView> views(resource_.get());
         if (batches_.size() <= count) {
           views.reserve(batches_.size());

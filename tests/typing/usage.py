@@ -1,4 +1,5 @@
 """Public query workflow checked by ty; no third-party type stubs required."""
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import assert_type
 
@@ -17,6 +18,8 @@ def inspect_query(input: object, output: Path) -> None:
             assert_type((-qe.col("f") / 2.5).avg(), qe.Expr)
             assert_type(qe.col("i").cast(qe.Type.float64).min(), qe.Expr)
             assert_type(qe.lit("text").max(), qe.Expr)
+            assert_type(qe.lit(datetime.now(UTC)).cast(qe.Type.timestamp("us", tz="UTC")), qe.Expr)
+            assert_type(qe.lit(b"").cast(qe.Type.binary()).is_in([b"", None]), qe.Expr)
             label = qe.col("text").substr(1, 2)
             assert_type(label.starts_with("a") | label.ends_with("b"), qe.Expr)
             assert_type(label.like("_%") & label.contains("x"), qe.Expr)

@@ -178,7 +178,7 @@ bool MapColumnTuple(GroupState& group, std::span<const Column> input, uint64_t b
                     uint64_t count, Selection selection) {
   const auto& exprs = group.plan.keys;
   for (const auto& key : exprs) {
-    if (key->op != Op::Column || (key->type != Type::Utf8 && key->type != Type::Int32 &&
+    if (key->op != Op::Column || (!key->type.has_byte_offsets() && key->type != Type::Int32 &&
         key->type != Type::Int64 && key->type != Type::Date32)) return false;
   }
   constexpr size_t tile = 64;
@@ -201,7 +201,7 @@ bool MapColumnTuple(GroupState& group, std::span<const Column> input, uint64_t b
         const auto r = selection ? (*selection)[first + i] : first + i;
         bool present;
         int64_t value = 0;
-        if (type == Type::Utf8) {
+        if (type.has_byte_offsets()) {
           const auto text = strings.Get(begin + r);
           present = text.has_value();
           if (present) {
@@ -393,7 +393,7 @@ bool GroupState::MapFixedKeys(std::span<const Column> input, uint64_t begin, uin
 bool GroupState::MapBytePairs(std::span<const Column> input, uint64_t begin, uint64_t count,
                               Selection selection) {
   for (const auto& key : plan.keys)
-    if (key->op != Op::Column || key->type != Type::Utf8) return false;
+    if (key->op != Op::Column || !key->type.has_byte_offsets()) return false;
   const auto& a = input[plan.keys[0]->column];
   const auto& b = input[plan.keys[1]->column];
   if (a.validity.size() || b.validity.size()) return false;
@@ -438,7 +438,7 @@ bool GroupState::PackDistinct(const GroupState& source, std::span<const uint32_t
   const auto base = tuples.size();
   tuples.resize(base + rows.size());
   for (size_t c = 0; c < key_count_; ++c) {
-    const bool text = plan.keys[c]->type == Type::Utf8;
+    const bool text = plan.keys[c]->type.has_byte_offsets();
     for (size_t r = 0; r < rows.size(); ++r) {
       const size_t i = size_t(rows[r]) * key_count_ + c;
       uint64_t lane = mask;
@@ -688,7 +688,7 @@ void GroupState::AddDecimals(size_t aggregate, const Vector& v, std::span<const 
 
 void GroupState::Partition(std::size_t begin, std::size_t count, Buckets& buckets, size_t prefix) const {
   const bool strings_in_key = std::ranges::any_of(plan.keys,
-      [](const auto& key) { return key->type == Type::Utf8; });
+      [](const auto& key) { return key->type.has_byte_offsets(); });
   std::array<uint32_t, 256> text_hashes;
   std::bitset<256> known;
   const auto width = prefix ? prefix : key_count_;
@@ -701,7 +701,7 @@ void GroupState::Partition(std::size_t begin, std::size_t count, Buckets& bucket
         const auto key = Key(i)[c];
         const bool valid = Valid(i)[c];
         uint32_t part;
-        if (plan.keys[c]->type != Type::Utf8 || !valid) part = HashNumericGroupKey(key, valid);
+        if (!plan.keys[c]->type.has_byte_offsets() || !valid) part = HashNumericGroupKey(key, valid);
         else if (uint64_t(key) < known.size() && known[key]) part = text_hashes[key];
         else {
           part = static_cast<uint32_t>(std::hash<std::string_view>{}(strings.Get(key)));
@@ -741,7 +741,7 @@ void GroupState::Merge(const GroupState& other, std::size_t begin, std::size_t c
   }
 #endif
   const bool remap = std::any_of(plan.keys.begin(), plan.keys.end(),
-                                 [](const auto& key) { return key->type == Type::Utf8; });
+                                 [](const auto& key) { return key->type.has_byte_offsets(); });
   // Low-cardinality UTF-8 keys repeatedly visit the same source intern IDs.
   // Cache the translation only for this source and destination.
   std::array<int64_t, 256> translated;
@@ -749,7 +749,7 @@ void GroupState::Merge(const GroupState& other, std::size_t begin, std::size_t c
   auto remap_strings = [&](std::span<int64_t> key, std::span<const uint8_t> valid) {
     GroupHash hash = 0;
     for (size_t c = 0; c < key_count_; ++c) {
-      if (valid[c] && plan.keys[c]->type == Type::Utf8) {
+      if (valid[c] && plan.keys[c]->type.has_byte_offsets()) {
         const auto local = static_cast<size_t>(key[c]);
         if (local >= translated.size()) key[c] = strings.Intern(other.strings.Get(local));
         else {

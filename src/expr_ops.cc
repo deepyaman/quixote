@@ -26,7 +26,7 @@ struct ShortStringSet {
   std::array<unsigned, 4> lengths{};
 
   explicit ShortStringSet(const BoundExpr& expr) {
-    if (expr.op != Op::IsIn || expr.left->type != Type::Utf8) return;
+    if (expr.op != Op::IsIn || !expr.left->type.has_byte_offsets()) return;
     const auto& strings = expr.membership->strings;
     if (strings.size() > words.size() || !std::ranges::all_of(strings, [](const auto& s) {
           return s.size() >= 4 && s.size() <= 8;
@@ -66,7 +66,7 @@ CivilDate GregorianDate(int64_t days) {
 Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& right,
                       const Vector& other, uint64_t count, Selection selection, KernelScratch::Slot& out) {
   const bool decimal = expr.type.id() == TypeId::Decimal128;
-  const bool string = expr.type == Type::Utf8;
+  const bool string = expr.type.has_byte_offsets();
   Vector result;
   if (string) {
     // Skipped lanes must not retain views into a previous batch.
@@ -131,9 +131,16 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
       }
     } else if (valid && !failed) {
       switch (expr.op) {
-        case Op::Year: out.values[row] = GregorianDate(ReadLane(left, row)).year; break;
-        case Op::Month: out.values[row] = GregorianDate(ReadLane(left, row)).month; break;
-        case Op::Day: out.values[row] = GregorianDate(ReadLane(left, row)).day; break;
+        case Op::Year: case Op::Month: case Op::Day: {
+          int64_t days = ReadLane(left, row);
+          if (expr.left->type.id() == TypeId::Timestamp) {
+            constexpr int64_t day = 86400000000LL;
+            days = days / day - (days % day < 0);
+          }
+          auto date = GregorianDate(days);
+          out.values[row] = expr.op == Op::Year ? date.year : expr.op == Op::Month ? date.month : date.day;
+          break;
+        }
         case Op::DateAddDays: {
           // ReadLane widens both inputs to Int128 before addition.
           const auto days = ReadLane(left, row) + ReadLane(right, row);
@@ -177,7 +184,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
         case Op::IsIn: {
           const auto& list = *expr.membership;
           bool match;
-          if (expr.left->type == Type::Utf8) {
+          if (expr.left->type.has_byte_offsets()) {
             const auto text = text_at(row);
             match = short_set.lengths[0] ? short_set.Contains(text)
                                          : std::ranges::binary_search(list.strings, text);

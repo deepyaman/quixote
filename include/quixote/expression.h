@@ -12,7 +12,9 @@
 namespace quixote {
 namespace detail { struct ExprNode; struct ExprAccess; }
 // std::monostate denotes SQL NULL in a membership list.
-using InValue = std::variant<std::monostate, int64_t, std::string>;
+struct BinaryValue { std::string bytes; };
+struct TimestampValue { int64_t micros; bool utc = false; };
+using InValue = std::variant<std::monostate, int64_t, std::string, BinaryValue, TimestampValue>;
 class QUIXOTE_EXPORT Expr {
  public:
   Expr Add(Expr other) const;
@@ -68,6 +70,8 @@ class QUIXOTE_EXPORT Expr {
 QUIXOTE_EXPORT Expr Col(std::string name);
 QUIXOTE_EXPORT Expr Lit(int64_t value);
 QUIXOTE_EXPORT Expr Lit(double value);
+QUIXOTE_EXPORT Expr LitBinary(std::string_view bytes);
+QUIXOTE_EXPORT Expr LitTimestamp(TimestampValue value);
 QUIXOTE_EXPORT Expr LitUtf8(std::string_view value);
 QUIXOTE_EXPORT Expr Lit(bool value);
 QUIXOTE_EXPORT Expr Lit(std::chrono::sys_days value);

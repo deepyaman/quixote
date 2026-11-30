@@ -15,6 +15,17 @@ existing query-builder suite separately passed all 22 SF 0.1 goldens.
 The installed SDK consumer exercised `Session::Sql`. A bare SQL NULL has
 nullable Int32 type in Quixote. Apple Silicon SQL qualification remains open.
 
+**Microsecond timestamps and binary values.** C++ and Python queries preserve
+naive and UTC timestamps and opaque bytes across Arrow streams and Parquet.
+The writer records signed timestamp bounds, bytewise binary bounds and null
+counts. Corrupt-page tests verify that filters can skip excluded row groups.
+
+On Linux x86-64, the staged `-O2` engine passed 44 CTests and 1,146 pytest
+cases, including Parquet round trips with PyArrow 26.0.0 and DuckDB 2.0.1.
+All 22 DuckDB 2.0.1 SF 0.1 goldens matched with four workers. The SIMD audit
+found zero x86 baseline leaks and zero NEON symmetry gaps. The string-group
+release test passed in ten fresh processes.
+
 **Window functions.** C++ and Python queries can rank rows, read adjacent
 values and compute whole-partition or cumulative aggregates. Ordered aggregates
 include every peer of the current row. Windows retain their input within the

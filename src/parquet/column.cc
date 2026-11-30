@@ -136,8 +136,8 @@ ColumnReader::ColumnReader(std::shared_ptr<QueryBudget> budget, ZstdDecoder& dec
     : budget_(std::move(budget)), decoder_(decoder), pages_(pages), save_pages_(save_pages), codec_(codec), type_(type), physical_(encoding), encoding_(encoding), rows_left_(rows),
       nullable_(nullable) {
   if (type == Type::Boolean && encoding.bytes == 1) return;
-  if (type == Type::Utf8 && !encoding.bytes) return;
-  if ((type != Type::Int32 && type != Type::Float64 && type != Type::Int64 && type != Type::Date32 &&
+  if (type.has_byte_offsets() && !encoding.bytes) return;
+  if ((type != Type::Int32 && type != Type::Float64 && type != Type::Int64 && type.id() != TypeId::Timestamp && type != Type::Date32 &&
        type.id() != TypeId::Decimal128) ||
       !encoding.bytes || encoding.bytes > 16 ||
       (!encoding.big_endian && encoding.bytes != 4 && encoding.bytes != 8))
@@ -250,7 +250,7 @@ void ColumnReader::FinishPage(Page page) {
   const auto* data = reinterpret_cast<const uint8_t*>(page_.data());
   const auto bytes = static_cast<int32_t>(page_.size());
   if (dictionary) {
-    if (type_ == Type::Utf8) {
+    if (type_.has_byte_offsets()) {
       string_dictionary_ =
           DecodeStringPage({data, page_.size()}, page.num_values, format::Encoding::PLAIN);
       if (string_count_ != uint32_t(page.num_values)) Invalid("string dictionary length mismatch");
@@ -340,12 +340,12 @@ void ColumnReader::FinishPage(Page page) {
     }
     return;
   }
-  if (type_ == Type::Utf8 && page.encoding == format::Encoding::PLAIN) {
+  if (type_.has_byte_offsets() && page.encoding == format::Encoding::PLAIN) {
     plain_strings_.emplace(data + levels_bytes, size_t(bytes - levels_bytes));
     borrowed_ = false;
     return;
   }
-  if (type_ == Type::Utf8 && !dictionary_indices_) {
+  if (type_.has_byte_offsets() && !dictionary_indices_) {
     strings_ = DecodeStringPage({data + levels_bytes, size_t(bytes - levels_bytes)}, page.num_values,
                                 page.encoding);
     string_index_ = 0;
@@ -478,7 +478,7 @@ ColumnReader::ReadBuffers ColumnReader::ReserveRead(uint32_t count) const {
 
 Column ColumnReader::Read(uint32_t count, std::pmr::vector<int16_t>& levels, ReadBuffers buffers) {
   if (type_ == Type::Boolean) return ReadBooleans(count, levels);
-  if (type_ == Type::Utf8) return ReadStrings(count, levels);
+  if (type_.has_byte_offsets()) return ReadStrings(count, levels);
   switch (StorageWidth()) {
     case 4: return ReadTyped<int32_t>(count, levels, buffers);
     case 8: return ReadTyped<int64_t>(count, levels, buffers);
@@ -597,7 +597,7 @@ Column ColumnReader::ReadSelected(uint32_t count, std::span<const uint32_t> sele
     std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices) {
   if (selection.size() == count) return Read(count, levels);
   if (type_ == Type::Boolean) return ReadBooleans(count, levels, selection);
-  if (type_ == Type::Utf8)
+  if (type_.has_byte_offsets())
     return ReadStrings(count, levels, selection);
   switch (StorageWidth()) {
     case 4: return ReadSelectedTyped<int32_t>(count, selection, levels, indices);

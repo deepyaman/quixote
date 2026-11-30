@@ -54,6 +54,8 @@ struct ColumnSummary {
   int64_t offset, compressed = 0, uncompressed = 0;
   uint8_t encodings = Plain;
   int64_t dictionary_bytes = 0;
+  int64_t null_count = 0;
+  std::pmr::string lower, upper;
 };
 void AppendDictionaryHeader(ByteBuffer&, int32_t entries, int32_t raw_size, int32_t encoded_size);
 void AppendPageHeader(ByteBuffer&, int32_t rows, int32_t nulls, int32_t levels,

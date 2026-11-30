@@ -13,6 +13,8 @@ zero on empty input.
 | Int32, Int64 | Addition, subtraction, multiplication and negation wrap at the input width. Scalar and grouped integer sums return Int64. |
 | Float64 | Arithmetic, comparisons and reductions. NaNs compare equal to each other and sort after numbers in ascending order. |
 | Utf8 | Bytewise comparisons, sorting, grouping and string operations. |
+| Binary | Raw bytes, including NUL. Compares in unsigned byte order. Use `byte_length()` to count bytes. |
+| Timestamp | Signed microseconds since 1970-01-01, timezone-naive or UTC. Comparisons and join keys require matching timezone types. |
 | Boolean | Equality, null tests and three-valued logic. |
 | Date32 | Signed days since 1970-01-01. Supports comparisons, calendar parts and day arithmetic. |
 | Decimal128 | Precision 1 to 38 and scale 0 to precision. Supports exact addition, subtraction and multiplication. |
@@ -32,14 +34,18 @@ argument can fail the query.
 Decimal branches use a common scale and can include integer literals. A selected
 value that needs more than 38 digits at that scale raises an overflow error.
 
-For a Date32 column `d`, `d.year()` returns the Gregorian year as Int64.
+Casting a timestamp to Int64 gives its signed microsecond count. Casting that
+count to a naive or UTC timestamp preserves the value.
+
+For a Date32 or Timestamp column `d`, `d.year()` returns the Gregorian year as Int64.
 `d.month()` (1–12) and `d.day()` (1–31) return Int32.
-`d.date_add_days(n)` accepts signed Int32 or Int64 days and returns Date32.
+For Date32 columns, `d.date_add_days(n)` accepts signed Int32 or Int64 days
+and returns Date32.
 A result outside the signed 32-bit day range raises an overflow error.
 `end.date_diff_days(start)` returns the signed number of days from start to
 end as Int64. These date operations propagate nulls.
 
-For integer and string columns, `is_in(values)` returns null for null inputs.
+For integer, string, binary and timestamp columns, `is_in(values)` returns null for null inputs.
 A missing value returns null if the list contains null, and false otherwise.
 
 String expressions support `starts_with`, `ends_with`, and `contains`.
@@ -56,7 +62,7 @@ respectively. Tabs and line breaks are preserved. `s.concat(t)` joins two
 strings and returns null if either input is null. All unary string operations
 return null for a null input.
 
-Group keys may be integers, Float64, Utf8, Boolean or Date32. Null keys form their own groups.
+Group keys may be integers, Float64, Utf8, Binary, Boolean, Timestamp or Date32. Null keys form their own groups.
 Use `group_by(*keys).agg()` or C++ `GroupBy(keys, {})` for one row per distinct tuple.
 Group order is unspecified. Filter/project/limit preserve source order, subject
 to any earlier unordered grouping. Direct column aliases retain field metadata;

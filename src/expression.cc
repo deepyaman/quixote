@@ -14,6 +14,13 @@ Expr Lit(int64_t value) { return detail::ExprAccess::Make({detail::Op::Literal, 
 Expr Lit(double value) {
   return detail::ExprAccess::Make({detail::Op::Literal, {}, std::bit_cast<int64_t>(value), Type::Float64});
 }
+Expr LitBinary(std::string_view bytes) {
+  return detail::ExprAccess::Make({detail::Op::Literal, std::string(bytes), 0, Type::Binary()});
+}
+Expr LitTimestamp(TimestampValue value) {
+  return detail::ExprAccess::Make({detail::Op::Literal, {}, value.micros,
+                                   value.utc ? Type::TimestampUtc() : Type::TimestampUs()});
+}
 Expr LitUtf8(std::string_view value) {
   return detail::ExprAccess::Make({detail::Op::Literal, std::string(value), 0, Type::Utf8});
 }
@@ -116,9 +123,26 @@ Expr Expr::Concat(Expr other) const {
 Expr Expr::IsIn(std::vector<InValue> values) const {
   auto list = std::make_shared<detail::InList>();
   for (auto& value : values) {
-    if (auto p = std::get_if<int64_t>(&value)) list->integers.push_back(*p);
-    else if (auto p = std::get_if<std::string>(&value)) list->strings.push_back(std::move(*p));
-    else list->has_null = true;
+    Type type;
+    if (auto n = std::get_if<int64_t>(&value)) {
+      type = Type::Int64;
+      list->integers.push_back(*n);
+    } else if (auto text = std::get_if<std::string>(&value)) {
+      type = Type::Utf8;
+      list->strings.push_back(std::move(*text));
+    } else if (auto binary = std::get_if<BinaryValue>(&value)) {
+      type = Type::Binary();
+      list->strings.push_back(std::move(binary->bytes));
+    } else if (auto time = std::get_if<TimestampValue>(&value)) {
+      type = time->utc ? Type::TimestampUtc() : Type::TimestampUs();
+      list->integers.push_back(time->micros);
+    } else {
+      list->has_null = true;
+      continue;
+    }
+    if (list->element_type && *list->element_type != type)
+      throw EngineError(ErrorCode::Type, "is_in requires matching literal types");
+    list->element_type = type;
   }
   std::ranges::sort(list->integers);
   std::ranges::sort(list->strings);
@@ -178,6 +202,10 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction) {
     binding.field.type = node.type;
     binding.field.name = node.type == Type::Boolean ? (node.value ? "true" : "false") : std::to_string(node.value);
     if (node.type == Type::Utf8) binding.field.name = result->text = node.name;
+    if (node.type == Type::Binary()) {
+      result->text = node.name;
+      binding.field.name = "binary";
+    }
     if (node.type == Type::Float64) binding.field.name = std::to_string(std::bit_cast<double>(node.value));
     if (node.type == Type::Date32) binding.field.name = "date32(" + binding.field.name + ")";
     if (node.type.id() == TypeId::Decimal128) binding.field.name = DecimalString(node.decimal, node.type.scale());
@@ -265,9 +293,10 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction) {
       case Op::Concat: name = "concat"; break;
       case Op::IsIn: {
         const auto& list = *node.membership;
-        if ((type != Type::Int64 && type != Type::Int32 && type != Type::Utf8) ||
-            (type == Type::Utf8 ? !list.integers.empty() : !list.strings.empty()))
-          throw EngineError(ErrorCode::Type, "is_in requires matching integer or UTF-8 values");
+        const Type expected = type == Type::Int32 ? Type::Int64 : type;
+        if ((!expected.has_byte_offsets() && expected != Type::Int64 && expected.id() != TypeId::Timestamp) ||
+            (list.element_type && *list.element_type != expected))
+          throw EngineError(ErrorCode::Type, "is_in requires matching literal types");
         result->membership = node.membership;
         result->nullable |= list.has_null;
         name = "is_in"; break;
@@ -280,9 +309,11 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction) {
       default: throw EngineError(ErrorCode::Internal, "unknown scalar operation");
     }
     std::string arguments = left.field.name;
-    if (node.op <= Op::DateDiffDays && type != Type::Date32)
+    if (node.op <= Op::DateDiffDays && type != Type::Date32 &&
+        !(node.op <= Op::Day && type.id() == TypeId::Timestamp))
       throw EngineError(ErrorCode::Type, name + " requires Date32");
-    if (node.op >= Op::StartsWith && type != Type::Utf8)
+    if (node.op >= Op::StartsWith && type != Type::Utf8 &&
+        !(node.op == Op::ByteLength && type == Type::Binary()))
       throw EngineError(ErrorCode::Type, name + " requires UTF-8");
     if (node.right) {
       auto right = Bind(*node.right, input, false);
@@ -305,7 +336,9 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction) {
   }
   if (node.op == Op::Negate || node.op == Op::Cast) {
     if (node.op == Op::Cast && left.field.type == node.type) return left;
-    if (!numeric(left.field.type) || (node.op == Op::Cast && !numeric(node.type)))
+    const auto time_storage = [](Type t) { return t == Type::Int64 || t.id() == TypeId::Timestamp; };
+    const bool timestamp_cast = node.op == Op::Cast && time_storage(left.field.type) && time_storage(node.type);
+    if (!timestamp_cast && (!numeric(left.field.type) || (node.op == Op::Cast && !numeric(node.type))))
       throw EngineError(ErrorCode::Type, "numeric operand required");
     result->left = left.expr;
     result->value = node.value;
@@ -340,7 +373,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction) {
   if (!decimals && (left.field.type != right.field.type ||
       (arithmetic && !numeric(left.field.type)) ||
       (!arithmetic && node.op != Op::Equal && node.op != Op::NotEqual &&
-       !numeric(left.field.type) && left.field.type != Type::Utf8 && left.field.type != Type::Date32))) {
+       !numeric(left.field.type) && !left.field.type.has_byte_offsets() && left.field.type.id() != TypeId::Timestamp && left.field.type != Type::Date32))) {
     throw EngineError(ErrorCode::Type, "expression operand types do not match");
   }
   result->left = left.expr;

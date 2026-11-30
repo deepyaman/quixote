@@ -76,6 +76,10 @@ Type ReadType(const format::SchemaElement& field, ValueEncoding& encoding) {
     encoding = {8, false};
     return Type::Float64;
   }
+  if (field.type == format::Type::BYTE_ARRAY && !field.__isset.logicalType && !field.__isset.converted_type) {
+    encoding = {0, false};
+    return Type::Binary();
+  }
   if (field.type == format::Type::BYTE_ARRAY &&
       (field.__isset.logicalType || field.__isset.converted_type) &&
       (!field.__isset.logicalType || set.STRING) &&
@@ -99,6 +103,17 @@ Type ReadType(const format::SchemaElement& field, ValueEncoding& encoding) {
       Unsupported("unsupported Parquet INT32 annotation");
     encoding = {4, false};
     return Type::Date32;
+  }
+  const bool legacy_time = field.__isset.converted_type &&
+                           field.converted_type == format::ConvertedType::TIMESTAMP_MICROS;
+  if (set.TIMESTAMP || legacy_time) {
+    const auto& stamp = logical.TIMESTAMP;
+    if ((field.__isset.converted_type && !legacy_time) ||
+        (field.__isset.logicalType && (!set.TIMESTAMP || !stamp.unit.__isset.MICROS ||
+                                     stamp.unit.__isset.MILLIS || stamp.unit.__isset.NANOS)))
+      Unsupported("expected Parquet TIMESTAMP(MICROS)");
+    encoding = {8, false};
+    return !set.TIMESTAMP || stamp.isAdjustedToUTC ? Type::TimestampUtc() : Type::TimestampUs();
   }
   if ((field.__isset.converted_type && field.converted_type != format::ConvertedType::INT_64) ||
       (field.__isset.logicalType && (!set.INTEGER || logical.INTEGER.bitWidth != 64 || !logical.INTEGER.isSigned)))
@@ -175,14 +190,14 @@ std::optional<bool> Matches(const BoundExpr& expr, const FileMetadata& file,
   if (type == Type::Float64) return true;
   const auto encoding = file.encodings[c];
   auto compare = [&](const std::string& bytes, Int128 number, int scale, std::string_view text) {
-    if (type == Type::Utf8) return std::string_view(bytes).compare(text);
+    if (type.has_byte_offsets()) return std::string_view(bytes).compare(text);
     return CompareDecimal(DecodeBound(bytes, encoding.big_endian),
         type.id() == TypeId::Decimal128 ? type.scale() : 0, number, scale);
   };
-  if (type != Type::Utf8 &&
+  if (!type.has_byte_offsets() &&
       ((stats.lower && stats.lower->size() != encoding.bytes) ||
        (stats.upper && stats.upper->size() != encoding.bytes))) return true;
-  if (stats.lower && stats.upper && (type == Type::Utf8 ? *stats.lower > *stats.upper :
+  if (stats.lower && stats.upper && (type.has_byte_offsets() ? *stats.lower > *stats.upper :
       DecodeBound(*stats.lower, encoding.big_endian) > DecodeBound(*stats.upper, encoding.big_endian)))
     return true;
   auto allows = [&](Int128 value, int scale, std::string_view text) {
@@ -215,7 +230,7 @@ std::optional<std::pair<int64_t, int64_t>> IntegerBounds(const ColumnRange& stat
 bool ContradictoryRanges(const ScanProjection& projection) {
   struct Endpoint { const BoundExpr* value = nullptr; bool open = false; };
   auto compare = [](const BoundExpr& a, const BoundExpr& b) {
-    if (a.type == Type::Utf8) return a.text.compare(b.text);
+    if (a.type.has_byte_offsets()) return a.text.compare(b.text);
     if (a.type.id() == TypeId::Decimal128) return CompareDecimal(a.decimal, a.type.scale(), b.decimal, b.type.scale());
     return (a.value > b.value) - (a.value < b.value);
   };

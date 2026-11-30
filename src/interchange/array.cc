@@ -50,20 +50,16 @@ void ReleaseExport(ArrowArray* out) noexcept {
 Batch ReadArray(const ArrowSchema* schema, ArrowArray* array) {
   auto native_schema = ReadSchema(schema);
   const bool root = std::strcmp(schema->format, "+s") == 0;
-  CheckArray(array,
-             root                                         ? 1
-             : native_schema.fields[0].type == Type::Utf8 ? 3
-                                                          : 2,
-             root ? schema->n_children : 0,
-             root                                         ? 1
-             : native_schema.fields[0].type == Type::Utf8 ? 32
-                                                          : ValueBitWidth(native_schema.fields[0].type));
+  auto check_column = [](const ArrowArray* values, Type type) {
+    const bool offsets = type.has_byte_offsets();
+    CheckArray(values, offsets ? 3 : 2, 0, offsets ? 32 : ValueBitWidth(type));
+  };
   if (root) {
-    for (int64_t i = 0; i < array->n_children; ++i) {
-      auto type = native_schema.fields[i].type;
-      CheckArray(array->children[i], type == Type::Utf8 ? 3 : 2, 0,
-                 type == Type::Utf8 ? 32 : ValueBitWidth(type));
-    }
+    CheckArray(array, 1, schema->n_children, 1);
+    for (int64_t i = 0; i < array->n_children; ++i)
+      check_column(array->children[i], native_schema.fields[i].type);
+  } else {
+    check_column(array, native_schema.fields[0].type);
   }
   View view; ArrowError error{};
   Check(ArrowArrayViewInitFromSchema(&view.value, schema, &error), error);
@@ -100,7 +96,7 @@ Batch ReadArray(const ArrowSchema* schema, ArrowArray* array) {
     const uint64_t end = offset + array->length;
     const auto bitmap_bytes = end / 8 + (end % 8 != 0);
     const auto type = native_schema.fields[i].type;
-    if (type == Type::Utf8) {
+    if (type.has_byte_offsets()) {
       int32_t last;
       std::memcpy(&last, static_cast<const char*>(child->buffers[1]) + end * 4, 4);
       if (last < 0) throw EngineError(ErrorCode::Invalid, "negative UTF-8 end offset");
@@ -134,7 +130,7 @@ void WriteArray(const Batch& batch, ArrowArray* out) {
     }
     auto child = std::make_unique<ExportedArray>(batch);
     child->buffers = {column.validity.data(), column.values.data()};
-    if (batch.schema().fields[i].type == Type::Utf8) {
+    if (batch.schema().fields[i].type.has_byte_offsets()) {
       static constexpr int32_t empty = 0;
       child->buffers = {column.validity.data(),
                         column.offsets.size() ? static_cast<const void*>(column.offsets.data()) : &empty,

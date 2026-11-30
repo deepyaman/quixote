@@ -45,7 +45,7 @@ uint64_t ReductionWorkingBytes(const BoundPlan& plan, uint64_t scan_bytes,
                               std::size_t contexts, uint64_t limit) {
   // The winning string and its output buffer can each span the query budget.
   for (const auto& value : plan.values)
-    if (value->type == Type::Utf8) return limit;
+    if (value->type.has_byte_offsets()) return limit;
   WorkingBound total(limit);
   total.Add(scan_bytes);
   if (total.bytes() == limit) return limit;

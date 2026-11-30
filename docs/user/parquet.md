@@ -30,17 +30,19 @@ In C++, use `ScanParquet(session, path, columns)` and
 ## Supported files
 
 Use a flat schema. Select columns by name to omit unsupported fields such as
-unannotated binary columns. A nested or repeated field anywhere in the schema
+nanosecond timestamps. A nested or repeated field anywhere in the schema
 prevents the scan.
 
 | Feature | Reader | Writer |
 | --- | --- | --- |
 | Boolean, Int32, Int64, Float64, Utf8, Date32 | Required or optional fields | Preserves field nullability |
+| Binary | Unannotated BYTE_ARRAY | BYTE_ARRAY |
+| Timestamp | INT64 with TIMESTAMP(MICROS) or legacy TIMESTAMP_MICROS | TIMESTAMP(MICROS), preserving the UTC flag |
 | Decimal128 | Annotated INT32, INT64 or fixed-length bytes (1 to 16) | Chooses physical storage by precision |
 | Boolean encoding | PLAIN and RLE | PLAIN |
-| PLAIN and dictionary | Reads both for the other supported types, including dictionary fallback | PLAIN for all supported types. Dictionary for Int32, Float64 and Utf8 when smaller |
+| PLAIN and dictionary | Reads both for the other supported types, including dictionary fallback | PLAIN for all supported types. Dictionary for Int32, Float64, Utf8, Binary and Timestamp when smaller |
 | DELTA_BINARY_PACKED | INT32 and INT64 storage, including dates and integer-backed decimals | Can choose delta for integer storage |
-| DELTA_BYTE_ARRAY and DELTA_LENGTH_BYTE_ARRAY | Utf8 | Can choose either for Utf8 |
+| DELTA_BYTE_ARRAY and DELTA_LENGTH_BYTE_ARRAY | Utf8 and Binary | Can choose either |
 | Data pages | V1 and V2 | V2 |
 | Compression | Uncompressed, Zstd, Snappy, LZ4_RAW, Gzip | Same |
 
@@ -54,7 +56,7 @@ files are unsupported.
 - Row-group null counts and usable min/max bounds can rule out entire groups
   before the scan reads their pages. For example, a date range can exclude a
   group whose latest date is too early. The scan does not use Float64 min/max
-  bounds or page-level statistics. Quixote's writer omits row-group statistics.
+  bounds or page-level statistics. Quixote writes row-group min/max and null counts for Binary and Timestamp columns.
 - On dictionary-encoded Utf8 pages, the scan can test dictionary entries for
   equality, membership or a string pattern and filter rows by dictionary ID.
   It can still evaluate the predicate when a later page uses plain encoding.
