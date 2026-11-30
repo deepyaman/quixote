@@ -4,9 +4,12 @@ Updated 2026-11-29. Development uses feature branches and PRs against `main`.
 Frozen source/binary manifests identify tested revisions. The
 [development goal](development-goal.md) remains active as `quixote#hmn6`.
 
-**Grouped decimals and bounded sorts.** On Linux x86-64, Q01 took 70.7 and
-70.8 ms at SF 1 with eight CPU threads and two I/O threads. The 55 ms target
-remains open. The saved DuckDB reference is 51.25 ms. In matched CPU profiles,
+**Grouped decimals and bounded sorts.** With the Parquet changes from #19,
+Q01 took 40.66 ms at SF 1 on Linux x86-64 (seven-run median, eight CPU threads,
+two I/O threads, native `-O2`, source `3f2964a`). All seven results matched the
+golden table. This meets the 55 ms target. The saved DuckDB reference is 51.25 ms.
+
+The earlier standalone grouping runs took 70.7 and 70.8 ms. In matched CPU profiles,
 grouped aggregation fell from 56.0% to 17.5% of samples. Parquet string
 decoding accounted for 47.0% of the candidate's samples.
 
