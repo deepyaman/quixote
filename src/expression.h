@@ -10,7 +10,7 @@ namespace quixote::detail {
 enum class Op { Column, Literal, Add, Multiply, Less, Equal, Sum, Count, CountRows, Alias, LessEqual,
                 Divide, Negate, Cast, Avg, Min, Max, Subtract, NotEqual, And, Or, Not, IsNull, IsNotNull,
                 IfElse, Year, Month, Day, DateAddDays, DateDiffDays, IsIn, StartsWith, EndsWith, Contains, Like, Substr,
-                Length, ByteLength, Lower, Upper, Trim, LTrim, RTrim, Concat, RowNumber, Rank, DenseRank, Lag, Lead };
+                Length, ByteLength, Lower, Upper, Trim, LTrim, RTrim, Concat, TypedNull, RowNumber, Rank, DenseRank, Lag, Lead };
 
 inline bool OwnsStringBytes(Op op) {
   return op == Op::Lower || op == Op::Upper || op == Op::Concat;

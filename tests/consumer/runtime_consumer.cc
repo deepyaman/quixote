@@ -3,6 +3,7 @@
 #include "check.h"
 #include "quixote/runtime.h"
 #include "quixote/query.h"
+#include "quixote/sql.h"
 #include "quixote/error.h"
 
 int main() {
@@ -16,6 +17,8 @@ int main() {
     CHECK(result.schema().fields[0].name == "rows");
     CHECK(!result.schema().fields[0].nullable);
     CHECK(result.schema().metadata == schema.metadata);
+    auto input = session.FromTable(quixote::Table::FromBatches(schema, {}));
+    CHECK(session.Sql("SELECT x FROM items", {{"items", input}}).Collect().num_rows() == 0);
     session.Close();
     runtime->Close();
     runtime->Close();

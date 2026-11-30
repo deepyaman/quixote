@@ -22,6 +22,7 @@ struct PyRuntime {
 };
 struct PySession {
   std::shared_ptr<Session> value;
+  nb::dict tables;
   ~PySession() { WithoutGil unlock; value.reset(); }
 };
 struct PyQuery {

@@ -70,6 +70,7 @@ class QUIXOTE_EXPORT Query {
   ResultStream Stream(ExecutionOptions options = {}) const;
  private:
   friend struct detail::QueryAccess;
+  friend class Session;
   explicit Query(std::shared_ptr<const detail::QueryData> data);
   std::shared_ptr<const detail::QueryData> data_;
 };

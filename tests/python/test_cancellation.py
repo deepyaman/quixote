@@ -14,7 +14,8 @@ import _quixote_test as support
 
 
 @pytest.mark.parametrize("settlement", ["batch", "eof", "error"])
-def test_cancel_background_python_producer(settlement):
+@pytest.mark.parametrize("sql", [False, True])
+def test_cancel_background_python_producer(settlement, sql):
     entered, settle, released = threading.Event(), threading.Event(), threading.Event()
     errors = []
 
@@ -34,6 +35,8 @@ def test_cancel_background_python_producer(settlement):
     with make_runtime(cpu_threads=1, io_threads=1) as runtime:
         with qe.Session(runtime) as session, qe.Session(runtime) as other:
             query = session.from_arrow(Producer())
+            if sql:
+                query = session.sql("SELECT x FROM input", tables={"input": query})
 
             def collect():
                 try:

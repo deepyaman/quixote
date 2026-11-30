@@ -4,6 +4,17 @@ Updated 2026-11-30. Development uses feature branches and PRs against `main`.
 Frozen source/binary manifests identify tested revisions. The
 [development goal](development-goal.md) remains active as `quixote#hmn6`.
 
+**SQL frontend.** C++ and Python sessions can plan analytical SELECT statements
+against named queries. Python also accepts Arrow producers and Parquet paths.
+Both entry points return a native Query. See the [SQL guide](user/sql.md).
+
+On Linux x86-64 at `-O2`, direct SQL execution matched DuckDB 2.0.1 for
+TPC-H Q01, Q03, Q05, Q06, Q10, Q12, Q14 and Q19 at SF 0.01 and SF 0.1.
+The comparison checked column names, Arrow types and ordered values. The
+existing query-builder suite separately passed all 22 SF 0.1 goldens.
+The installed SDK consumer exercised `Session::Sql`. A bare SQL NULL has
+nullable Int32 type in Quixote. Apple Silicon SQL qualification remains open.
+
 **Window functions.** C++ and Python queries can rank rows, read adjacent
 values and compute whole-partition or cumulative aggregates. Ordered aggregates
 include every peer of the current row. Windows retain their input within the

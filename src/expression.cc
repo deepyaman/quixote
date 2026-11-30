@@ -205,6 +205,12 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction) {
     return binding;
   }
   auto left = Bind(*node.left, input, false);
+  if (node.op == Op::TypedNull) {
+    result->left = left.expr;
+    result->type = node.type;
+    result->nullable = true;
+    return {result, {"NULL", node.type, true}};
+  }
   if (node.op == Op::IfElse) {
     if (left.field.type != Type::Boolean)
       throw EngineError(ErrorCode::Type, "if_else condition must be boolean");
@@ -214,7 +220,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction) {
     if (a != b) {
       auto decimal_type = [](const Binding& arm) {
         if (arm.field.type.id() == TypeId::Decimal128) return arm.field.type;
-        if (arm.field.type == Type::Int64 && arm.expr->op == Op::Literal)
+        if ((arm.field.type == Type::Int64 || arm.field.type == Type::Int32) && arm.expr->op == Op::Literal)
           return ParseDecimal(std::to_string(arm.expr->value)).type;
         throw EngineError(ErrorCode::Type, "if_else requires compatible branch types");
       };
@@ -302,6 +308,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction) {
     if (!numeric(left.field.type) || (node.op == Op::Cast && !numeric(node.type)))
       throw EngineError(ErrorCode::Type, "numeric operand required");
     result->left = left.expr;
+    result->value = node.value;
     result->type = binding.field.type = node.op == Op::Cast ? node.type : left.field.type;
     result->nullable = binding.field.nullable = left.field.nullable;
     binding.field.name = (node.op == Op::Cast ? "cast(" : "negate(") + left.field.name + ")";

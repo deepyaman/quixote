@@ -51,23 +51,34 @@ Column GatherStrings(const std::shared_ptr<QueryBudget>& budget, const Column& c
   return {std::move(values).Freeze(), {}, 0, 0, std::move(out_offsets).Freeze()};
 }
 
-bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result) {
+static bool CastNumeric(Int128 input, Type from, Type to, Int128& result, bool sql_round) {
   if (to == Type::Float64) {
     result = std::bit_cast<int64_t>(Number(input, from));
     return true;
   }
   if (from == Type::Float64) {
-    auto v = std::trunc(static_cast<long double>(Number(input, from)) * DecimalPower(to.scale()));
+    auto scaled = static_cast<long double>(Number(input, from)) * DecimalPower(to.scale());
+    auto v = !sql_round ? std::trunc(scaled) :
+             to.id() == TypeId::Decimal128 ? std::round(scaled) : std::nearbyint(scaled);
     if (!std::isfinite(v) || v < -std::ldexp(1.L, 127) || v >= std::ldexp(1.L, 127)) return false;
     result = static_cast<Int128>(v);
   } else if (from.scale() > to.scale()) {
-    result = input / DecimalPower(from.scale() - to.scale());
+    auto divisor = DecimalPower(from.scale() - to.scale());
+    result = input / divisor;
+    if (sql_round) {
+      auto remainder = input % divisor;
+      result += (remainder >= divisor / 2) - (remainder <= -divisor / 2);
+    }
   } else if (__builtin_mul_overflow(input, DecimalPower(to.scale() - from.scale()), &result)) {
     return false;
   }
   if (to.id() == TypeId::Decimal128) return FitsDecimal(result, to);
   if (to == Type::Int32) return result >= INT32_MIN && result <= INT32_MAX;
   return result >= INT64_MIN && result <= INT64_MAX;
+}
+
+bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result) {
+  return CastNumeric(input, from, to, result, false);
 }
 
 namespace {
@@ -145,7 +156,7 @@ void EvaluateExtended(const BoundExpr& e, const Vector& left, const Vector& righ
     Int128 v = 0;
     bool ok = true;
     if (e.op == Op::Cast) {
-      ok = ConvertNumeric(a, type, e.type, v);
+      ok = CastNumeric(a, type, e.type, v, e.value != 0);
     } else if (e.op == Op::Divide) {
       v = std::bit_cast<int64_t>(Number(a, type) / Number(b, e.right->type));
     } else if (type == Type::Utf8) {

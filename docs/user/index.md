@@ -26,8 +26,8 @@ The standalone [Parquet reader and writer](parquet.md#supported-files) support
 plain, dictionary and delta encodings. Scans can skip row groups, filter
 dictionary IDs and use runtime filters from joins.
 
-The current APIs have no SQL parser, nested types, window functions, right or
-full outer joins, or disk spilling. The Python distribution, `quixote-engine`,
+Write [SQL](sql.md) or build queries with the Python and C++ APIs. Quixote
+supports window functions. Nested types and disk spilling remain open. The Python distribution, `quixote-engine`,
 has no PyPI release yet. See [behavior and limits](semantics.md) for type,
 ordering and memory rules. The source checkout includes Python query plans for
 TPC-H Q1 through Q22 in `benchmarks/tpch/`.

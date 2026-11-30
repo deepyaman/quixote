@@ -48,7 +48,7 @@ if(QUIXOTE_TASK_TRACE)
   target_compile_definitions(quixote_thread_pool PUBLIC $<BUILD_INTERFACE:QUIXOTE_TASK_TRACE=1>)
 endif()
 
-add_library(quixote_core STATIC src/error.cc src/memory.cc src/batch.cc src/decimal.cc src/runtime.cc
+add_library(quixote_core STATIC src/sql_parser.cc src/sql_planner.cc src/error.cc src/memory.cc src/batch.cc src/decimal.cc src/runtime.cc
   src/expression.cc src/query.cc src/shared_subplan.cc src/pipeline.cc src/sort.cc src/window.cc src/join.cc src/join_lookup.cc src/runtime_filter.cc src/swiss_table.cc
   src/kernels.cc src/kernels_ext.cc src/expr_ops.cc src/string_ops.cc src/grouping.cc src/group_hash.cc
   src/range_selection.cc src/simd_filter.cc src/selection.cc src/decimal_reduce.cc src/decimal_lanes.cc
@@ -328,6 +328,10 @@ if(QUIXOTE_BUILD_ARROW_ADAPTER)
 endif()
 
 if(BUILD_TESTING)
+  add_executable(sql_test tests/native/sql_test.cc)
+  target_include_directories(sql_test PRIVATE tests/support)
+  target_link_libraries(sql_test PRIVATE Quixote::core)
+  add_test(NAME sql COMMAND sql_test)
   add_executable(join_lookup_test tests/native/join_lookup_test.cc)
   target_include_directories(join_lookup_test PRIVATE src tests/support)
   target_link_libraries(join_lookup_test PRIVATE Quixote::core)

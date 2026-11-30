@@ -3,6 +3,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <map>
+#include <string>
+#include <string_view>
 
 #include "quixote/export.h"
 #include "quixote/memory.h"
@@ -47,6 +50,7 @@ class QUIXOTE_EXPORT Session {
   void Cancel() noexcept;
   void Close();
   Query FromTable(Table table) const;
+  Query Sql(std::string_view statement, const std::map<std::string, Query>& tables = {}) const;
   Query FromSource(std::shared_ptr<BatchSource> source) const;
  private:
   friend struct detail::RuntimeAccess;

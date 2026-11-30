@@ -8,6 +8,9 @@ import quixote as qe
 def inspect_query(input: object, output: Path) -> None:
     with qe.Runtime(cpu_threads=2, memory_limit="16 MiB") as runtime:
         with qe.Session(runtime, query_memory_limit="4 MiB") as session:
+            session.register("source", input)
+            assert_type(session.sql("SELECT * FROM source"), qe.Query)
+            assert_type(session.sql("SELECT * FROM items", tables={"items": input}), qe.Query)
             query = session.from_arrow(input).filter((qe.col("x") != 2) & qe.col("x").is_not_null())
             assert_type((True | qe.col("flag")) & ~qe.col("flag"), qe.Expr)
             assert_type(qe.col("x").is_null(), qe.Expr)

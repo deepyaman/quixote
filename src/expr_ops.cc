@@ -89,6 +89,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
     out.validity.assign((count + 7) / 8, 0);
     result.validity = out.validity.data();
   }
+  if (expr.op == Op::TypedNull) return result;
   if (decimal || expr.op == Op::DateAddDays || left.errors || right.errors || other.errors)
     out.errors.assign((count + 7) / 8, 0);
   // Borrow physical string buffers once. Arrow inputs can have unaligned

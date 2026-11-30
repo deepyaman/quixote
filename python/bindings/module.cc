@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "bindings.h"
+#include "sql_planner.h"
 #include "quixote/error.h"
 #ifdef QUIXOTE_WITH_PARQUET
 #include "quixote/parquet.h"
@@ -20,6 +21,21 @@
 namespace quixote::python {
 namespace {
 using namespace nb::literals;
+// A registered Arrow producer may itself own its Session.
+int VisitSession(PyObject* self, visitproc visit, void* arg) {
+  Py_VISIT(Py_TYPE(self));
+  if (nb::inst_ready(self)) Py_VISIT(nb::inst_ptr<PySession>(self)->tables.ptr());
+  return 0;
+}
+int ClearSession(PyObject* self) {
+  if (nb::inst_ready(self)) nb::inst_ptr<PySession>(self)->tables.clear();
+  return 0;
+}
+PyType_Slot session_slots[] = {
+    {Py_tp_traverse, reinterpret_cast<void*>(VisitSession)},
+    {Py_tp_clear, reinterpret_cast<void*>(ClearSession)},
+    {0, nullptr}};
+
 std::string FilePath(nb::handle input) {
   auto path = nb::steal(PyOS_FSPath(input.ptr()));
   if (!path.is_valid()) throw nb::python_error();
@@ -221,7 +237,7 @@ void Bind(nb::module_& module) {
     }, "Current reserved, working, held, imported and metadata byte counts.")
     .def("__enter__", [](PyRuntime& self) -> PyRuntime& { return self; }, nb::rv_policy::reference_internal)
     .def("__exit__", [](PyRuntime& self, nb::handle, nb::handle, nb::handle) { WithoutGil unlock; self.value->Close(); }, nb::arg().none(), nb::arg().none(), nb::arg().none());
-  nb::class_<PySession>(module, "Session", "Build queries on an explicit Runtime. query_memory_limit is the per-query default.\n\nClose cancels and drains this session's work. Retained results stay usable.")
+  nb::class_<PySession>(module, "Session", nb::type_slots(session_slots), "Build queries on an explicit Runtime. query_memory_limit is the per-query default.\n\nClose cancels and drains this session's work. Retained results stay usable.")
     .def("__init__", [](PySession* self, PyRuntime& runtime, nb::handle memory) {
       const auto limit = Bytes(memory);
       auto session = std::shared_ptr<Session>(new Session(runtime.value, limit), [](Session* session) {
@@ -229,6 +245,42 @@ void Bind(nb::module_& module) {
       });
       new (self) PySession{std::move(session)};
     }, "runtime"_a, nb::kw_only(), "query_memory_limit"_a = "128 MiB")
+    .def("register", [](PySession& self, std::string name, nb::object source) {
+      const auto key = sql::Fold(name);
+      self.tables[nb::str(key.data(), key.size())] = std::move(source);
+    }, "name"_a, "source"_a)
+    .def("sql", [](PySession& self, const std::string& statement, nb::dict tables) {
+      auto select = sql::Parse(statement);
+      nb::dict sources;
+      sources.update(self.tables);
+      for (auto [key, source] : tables) {
+        auto name = sql::Fold(nb::cast<std::string>(key));
+        sources[nb::str(name.data(), name.size())] = source;
+      }
+      auto lookup = [&](const std::string& name) -> std::optional<Query> {
+        nb::gil_scoped_acquire lock;
+        nb::str key(name.data(), name.size());
+        if (!sources.contains(key)) return {};
+        nb::object source = sources[key];
+        if (nb::isinstance<PyQuery>(source)) {
+          auto& query = nb::cast<PyQuery&>(source);
+          if (query.session != self.value) sql::Fail(select.pos, "table belongs to another session: " + name);
+          return *query.value;
+        }
+        if (PyUnicode_Check(source.ptr()) || nb::hasattr(source, "__fspath__")) {
+#ifdef QUIXOTE_WITH_PARQUET
+          auto path = FilePath(source);
+          WithoutGil unlock;
+          return ScanParquet(*self.value, path);
+#else
+          throw EngineError(ErrorCode::NotImplemented, "Quixote was built without Parquet support");
+#endif
+        }
+        return *FromArrow(self, source)->value;
+      };
+      WithoutGil unlock;
+      return std::make_unique<PyQuery>(sql::Plan(*self.value, select, lookup), self.value);
+    }, "query"_a, "tables"_a = nb::dict())
     .def("from_arrow", FromArrow, "input"_a,
          "Import an Arrow PyCapsule array/stream producer without requiring PyArrow.\nArray inputs can execute repeatedly; imported streams admit one execution.\nQuixote Result/Batch inputs reuse their immutable owners.")
     .def("scan_parquet", [](PySession& self, nb::handle path,
@@ -243,9 +295,9 @@ void Bind(nb::module_& module) {
     }, "path"_a, nb::kw_only(), "columns"_a = nb::none(),
        "Plan a local Parquet scan from str or PathLike[str]. columns limits input fields.\nMetadata is read during planning; data reads and decode run on execution.")
     .def("cancel", [](PySession& self) { WithoutGil unlock; self.value->Cancel(); })
-    .def("close", [](PySession& self) { WithoutGil unlock; self.value->Close(); })
+    .def("close", [](PySession& self) { self.tables.clear(); WithoutGil unlock; self.value->Close(); })
     .def("__enter__", [](PySession& self) -> PySession& { return self; }, nb::rv_policy::reference_internal)
-    .def("__exit__", [](PySession& self, nb::handle, nb::handle, nb::handle) { WithoutGil unlock; self.value->Close(); }, nb::arg().none(), nb::arg().none(), nb::arg().none());
+    .def("__exit__", [](PySession& self, nb::handle, nb::handle, nb::handle) { self.tables.clear(); WithoutGil unlock; self.value->Close(); }, nb::arg().none(), nb::arg().none(), nb::arg().none());
   nb::class_<Expr>(module, "Expr", "Lazy native expression. Use &, | and ~ for booleans, with parentheses around comparisons.\n\nExpressions have no Python truth value. Types and field names bind when added\nto a query; arithmetic/comparison operands do not receive implicit casts.")
     .def("__add__", [](const Expr& self, nb::handle other) { return self.Add(Expression(other)); }, nb::is_operator())
     .def("__radd__", [](const Expr& self, nb::handle other) { return Expression(other).Add(self); }, nb::is_operator())
