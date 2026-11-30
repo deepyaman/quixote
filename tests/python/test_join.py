@@ -299,6 +299,21 @@ def test_mixed_batch_gather_keeps_payloads_and_nulls():
     assert result.select(["flag", "value", "amount", "label"]).equals(matched.drop(["k"]))
 
 
+def test_integer_build_null_keys_after_unfiltered_batch():
+    build = pa.Table.from_batches([
+        pa.record_batch({"k": keys, "v": values})
+        for keys, values in [
+            ([7, 5], [10, 11]),
+            ([None, 7], [12, 13]),
+            ([7, 5], [14, 15]),
+        ]
+    ])
+    with make_runtime(cpu_threads=4) as runtime, qe.Session(runtime) as session:
+        probe = session.from_arrow(pa.table({"k": [5, 7]}))
+        result = pa.table(probe.join(session.from_arrow(build), "k").collect())
+    assert result["v"].to_pylist() == [11, 15, 10, 13, 14]
+
+
 @pytest.mark.parametrize("workers", [1, 8])
 def test_compact_integer_build_with_holes_and_duplicates(workers):
     # Dense near INT64_MAX, with a hole and duplicate across the build midpoint.

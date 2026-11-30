@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <numeric>
 
 namespace quixote::detail {
 namespace {
@@ -183,6 +184,35 @@ class IntegerIndex {
     auto& lanes = *storage.mutable_data();
     if (batch.num_rows() > missing - first_.size())
       throw EngineError(ErrorCode::ResourceLimit, "right join input has too many keys");
+    // Without null keys the position in the staged arrays is the build row.
+    // Decode directly into those arrays and omit the identity row map.
+    const auto begin = first_.size();
+    if (payload_.empty() && (membership_ || base == begin) &&
+        std::ranges::none_of(keys, [&](auto k) { return Columns(batch)[k].validity.size(); })) {
+      const auto size = begin + batch.num_rows();
+      first_.resize(size);
+      if (paired_) second_.resize(size);
+      for (uint32_t start = 0; start < batch.num_rows();) {
+        if (query.IsTerminal()) return;
+        const auto n = static_cast<uint32_t>(std::min<uint64_t>(kLookup, batch.num_rows() - start));
+        for (size_t k = 0; k < keys.size(); ++k) {
+          auto& dest = k ? second_ : first_;
+          LoadKey(Columns(batch)[keys[k]], batch.schema().fields[keys[k]].type, start, n,
+                  dest.data() + begin + start);
+        }
+        Chunk chunk{static_cast<uint32_t>(begin + start), n, {}};
+        for (auto key : std::span(first_).subspan(chunk.start, n)) chunk.range.Include(key);
+        range_.Include(chunk.range.low);
+        range_.Include(chunk.range.high);
+        chunks_.push_back(chunk);
+        start += n;
+      }
+      return;
+    }
+    if (!membership_ && payload_.empty()) {
+      payload_.resize(begin);
+      std::iota(payload_.begin(), payload_.end(), 0u);
+    }
     for (uint64_t start = 0; start < batch.num_rows(); start += kLookup) {
       if (query.IsTerminal()) return;
       const auto n = static_cast<uint32_t>(std::min<uint64_t>(kLookup, batch.num_rows() - start));
@@ -250,7 +280,7 @@ class IntegerIndex {
         populated_ += slot == missing;
         if (membership_) slot = 0;
         else {
-          const auto row = payload_[i];
+          const auto row = Payload(i);
           rows[row].next = slot;
           slot = row;
         }
@@ -261,7 +291,7 @@ class IntegerIndex {
       const auto start = partition * 32768;
       const auto end = std::min(first_.size() - 1, start + 32768);
       for (auto i = start; i < end; ++i)
-        if (first_[i] == first_[i + 1]) rows[payload_[i]].next = payload_[i + 1];
+        if (first_[i] == first_[i + 1]) rows[Payload(i)].next = Payload(i + 1);
       return;
     }
     auto& part = parts_[partition];
@@ -285,7 +315,7 @@ class IntegerIndex {
       if (membership_) continue;
       for (uint32_t i = 0; i < n; ++i) {
         auto& chain = part.chains[s.groups[i]];
-        const auto row = payload_[chunk.start + keys.lanes[i]];
+        const auto row = Payload(chunk.start + keys.lanes[i]);
         if (chain.last == missing) chain.first = chunk.start + keys.lanes[i];
         else rows[chain.last].next = row;
         chain.last = row;
@@ -319,7 +349,7 @@ class IntegerIndex {
             while (it != first_.end() && *it < key) ++it;
         }
         s.groups[i] = it == first_.end() || *it != key ? missing :
-            membership_ ? 0 : payload_[it - first_.begin()];
+            membership_ ? 0 : Payload(it - first_.begin());
         previous = key;
       }
       return;
@@ -334,13 +364,15 @@ class IntegerIndex {
       swiss_util::bit_util::VisitIndexes(1, n, s.matches.data(), [&](int i) {
         const auto lane = keys.lanes[i];
         if (s.valid[lane]) lanes.result[lane] =
-            membership_ ? 0 : payload_[part.chains[s.groups[i]].first];
+            membership_ ? 0 : Payload(part.chains[s.groups[i]].first);
       });
     }
     std::copy_n(lanes.result.begin(), count, s.groups.begin());
   }
 
  private:
+  uint32_t Payload(size_t i) const { return payload_.empty() ? static_cast<uint32_t>(i) : payload_[i]; }
+
   static void Load(const Batch& batch, const std::vector<std::size_t>& keys, uint32_t start,
                    uint32_t count, IntegerLanes& lanes, Lookup& s) {
     std::fill_n(s.valid.begin(), count, 1);

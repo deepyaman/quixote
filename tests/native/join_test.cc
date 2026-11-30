@@ -70,6 +70,29 @@ void CancelDuringBuild() {
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
+// Both build reads must be in flight while the probe stays unopened.
+void ConcurrentNestedBuilds() {
+  auto runtime = MakeTestRuntime({4, 2, 16 << 20});
+  Session session(runtime, 8 << 20);
+  auto probe = std::make_shared<BlockingBuild>();
+  auto inner = std::make_shared<BlockingBuild>();
+  auto outer = std::make_shared<BlockingBuild>();
+  auto stream = session.FromSource(probe)
+      .Join(session.FromSource(inner), {"k"}, {"k"}, JoinType::LeftSemi)
+      .Join(session.FromSource(outer), {"k"}, {"k"}, JoinType::LeftSemi).Stream();
+  const auto outer_read = outer->entered.get_future().wait_for(3s);
+  const auto inner_read = inner->entered.get_future().wait_for(3s);
+  const auto probe_read = probe->entered.get_future().wait_for(0s);
+  session.Cancel();
+  bool cancelled = false;
+  try { (void)stream.Next(); }
+  catch (const EngineError& e) { cancelled = e.code() == ErrorCode::Cancelled; }
+  CHECK(outer_read == std::future_status::ready && inner_read == std::future_status::ready);
+  CHECK(probe_read == std::future_status::timeout && !probe->stopped);
+  CHECK(cancelled && inner->stopped && outer->stopped);
+  CHECK(runtime->stats().active_reserved_bytes == 0 && runtime->stats().working_live_bytes == 0);
+}
+
 // A one-shot source makes a second execution observable even if both
 // branches would otherwise return the same values.
 void SharedInput(size_t threads) {
@@ -342,6 +365,7 @@ void DuplicateChainAcrossBatches() {
 int main() {
   RepeatedStringOffsets();
   CancelDuringBuild();
+  ConcurrentNestedBuilds();
   SharedLeafKeepsProbeFilters();
   SharedInput(1);
   SharedInput(8);

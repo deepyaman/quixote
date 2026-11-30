@@ -956,7 +956,7 @@ struct Stage {
   std::shared_ptr<OutputState> output;
   std::size_t begin;
   std::shared_ptr<BatchSource> source;
-  std::shared_ptr<std::atomic<bool>> build_gate;
+  std::vector<std::shared_ptr<std::atomic<bool>>> build_gates;
   std::shared_ptr<SharedResult> producer;
 };
 std::shared_ptr<OutputState> Channel() {
@@ -1014,9 +1014,9 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     AppendStages(stages, join->left.input, join->left.plan, left, false, contexts, limit,
                  probe_filters ? probe_filters : filters);
     filters.reset();
-    // A replay can feed its branch while the other reader builds the join.
-    // File probes still wait for the build-side filter before opening.
-    if (!join->left.input->shared) stages.back().build_gate = built;
+    // The leftmost input needs all probe-side filters before it opens. Each
+    // nested right branch can read and build its index independently.
+    if (!join->left.input->shared) stages[begin].build_gates.push_back(built);
     AppendStages(stages, join->right.input, join->right.plan, right, false, contexts, limit);
     stages.push_back({MakeJoinPipeline(join, left, right, joined, built, contexts, std::move(probe_filters)), joined, begin});
     input = std::make_shared<Input>(join->schema, joined);
@@ -1081,7 +1081,7 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       const auto& stage = (*stages)[i];
       const bool last = i + 1 == stages->size();
       if (stage.producer && !stage.producer->requested) { i = stage.begin; continue; }
-      if (stage.build_gate && !*stage.build_gate) { i = stage.begin; continue; }
+      if (std::ranges::any_of(stage.build_gates, [](const auto& gate) { return !*gate; })) continue;
       if (stage.output->stopped) continue;
       {
         std::lock_guard lock(stage.output->mutex);
