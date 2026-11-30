@@ -75,7 +75,7 @@ void PageInput::AdvanceRead(std::size_t bytes) {
   if (prefix_bytes_ == read_bytes_) CompleteRead();
 }
 
-bool PageInput::Prepare() {
+bool PageInput::Prepare(uint64_t skip_rows) {
   if (pending()) throw EngineError(ErrorCode::Internal, "page input resumed before read completion");
   if (!header_bytes_) {
     if (!window_.size()) { Request(kLookahead); return false; }
@@ -130,6 +130,14 @@ bool PageInput::Prepare() {
       default: break;  // Unknown/index page bodies are skipped by the column cursor.
     }
   }
+  // Flat data pages carry their logical row count in the header. A payload
+  // page entirely before the first surviving row needs no body read.
+  if (skip_rows && page_.num_values > 0 && uint64_t(page_.num_values) <= skip_rows &&
+      (page_.type == parquet_format::PageType::DATA_PAGE ||
+       (page_.type == parquet_format::PageType::DATA_PAGE_V2 && page_.num_rows == page_.num_values))) {
+    page_.skipped = true;
+    return true;
+  }
   if (window_.size() < page_bytes_) {
 #if defined(__APPLE__)
     const auto mandatory = page_bytes_ + kLookahead;
@@ -143,8 +151,8 @@ bool PageInput::Prepare() {
 }
 
 Page PageInput::Take() {
-  page_.data = window_.Slice(header_bytes_, page_bytes_ - header_bytes_);
-  window_ = window_.Slice(page_bytes_, window_.size() - page_bytes_);
+  if (!page_.skipped) page_.data = window_.Slice(header_bytes_, page_bytes_ - header_bytes_);
+  window_ = window_.size() > page_bytes_ ? window_.Slice(page_bytes_, window_.size() - page_bytes_) : Buffer{};
   offset_ += page_bytes_;
   remaining_ -= page_bytes_;
   header_bytes_ = page_bytes_ = 0;

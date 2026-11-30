@@ -194,7 +194,23 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     auto& local = locals_[index];
     bool reduced = false;
     if (scan_) {
+      if (!plan_->predicates.empty()) {
+        scan_work.fused_reduction = decimal_product_.has_value() || masked_reduction_;
+        scan_work.filter_plan = plan_.get();
+        scan_work.scratch = &local.scratch;
+        scan_work.selection = &local.selection;
+      }
       auto next = scan_->Next(query, index, remaining, scan_work);
+      if (next.status == ScanStatus::Skipped) {
+        std::lock_guard lock(mutex_);
+        if (!plan_->aggregate) {
+          ordered_.Reserve(index, next.ordinal, next.rows);
+          ordered_.Publish(index, {});
+        }
+        --active_;
+        remaining -= std::min(remaining, next.rows);
+        return InvokeResult::Ready;
+      }
       if (next.status != ScanStatus::Ready) {
         {
           std::lock_guard lock(mutex_);
@@ -221,9 +237,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       }
       remaining -= count;
       bool borrowed_output = false;
-      if (decimal_product_) {
+      if (!next.selection && decimal_product_) {
         reduced = ReduceDecimal(local, columns, 0, count, index);
-      } else if (masked_reduction_) {
+      } else if (!next.selection && masked_reduction_) {
         if (auto borrowed = scan_->BorrowOutput(index, count)) {
           const auto filters = columns;
           columns = *borrowed;
@@ -234,7 +250,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         }
       }
       if (!reduced && !borrowed_output && !plan_->predicates.empty()) {
-        const auto selected = SelectRows(local.scratch, *plan_, columns, 0, count, local.selection);
+        const auto selected = next.selection ? *next.selection :
+            SelectRows(local.scratch, *plan_, columns, 0, count, local.selection);
         const auto hydrated = scan_->Hydrate(index, count, selected);
         columns = hydrated.columns;
         if (hydrated.compacted) count = selected.size();
@@ -574,6 +591,7 @@ static PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::sha
   if (input->scan) {
     auto bound = std::make_shared<BoundPlan>(*plan);
     lazy->projection = PruneInput(*bound);
+    lazy->projection.predicates = bound->predicates;
     lazy->projection.preserve_storage = output->internal_sink;
     plan = std::move(bound);
   }

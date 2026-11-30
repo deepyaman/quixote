@@ -34,7 +34,7 @@ class ColumnReader {
       Type type, bool nullable, int64_t rows,
       Codec, ValueEncoding);
   // False means codec suspension when decoding(), otherwise a pending input read.
-  bool Prepare(PageInput&, std::size_t& decode_bytes);
+  bool Prepare(PageInput&, std::size_t& decode_bytes, uint64_t skip_rows = 0);
   bool decoding() const { return decoding_; }
   // Reserve decoded payloads without advancing the page. A validity buffer
   // means Read may also need count entries of shared definition-level scratch.
@@ -42,8 +42,13 @@ class ColumnReader {
   Column Read(uint32_t count, std::pmr::vector<int16_t>& levels, ReadBuffers buffers = {});
   Column ReadSelected(uint32_t count, std::span<const uint32_t> selection,
                       std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices);
+  bool SmallStringDictionary() const { return type_ == Type::Utf8 && dictionary_indices_ && dictionary_size_ <= 32; }
+  Column ReadMembership(uint32_t rows, const InList&, std::pmr::vector<int16_t>& levels,
+                        std::span<uint32_t> selection, size_t& matches);
+  Column GatherDictionary(const Column& ids, std::span<const uint32_t> selected);
+  void Skip(uint32_t rows, std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices);
   uint32_t BatchSize() const { return std::min<int32_t>(32768, page_left_); }
-  bool CanBorrow(uint32_t count) const { return borrowed_ && count <= page_left_; }
+  bool CanBorrow(uint32_t count) const;
   uint8_t PrivateWidth() const { return type_.id() == TypeId::Decimal128 && StorageWidth() < 16 ? StorageWidth() : 0; }
  private:
   void LoadPage(Page);
@@ -53,11 +58,13 @@ class ColumnReader {
                                          ReadBuffers& buffers);
   template <class Word> Column ReadSelectedTyped(uint32_t count, std::span<const uint32_t> selection,
       std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices);
-  Column ReadStrings(uint32_t count, std::pmr::vector<int16_t>& levels);
+  Column ReadStrings(uint32_t count, std::pmr::vector<int16_t>& levels,
+                     std::optional<std::span<const uint32_t>> selection = {});
   Column DecodeStringPage(std::span<const uint8_t> data, uint32_t rows, int encoding);
   Column strings_, string_dictionary_;
+  std::optional<std::span<const uint8_t>> plain_strings_;
   uint32_t string_index_ = 0, string_count_ = 0;
-  bool dictionary_indices_ = false;
+  bool dictionary_indices_ = false, single_byte_dictionary_ = false;
   void ReadIndices(std::span<uint32_t> out);
   int ReadLevels(int count, std::pmr::vector<int16_t>& levels);
   uint8_t StorageWidth() const { return encoding_.bytes <= 4 ? 4 : encoding_.bytes <= 8 ? 8 : 16; }
@@ -69,7 +76,8 @@ class ColumnReader {
   Buffer page_;
   Codec codec_;
   Type type_;
-  ValueEncoding encoding_;
+  ValueEncoding physical_, encoding_;
+  bool narrow_dictionary_ = false;
   Buffer dictionary_;
   uint32_t dictionary_size_ = 0;
   RleDecoder definitions_, indices_;
@@ -79,6 +87,7 @@ class ColumnReader {
   const uint8_t* plain_ = nullptr;
   int32_t plain_bytes_ = 0, page_left_ = 0;
   int64_t rows_left_;
+  bool skipped_page_ = false;
   bool nullable_, seen_data_ = false, seen_dictionary_ = false, borrowed_ = false, delta_active_ = false;
 };
 }  // namespace quixote::detail::parquet_scan

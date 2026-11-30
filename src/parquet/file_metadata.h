@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include <optional>
-#include "quixote/batch.h"
+#include "expression.h"
 
 namespace quixote::detail::parquet_scan {
 class File;
@@ -11,6 +11,8 @@ struct ColumnRange {
   int64_t offset, length, values;
   Codec codec;
   bool external, encrypted, supported_encoding;
+  int64_t null_count = -1;
+  std::optional<std::string> lower, upper;
   void Validate(int64_t rows, int64_t footer_start) const;
 };
 struct RowGroup {
@@ -25,5 +27,8 @@ struct FileMetadata {
   int64_t footer_start;
   uint32_t footer_bytes;
 };
+bool ContradictoryRanges(const ScanProjection&);
+bool MayMatch(const FileMetadata&, const RowGroup&, std::span<const size_t> filters,
+              std::span<const std::shared_ptr<const BoundExpr>> predicates);
 FileMetadata ReadMetadata(const File&, const std::optional<std::vector<std::string>>& columns);
 }  // namespace quixote::detail::parquet_scan

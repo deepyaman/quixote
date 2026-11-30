@@ -23,6 +23,33 @@ uint64_t RangeMaskAvx2(const RangeColumn& col, const std::byte* data, unsigned c
   return mask;
 }
 
+uint64_t PairMaskAvx2(const std::byte* a, const std::byte* b, unsigned width, unsigned n, bool less) noexcept {
+  uint64_t mask = 0;
+  unsigned lanes = 32 / width;
+  for (unsigned i = 0; i + lanes <= n; i += lanes) {
+    auto x = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + width*i));
+    auto y = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + width*i));
+    if (width == 4) {
+      auto bits = less ? _mm256_cmpgt_epi32(y,x) : _mm256_cmpeq_epi32(x,y);
+      mask |= uint64_t(_mm256_movemask_ps(_mm256_castsi256_ps(bits))) << i;
+    } else {
+      auto bits = less ? _mm256_cmpgt_epi64(y,x) : _mm256_cmpeq_epi64(x,y);
+      mask |= uint64_t(_mm256_movemask_pd(_mm256_castsi256_pd(bits))) << i;
+    }
+  }
+  return mask;
+}
+
+uint64_t DictionaryMaskAvx2(const std::byte* ids, unsigned n, uint32_t members) noexcept {
+  uint64_t mask = 0;
+  for (unsigned i = 0; i + 8 <= n; i += 8) {
+    auto index = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ids + 4*i));
+    auto flags = _mm256_srlv_epi32(_mm256_set1_epi32(members), index);
+    mask |= uint64_t(_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_slli_epi32(flags, 31)))) << i;
+  }
+  return mask;
+}
+
 bool NarrowProductsAvx2(const std::byte* a, unsigned aw, const std::byte* b, unsigned bw,
                         bool subtract, int32_t constant, int64_t* products) noexcept {
   auto load = [](const std::byte* data, unsigned width) {

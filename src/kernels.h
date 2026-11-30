@@ -52,7 +52,8 @@ class GroupState;
 // Scratch retains initialized storage; only the returned span contains selected rows.
 std::span<const uint32_t> SelectRows(KernelScratch& scratch, const BoundPlan& plan,
     std::span<const Column> input,
-    uint64_t begin, uint64_t count, std::pmr::vector<uint32_t>& selection);
+    uint64_t begin, uint64_t count, std::pmr::vector<uint32_t>& selection,
+    std::optional<size_t> first_predicate_matches = {});
 // nullopt means all rows; an empty selection means no rows.
 using Selection = std::optional<std::span<const uint32_t>>;
 Column GatherColumn(const std::shared_ptr<QueryBudget>&, const Field&, const Column&,

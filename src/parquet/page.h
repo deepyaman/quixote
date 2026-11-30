@@ -24,7 +24,7 @@ struct Page {
   int32_t type = 0, encoding = 0, num_values = 0, uncompressed_size = 0;
   int32_t definition_encoding = 0, num_rows = 0, num_nulls = 0;
   int32_t definition_bytes = 0, repetition_bytes = 0;
-  bool compressed = true;
+  bool compressed = true, skipped = false;
 };
 
 // CPU owns decoding state. A pending request allocates storage on first use;
@@ -37,7 +37,7 @@ class PageInput {
   PageInput(std::shared_ptr<QueryBudget> budget, int64_t offset, Buffer column)
       : PageInput(std::move(budget), offset, column.size()) { window_ = std::move(column); }
 #endif
-  bool Prepare();
+  bool Prepare(uint64_t skip_rows = 0);
   Page Take();
   void EnableReadAhead() noexcept {
 #if defined(__APPLE__)

@@ -6,8 +6,14 @@
 #include <optional>
 
 namespace quixote::detail {
-enum class ScanStatus { Ready, Waiting, Finished, Yield };
+enum class ScanStatus { Ready, Waiting, Finished, Yield, Skipped };
+struct KernelScratch;
 struct ScanWork {
+  // The pipeline owns these per-context filter buffers across I/O suspension.
+  const BoundPlan* filter_plan = nullptr;
+  bool fused_reduction = false;
+  KernelScratch* scratch = nullptr;
+  std::pmr::vector<uint32_t>* selection = nullptr;
   static constexpr std::size_t decode_quantum_bytes = 128U << 10;
   std::size_t read_bytes = 512U << 10;
   std::size_t decode_bytes = decode_quantum_bytes;
@@ -16,6 +22,8 @@ struct ScanResult {
   ScanStatus status;
   std::span<const Column> columns;
   uint64_t rows, ordinal;
+  // When present the scan has already evaluated all predicates for this slice.
+  std::optional<std::span<const uint32_t>> selection{};
 };
 struct ScanOutput {
   std::span<const Column> columns;
@@ -24,6 +32,7 @@ struct ScanOutput {
 // Private execution seam. Next runs on CPU; storage requests use StartIO.
 // Contexts have exclusive state. Ready batches are nonempty; ordinals are source
 // row offsets, so a batch advances source order by its unfiltered row count.
+// Skipped advances that same source order without publishing or hydrating rows.
 // Work counters separately charge reads and codec input/output progress across
 // the whole invocation. One codec operation may overshoot its remaining allowance.
 // Yield reschedules CPU work. Nonterminal Waiting requires a wakeup or accepted I/O.

@@ -30,6 +30,19 @@ order gave Q05 speedups of 2.90× and 3.02×, Q09 speedups of 2.46× and
 2.29×, and Q12 speedups of 1.07× and 1.04× against `a8ab395`.
 Apple Silicon whole-query timings remain open.
 
+**Predicate-first Parquet scans.** At SF 1 with eight workers, filtering
+line items before reading their payload cut Q12 from 270.27 to 87.29 ms.
+Q1 fell from 167.62 to 129.60 ms with direct decoding of one-byte string
+dictionaries. Q4 fell from 135.36 to 115.16 ms and Q10 from 291.36 to
+232.13 ms. Q3, Q5 and Q7 took 7–10% longer in the same five-run comparison
+against `a8ab395` on shared Linux x86-64.
+
+SF 1 Q6 took 14.25 ms on the control and 14.59 ms on the branch in the
+matrix. Two dedicated 17-run blocks per binary gave 15.03 and 15.64 ms on
+the control, and 14.68 and 14.97 ms on the branch. Q1–Q12 matched the
+DuckDB references at SF 0.01, 0.1 and 1.0. Portable, AVX2 and emulated
+AArch64 comparison tests passed. Native Apple Silicon timing is pending.
+
 **TPC-H Q6 and SIMD, November 29.** The Linux x86-64 evaluator scanned
 DuckDB-generated Parquet through the installed Python module with eight CPU
 threads. Each entry shows two independent five-run medians. The second series

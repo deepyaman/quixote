@@ -91,6 +91,133 @@ Type ReadType(const format::SchemaElement& field, ValueEncoding& encoding) {
 }
 }
 
+namespace {
+// Decode a signed physical statistic without alignment or host-endian assumptions.
+Int128 DecodeBound(std::string_view bytes, bool big_endian) {
+  UInt128 word = 0;
+  for (size_t i = 0; i < bytes.size(); ++i)
+    word = word << 8 | uint8_t(bytes[big_endian ? i : bytes.size() - 1 - i]);
+  unsigned shift = 128 - 8 * bytes.size();
+  return static_cast<Int128>(word << shift) >> shift;
+}
+
+const BoundExpr* LiteralBound(const BoundExpr* e) {
+  if (!e) return nullptr;
+  if (e->op == Op::Literal) return e;
+  if (e->op == Op::Cast && e->type == Type::Int32 && e->left->op == Op::Literal &&
+      e->left->type == Type::Int64 && e->left->value >= INT32_MIN && e->left->value <= INT32_MAX)
+    return e->left.get();
+  return nullptr;
+}
+
+// nullopt also fences expressions which might raise an evaluation error.
+// Conjuncts after that fence cannot be used to suppress evaluation.
+std::optional<bool> Matches(const BoundExpr& expr, const FileMetadata& file,
+                            const RowGroup& group, std::span<const size_t> filters) {
+  if (expr.op == Op::And || expr.op == Op::Or) {
+    auto a = Matches(*expr.left, file, group, filters);
+    auto b = Matches(*expr.right, file, group, filters);
+    if (!a || !b) return {};
+    return expr.op == Op::And ? *a && *b : *a || *b;
+  }
+  if (!expr.left) return {};
+  bool reversed = expr.left->op != Op::Column;
+  const auto* column = reversed ? expr.right.get() : expr.left.get();
+  if (!column || column->op != Op::Column) return {};
+  size_t c = filters[column->column];
+  const auto& stats = group.columns[c];
+  if (expr.op == Op::IsNull) return stats.null_count != 0;
+  if (expr.op == Op::IsNotNull) return stats.null_count != group.rows;
+  const bool comparison = expr.op == Op::Less || expr.op == Op::LessEqual ||
+                          expr.op == Op::Equal || expr.op == Op::NotEqual;
+  if (expr.op == Op::StartsWith || expr.op == Op::EndsWith || expr.op == Op::Contains || expr.op == Op::Like)
+    return stats.null_count != group.rows;
+  if (!comparison && expr.op != Op::IsIn) return {};
+  const auto* operand = reversed ? expr.left.get() : expr.right.get();
+  if (comparison && operand->op == Op::Column)
+    return stats.null_count != group.rows && group.columns[filters[operand->column]].null_count != group.rows;
+  operand = LiteralBound(operand);
+  if (comparison && !operand) return {};
+  if (stats.null_count == group.rows) return false;
+  const auto type = column->type;
+  if (type == Type::Float64) return true;
+  const auto encoding = file.encodings[c];
+  auto compare = [&](const std::string& bytes, Int128 number, int scale, std::string_view text) {
+    if (type == Type::Utf8) return std::string_view(bytes).compare(text);
+    return CompareDecimal(DecodeBound(bytes, encoding.big_endian),
+        type.id() == TypeId::Decimal128 ? type.scale() : 0, number, scale);
+  };
+  if (type != Type::Utf8 &&
+      ((stats.lower && stats.lower->size() != encoding.bytes) ||
+       (stats.upper && stats.upper->size() != encoding.bytes))) return true;
+  if (stats.lower && stats.upper && (type == Type::Utf8 ? *stats.lower > *stats.upper :
+      DecodeBound(*stats.lower, encoding.big_endian) > DecodeBound(*stats.upper, encoding.big_endian)))
+    return true;
+  auto allows = [&](Int128 value, int scale, std::string_view text) {
+    int lo = stats.lower ? compare(*stats.lower, value, scale, text) : -1;
+    int hi = stats.upper ? compare(*stats.upper, value, scale, text) : 1;
+    if (expr.op == Op::Less) return reversed ? hi > 0 : lo < 0;
+    if (expr.op == Op::LessEqual) return reversed ? hi >= 0 : lo <= 0;
+    if (expr.op == Op::NotEqual) return lo != 0 || hi != 0;
+    return lo <= 0 && hi >= 0;
+  };
+  if (expr.op == Op::IsIn) {
+    for (const auto& text : expr.membership->strings) if (allows(0, 0, text)) return true;
+    for (auto n : expr.membership->integers) if (allows(n, 0, {})) return true;
+    return false;
+  }
+  if (type.id() == TypeId::Decimal128) return allows(operand->decimal, operand->type.scale(), {});
+  return allows(operand->value, 0, operand->text);
+}
+}
+
+bool ContradictoryRanges(const ScanProjection& projection) {
+  struct Endpoint { const BoundExpr* value = nullptr; bool open = false; };
+  auto compare = [](const BoundExpr& a, const BoundExpr& b) {
+    if (a.type == Type::Utf8) return a.text.compare(b.text);
+    if (a.type.id() == TypeId::Decimal128) return CompareDecimal(a.decimal, a.type.scale(), b.decimal, b.type.scale());
+    return (a.value > b.value) - (a.value < b.value);
+  };
+  for (size_t i = 0; i < projection.filters.size(); ++i) {
+    Endpoint lower, upper;
+    auto intersect = [&](auto&& self, const BoundExpr& expr) -> bool {
+      if (expr.op == Op::And) return self(self, *expr.left) && self(self, *expr.right);
+      if (expr.op != Op::Less && expr.op != Op::LessEqual && expr.op != Op::Equal) return false;
+      bool reversed = expr.right->op == Op::Column;
+      const auto& column = reversed ? *expr.right : *expr.left;
+      const auto* value = LiteralBound(reversed ? expr.left.get() : expr.right.get());
+      if (column.op != Op::Column || !value) return false;
+      if (column.column != i || column.type == Type::Float64) return true;
+      bool open = expr.op == Op::Less;
+      auto tighten = [&](Endpoint& end, bool is_lower) {
+        int cmp = end.value ? compare(*value, *end.value) : 0;
+        if (!end.value || (is_lower ? cmp > 0 : cmp < 0) || (cmp == 0 && open)) end = {value, open};
+      };
+      if (reversed || expr.op == Op::Equal) tighten(lower, true);
+      if (!reversed || expr.op == Op::Equal) tighten(upper, false);
+      return true;
+    };
+    for (const auto& expr : projection.predicates) {
+      if (!intersect(intersect, *expr)) break;
+      if (lower.value && upper.value) {
+        int cmp = compare(*lower.value, *upper.value);
+        if (cmp > 0 || (cmp == 0 && (lower.open || upper.open))) return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool MayMatch(const FileMetadata& file, const RowGroup& group, std::span<const size_t> filters,
+              std::span<const std::shared_ptr<const BoundExpr>> predicates) {
+  for (const auto& expr : predicates) {
+    auto possible = Matches(*expr, file, group, filters);
+    if (!possible) break;
+    if (!*possible) return false;
+  }
+  return true;
+}
+
 void ColumnRange::Validate(int64_t rows, int64_t footer_start) const {
   if (external) Unsupported("external Parquet column files are unsupported");
   if (encrypted) Unsupported("encrypted Parquet column is unsupported");
@@ -209,6 +336,25 @@ FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std:
           });
       out.columns.push_back({offset, column.total_compressed_size, column.num_values, codec,
           !chunk.file_path.empty(), encrypted, supported});
+      if (encrypted || !column.__isset.statistics || column.num_values != group.num_rows) continue;
+      auto& range = out.columns.back();
+      const auto& stats = column.statistics;
+      if (stats.__isset.null_count && stats.null_count >= 0 && stats.null_count <= group.num_rows)
+        range.null_count = stats.null_count;
+      const bool ordered = parsed.column_orders.size() == positions.size() &&
+          parsed.column_orders[index].__isset.TYPE_ORDER &&
+          !parsed.column_orders[index].__isset.IEEE_754_TOTAL_ORDER &&
+          !parsed.column_orders[index].__isset.INT96_TIMESTAMP_ORDER;
+      // Legacy bounds use signed physical order. That order agrees with the
+      // supported INT32/INT64 annotations, including integer-backed decimals.
+      const bool legacy = column.type == format::Type::INT32 || column.type == format::Type::INT64;
+      if (ordered && (stats.__isset.min_value || stats.__isset.max_value)) {
+        if (stats.__isset.min_value) range.lower = stats.min_value;
+        if (stats.__isset.max_value) range.upper = stats.max_value;
+      } else if (legacy) {
+        if (stats.__isset.min) range.lower = stats.min;
+        if (stats.__isset.max) range.upper = stats.max;
+      }
     }
     rows += group.num_rows;
     result.groups.push_back(std::move(out));

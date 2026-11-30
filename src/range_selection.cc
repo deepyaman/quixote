@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "range_selection.h"
+#include <bit>
 
 namespace quixote::detail {
 namespace {
@@ -56,6 +57,58 @@ bool AddComparison(const BoundExpr& expr, std::span<const Column> input, uint64_
   range.upper = std::min(range.upper, static_cast<int64_t>(hi));
   return true;
 }
+}
+
+std::optional<size_t> SelectColumnPairs(const BoundExpr& expr, std::span<const Column> input,
+    uint64_t begin, uint64_t count, std::span<uint32_t> output, bool all_rows) {
+  struct Pair {
+    const Column *a, *b;
+    unsigned width;
+    bool less, invert;
+  };
+  std::array<Pair, 4> pairs;
+  size_t size = 0;
+  auto bind = [&](auto&& self, const BoundExpr& e) -> bool {
+    if (e.op == Op::And) return self(self, *e.left) && self(self, *e.right);
+    if (size == pairs.size() || (e.op != Op::Less && e.op != Op::LessEqual &&
+        e.op != Op::Equal && e.op != Op::NotEqual)) return false;
+    if (e.left->op != Op::Column || e.right->op != Op::Column) return false;
+    auto type = e.left->type;
+    if (type != Type::Int32 && type != Type::Date32 && type != Type::Int64) return false;
+    const auto* a = &input[e.left->column];
+    const auto* b = &input[e.right->column];
+    if (e.op == Op::LessEqual) std::swap(a,b);
+    pairs[size++] = {a, b, type == Type::Int64 ? 8u : 4u, e.op == Op::Less || e.op == Op::LessEqual,
+                     e.op == Op::NotEqual || e.op == Op::LessEqual};
+    return true;
+  };
+  if (!bind(bind, expr)) return {};
+  size_t used = 0, read = 0;
+  for (uint64_t row = 0; row < count; row += 64) {
+    unsigned n = std::min<uint64_t>(64, count - row);
+    uint64_t mask = UINT64_MAX >> (64 - n);
+    if (!all_rows) {
+      mask = 0;
+      while (read < output.size() && output[read] < row + n)
+        mask |= uint64_t{1} << (output[read++] - row);
+    }
+    for (const auto& pair : std::span(pairs).first(size)) {
+      if (!mask) break;
+      auto a = pair.a->offset + begin + row, b = pair.b->offset + begin + row;
+      uint64_t bits = PairMask(pair.a->values.data() + a * pair.width,
+          pair.b->values.data() + b * pair.width, pair.width, n, pair.less);
+      mask &= pair.invert ? ~bits : bits;
+      if (pair.a->validity.size())
+        mask &= ValidityMask(reinterpret_cast<const uint8_t*>(pair.a->validity.data()), a, n);
+      if (pair.b->validity.size())
+        mask &= ValidityMask(reinterpret_cast<const uint8_t*>(pair.b->validity.data()), b, n);
+    }
+    while (mask) {
+      output[used++] = row + std::countr_zero(mask);
+      mask &= mask - 1;
+    }
+  }
+  return used;
 }
 
 FilterRanges BindRanges(const BoundPlan& plan, std::span<const Column> input, uint64_t begin) {

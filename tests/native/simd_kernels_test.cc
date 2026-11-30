@@ -83,6 +83,33 @@ template <class T> void CheckFilters() {
     }
   }
 }
+template<class T> void CheckPairMasks() {
+  GuardPage a, b;
+  for (unsigned n = 0; n <= 64; ++n) {
+    auto* lhs = a.end - sizeof(T) * n;
+    auto* rhs = b.end - sizeof(T) * n;
+    uint64_t equal = 0, less = 0, members = 0;
+    for (unsigned i = 0; i < n; ++i) {
+      T x = i % 5 == 0 ? std::numeric_limits<T>::min() : i % 3;
+      T y = i % 7 == 0 ? std::numeric_limits<T>::max() : 1;
+      std::memcpy(lhs + sizeof(T)*i, &x, sizeof(T));
+      std::memcpy(rhs + sizeof(T)*i, &y, sizeof(T));
+      equal |= uint64_t(x == y) << i;
+      less |= uint64_t(x < y) << i;
+    }
+    CHECK(PairMask(lhs, rhs, sizeof(T), n, false) == equal);
+    CHECK(PairMask(lhs, rhs, sizeof(T), n, true) == less);
+    if constexpr (sizeof(T) == 4) {
+      for (unsigned i = 0; i < n; ++i) {
+        int32_t id = i % 33 - 1;
+        std::memcpy(lhs + 4*i, &id, 4);
+        members |= uint64_t(id == 31 || id == 0) << i;
+      }
+      CHECK(DictionaryMask(lhs, n, 0x80000001u) == members);
+    }
+  }
+}
+
 void CheckProducts() {
   GuardPage a, b, output;
   auto* products = reinterpret_cast<int64_t*>(output.end) - 4;
@@ -183,5 +210,7 @@ int main() {
   CheckGroupHashes();
   CheckFilters<int32_t>();
   CheckFilters<int64_t>();
+  CheckPairMasks<int32_t>();
+  CheckPairMasks<int64_t>();
   CheckProducts();
 }

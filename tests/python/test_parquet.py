@@ -478,3 +478,144 @@ def test_single_large_row_group_with_small_working_budget(tmp_path, read_all):
             assert runtime.stats()["working_live_bytes"] == 0
             assert runtime.stats()["active_reserved_bytes"] == 0
     assert result.equals(expected)
+
+
+def corrupt_data_page(path, group, column):
+    chunk = pq.read_metadata(path).row_group(group).column(column)
+    with path.open("r+b") as stream:
+        stream.seek(chunk.data_page_offset)
+        stream.write(b"\xff" * chunk.total_compressed_size)
+
+
+@pytest.mark.parametrize(("values", "predicate", "expected"), [
+    ([-2**63, -1, 0, 1, 2**63-2, 2**63-1], lambda x: x >= 0, [2, 3, 4, 5]),
+    ([0, 1, -2, -1, 1, 2], lambda x: (x >= 1) & (x <= 1), [1, 4]),
+    (["é", "ÿ", "", "abc", "è", "é"], lambda x: x.is_in(["é", "ÿ"]), [0, 1, 5]),
+    ([None, None, 1, 2, 1, None], lambda x: x.is_not_null(), [2, 3, 4]),
+    ([1, 2, None, 1, None, None], lambda x: x.is_null(), [2, 4, 5]),
+    ([dt.date(1968, 1, 1), None, dt.date(1970, 1, 1), None, None, None],
+     lambda x: x >= dt.date(1970, 1, 1), [2]),
+    ([Decimal("-10.00"), Decimal("-1.00"), Decimal("0.10"), None, Decimal("1.00"), None],
+     lambda x: x > Decimal("0.099"), [2, 4]),
+])
+def test_group_statistics_skip_filter_io(tmp_path, values, predicate, expected):
+    path = tmp_path / "groups.parquet"
+    pq.write_table(pa.table({"x": values, "id": range(6)}), path, row_group_size=2,
+                   use_dictionary=False, compression="NONE")
+    for group in range(3):
+        if all(i // 2 != group for i in expected):
+            corrupt_data_page(path, group, 0)
+    with make_runtime(cpu_threads=3) as runtime, qe.Session(runtime) as session:
+        query = session.scan_parquet(str(path)).filter(predicate(qe.col("x"))).select("id")
+        assert pa.table(query.collect(max_contexts=3)).column("id").to_pylist() == expected
+        assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0
+
+
+def test_predicate_first_skips_unmatched_payload(tmp_path):
+    path = tmp_path / "deferred.parquet"
+    pq.write_table(pa.table({"a": [3, 4, None, 3, 2, 1], "b": [0, 0, 3, 4, 2, 0],
+                             "s": ["x", "x", None, "y", "x", "yes"], "payload": list("abcdef")}),
+                   path, row_group_size=2, use_dictionary=False, write_statistics=False, compression="NONE")
+    corrupt_data_page(path, 0, 3)
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+        scan = session.scan_parquet(str(path))
+        selected = scan.filter((qe.col("a") < qe.col("b")) | qe.col("s").starts_with("y"))
+        assert pa.table(selected.select("payload").collect()).to_pydict() == {"payload": ["d", "f"]}
+        assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0
+
+
+@pytest.mark.parametrize("dictionary", [False, True])
+@pytest.mark.parametrize("width", [pa.int32(), pa.int64()])
+def test_deferred_mismatched_page_boundaries(tmp_path, dictionary, width):
+    import operator
+
+    n = 66007
+    a = [None if i % 31 == 0 else i % 127 - 63 for i in range(n)]
+    b = [None if i % 17 == 0 else i % 101 - 50 for i in range(n)]
+    names = [[None, "MAIL", "SHIP", "AIR", "RAIL"][i % 5] for i in range(n)]
+    payload = [None if i % 53 == 0 else ("é" * (1 + i % 89)) for i in range(n)]
+    path = tmp_path / "pages.parquet"
+    pq.write_table(pa.table({"a": pa.array(a, width), "b": pa.array(b, width), "mode": names,
+                             "text": payload}), path, compression="zstd", row_group_size=34001,
+                   use_dictionary=["mode"] if dictionary else False, write_statistics=["b"],
+                   data_page_size=4096, write_batch_size=127)
+    with make_runtime(cpu_threads=3) as runtime, qe.Session(runtime) as session:
+        scan = session.scan_parquet(str(path))
+        for compare in (operator.eq, operator.ne, operator.lt, operator.le, operator.gt, operator.ge):
+            chosen = scan.filter(qe.col("mode").is_in(["MAIL", "SHIP", None]))
+            chosen = chosen.filter(compare(qe.col("a"), qe.col("b"))).select("mode", "text")
+            result = pa.table(chosen.collect(max_contexts=3))
+            keep = [i for i in range(n) if names[i] in ("MAIL", "SHIP") and
+                    a[i] is not None and b[i] is not None and compare(a[i], b[i])]
+            assert result.to_pydict() == {"mode": [names[i] for i in keep], "text": [payload[i] for i in keep]}
+        assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0
+
+
+def test_nan_is_not_pruned_by_finite_bounds(tmp_path):
+    path = tmp_path / "floats.parquet"
+    pq.write_table(pa.table({"x": [float("nan"), 1., None, 1.], "id": range(4)}), path, compression="NONE")
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        scan = session.scan_parquet(str(path))
+        assert pa.table(scan.filter(qe.col("x") != 1.).select("id").collect()).to_pydict() == {"id": [0]}
+
+
+def test_impossible_intersection_without_statistics(tmp_path):
+    path = tmp_path / "intersection.parquet"
+    pq.write_table(pa.table({"x": [-10, 10]}), path, use_dictionary=False, write_statistics=False, compression="NONE")
+    corrupt_data_page(path, 0, 0)
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        scan = session.scan_parquet(str(path))
+        x = qe.col("x")
+        assert pa.table(scan.filter(x >= 2).filter(x < 2).collect()).num_rows == 0
+
+
+def test_checked_filter_error_precedes_pruning(tmp_path):
+    path = tmp_path / "checked.parquet"
+    pq.write_table(pa.table({"x": [2**40, 0], "key": [7, 7]}), path, compression="NONE")
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        scan = session.scan_parquet(str(path))
+        checked = qe.col("x").cast(qe.Type.int32) == qe.lit(0).cast(qe.Type.int32)
+        no_match = qe.col("key") < 0
+        with pytest.raises(ValueError):
+            scan.filter(checked).filter(no_match).collect()
+        with pytest.raises(ValueError):
+            scan.filter(no_match & checked).collect()
+        assert pa.table(scan.filter(no_match).filter(checked).collect()).num_rows == 0
+
+
+@pytest.mark.parametrize("page_version", ["1.0", "2.0"])
+def test_skips_compressed_payload_page_before_first_match(tmp_path, page_version):
+    path = tmp_path / "skip-body.parquet"
+    n = 9001
+    text = [None if i % 47 == 0 else f"part name {i:05}" for i in range(n)]
+    pq.write_table(pa.table({"a": range(n), "b": [n - 4] * n, "text": text}), path,
+                   compression="zstd", use_dictionary=False, write_statistics=False,
+                   data_page_version=page_version, max_rows_per_page=100, write_batch_size=100)
+    chunk = pq.read_metadata(path).row_group(0).column(2)
+    with path.open("r+b") as f:
+        f.seek(chunk.data_page_offset)
+        encoded = f.read(chunk.total_compressed_size)
+        frame = encoded.index(b"\x28\xb5\x2f\xfd")
+        f.seek(chunk.data_page_offset + frame)
+        f.write(b"\xff" * 4)
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        scan = session.scan_parquet(str(path))
+        with pytest.raises(ValueError):
+            scan.select("text").collect()
+        query = scan.filter(qe.col("a") > qe.col("b")).select("text")
+        assert pa.table(query.collect()).to_pydict() == {"text": text[-3:]}
+        assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0
+
+
+def test_decimal_dictionary_falls_back_to_full_width_plain(tmp_path):
+    path = tmp_path / "decimal-widths.parquet"
+    values = [Decimal(i % 3) for i in range(16000)] + [Decimal(2**40 + i) for i in range(8000)]
+    pq.write_table(pa.table({"d": pa.array(values, type=pa.decimal128(18, 0))}), path,
+                   store_decimal_as_integer=True, row_group_size=16000, use_dictionary=True,
+                   dictionary_pagesize_limit=128, write_batch_size=100, data_page_size=4096,
+                   compression="zstd")
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        scan = session.scan_parquet(str(path))
+        assert pa.table(scan.collect()).column("d").to_pylist() == values
+        keep = scan.filter(qe.col("d") >= Decimal(2**40))
+        assert pa.table(keep.collect()).column("d").to_pylist() == values[16000:]

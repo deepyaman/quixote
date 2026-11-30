@@ -4,6 +4,9 @@
 #include "array_fixture.h"
 #include "runtime_factory.h"
 #include "parquet/file.h"
+#include "vendor/parquet/parquet_types.h"
+#include "vendor/thrift/protocol/TCompactProtocol.h"
+#include "vendor/thrift/transport/TBufferTransports.h"
 #include "pipeline.h"
 #include "query.h"
 #include <filesystem>
@@ -68,6 +71,89 @@ void CancelBetweenColumnReads(const std::string& path,
     for (std::size_t c = 0; c < expected.size(); ++c) CHECK(Values(retry, c) == expected[c]);
   }
 }
+
+// Replace just the footer of a real file. A successful fetch with data reads
+// distinguishes a conservative fallback from a metadata-only rejection.
+void CheckStatisticsOrdering(const std::filesystem::path& path) {
+  using namespace quixote;
+  using namespace quixote::detail;
+  namespace thrift = quixote_thrift::thrift;
+  using Transport = thrift::transport::TMemoryBuffer;
+  using Protocol = thrift::protocol::TCompactProtocolT<Transport>;
+  class File final : public parquet_scan::File {
+   public:
+    std::vector<std::byte> bytes;
+    mutable std::atomic<unsigned> reads{0};
+    int64_t size() const override { return bytes.size(); }
+    bool CanReadAvailable() const noexcept override { return false; }
+    size_t ReadAvailable(int64_t, std::span<std::byte>) const override { return 0; }
+    void Read(int64_t offset, std::span<std::byte> out) const override {
+      CHECK(offset >= 0 && uint64_t(offset) + out.size() <= bytes.size());
+      ++reads;
+      std::memcpy(out.data(), bytes.data() + offset, out.size());
+    }
+  };
+  auto base = parquet_scan::OpenFile(path.string());
+  auto file = std::make_shared<File>();
+  file->bytes.resize(base->size());
+  base->Read(0, file->bytes);
+  uint32_t length = 0;
+  for (int i = 0; i < 4; ++i) length |= uint32_t(file->bytes[base->size()-8+i]) << (8*i);
+  size_t start = file->bytes.size() - 8 - length;
+  auto transport = std::make_shared<Transport>(reinterpret_cast<uint8_t*>(file->bytes.data()) + start,
+                                               length, Transport::OBSERVE);
+  Protocol decoder(transport);
+  parquet_format::FileMetaData original;
+  original.read(&decoder);
+  auto runtime = MakeTestRuntime({1, 1, 16 << 20});
+  Session session(runtime, 8 << 20);
+  for (int scenario = 0; scenario < 5; ++scenario) {
+    auto footer = original;
+    const bool numeric = scenario == 0;
+    std::string name = numeric ? "l_orderkey" : "l_returnflag";
+    for (auto& group : footer.row_groups) for (auto& chunk : group.columns) {
+      auto& meta = chunk.meta_data;
+      if (meta.path_in_schema.front() != name) continue;
+      parquet_format::Statistics stats;
+      if (numeric) {
+        // Legacy signed INT64 maximum. The filter asks for a larger key.
+        stats.__set_max(std::string(1, char(10)) + std::string(7, char(0)));
+      } else if (scenario == 1) {
+        // A signed byte bound must never exclude UTF-8 matches.
+        stats.__set_min("z");
+      } else if (scenario == 2) {
+        // Modern bounds have undefined ordering without column_orders.
+        stats.__set_min_value("z");
+        footer.__isset.column_orders = false;
+      } else if (scenario == 3) {
+        // One usable modern bound, with no opposite bound or null count.
+        stats.__set_min_value("R");
+        footer.column_orders.resize(footer.schema.size() - 1);
+        for (auto& order : footer.column_orders) order.__set_TYPE_ORDER({});
+        footer.__isset.column_orders = true;
+      }
+      meta.__set_statistics(stats);
+    }
+    auto encoded = std::make_shared<Transport>();
+    Protocol encoder(encoded);
+    footer.write(&encoder);
+    uint8_t* data;
+    encoded->getBuffer(&data, &length);
+    file->bytes.resize(start + length + 8);
+    std::memcpy(file->bytes.data() + start, data, length);
+    for (int i = 0; i < 4; ++i) file->bytes[start + length + i] = std::byte(length >> (8*i));
+    std::memcpy(file->bytes.data() + start + length + 4, "PAR1", 4);
+    auto plan = parquet_scan::MakeScan(file, RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), {{name}});
+    auto query = QueryAccess::Make(session, std::make_shared<Input>(plan));
+    file->reads = 0;
+    auto predicate = numeric ? Lit(int64_t{10}).Less(Col(name)) :
+        scenario == 3 ? Col(name).Less(LitUtf8("R")) : Col(name).Equal(LitUtf8("R"));
+    auto result = query.Filter(predicate).Select({CountRows()}).Collect();
+    bool empty = numeric || scenario == 3;
+    CHECK(Values(result) == std::vector<Cell>{empty ? 0 : 11});
+    CHECK((file->reads == 0) == empty);
+  }
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -82,6 +168,7 @@ int main(int argc, char** argv) {
                       .GroupBy({Col("l_returnflag"), Col("l_linestatus")}, {CountRows()}).Collect();
     CHECK(Values(result, 2) == (std::vector<Cell>{11}));
   }
+  CheckStatisticsOrdering(root.parent_path() / "tpch_q6.parquet");
   std::ifstream cases(root / "cases.txt");
   CHECK(cases.good());
   std::string name, outcome;

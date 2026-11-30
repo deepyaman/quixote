@@ -64,6 +64,7 @@ struct ScanProjection {
   bool filtering;
   std::vector<std::size_t> filters, outputs;
   bool preserve_storage = false;
+  std::span<const std::shared_ptr<const BoundExpr>> predicates{};
 };
 // Predicates and values are remapped to their respective input column lists.
 ScanProjection PruneInput(BoundPlan& plan);
