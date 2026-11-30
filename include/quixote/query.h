@@ -60,6 +60,8 @@ class QUIXOTE_EXPORT Query {
   Query Join(Query right, std::vector<std::string> left_keys, std::vector<std::string> right_keys,
              JoinType type = JoinType::Inner, std::optional<Expr> residual_filter = std::nullopt,
              std::string right_suffix = "_right") const;
+  Query Window(std::vector<std::string> partition_by, std::vector<SortKey> order_by,
+               std::vector<Expr> expressions) const;
   Query Limit(uint64_t rows) const;
   Query Sort(std::vector<SortKey> keys) const;
   const Schema& schema() const noexcept;

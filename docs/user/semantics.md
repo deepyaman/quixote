@@ -10,7 +10,7 @@ zero on empty input.
 
 | Type | Operations and limits |
 | --- | --- |
-| Int32, Int64 | Addition, subtraction, multiplication and negation wrap at the input width. Integer sums return Int64. |
+| Int32, Int64 | Addition, subtraction, multiplication and negation wrap at the input width. Scalar and grouped integer sums return Int64. |
 | Float64 | Arithmetic, comparisons and reductions. NaNs compare equal to each other and sort after numbers in ascending order. |
 | Utf8 | Bytewise comparisons, sorting, grouping and string operations. |
 | Boolean | Equality, null tests and three-valued logic. |
@@ -69,6 +69,27 @@ use `nulls_first=True` to put them first. With a positive limit immediately
 after the sort, Quixote scans all rows but keeps only the best candidates and
 the batches they reference. Both limited and full sorts must fit their working
 state in memory.
+
+## Window functions
+
+A window appends a value to each input row. All seven types can partition and
+order rows. Null partition keys group together. Equal order keys form a peer
+group, including equal nulls and NaNs. Within a tie, navigation and row
+numbering follow input order. Add a unique order key when that order matters.
+Use a final sort to choose the order of the result.
+
+`row_number()`, `rank()` and `dense_rank()` start at one in each partition.
+Peers share a rank. After a tie, rank skips the occupied positions and dense
+rank advances by one. With no order keys, all rows in a partition are peers.
+`lag()` and `lead()` look back or ahead by a nonnegative row count. Zero
+selects the current row. The default applies only outside the partition.
+An in-range null stays null.
+
+With order keys, sum, count, average and extrema include every row through
+the last peer of the current row. Without order keys they cover the entire
+partition. Integer window sums use Decimal128(38, 0). Windows consume their
+input before emitting batches of up to 4,096 rows. The sort, retained input and
+window state must fit the query budget.
 
 ## Joining queries
 

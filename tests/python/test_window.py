@@ -1,0 +1,196 @@
+"""Compare ordered peer frames and partition navigation to SQL."""
+from datetime import date
+from decimal import Decimal
+
+import os
+
+import duckdb
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+import quixote as qe
+from runtime_factory import make_runtime
+
+
+@pytest.mark.parametrize("workers", [1, 8])
+@pytest.mark.parametrize("key", [
+    pa.array([1, 1, None, None, 2, 1], pa.int32()),
+    pa.array(["é", "é", None, None, "", "é"]),
+    pa.array([float("nan"), float("nan"), None, None, -0., 0.]),
+    pa.array([True, True, None, None, False, True]),
+    pa.array([date(2001, 1, 1)] * 2 + [None, None] + [date(2001, 1, 1)] * 2),
+    pa.array([Decimal("1.25")] * 2 + [None, None, Decimal("-1.25"), Decimal("1.25")]),
+])
+def test_peer_frame(workers, key):
+    t = pa.table({"id": range(6), "k": key, "p": [0, 0, 1, 1, 0, 0],
+                  "o": [2, 2, None, None, 3, 1], "v": [10, None, 5, None, 3, 7]})
+    v = qe.col("v")
+    with make_runtime(cpu_threads=workers) as runtime, qe.Session(runtime) as session:
+        result = session.from_arrow(t).window(
+            qe.rank().alias("r"), qe.dense_rank().alias("d"), qe.count_rows().alias("n"),
+            v.sum().alias("s"), v.count().alias("c"), v.avg().alias("a"),
+            v.min().alias("lo"), v.max().alias("hi"),
+            partition_by=["p", "k"], order_by=[qe.SortKey("o", descending=True, nulls_first=True), "p"])
+        actual = pa.table(result.sort("id").select("r", "d", "n", "s", "c", "a", "lo", "hi").collect())
+    with duckdb.connect(config={"threads": 1}) as db:
+        expected = db.sql("""select rank() over w r, dense_rank() over w d,
+          count(*) over w n, sum(v) over w s, count(v) over w c, avg(v) over w a,
+          min(v) over w lo, max(v) over w hi from t
+          window w as (partition by p,k order by o desc nulls first,p) order by id""").to_arrow_table()
+    assert actual.to_pydict() == expected.to_pydict()
+
+
+@pytest.mark.parametrize("offset", [0, 1, 3])
+def test_navigation_and_chained_partition(offset):
+    t = pa.table({"id": range(7), "p": [1, None, 1, None, 1, 2, 1],
+                  "v": ["a", "b", None, "ß", "x", None, ""]})
+    with make_runtime(cpu_threads=8) as runtime, qe.Session(runtime) as session:
+        query = session.from_arrow(t).window(qe.row_number().alias("n"),
+            qe.col("v").lag(offset, default="missing").alias("before"),
+            qe.col("v").lead(offset).alias("after"), partition_by=["p"], order_by=["id"])
+        actual = pa.table(query.window(qe.col("n").max().alias("total"), partition_by=["p"])
+                          .sort("id").select("n", "before", "after", "total").collect())
+    with duckdb.connect(config={"threads": 1}) as db:
+        expected = db.sql(f"""select n, b as before, a as after, max(n) over(partition by p) total from
+          (select *, row_number() over w n, lag(v,{offset},'missing') over w b, lead(v,{offset}) over w a
+           from t window w as (partition by p order by id)) order by id""").to_arrow_table()
+    assert actual.to_pydict() == expected.to_pydict()
+
+
+def test_validation_empty_stream_budget_and_cancel(tmp_path):
+    t = pa.record_batch({"v": range(80000)})
+    with make_runtime(cpu_threads=8) as runtime, qe.Session(runtime) as session:
+        q = session.from_arrow(t)
+        for expr in [qe.rank(), qe.col("v").alias("x"), qe.rank().alias("v")]:
+            with pytest.raises(ValueError):
+                q.window(expr)
+        with pytest.raises(ValueError):
+            q.window(qe.col("v").lag(-1).alias("bad"))
+        w = qe.count_rows().alias("n")
+        assert q.limit(0).window(w).collect().num_rows == 0
+        with pytest.raises(qe.ResourceLimitError):
+            q.window(w, order_by=["v"]).collect(memory_limit="64 KiB")
+        with q.window(w).stream() as stream:
+            first = next(stream)
+            assert 0 < first.num_rows <= 4096
+            session.cancel()
+            with pytest.raises(qe.CancelledError):
+                list(stream)
+        assert runtime.stats()["working_live_bytes"] == 0
+        if not os.environ.get("QUIXOTE_TEST_PARQUET"):
+            return
+        path = tmp_path / "window.parquet"
+        q.window(w).filter(qe.col("n") == 80000).limit(2).write_parquet(path)
+        assert pq.read_table(path).to_pydict() == {"v": [0, 1], "n": [80000, 80000]}
+
+
+@pytest.mark.parametrize("values,dtype,fallback", [
+    ([1, None, -4], pa.int32(), 9),
+    ([1 << 62, None, 1 << 62], pa.int64(), -1),
+    ([True, None, False], pa.bool_(), True),
+    ([1.25, None, -3.75], pa.float64(), 2.0),
+    ([date(2002, 3, 4), None, date(2003, 2, 1)], pa.date32(), date(1999, 1, 1)),
+    ([Decimal("1.25"), None, Decimal("-3.75")], pa.decimal128(20, 2), Decimal("2")),
+    (["É", None, ""], pa.string(), "ñ"),
+])
+def test_typed_navigation_and_extrema(values, dtype, fallback):
+    t = pa.table({"id": range(3), "v": pa.array(values, dtype)})
+    v = qe.col("v")
+    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        q = session.from_arrow(t).window(v.lag(default=fallback).alias("previous"),
+            v.lead(default=fallback).alias("next"), order_by="id")
+        actual = pa.table(q.window(v.min().alias("low"), v.max().alias("high")).sort("id").collect())
+    assert actual["previous"].type == actual["next"].type == dtype
+    with duckdb.connect(config={"threads": 1}) as db:
+        expected = db.execute("""select lag(v,1,?) over w, lead(v,1,?) over w,
+          min(v) over(), max(v) over() from t window w as (order by id) order by id""",
+          [fallback, fallback]).fetchall()
+    assert list(zip(*(actual[c].to_pylist() for c in ("previous", "next", "low", "high")))) == expected
+
+
+def test_large_peer_crosses_batches_and_batches_remain_readable():
+    size = 70001
+    t = pa.record_batch({"id": range(size), "k": [1] * (size - 1) + [2]})
+    with make_runtime(cpu_threads=8) as runtime, qe.Session(runtime) as session:
+        q = session.from_arrow(t).window((qe.col("id") + 1).sum().alias("s"),
+            qe.col("id").lag(32770, default=-1).alias("prev"), order_by="k")
+        with q.stream() as stream:
+            batches = [pa.record_batch(b) for b in stream]
+    assert max(b.num_rows for b in batches) <= 4096
+    actual = pa.Table.from_batches(batches).select(["s", "prev"])
+    with duckdb.connect(config={"threads": 1}) as db:
+        expected = db.sql("""select sum(id+1) over(order by k) s,
+          lag(id,32770,-1) over(order by k,id) prev from t order by id""").to_arrow_table()
+    assert actual.column_names == expected.column_names
+    assert all(actual[name].equals(expected[name]) for name in actual.column_names)
+
+
+def test_wide_integer_sums_and_null_frames():
+    t = pa.table({"id": [0, 1, 2, 3], "v": [None, 2**62, 2**62, None]})
+    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        q = session.from_arrow(t).window(qe.col("v").sum().alias("s"),
+            qe.col("v").avg().alias("a"), qe.col("v").count().alias("c"), order_by="id")
+        actual = pa.table(q.select("s", "a", "c").collect())
+    with duckdb.connect(config={"threads": 1}) as db:
+        expected = db.sql("""select sum(v) over w s, avg(v) over w a, count(v) over w c
+          from t window w as (order by id) order by id""").to_arrow_table()
+    assert actual.column_names == expected.column_names
+    assert all(actual[name].equals(expected[name]) for name in actual.column_names)
+
+
+def test_boolean_sum_and_rounded_decimal_default():
+    t = pa.table({"flag": [True, False, None], "d": pa.array([Decimal("0.50")] * 3, pa.decimal128(5, 2))})
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        actual = pa.table(session.from_arrow(t).window(qe.col("flag").sum().alias("yes"),
+            qe.col("d").lag(default=Decimal("-1.235")).alias("prev")).select("yes", "prev").collect())
+    with duckdb.connect(config={"threads": 1}) as db:
+        expected = db.sql("select sum(flag) over() yes, lag(d,1,-1.235) over() prev from t").to_arrow_table()
+    assert actual.to_pydict() == expected.to_pydict()
+
+
+def test_bind_errors_do_not_consume_source():
+    t = pa.table({"k": [1], "v": [2]})
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        q = session.from_arrow(t)
+        n = qe.row_number().alias("n")
+        for expressions, keys in [([], {}), ([n, n], {}), ([n], {"partition_by": ["absent"]}),
+                                   ([n], {"order_by": ["absent"]}), ([qe.col("absent").sum().alias("s")], {})]:
+            with pytest.raises(ValueError):
+                q.window(*expressions, **keys)
+        with pytest.raises(TypeError):
+            q.window(qe.col("v").lead(default="two").alias("next"))
+        with pytest.raises(ValueError):
+            q.select(qe.row_number())
+        assert pa.table(q.window(n).collect()).to_pydict() == {"k": [1], "v": [2], "n": [1]}
+
+
+@pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
+def test_decimal_scan_and_null_peers(tmp_path):
+    path = tmp_path / "decimals.parquet"
+    t = pa.table({"id": range(6), "d": pa.array(
+        [Decimal("1.20"), None, Decimal("-0.40"), Decimal("1.20"), None, None], pa.decimal128(9, 2)),
+        "k": [1, 2, 1, 1, 2, 2]})
+    pq.write_table(t, path, store_decimal_as_integer=True, use_dictionary=False)
+    with make_runtime(cpu_threads=8) as runtime, qe.Session(runtime) as session:
+        d = qe.col("d")
+        q = session.scan_parquet(path).window(d.sum().alias("s"), d.avg().alias("a"),
+            d.min().alias("lo"), d.max().alias("hi"), partition_by="k", order_by="d")
+        actual = pa.table(q.sort("id").select("s", "a", "lo", "hi").collect())
+    with duckdb.connect(config={"threads": 1}) as db:
+        expected = db.sql("""select sum(d) over w s, avg(d) over w a,
+          min(d) over w lo, max(d) over w hi from t window w as(partition by k order by d)
+          order by id""").to_arrow_table()
+    assert actual.to_pydict() == expected.to_pydict()
+
+
+def test_nan_signed_zero_and_null_order_peers():
+    t = pa.table({"id": range(8), "v": [float("nan"), -0., None, 4., float("nan"), 0., None, 4.]})
+    with make_runtime(cpu_threads=8) as runtime, qe.Session(runtime) as session:
+        actual = pa.table(session.from_arrow(t).window(qe.rank().alias("r"), qe.dense_rank().alias("d"),
+            qe.count_rows().alias("n"), order_by=qe.SortKey("v", descending=True, nulls_first=True))
+            .sort("id").select("r", "d", "n").collect())
+    with duckdb.connect(config={"threads": 1}) as db:
+        expected = db.sql("""select rank() over w r, dense_rank() over w d, count(*) over w n
+            from t window w as(order by v desc nulls first) order by id""").to_arrow_table()
+    assert actual.to_pydict() == expected.to_pydict()

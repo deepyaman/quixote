@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "expression.h"
+#include "window.h"
+#include "kernels_ext.h"
 
 #include <algorithm>
 #include <limits>
@@ -154,6 +156,8 @@ namespace {
 struct Binding { std::shared_ptr<const BoundExpr> expr; Field field; bool aggregate = false; };
 
 Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction) {
+  if (node.op >= Op::RowNumber)
+    throw EngineError(ErrorCode::Invalid, "window functions require a window projection");
   if (node.op == Op::Column) {
     for (std::size_t i = 0; i < input.schema.fields.size(); ++i) {
       if (input.schema.fields[i].name == node.name) return {input.values[i], input.schema.fields[i]};
@@ -432,6 +436,108 @@ BoundPlan BindLimit(const BoundPlan& input, uint64_t rows) {
   auto plan = StageInput(input);
   plan.row_limit = rows;
   return plan;
+}
+
+namespace {
+std::shared_ptr<const BoundExpr> NavigationDefault(const ExprNode& node, const BoundPlan& source,
+                                                   Type type) {
+  if (!node.right) return {};
+  if (node.right->op != Op::Literal)
+    throw EngineError(ErrorCode::Type, "navigation default must be a literal");
+  auto literal = Bind(*node.right, source, false).expr;
+  const auto from = literal->type;
+  if (from == type) return literal;
+  auto adjusted = std::make_shared<BoundExpr>(*literal);
+  adjusted->type = type;
+  if (from == Type::Int64 && type == Type::Int32 &&
+      literal->value >= INT32_MIN && literal->value <= INT32_MAX) return adjusted;
+  if (from.id() == TypeId::Decimal128 && type.id() == TypeId::Decimal128) {
+    // DuckDB casts a decimal default to the value column's scale, rounding
+    // halves away from zero. Round the remainder to avoid intermediate overflow.
+    Int128 value = literal->decimal;
+    if (from.scale() > type.scale()) {
+      const auto divisor = DecimalPower(from.scale() - type.scale());
+      auto remainder = value % divisor;
+      value = value / divisor + (remainder >= divisor / 2) - (remainder <= -divisor / 2);
+      if (FitsDecimal(value, type)) { adjusted->decimal = value; return adjusted; }
+    } else if (ConvertNumeric(value, from, type, adjusted->decimal)) return adjusted;
+  }
+  throw EngineError(ErrorCode::Type, "navigation default does not match the input type");
+}
+
+size_t WindowValueColumn(BoundPlan& projected, const Binding& value) {
+  if (value.expr->op == Op::Column) return value.expr->column;
+  const auto column = projected.values.size();
+  auto hidden = value.field;
+  hidden.name = "_window_" + std::to_string(column);
+  while (std::ranges::any_of(projected.schema.fields, [&](const auto& f) { return f.name == hidden.name; }))
+    hidden.name += "_";
+  projected.values.push_back(value.expr);
+  projected.schema.fields.push_back(std::move(hidden));
+  return column;
+}
+}  // namespace
+
+BoundPlan BindWindow(const BoundPlan& input, const std::vector<std::string>& partitions,
+                     const std::vector<SortKey>& order, const std::vector<Expr>& expressions) {
+  if (expressions.empty()) throw EngineError(ErrorCode::Invalid, "window requires expressions");
+  auto projected = StageInput(input);
+  const auto source = BindInput(input.schema);
+  auto result = BindInput(input.schema);
+  auto window = std::make_shared<WindowPlan>();
+  for (const auto& expression : expressions) {
+    const auto& alias = ExprAccess::Get(expression);
+    if (alias.op != Op::Alias || alias.name.empty())
+      throw EngineError(ErrorCode::Invalid, "window outputs require an alias");
+    const auto& node = *alias.left;
+    WindowFunction fn{node.op};
+    Field field{alias.name, Type::Int64, false, {}};
+    const bool navigation = node.op == Op::Lag || node.op == Op::Lead;
+    if (navigation || node.op == Op::Sum || node.op == Op::Avg || node.op == Op::Count ||
+        node.op == Op::Min || node.op == Op::Max) {
+      auto value = Bind(*node.left, source, false);
+      fn.column = WindowValueColumn(projected, value);
+      if (navigation) {
+        if (node.value < 0) throw EngineError(ErrorCode::Invalid, "negative window offset");
+        fn.offset = static_cast<uint64_t>(node.value);
+        field.type = value.field.type;
+        field.nullable = value.field.nullable || (!node.right && fn.offset != 0);
+        fn.fallback = NavigationDefault(node, source, field.type);
+      } else if (node.op == Op::Sum && value.field.type == Type::Boolean) {
+        field.type = Type::Decimal128(38, 0);
+        field.nullable = true;
+      } else {
+        auto aggregate = Bind(node, source, true);
+        field.type = aggregate.field.type;
+        field.nullable = aggregate.field.nullable;
+        if (node.op == Op::Sum && field.type == Type::Int64) field.type = Type::Decimal128(38, 0);
+        fn.aggregate = std::move(aggregate.expr);
+      }
+    } else if (node.op != Op::Rank && node.op != Op::DenseRank && node.op != Op::RowNumber &&
+               node.op != Op::CountRows) {
+      throw EngineError(ErrorCode::Invalid, "expected a window function or aggregate");
+    }
+    result.schema.fields.push_back(std::move(field));
+    window->functions.push_back(std::move(fn));
+  }
+  CheckNames(result.schema);
+  if (projected.values.size() == source.values.size()) projected = input;
+  std::vector<SortKey> keys;
+  for (const auto& name : partitions) keys.push_back({name});
+  keys.insert(keys.end(), order.begin(), order.end());
+  if (!keys.empty()) {
+    // Resolve only names visible to the caller, before adding private value columns.
+    auto sorted = BindSort(source, keys);
+    window->keys = sorted.order;
+    auto sorted_projection = StageInput(projected);
+    sorted_projection.order = std::move(sorted.order);
+    projected = std::move(sorted_projection);
+  }
+  window->partition_keys = partitions.size();
+  result.window = std::move(window);
+  result.upstream = std::make_shared<BoundPlan>(std::move(projected));
+  // Ordinary projections own output handoff, canonicalization and collection.
+  return StageInput(result);
 }
 
 BoundPlan BindSort(const BoundPlan& input, const std::vector<SortKey>& keys) {

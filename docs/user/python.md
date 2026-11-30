@@ -39,7 +39,8 @@ from limiting before the filter.
   See [Behavior and limits](semantics.md) for whitespace and length rules.
 - Combine parenthesized comparisons with `&`, `|` and `~`.
 - Read `query.schema` or call `query.explain()` to inspect a plan before
-  execution. Call `collect()`, `stream()` or `sink_parquet()` to execute it.
+  execution. Call `collect()` or `stream()` to read results. Use
+  `sink_parquet(path)` or `write_parquet(path)` to write them to a file.
 - Read a collected result with `pa.table(result)` or `polars.from_arrow(result)`.
   To read incrementally, use `with query.stream() as stream:` and pass each
   batch to `pa.record_batch(batch)`. The context manager closes the stream
@@ -48,3 +49,15 @@ from limiting before the filter.
 Set `memory_limit` on an execution to override the session's query budget.
 Byte limits accept integers or strings such as `"64 MiB"`. Set `max_contexts=1`
 to run with one execution context. The wheel includes typed Python signatures.
+
+## Window functions
+
+Rank sales within each region and show the cumulative total on every sale.
+The two sales tied for first place both include the full tie in their total.
+
+```python
+--8<-- "examples/window_sales.py"
+```
+
+Use `qe.col("amount").lag(default=0)` to read the preceding sale in the
+same region. Chain another `window()` to change the partition or ordering.

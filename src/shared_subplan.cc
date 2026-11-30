@@ -62,7 +62,7 @@ std::shared_ptr<Input> ReuseGroupedProbePages(const std::shared_ptr<Input>& inpu
 bool HasSharedWork(const QueryData& node) {
   if (node.input->join) return true;
   for (auto stage = node.plan.get(); stage; stage = stage->upstream.get()) {
-    if (stage->aggregate || !stage->predicates.empty() || !stage->order.empty() ||
+    if (stage->window || stage->aggregate || !stage->predicates.empty() || !stage->order.empty() ||
         std::ranges::any_of(stage->values, [](const auto& e) { return e->op != Op::Column; }))
       return true;
   }

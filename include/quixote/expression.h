@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -55,6 +56,8 @@ class QUIXOTE_EXPORT Expr {
   Expr Substr(int64_t start_1based, int64_t length) const;
   Expr Sum() const;
   Expr Count() const;
+  Expr Lag(int64_t offset = 1, std::optional<Expr> fallback = {}) const;
+  Expr Lead(int64_t offset = 1, std::optional<Expr> fallback = {}) const;
   Expr Alias(std::string name) const;
  private:
   friend QUIXOTE_EXPORT Expr IfElse(Expr, Expr, Expr);
@@ -71,4 +74,7 @@ QUIXOTE_EXPORT Expr Lit(std::chrono::sys_days value);
 QUIXOTE_EXPORT Expr LitDecimal(std::string_view value);
 QUIXOTE_EXPORT Expr IfElse(Expr condition, Expr then_expr, Expr else_expr);
 QUIXOTE_EXPORT Expr CountRows();
+QUIXOTE_EXPORT Expr RowNumber();
+QUIXOTE_EXPORT Expr Rank();
+QUIXOTE_EXPORT Expr DenseRank();
 }  // namespace quixote

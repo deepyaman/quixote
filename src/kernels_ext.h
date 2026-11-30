@@ -19,6 +19,7 @@ struct Vector {
   std::string_view string_literal;
   const std::string_view* strings = nullptr;
 };
+Vector ColumnVector(Type, const Column&, uint64_t begin = 0);
 inline int64_t FloatKey(double value) {
   return std::bit_cast<int64_t>(std::isnan(value) ? std::numeric_limits<double>::quiet_NaN() :
                                value == 0 ? 0.0 : value);

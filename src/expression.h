@@ -10,7 +10,7 @@ namespace quixote::detail {
 enum class Op { Column, Literal, Add, Multiply, Less, Equal, Sum, Count, CountRows, Alias, LessEqual,
                 Divide, Negate, Cast, Avg, Min, Max, Subtract, NotEqual, And, Or, Not, IsNull, IsNotNull,
                 IfElse, Year, Month, Day, DateAddDays, DateDiffDays, IsIn, StartsWith, EndsWith, Contains, Like, Substr,
-                Length, ByteLength, Lower, Upper, Trim, LTrim, RTrim, Concat };
+                Length, ByteLength, Lower, Upper, Trim, LTrim, RTrim, Concat, RowNumber, Rank, DenseRank, Lag, Lead };
 
 inline bool OwnsStringBytes(Op op) {
   return op == Op::Lower || op == Op::Upper || op == Op::Concat;
@@ -48,6 +48,7 @@ struct BoundExpr {
   std::shared_ptr<const InList> membership;
   int64_t length = 0;
 };
+struct WindowPlan;
 struct BoundPlan {
   Schema schema;
   std::vector<std::shared_ptr<const BoundExpr>> values, predicates;
@@ -57,12 +58,15 @@ struct BoundPlan {
   std::optional<uint64_t> row_limit;
   struct OrderKey { std::size_t column; bool descending, nulls_first; };
   std::vector<OrderKey> order;
+  std::shared_ptr<const WindowPlan> window;
 };
 BoundPlan BindInput(const Schema& schema);
 BoundPlan BindFilter(const BoundPlan& input, const Expr& predicate);
 BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expressions);
 BoundPlan BindLimit(const BoundPlan& input, uint64_t rows);
 BoundPlan BindSort(const BoundPlan& input, const std::vector<SortKey>& keys);
+BoundPlan BindWindow(const BoundPlan&, const std::vector<std::string>& partitions,
+                     const std::vector<SortKey>& order, const std::vector<Expr>& expressions);
 BoundPlan BindGroupBy(const BoundPlan&, const std::vector<Expr>& keys,
                       const std::vector<Expr>& aggregates);
 struct ScanProjection {

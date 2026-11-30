@@ -33,11 +33,11 @@ std::string FilePath(nb::handle input) {
   return result;
 }
 
-std::vector<std::string> JoinKeys(nb::handle value) {
+std::vector<std::string> ColumnNames(nb::handle value) {
   if (value.is_none()) return {};
   if (nb::isinstance<nb::str>(value)) return {nb::cast<std::string>(value)};
   std::vector<std::string> keys;
-  if (!nb::try_cast(value, keys)) throw nb::type_error("join keys must be names or sequences of names");
+  if (!nb::try_cast(value, keys)) throw nb::type_error("keys must be names or sequences of names");
   return keys;
 }
 
@@ -308,12 +308,24 @@ void Bind(nb::module_& module) {
     .def("__bool__", [](const Expr&) -> bool { throw nb::type_error("expressions have no truth value; pass them to filter or select"); })
     .def("sum", &Expr::Sum, "Sum numeric values, ignoring nulls. Empty/all-null input returns null.")
     .def("count", &Expr::Count, "Count non-null values, including false booleans. Empty input returns zero.")
+    .def("lag", [](const Expr& e, int64_t offset, nb::handle value) {
+      return e.Lag(offset, value.is_none() ? std::nullopt : std::optional(Literal(value)));
+    }, "offset"_a = 1, "default"_a = nb::none())
+    .def("lead", [](const Expr& e, int64_t offset, nb::handle value) {
+      return e.Lead(offset, value.is_none() ? std::nullopt : std::optional(Literal(value)));
+    }, "offset"_a = 1, "default"_a = nb::none())
     .def("alias", &Expr::Alias, "name"_a, "Name this output expression.");
   module.def("if_else", [](nb::handle cond, nb::handle then_expr, nb::handle else_expr) {
     return IfElse(Expression(cond), Expression(then_expr), Expression(else_expr));
   }, "cond"_a, "then_expr"_a, "else_expr"_a);
   module.def("col", Col, "name"_a, "Reference an input column by its exact name; binding validates it.");
   module.def("lit", Literal, "value"_a, "Create a numeric, UTF-8, boolean or datetime.date literal. Decimal literals must be finite.");
+  module.def("row_number", RowNumber);
+  module.def("rank", Rank);
+  module.def("dense_rank", DenseRank);
+  nb::class_<SortKey>(module, "SortKey")
+    .def(nb::init<std::string, bool, bool>(), "name"_a, nb::kw_only(),
+         "descending"_a = false, "nulls_first"_a = false);
   module.def("count_rows", CountRows, "Count selected rows, including null values. Empty input returns zero.");
   nb::class_<PyQuery>(module, "Query", "Immutable bound query. Plan methods return new queries; collect/stream/sink execute them.\n\nArray inputs are reusable; imported stream inputs admit one execution. Inspect\nschema or explain without pulling source batches.")
     .def_prop_ro("schema", [](const PyQuery& self) -> Schema { return self.value->schema(); },
@@ -347,8 +359,8 @@ void Bind(nb::module_& module) {
       else if (how == "anti") type = JoinType::LeftAnti;
       else if (how == "cross") type = JoinType::Cross;
       else throw nb::value_error("unknown join type");
-      auto left = JoinKeys(on.is_none() ? left_on : on);
-      auto right = JoinKeys(on.is_none() ? right_on : on);
+      auto left = ColumnNames(on.is_none() ? left_on : on);
+      auto right = ColumnNames(on.is_none() ? right_on : on);
       return std::make_unique<PyQuery>(self.value->Join(*other.value, std::move(left), std::move(right),
           type, std::move(filter), std::move(suffix)), self.session);
     }, "other"_a, "on"_a = nb::none(), nb::kw_only(), "left_on"_a = nb::none(),
@@ -360,6 +372,21 @@ void Bind(nb::module_& module) {
       if (PyErr_Occurred()) throw nb::python_error();
       return std::make_unique<PyQuery>(self.value->Limit(count), self.session);
     }, "n"_a, "Keep the first n rows in source order; grouped order is unspecified.\nZero preserves the schema without pulling input. Earlier operators execute before the limit.")
+    .def("window", [](const PyQuery& self, nb::args expressions, nb::object partition_by, nb::object order_by) {
+      std::vector<Expr> functions;
+      for (auto expr : expressions) functions.push_back(nb::cast<Expr>(expr));
+      std::vector<SortKey> keys;
+      auto add_key = [&](nb::handle key) {
+        if (nb::isinstance<nb::str>(key)) keys.push_back({nb::cast<std::string>(key)});
+        else if (nb::isinstance<SortKey>(key)) keys.push_back(nb::cast<SortKey>(key));
+        else throw nb::type_error("window order keys must be names or SortKey objects");
+      };
+      if (nb::isinstance<nb::str>(order_by) || nb::isinstance<SortKey>(order_by)) add_key(order_by);
+      else if (!order_by.is_none()) for (auto key : nb::iter(order_by)) add_key(key);
+      return std::make_unique<PyQuery>(self.value->Window(ColumnNames(partition_by),
+          std::move(keys), std::move(functions)), self.session);
+    }, "expressions"_a, nb::kw_only(), "partition_by"_a = nb::none(), "order_by"_a = nb::none(),
+       "Append named window functions over a partition and optional ordering.")
     .def("sort", [](const PyQuery& self, nb::args names, nb::object descending, bool nulls_first) {
       std::vector<SortKey> keys;
       for (nb::handle name : names) {
@@ -421,6 +448,8 @@ void Bind(nb::module_& module) {
       return std::make_unique<PyStream>(self.value->Stream(options), self.session);
     }, nb::kw_only(), "memory_limit"_a = nb::none(), "max_contexts"_a = nb::none(),
        "Start bounded batch production. Iterate the single cursor or export it through Arrow.\nRetaining delivered batches does not block later pulls. Close or use a with block.\nmemory_limit and max_contexts have the same meaning as in collect().");
+  auto query_type = module.attr("Query");
+  query_type.attr("write_parquet") = query_type.attr("sink_parquet");
   nb::class_<PyGroupedQuery>(module, "GroupedQuery", "Grouped query builder; agg binds its reductions and returns a Query.")
     .def("agg", [](const PyGroupedQuery& self, nb::args expressions) {
       std::vector<Expr> aggregates; aggregates.reserve(expressions.size());

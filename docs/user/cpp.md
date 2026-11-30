@@ -64,3 +64,11 @@ succeeds with a null array release callback.
 For a native `ResultStream`, `Next()` blocks until a batch, end of stream or
 failure. Use `WaitFor(duration)` for a bounded wait and `Close()` to stop early.
 Call blocking waits and close from application threads.
+
+## Window functions
+
+Call `query.Window({"region"}, {{"sales", true}}, {Rank().Alias("place")})`
+to rank sales within each region, highest first. Use an empty vector for
+either set of keys. Each expression needs a unique output alias. Add
+`Col("sales").Lag(1, Lit(int64_t{0})).Alias("previous")` to the same call
+to read the preceding Int64 sale, with zero for the first sale in each region.

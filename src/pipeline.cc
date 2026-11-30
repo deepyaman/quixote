@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "join.h"
+#include "window.h"
 #include "runtime_filter.h"
 #include "scan_predicate.h"
 #include "kernels_ext.h"
@@ -1007,6 +1008,7 @@ static PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::sha
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,
     bool restrict_memory, std::shared_ptr<JoinFilters> filters = {}, std::optional<SumFilter> sum_filter = {},
     std::shared_ptr<const BoundPlan> prefix = {}) {
+  if (plan->window) return {MakeWindowPipeline(input, plan, output), limit};
   if (!plan->order.empty())
     return {MakeSortPipeline(std::move(input), std::move(plan), std::move(output), collect), limit};
   if (collect && !output->internal_sink && input->table && !plan->predicates.empty() &&

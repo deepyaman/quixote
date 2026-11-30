@@ -4,6 +4,17 @@ Updated 2026-11-30. Development uses feature branches and PRs against `main`.
 Frozen source/binary manifests identify tested revisions. The
 [development goal](development-goal.md) remains active as `quixote#hmn6`.
 
+**Window functions.** C++ and Python queries can rank rows, read adjacent
+values and compute whole-partition or cumulative aggregates. Ordered aggregates
+include every peer of the current row. Windows retain their input within the
+query budget and emit at most 4,096 rows per batch.
+
+On Linux x86-64 the staged `-O2` engine passed 44 CTests and 1,094 pytest
+cases. All 22 SF 0.1 goldens generated with DuckDB 2.0.1 matched at one and
+eight threads. The string-group release check passed in ten fresh processes.
+The installed SDK consumer, guide examples, typing check and strict docs build
+passed. The SIMD audit found zero x86 baseline leaks and zero NEON symmetry gaps.
+
 **Date and string expressions.** C++ and Python can extract Gregorian month
 and day, shift a Date32 by a checked integer offset, and compute signed Int64
 day differences. String expressions count code points or bytes, trim Unicode

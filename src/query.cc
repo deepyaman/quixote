@@ -98,6 +98,13 @@ Query Query::Limit(uint64_t rows) const {
     return detail::BindLimit(plan, rows);
   }));
 }
+Query Query::Window(std::vector<std::string> partition_by, std::vector<SortKey> order_by,
+                    std::vector<Expr> expressions) const {
+  return Query(detail::QueryData::Derive(data_, [partitions = std::move(partition_by),
+      order = std::move(order_by), values = std::move(expressions)](const auto& plan) {
+    return detail::BindWindow(plan, partitions, order, values);
+  }));
+}
 Query Query::Sort(std::vector<SortKey> keys) const {
   return Query(detail::QueryData::Derive(data_, [keys = std::move(keys)](const auto& plan) {
     return detail::BindSort(plan, keys);
@@ -121,6 +128,10 @@ std::string ExplainPlan(const detail::Input& input, const detail::BoundPlan& pla
   for (auto stage = &plan; stage; stage = stage->upstream.get()) stages.push_back(stage);
   for (auto it = stages.rbegin(); it != stages.rend(); ++it) {
     const auto& stage = **it;
+    if (stage.window) {
+      result += " -> window";
+      continue;
+    }
     if (!stage.order.empty()) {
       result += " -> sort [";
       for (std::size_t i = 0; i < stage.order.size(); ++i) {

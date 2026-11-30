@@ -10,11 +10,10 @@
 #include "vendor/arrow/bit_util.h"
 
 namespace quixote::detail {
-namespace {
 // Raw views borrow the invocation's input or scratch. Integer loads use memcpy
 // because foreign Arrow buffers need not be aligned. Booleans in scratch use
 // int64 lanes; packing is confined to materialized Arrow output.
-Vector ColumnVector(Type type, const Column& column, uint64_t begin = 0) {
+Vector ColumnVector(Type type, const Column& column, uint64_t begin) {
   auto kind = type == Type::Utf8 ? Vector::Scalar : type == Type::Boolean ? Vector::Bitmap : (type == Type::Date32 || type == Type::Int32) ? Vector::Integers32 : Vector::Integers;
   if (type.id() == TypeId::Decimal128)
     kind = column.value_width == 4 ? Vector::Decimal32 : column.value_width == 8 ? Vector::Decimal64 : Vector::Decimal128;
@@ -22,6 +21,7 @@ Vector ColumnVector(Type type, const Column& column, uint64_t begin = 0) {
           column.offset + begin, 0, nullptr, 0, type == Type::Utf8 ? &column : nullptr};
 }
 
+namespace {
 template <class Fn>
 void VisitDecimals(const Vector& vector, Fn fn) {
   if (vector.kind == Vector::DecimalScalar) fn([value = vector.decimal](uint64_t) { return value; });

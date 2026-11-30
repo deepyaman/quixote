@@ -50,6 +50,17 @@ void AggregateStages() {
     auto input = ImportArray(&schema, &array);
     auto runtime = MakeConsumerRuntime({1, 1, 512 << 10});
     Session session(runtime, 128 << 10);
+    auto ranked = session.FromTable(Table::FromBatches(input.schema(), {input}))
+        .Window({}, {{"x", true}}, {RowNumber().Alias("position")})
+        .Filter(Col("position").Equal(Lit(int64_t{1}))).Collect();
+    CHECK(ranked.num_rows() == 1);
+    ArrowSchema ranked_schema{}; ArrowArray ranked_array{};
+    ExportArray(ranked.batches()[0], &ranked_schema, &ranked_array);
+    int64_t highest;
+    const auto* x = ranked_array.children[0];
+    std::memcpy(&highest, static_cast<const int64_t*>(x->buffers[1]) + x->offset, sizeof(highest));
+    CHECK(highest == 3);
+    ranked_array.release(&ranked_array); ranked_schema.release(&ranked_schema);
     auto limited = session.FromTable(Table::FromBatches(input.schema(), {input}))
         .Sort({{"x", true}}).Limit(2).Select({Col("x").Sum().Alias("count")}).Collect();
     CHECK(limited.num_rows() == 1);

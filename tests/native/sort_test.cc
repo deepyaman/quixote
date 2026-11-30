@@ -309,7 +309,23 @@ void MergeWorkspaceUsesQueryBudget() {
   CHECK(ledger->stats().working_live_bytes == 0);
 }
 
+void WindowPeersAcrossBatches() {
+  auto runtime = MakeTestRuntime({1, 1, 8 << 20});
+  Session session(runtime, 4 << 20);
+  const Schema schema{{{"k", Type::Int64, true, {}}}, {}};
+  auto query = session.FromTable(Table::FromBatches(schema, {
+      FixtureBatch(schema, {{2, 1}}), FixtureBatch(schema, {{1, {}, 2}})}));
+  auto result = query.Window({}, {{"k"}}, {Rank().Alias("r"), DenseRank().Alias("d"),
+      RowNumber().Alias("n"), CountRows().Alias("count"), Col("k").Lag().Alias("prev")}).Collect();
+  CHECK(Values(result, 1) == (std::vector<Cell>{1, 1, 3, 3, 5}));
+  CHECK(Values(result, 2) == (std::vector<Cell>{1, 1, 2, 2, 3}));
+  CHECK(Values(result, 3) == (std::vector<Cell>{1, 2, 3, 4, 5}));
+  CHECK(Values(result, 4) == (std::vector<Cell>{2, 2, 4, 4, 5}));
+  CHECK(Values(result, 5) == (std::vector<Cell>{{}, 1, 1, 2, 2}));
+}
+
 int main() {
+  WindowPeersAcrossBatches();
   SortBatchesAndCompose(1);
   SortBatchesAndCompose(4);
   TopKSpansOutputBatches();
