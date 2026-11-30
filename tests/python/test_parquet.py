@@ -894,3 +894,19 @@ def test_grouped_semi_join_reads_each_file_projection(tmp_path, replace_path):
         values = pa.table(out.select("price", "avg").collect()).to_pydict()
         assert values == ({"price": [90], "avg": [4.0]} if replace_path else
                           {"price": [10, 20], "avg": [4.0, 4.0]})
+
+
+def test_nested_join_defers_later_key_in_rejected_group(tmp_path):
+    path = tmp_path / "ordered.parquet"
+    # Each group spans the first build key. Group three contains only misses.
+    keys = [0, 1, 2, 1] * 8
+    keys[12:16] = [0, 2, 2, 0]
+    pq.write_table(pa.table({"k": keys, "seq": range(32)}), path, row_group_size=4,
+                   use_dictionary=False, compression="zstd")
+    corrupt_data_page(path, 3, 1)
+    with make_runtime(cpu_threads=4) as runtime, qe.Session(runtime) as session:
+        first = session.from_arrow(pa.table({"k": [1]}))
+        later = session.from_arrow(pa.table({"seq": [1, 5, 13, 29, 30]}))
+        matched = session.scan_parquet(path).join(first, "k", how="semi")
+        rows = pa.table(matched.join(later, "seq").collect())
+        assert rows["seq"].to_pylist() == [1, 5, 29]

@@ -827,7 +827,13 @@ class JoinState {
       };
       const auto partitions = partitions_.load();
       if (!partitions) {
-        if (index) return InvokeResult::Waiting;
+        // A blocking producer can spend most of the query computing one batch.
+        // Leave that empty channel to context zero until it starts streaming.
+        if (index && !received_build_batch_.load(std::memory_order_relaxed)) return InvokeResult::Waiting;
+        // Serialize channel removal and append so the index retains build order.
+        // A context decoding the next scan batch need not drain this one first.
+        std::unique_lock append(mutex_, std::try_to_lock);
+        if (!append || built || partitions_.load()) return InvokeResult::Waiting;
         std::optional<Batch> batch;
         {
           std::lock_guard lock(right.mutex);
@@ -836,6 +842,7 @@ class JoinState {
         }
         if (batch) {
           store_.Append(std::move(*batch), Local(0).lookup, query);
+          received_build_batch_.store(true, std::memory_order_relaxed);
         } else {
           filter_only_ = store_.TryScanMembership(filters, resource_, query);
           if (query.IsTerminal()) return InvokeResult::Cancelled;
@@ -1013,6 +1020,7 @@ class JoinState {
   const JoinPlan& plan_;
   BuildStore store_;
   std::pmr::vector<std::shared_ptr<ProbeContext>> locals_;
+  std::atomic<bool> received_build_batch_{false};
   std::atomic<size_t> partitions_{0}, next_partition_{0}, completed_{0};
   std::mutex mutex_;
   bool filter_only_ = false;

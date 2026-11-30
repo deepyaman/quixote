@@ -10,6 +10,7 @@
 #include "masked_reduce.h"
 #include "decimal_reduce.h"
 #include <algorithm>
+#include <array>
 #include "batch.h"
 #include "quixote/error.h"
 
@@ -169,6 +170,15 @@ struct ParallelGroupMerge {
   size_t sources_done = 0, targets_done = 0;
 };
 
+bool AllSampledGroupsOverlap(const ScanPlan& scan, size_t column, const RuntimeFilter& filter) {
+  std::array<int64_t, 32> bounds;
+  const auto n = scan.SampleKeyBounds(column, bounds);
+  if (!n || n % 2) return false;
+  for (size_t i = 0; i < n; i += 2)
+    if (bounds[i] > filter.high || bounds[i + 1] < filter.low) return false;
+  return true;
+}
+
 class Pipeline : public std::enable_shared_from_this<Pipeline> {
  public:
   // The rebound allocate_shared object must fit this checked envelope.
@@ -209,8 +219,12 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         const auto& filter = *binding.filter;
         if (filter.empty()) { eof_ = true; break; }
         if (!input_->scan->NeedsRuntimeFilter(binding.source_column, filter)) continue;
-        projection.filtering = true;
         auto pos = std::ranges::find(projection.filters, binding.source_column);
+        // Keep a later join key in the payload when the earlier filter already
+        // selects rows and the bounds would admit every sampled row group.
+        if (!runtime_filters_.empty() && filter.words().empty() && pos == projection.filters.end() &&
+            AllSampledGroupsOverlap(*input_->scan, binding.source_column, filter)) continue;
+        projection.filtering = true;
         runtime_filters_.push_back({size_t(pos - projection.filters.begin()), &filter});
         if (pos == projection.filters.end()) projection.filters.push_back(binding.source_column);
       }
@@ -1000,12 +1014,22 @@ std::shared_ptr<JoinFilters> BindRuntimeFilters(const JoinPlan& join) {
   return filters;
 }
 
+bool IsIdentityProjection(const BoundPlan& plan, const Schema& schema) {
+  if (plan.upstream || plan.aggregate || !plan.predicates.empty() || !plan.order.empty() ||
+      plan.row_limit || plan.schema != schema) return false;
+  for (size_t i = 0; i < plan.values.size(); ++i)
+    if (plan.values[i]->op != Op::Column || plan.values[i]->column != i) return false;
+  return true;
+}
+
 void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     std::shared_ptr<const BoundPlan> plan, std::shared_ptr<OutputState> output,
     bool collect, std::size_t contexts, uint64_t limit, std::shared_ptr<JoinFilters> filters = {}) {
   const auto begin = stages.size();
   if (auto join = input->join) {
-    auto left = Channel(), right = Channel(), joined = Channel();
+    // Internal identity projections can forward the join's own private batch.
+    const bool forward = output->internal_sink && !collect && IsIdentityProjection(*plan, join->schema);
+    auto left = Channel(), right = Channel(), joined = forward ? output : Channel();
     auto built = std::make_shared<std::atomic<bool>>(false);
     auto probe_filters = BindRuntimeFilters(*join);
     if (probe_filters) probe_filters->downstream = filters;
@@ -1017,6 +1041,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     if (!join->left.input->shared) stages[begin].build_gates.push_back(built);
     AppendStages(stages, join->right.input, join->right.plan, right, false, contexts, limit);
     stages.push_back({MakeJoinPipeline(join, left, right, joined, built, contexts, std::move(probe_filters)), joined, begin});
+    if (forward) return;
     input = std::make_shared<Input>(join->schema, joined);
   }
   std::vector<std::shared_ptr<const BoundPlan>> plans;
@@ -1085,7 +1110,7 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
         std::lock_guard lock(stage.output->mutex);
         if (stage.output->finished) {
           if (last) return InvokeResult::Finished;
-          if (stage.producer) i = stage.begin;
+          i = stage.begin;
           continue;
         }
       }
