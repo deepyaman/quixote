@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "join.h"
+#include "join_lookup.h"
 #include "runtime_filter.h"
 #include "group_hash.h"
 #include "simd_filter.h"
@@ -123,7 +124,7 @@ class IntegerIndex {
  public:
   IntegerIndex(const JoinPlan& plan, std::pmr::memory_resource* r)
       : membership_(LeftOnly(plan.type) && !plan.filter), first_(r), second_(r),
-        payload_(r), chunks_(r), parts_(r) {
+        payload_(r), chunks_(r), parts_(r), slots_(r) {
     const auto& schema = plan.right.plan->schema;
     enabled = !plan.right_keys.empty() && plan.right_keys.size() <= 2 &&
         std::ranges::all_of(plan.right_keys, [&](auto k) { return IntegerKey(schema.fields[k].type); });
@@ -134,6 +135,7 @@ class IntegerIndex {
   KeyRange range() const { return range_; }
   bool FullRange() const {
     if (!enabled || paired_ || first_.empty()) return false;
+    if (!slots_.empty()) return populated_ == slots_.size();
     uint64_t distinct = 0;
     for (const auto& part : parts_) distinct += part.table.num_inserted();
     return distinct - 1 == uint64_t(range_.high) - uint64_t(range_.low);
@@ -144,6 +146,11 @@ class IntegerIndex {
     std::array<int64_t, 32> sample;
     const auto count = scan.SampleKeyBounds(column, sample);
     if (!count) return false;
+    if (!slots_.empty()) {
+      std::array<uint32_t, 32> found;
+      LookupJoinSlots(slots_, range_.low, std::span(sample).first(count), found.data());
+      return std::ranges::find(std::span(found).first(count), missing) == std::span(found).first(count).end();
+    }
     swiss_util::TempVectorHolder<IntegerLanes> storage(&s.workspace, 1);
     auto& lanes = *storage.mutable_data();
     size_t hits = 0;
@@ -190,6 +197,12 @@ class IntegerIndex {
   size_t Prepare(size_t contexts) {
     if (first_.empty()) return 0;
     const auto span = Int128(range_.high) - range_.low + 1;
+    // At most eight bytes of slot storage per staged key, comparable to
+    // the chains alone in the partitioned index. Compute the span in 128 bits.
+    if (!paired_ && span <= Int128(first_.size()) * 2) {
+      slots_.resize(static_cast<size_t>(span), missing);
+      return 1;
+    }
     const auto n = std::min<size_t>({contexts, 8, (first_.size() + 32767) / 32768});
     const auto count = static_cast<size_t>(std::min<Int128>(n, span));
     for (size_t i = 0; i < count; ++i) {
@@ -204,6 +217,21 @@ class IntegerIndex {
   void Build(size_t partition, Lookup& s, std::pmr::vector<Row>& rows, QueryState& query) {
     swiss_util::TempVectorHolder<IntegerLanes> storage(&s.workspace, 1);
     auto& lanes = *storage.mutable_data();
+    if (!slots_.empty()) {
+      // Prepend in reverse input order so duplicates retain their build order.
+      for (size_t i = first_.size(); i-- > 0;) {
+        if ((i % 32768) == 0 && query.IsTerminal()) return;
+        auto& slot = slots_[uint64_t(first_[i]) - uint64_t(range_.low)];
+        populated_ += slot == missing;
+        if (membership_) slot = 0;
+        else {
+          const auto row = payload_[i];
+          rows[row].next = slot;
+          slot = row;
+        }
+      }
+      return;
+    }
     auto& part = parts_[partition];
     for (const auto& chunk : chunks_) {
       if (query.IsTerminal()) return;
@@ -237,8 +265,14 @@ class IntegerIndex {
              uint32_t count, Lookup& s) const {
     swiss_util::TempVectorHolder<IntegerLanes> storage(&s.workspace, 1);
     auto& lanes = *storage.mutable_data();
-    std::fill_n(lanes.result.begin(), count, missing);
     Load(batch, columns, start, count, lanes, s);
+    if (!slots_.empty()) {
+      LookupJoinSlots(slots_, range_.low, std::span(lanes.first).first(count), s.groups.data());
+      if (Columns(batch)[columns.front()].validity.size())
+        for (uint32_t i = 0; i < count; ++i) if (!s.valid[i]) s.groups[i] = missing;
+      return;
+    }
+    std::fill_n(lanes.result.begin(), count, missing);
     for (const auto& part : parts_) {
       const auto n = Select(lanes.first.data(), count, part.range, lanes.selection.data());
       if (!n) continue;
@@ -318,6 +352,8 @@ class IntegerIndex {
   std::pmr::vector<uint32_t> payload_;
   std::pmr::vector<Chunk> chunks_;
   std::pmr::vector<Partition> parts_;
+  std::pmr::vector<uint32_t> slots_;
+  size_t populated_ = 0;
 };
 
 // Raw views borrow the buffers owned by batches_. Resolve a row's buffers

@@ -49,7 +49,7 @@ if(QUIXOTE_TASK_TRACE)
 endif()
 
 add_library(quixote_core STATIC src/error.cc src/memory.cc src/batch.cc src/decimal.cc src/runtime.cc
-  src/expression.cc src/query.cc src/pipeline.cc src/sort.cc src/join.cc src/runtime_filter.cc src/swiss_table.cc
+  src/expression.cc src/query.cc src/pipeline.cc src/sort.cc src/join.cc src/join_lookup.cc src/runtime_filter.cc src/swiss_table.cc
   src/kernels.cc src/kernels_ext.cc src/expr_ops.cc src/string_ops.cc src/grouping.cc src/group_hash.cc
   src/range_selection.cc src/simd_filter.cc src/selection.cc src/decimal_reduce.cc src/decimal_lanes.cc
   src/filtered_collect.cc src/masked_projection.cc src/masked_reduce.cc)
@@ -71,6 +71,9 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND
   target_sources(quixote_core PRIVATE src/simd_filter_avx2.cc)
   set_source_files_properties(src/simd_filter_avx2.cc PROPERTIES COMPILE_OPTIONS "-mavx2")
   set_source_files_properties(src/simd_filter.cc PROPERTIES COMPILE_DEFINITIONS QUIXOTE_HAS_RANGE_AVX2=1)
+  target_sources(quixote_core PRIVATE src/join_lookup_avx2.cc)
+  set_source_files_properties(src/join_lookup_avx2.cc PROPERTIES COMPILE_OPTIONS "-mavx2")
+  set_source_files_properties(src/join_lookup.cc PROPERTIES COMPILE_DEFINITIONS QUIXOTE_HAS_JOIN_AVX2=1)
   target_sources(quixote_core PRIVATE src/runtime_filter_avx2.cc)
   set_source_files_properties(src/runtime_filter_avx2.cc PROPERTIES COMPILE_OPTIONS "-mavx2")
   set_source_files_properties(src/runtime_filter.cc PROPERTIES COMPILE_DEFINITIONS QUIXOTE_HAS_RUNTIME_FILTER_AVX2=1)
@@ -325,6 +328,10 @@ if(QUIXOTE_BUILD_ARROW_ADAPTER)
 endif()
 
 if(BUILD_TESTING)
+  add_executable(join_lookup_test tests/native/join_lookup_test.cc)
+  target_include_directories(join_lookup_test PRIVATE src tests/support)
+  target_link_libraries(join_lookup_test PRIVATE Quixote::core)
+  add_test(NAME join_lookup COMMAND join_lookup_test)
   add_executable(runtime_filter_test tests/native/runtime_filter_test.cc)
   target_include_directories(runtime_filter_test PRIVATE src tests/support)
   target_link_libraries(runtime_filter_test PRIVATE Quixote::core)

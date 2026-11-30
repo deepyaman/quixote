@@ -4,6 +4,41 @@ Updated 2026-11-30. Development uses feature branches and PRs against `main`.
 Frozen source/binary manifests identify tested revisions. The
 [development goal](development-goal.md) remains active as `quixote#hmn6`.
 
+**Compact integer joins and Parquet selection.** At TPC-H SF 1.0 on Linux
+x86-64, the sum of 22 query medians fell 1.4% and 1.1% in two ABBA series
+against `b639e6c`. Q08 fell from 53.10 to 50.67 ms and Q14 from 35.15 to
+33.92 ms, pooling 28 measurements per image. Q03 rose from 43.66 to
+43.91 ms and Q17 from 45.72 to 46.44 ms. All six guard queries (Q01, Q06,
+Q10, Q12, Q19, Q21) had lower pooled medians. Q06, Q12, Q19 and Q21 each
+had a slower candidate average in one of the two series. None of the seven
+target queries beat its saved DuckDB reference on pooled wall time.
+
+The join uses a budgeted row-ID array for a single integer or date key when
+its span is at most twice the number of non-null build rows. A reverse build
+preserves input order for duplicate keys. Parquet intersects the build-key
+mask with applicable dictionary and range masks before expanding row indices.
+The remaining predicates evaluate on the surviving rows.
+
+Registered-worker profiles covered 15 collections of each target on the
+control. Zstd sequence decoding accounted for 34–78% of samples, including
+67.6% on Q14. On Q14, SwissTable insertion accounted for 4.2% inclusive and
+integer probing for 2.3%. On Q09, 319,404 of 6,001,215 line items matched
+the filtered part keys. Exactly the same rows matched the full part/supplier
+pairs. The plan can bind both scan keys. On Q08, intersecting the part and
+order memberships would reduce 43,693 lines to 2,603. Propagation across the
+intervening join remains open.
+
+The lookup-only experiment slowed Q21 by 6.3%. A separate experiment with
+wider SIMD bitmap probes and exact maps on ordered inputs improved Q03 by
+5.6% and 6.4%, but Q01 and Q06 were slower in both series. Those figures
+describe the experimental images. The retained image matched all 22 DuckDB
+goldens at SF 0.01, 0.1 and 1.0 at one and eight threads. AVX2 isolation
+and NEON symmetry passed, as did AArch64 QEMU lookup and guard-page tests.
+Native Apple Silicon throughput remains unmeasured.
+
+The verified local evidence capsule SHA256 is
+`3a6a68c42686206a53bd72961f869b1a9cbd149029e995473c83ea41524f7581`.
+
 **Parquet string predicates.** On standalone candidate `7046624`, Q19 took 48.76 and 50.27 ms at SF 1.0, down
 from 302.77 and 316.43 ms on `b3edf50`. Q10 fell from 160.38 / 157.94 to
 76.18 / 76.70 ms. Summed across all 22 queries, median wall times fell from

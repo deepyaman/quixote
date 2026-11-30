@@ -297,3 +297,20 @@ def test_mixed_batch_gather_keeps_payloads_and_nulls():
         result = pa.table(session.from_arrow(left).join(session.from_arrow(right), "k", how="left").collect())
     matched = right.take(pa.array([1, None, 0, 1]))
     assert result.select(["flag", "value", "amount", "label"]).equals(matched.drop(["k"]))
+
+
+@pytest.mark.parametrize("workers", [1, 8])
+def test_compact_integer_build_with_holes_and_duplicates(workers):
+    # Dense near INT64_MAX, with a hole and duplicate across the build midpoint.
+    low = 2**63 - 65536
+    keys = [low + i for i in range(65536)]
+    keys[32768] = low + 3
+    keys[32769] = None
+    build = pa.record_batch({"k": keys, "v": range(len(keys))})
+    probe = pa.record_batch({"k": [-2**63, None, low + 3, low + 32768, 2**63 - 1]})
+    with make_runtime(cpu_threads=workers) as runtime, qe.Session(runtime) as session:
+        q = session.from_arrow(probe).join(session.from_arrow(build), "k", how="left")
+        result = pa.table(q.collect(memory_limit="3 MiB" if workers == 1 else "16 MiB"))
+        assert result["v"].to_pylist() == [None, None, 3, 32768, None, 65535]
+        assert runtime.stats()["working_live_bytes"] == 0
+        assert runtime.stats()["active_reserved_bytes"] == 0

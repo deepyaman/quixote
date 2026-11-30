@@ -129,7 +129,7 @@ class State final : public ScanState {
   }
 #endif
  private:
-  SelectedPrefix SelectDictionaryRows(Context&, uint32_t count, std::pmr::vector<uint32_t>&);
+  SelectedPrefix SelectScanRows(Context&, uint32_t count, ScanWork&);
   ScanStatus Prepare(QueryState&, Context&, std::size_t index, std::span<ColumnCursor>, ScanWork&, uint64_t skip_rows = 0);
   std::span<const Column> ReadOutput(Context&, uint32_t rows, std::span<ColumnReader::ReadBuffers> = {});
 #if defined(__APPLE__)
@@ -378,42 +378,6 @@ std::optional<uint32_t> FirstRangeMatch(const BoundPlan& plan, std::span<const C
   return count;
 }
 
-// Intersect build-side membership with the scan's ordered predicate survivors.
-// The destination aliases the predicate selection, so consume each input index
-// before writing its compacted position.
-size_t SelectBuildKeys(std::span<const ScanKeyFilter> filters, std::span<const Column> columns,
-    std::span<const size_t> selected, const FileMetadata& metadata, uint32_t count,
-    std::optional<std::span<const uint32_t>> prior, std::pmr::vector<uint32_t>& rows) {
-  if (!prior && rows.size() < count) rows.resize(count);
-  size_t n = 0;
-  for (uint32_t start = 0; start < count; start += 64) {
-    const auto width = std::min(64u, count - start);
-    uint64_t mask = UINT64_MAX >> (64 - width);
-    for (const auto& binding : filters) {
-      const auto& column = columns[binding.column];
-      const auto bytes = metadata.encodings[selected[binding.column]].bytes;
-      const auto offset = column.offset + start;
-      mask &= binding.filter->Mask(column.values.data() + bytes * offset, bytes, width);
-      if (column.validity.size())
-        mask &= ValidityMask(reinterpret_cast<const uint8_t*>(column.validity.data()), offset, width);
-      if (!mask) break;
-    }
-    if (prior) {
-      while (!prior->empty() && prior->front() < start + width) {
-        const auto row = prior->front();
-        *prior = prior->subspan(1);
-        if ((mask >> (row - start)) & 1) rows[n++] = row;
-      }
-    } else {
-      while (mask) {
-        rows[n++] = start + std::countr_zero(mask);
-        mask &= mask - 1;
-      }
-    }
-  }
-  return n;
-}
-
 ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
                        ScanWork& work) {
   auto& context = contexts_[index];
@@ -522,7 +486,8 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
         context.filters.push_back(reader.FilterDictionary(count, column_terms_[i], context.levels, context.mask));
       else context.filters.push_back(reader.Read(count, context.levels));
     }
-    if (context.dictionary_filter) prefix = SelectDictionaryRows(context, count, *work.selection);
+    if (context.dictionary_filter || !work.runtime_filters.empty())
+      prefix = SelectScanRows(context, count, work);
     if (!deferred) {
       context.row += count;
       return {ScanStatus::Ready, context.filters, count, group.ordinal + context.row - count};
@@ -532,13 +497,9 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
     context.fused = first_match.has_value();
     context.matches = {};
     if (!context.fused) {
-      auto selected = SelectRows(*work.scratch, *work.filter_plan, context.filters, 0, count,
-                                 *work.selection, prefix);
-      auto matches = selected.size();
-      if (!work.runtime_filters.empty()) {
-        matches = SelectBuildKeys(work.runtime_filters, context.filters, selected_, plan_.metadata, count,
-            work.filter_plan->predicates.empty() ? std::nullopt : std::optional{selected}, *work.selection);
-      }
+      const auto matches = prefix && prefix->predicates == work.filter_plan->predicates.size()
+          ? prefix->rows : SelectRows(*work.scratch, *work.filter_plan, context.filters, 0, count,
+                                      *work.selection, prefix).size();
       context.matches = std::span(*work.selection).first(matches);
     }
     context.filter_rows = count;
@@ -592,8 +553,8 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
   return {ScanStatus::Ready, context.filters, count, ordinal, selected};
 }
 
-SelectedPrefix State::SelectDictionaryRows(Context& context, uint32_t count,
-    std::pmr::vector<uint32_t>& selection) {
+SelectedPrefix State::SelectScanRows(Context& context, uint32_t count, ScanWork& work) {
+  auto& selection = *work.selection;
   if (selection.size() < count) {
     selection.clear();
     selection.reserve(count);
@@ -601,7 +562,9 @@ SelectedPrefix State::SelectDictionaryRows(Context& context, uint32_t count,
   }
   // Dictionary encoding can fall back to plain independently by column
   // and page. Evaluate the remaining prefix terms on the surviving rows.
-  for (const auto& p : dictionary_filters_) {
+  const std::span<const StringPredicate> strings = context.dictionary_filter
+      ? std::span(dictionary_filters_) : std::span<StringPredicate>{};
+  for (const auto& p : strings) {
     if (EncodedFilter(context, p.column)) continue;
     const auto& values = context.filters[p.column];
     for (size_t i = 0; i < context.mask.size(); ++i) {
@@ -614,18 +577,27 @@ SelectedPrefix State::SelectDictionaryRows(Context& context, uint32_t count,
       }
     }
   }
-  auto ranges = BindScanRanges(predicates_.subspan(dictionary_filters_.size()), context.filters, 0);
+  auto ranges = BindScanRanges(predicates_.subspan(strings.size()), context.filters, 0);
   size_t matches = 0;
-  for (size_t i = 0; i < context.mask.size(); ++i) {
-    auto word = context.mask[i];
-    const auto lanes = std::min<size_t>(64, count - 64 * i);
-    for (const auto& range : ranges.view()) word &= RangeMask(range, 64 * i, lanes);
+  for (uint32_t start = 0; start < count; start += 64) {
+    const auto lanes = std::min(64u, count - start);
+    auto word = context.dictionary_filter ? context.mask[start / 64] : UINT64_MAX >> (64 - lanes);
+    for (const auto& range : ranges.view()) word &= RangeMask(range, start, lanes);
+    for (const auto& binding : work.runtime_filters) {
+      if (!word) break;
+      const auto& column = context.filters[binding.column];
+      const auto bytes = plan_.metadata.encodings[selected_[binding.column]].bytes;
+      const auto offset = column.offset + start;
+      word &= binding.filter->Mask(column.values.data() + bytes * offset, bytes, lanes);
+      if (column.validity.size())
+        word &= ValidityMask(reinterpret_cast<const uint8_t*>(column.validity.data()), offset, lanes);
+    }
     while (word) {
-      selection[matches++] = 64 * i + std::countr_zero(word);
+      selection[matches++] = start + std::countr_zero(word);
       word &= word - 1;
     }
   }
-  return {dictionary_filters_.size() + ranges.predicates, matches};
+  return {strings.size() + ranges.predicates, matches};
 }
 
 ScanStatus State::Prepare(QueryState& query, Context& context, std::size_t index,

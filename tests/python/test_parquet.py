@@ -722,3 +722,24 @@ def test_join_intersects_dictionary_conjuncts_before_payload(tmp_path, threads):
         build = session.from_arrow(pa.record_batch({"key": [4, 7]}))
         query = selected.join(build, "key", how="semi").select("payload")
         assert pa.table(query.collect(max_contexts=threads)).column("payload").to_pylist() == [4, 7]
+
+
+@pytest.mark.parametrize("threads", [1, 8])
+def test_join_intersects_range_and_column_pair_at_mask_tail(tmp_path, threads):
+    path = tmp_path / "join-ranges.parquet"
+    n = 1031
+    keys = [None if i % 17 == 0 else i % 11 for i in range(n)]
+    lefts = [None if i % 19 == 0 else i % 7 for i in range(n)]
+    rights = [(i // 7) % 8 for i in range(n)]
+    pq.write_table(pa.table({"k": keys, "a": pa.array(lefts, pa.int32()),
+                             "b": pa.array(rights, pa.int32()), "i": range(n)}),
+                   path, row_group_size=129, compression="zstd")
+    expected = [i for i in range(n) if keys[i] in (0, 3, 8)
+                and lefts[i] is not None and 1 < lefts[i] < rights[i]]
+    with make_runtime(cpu_threads=threads) as runtime, qe.Session(runtime) as session:
+        scan = (session.scan_parquet(str(path))
+                .filter(qe.col("a") > qe.lit(1).cast(qe.Type.int32))
+                .filter(qe.col("a") < qe.col("b")))
+        build = session.from_arrow(pa.record_batch({"k": [0, 3, 8]}))
+        rows = pa.table(scan.join(build, "k", how="semi").select("i").collect())
+        assert rows["i"].to_pylist() == expected
