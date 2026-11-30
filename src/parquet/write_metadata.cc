@@ -27,6 +27,15 @@ void I32(Compact& p, int16_t id, int32_t value) { p.writeFieldBegin("", T_I32, i
 void I64(Compact& p, int16_t id, int64_t value) { p.writeFieldBegin("", T_I64, id); p.writeI64(value); }
 void String(Compact& p, int16_t id, const std::string& value) { p.writeFieldBegin("", T_STRING, id); p.writeString(value); }
 void End(Compact& p) { p.writeFieldStop(); p.writeStructEnd(); }
+format::CompressionCodec::type WireCodec(ParquetCompression codec) {
+  switch (codec) {
+    case ParquetCompression::Uncompressed: return format::CompressionCodec::UNCOMPRESSED;
+    case ParquetCompression::Snappy: return format::CompressionCodec::SNAPPY;
+    case ParquetCompression::Lz4Raw: return format::CompressionCodec::LZ4_RAW;
+    case ParquetCompression::Zstd: return format::CompressionCodec::ZSTD;
+  }
+  throw EngineError(ErrorCode::Invalid, "invalid Parquet compression codec");
+}
 format::Encoding::type WireEncoding(ValueEncoding encoding) {
   switch (encoding) {
     case Delta:
@@ -148,7 +157,7 @@ void AppendFooter(ByteBuffer& bytes, const Schema& schema, ParquetCompression co
       p.writeListEnd();
       p.writeFieldBegin("path_in_schema", T_LIST, 3); p.writeListBegin(T_STRING, 1);
       p.writeString(schema.fields[c].name); p.writeListEnd();
-      I32(p, 4, codec == ParquetCompression::Zstd ? format::CompressionCodec::ZSTD : format::CompressionCodec::UNCOMPRESSED);
+      I32(p, 4, WireCodec(codec));
       I64(p, 5, rows[r]); I64(p, 6, column.uncompressed); I64(p, 7, column.compressed);
       I64(p, 9, column.offset + column.dictionary_bytes);
       if (column.dictionary_bytes) I64(p, 11, column.offset);

@@ -4,6 +4,7 @@
 #include "array_fixture.h"
 #include "runtime_factory.h"
 #include "parquet/file.h"
+#include "utf8.h"
 #include "vendor/parquet/parquet_types.h"
 #include "vendor/thrift/protocol/TCompactProtocol.h"
 #include "vendor/thrift/transport/TBufferTransports.h"
@@ -69,6 +70,60 @@ void CancelBetweenColumnReads(const std::string& path,
     file->armed = false;
     auto retry = query.Collect({{}, 1});
     for (std::size_t c = 0; c < expected.size(); ++c) CHECK(Values(retry, c) == expected[c]);
+  }
+}
+
+void BlockCodecRoundtrip() {
+  using namespace quixote;
+  using namespace quixote::detail;
+  auto runtime = MakeTestRuntime({1, 1, 32 << 20});
+  Session session(runtime, 8 << 20);
+  const Schema input{{{"x", Type::Int64, true, {}}}, {}};
+  std::vector<Cell> values;
+  for (int i = 0; i < 2049; ++i) values.push_back(i % 9 ? Cell(i - 1024) : Cell{});
+  auto query = session.FromTable(Table::FromBatches(input, {FixtureBatch(input, {values})}));
+  auto x = Col("x");
+  auto mixed = query.Select({x, x.Cast(Type::Int32).Alias("i"), x.Cast(Type::Float64).Alias("f"),
+      x.Cast(Type::Decimal128(24, 0)).Alias("d"), Lit(std::chrono::sys_days{}).Alias("day"),
+      IfElse(x.IsNull(), LitUtf8(""), LitUtf8("repeated text")).Alias("s")});
+
+  char pattern[] = "quixote-block-codecs-XXXXXX";
+  CHECK(mkdtemp(pattern));
+  struct Cleanup {
+    std::filesystem::path dir;
+    ~Cleanup() { std::filesystem::remove_all(dir); }
+  } cleanup{pattern};
+  const auto path = (cleanup.dir / "roundtrip.parquet").string();
+  for (auto codec : {ParquetCompression::Snappy, ParquetCompression::Lz4Raw}) {
+    WriteParquet(mixed, path, {.compression=codec, .row_group_rows=1024, .page_rows=257, .overwrite=true});
+    auto result = ScanParquet(session, path).Collect();
+    CHECK(result.num_rows() == values.size());
+    CHECK(Values(result, 0) == values && Values(result, 3) == values);
+    CHECK(Values(result, 4) == std::vector<Cell>(values.size(), 0));
+    size_t index = 0;
+    for (const auto& batch : result.batches()) {
+      const auto columns = Columns(batch);
+      for (size_t row = 0; row < batch.num_rows(); ++row, ++index) {
+        auto expected = values[index];
+        CHECK(StringAt(columns[5], row) == (expected ? "repeated text" : ""));
+        for (size_t c : {1, 2}) {
+          const auto& col = columns[c];
+          const size_t pos = col.offset + row;
+          bool valid = !col.validity.size() || (uint8_t(col.validity.data()[pos/8]) & (1u << (pos%8)));
+          CHECK(valid == expected.has_value());
+          if (!valid) continue;
+          if (c == 1) {
+            int32_t actual;
+            std::memcpy(&actual, col.values.data() + pos * sizeof(actual), sizeof(actual));
+            CHECK(actual == *expected);
+          } else {
+            double actual;
+            std::memcpy(&actual, col.values.data() + pos * sizeof(actual), sizeof(actual));
+            CHECK(actual == *expected);
+          }
+        }
+      }
+    }
   }
 }
 
@@ -168,6 +223,7 @@ int main(int argc, char** argv) {
                       .GroupBy({Col("l_returnflag"), Col("l_linestatus")}, {CountRows()}).Collect();
     CHECK(Values(result, 2) == (std::vector<Cell>{11}));
   }
+  BlockCodecRoundtrip();
   CheckStatisticsOrdering(root.parent_path() / "tpch_q6.parquet");
   std::ifstream cases(root / "cases.txt");
   CHECK(cases.good());

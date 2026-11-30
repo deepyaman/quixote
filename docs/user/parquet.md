@@ -19,8 +19,8 @@ reading value columns. Keep the local file unchanged while its queries exist.
 
 `query.sink_parquet(path)` writes row groups without collecting the whole
 result. The defaults are Zstd compression, 131072 rows per group and 8192 rows
-per page. Set `compression="uncompressed"` for uncompressed pages. Set
-`row_group_rows` and `page_rows` to positive sizes with at least as many rows
+per page. Use `compression="snappy"`, `"lz4"` or `"uncompressed"` to change the codec.
+Set `row_group_rows` and `page_rows` to positive sizes with at least as many rows
 per group as per page. The writer closes the temporary file before publishing
 it. To replace an existing destination, pass `overwrite=True`.
 
@@ -41,7 +41,9 @@ the schema prevents the scan.
 | DELTA_BINARY_PACKED | INT32 and INT64 storage, including dates and integer-backed decimals | Can choose delta for integer storage |
 | DELTA_BYTE_ARRAY and DELTA_LENGTH_BYTE_ARRAY | Utf8 | Can choose either for Utf8 |
 | Data pages | V1 and V2 | V2 |
-| Compression | Uncompressed or Zstd | Uncompressed or Zstd |
+| Compression | Uncompressed, Zstd, Snappy, LZ4_RAW | Same |
+
+The `"lz4"` option uses raw LZ4 blocks. The reader rejects legacy Hadoop-framed LZ4.
 
 The writer requires at least one output field. Neither direction supports
 Boolean values, encryption or external column files for the columns it processes.

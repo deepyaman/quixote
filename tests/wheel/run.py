@@ -48,7 +48,7 @@ def main():
         assert all(util.find_spec(name) is None for name in ["pyarrow", "polars"])
         python = ["uv", "run", "--no-project", "--python", sys.executable, "python", "-I"]
         run(*python, ROOT / "tests/python/standalone_parquet.py", ROOT / "tests/consumer/numeric.parquet")
-        forbidden = ("libarrow", "libparquet", "libthrift", "libzstd", "libtbb", "libboost")
+        forbidden = ("libarrow", "libparquet", "libthrift", "libzstd", "libsnappy", "liblz4", "libtbb", "libboost")
         dependencies = set(loaded()) - baseline_libraries
         assert not any(Path(path).name.startswith(forbidden) for path in dependencies), dependencies
         print("QUIXOTE_WHEEL_BARE_OK", flush=True)

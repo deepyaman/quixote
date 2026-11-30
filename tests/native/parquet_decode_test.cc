@@ -7,6 +7,7 @@
 #include <vector>
 #include "check.h"
 #include "parquet/rle.h"
+#include "parquet/block_codec.h"
 #include "parquet/column.h"
 #include "parquet/delta.h"
 #include "quixote/error.h"
@@ -151,7 +152,86 @@ void PageReuseChecksTheSecondRead() {
   CHECK(ledger->stats().working_live_bytes == 0);
 }
 
+void BlockCodecs() {
+  using namespace quixote::detail;
+  using enum ParquetCompression;
+  auto decode = [](ParquetCompression codec, std::span<const std::byte> wire, size_t size) {
+    std::string output(size, '?');
+    parquet_block::Decoder decoder;
+    decoder.Begin(codec, wire, std::as_writable_bytes(std::span(output)));
+    size_t quantum = 0;
+    while (!decoder.Advance(quantum)) quantum = 1;
+    return output;
+  };
+  // All three Snappy copy tags, including overlapping copies.
+  const std::vector<uint8_t> snappy{13, 0, 'a', 1, 1, 14, 1, 0, 15, 1, 0, 0, 0};
+  const std::vector<uint8_t> lz4{0x13, 'a', 1, 0, 0x50, '1', '2', '3', '4', '5'};
+  CHECK(decode(Snappy, std::as_bytes(std::span(snappy)), 13) == "aaaaaaaaaaaaa");
+  CHECK(decode(Lz4Raw, std::as_bytes(std::span(lz4)), 13) == "aaaaaaaa12345");
+  // A four-byte Snappy offset may refer farther back than an LZ4 match.
+  std::vector<uint8_t> distant{0x82, 0x80, 0x04, 0xf8, 0, 0, 1};  // 65538 out, 65537 literals.
+  distant.push_back('z');
+  distant.resize(distant.size() + 65536, 'a');
+  distant.insert(distant.end(), {3, 1, 0, 1, 0});  // Copy one byte from 65537 bytes back.
+  CHECK(decode(Snappy, std::as_bytes(std::span(distant)), 65538) == "z" + std::string(65536, 'a') + "z");
+  for (auto codec : {Snappy, Lz4Raw}) {
+    const std::array<std::byte, 1> empty_block{};
+    CHECK(decode(codec, empty_block, 0).empty());
+    std::pmr::vector<uint32_t> positions;
+    std::pmr::vector<std::byte> encoded;
+    uint32_t noise = 1;
+    for (size_t size : {0, 1, 14, 15, 60, 61, 255, 256, 65537}) {
+      std::string payload(size, 'x');
+      parquet_block::Encode(codec, std::as_bytes(std::span(payload)), positions, encoded);
+      CHECK(decode(codec, encoded, size) == payload);
+      if (size > 256) CHECK(encoded.size() < size / 2);
+      for (auto& byte : payload) {
+        noise ^= noise << 13;
+        noise ^= noise >> 17;
+        noise ^= noise << 5;
+        byte = static_cast<char>(noise);
+      }
+      parquet_block::Encode(codec, std::as_bytes(std::span(payload)), positions, encoded);
+      CHECK(decode(codec, encoded, size) == payload);
+    }
+    const auto& good = codec == Snappy ? snappy : lz4;
+    std::vector<std::vector<uint8_t>> invalid;
+    for (size_t n = 0; n < good.size(); ++n)
+      invalid.emplace_back(good.begin(), good.begin() + n);
+    invalid.push_back(good);
+    invalid.back().push_back(0);
+    invalid.push_back(good);
+    invalid.back()[codec == Snappy ? 4 : 2] = 0;  // Zero offset.
+    if (codec == Snappy) {
+      invalid.push_back({0xff, 0xff, 0xff, 0xff, 0x10});
+      invalid.push_back({13, 0xfc, 0xff, 0xff, 0xff, 0xff});
+    } else {
+      invalid.push_back({0xf0, 0xff});
+      invalid.push_back({0x1f, 'a', 1, 0, 0xff});
+      invalid.push_back({0x18, 'a', 1, 0, 0});  // No final literals.
+    }
+    for (const auto& wire : invalid) {
+      bool rejected = false;
+      try { decode(codec, std::as_bytes(std::span(wire)), 13); }
+      catch (const EngineError& error) { rejected = error.code() == ErrorCode::Invalid; }
+      CHECK(rejected);
+    }
+    auto ledger = std::make_shared<MemoryLedger>();
+    auto budget = std::make_shared<QueryBudget>(ledger, 256);
+    BudgetResource resource(budget);
+    std::array<std::byte, 32768> input{};
+    bool exhausted = false;
+    try {
+      std::pmr::vector<uint32_t> table(&resource);
+      std::pmr::vector<std::byte> output(&resource);
+      parquet_block::Encode(codec, input, table, output);
+    } catch (const EngineError& error) { exhausted = error.code() == ErrorCode::ResourceLimit; }
+    CHECK(exhausted && ledger->stats().working_live_bytes == 0);
+  }
+}
+
 int main() {
+  BlockCodecs();
   PageReuseChecksTheSecondRead();
   DeltaInputs();
   // Published Parquet example: 0..7 at width 3, then three repeated fives.

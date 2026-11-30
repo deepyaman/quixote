@@ -20,6 +20,16 @@ namespace thrift = quixote_thrift::thrift;
 [[noreturn]] void Invalid(const char* message) { throw EngineError(ErrorCode::Invalid, message); }
 [[noreturn]] void Unsupported(const char* message) { throw EngineError(ErrorCode::NotImplemented, message); }
 
+Codec ReadCodec(format::CompressionCodec::type codec) {
+  switch (codec) {
+    case format::CompressionCodec::UNCOMPRESSED: return Codec::Uncompressed;
+    case format::CompressionCodec::ZSTD: return Codec::Zstd;
+    case format::CompressionCodec::SNAPPY: return Codec::Snappy;
+    case format::CompressionCodec::LZ4_RAW: return Codec::Lz4Raw;
+    default: return Codec::Unsupported;
+  }
+}
+
 Type ReadType(const format::SchemaElement& field, ValueEncoding& encoding) {
   const auto& logical = field.logicalType;
   const auto& set = logical.__isset;
@@ -239,7 +249,7 @@ void ColumnRange::Validate(int64_t rows, int64_t footer_start) const {
   if (external) Unsupported("external Parquet column files are unsupported");
   if (encrypted) Unsupported("encrypted Parquet column is unsupported");
   if (values != rows) Invalid("Parquet column row counts disagree");
-  if (codec == Codec::Unsupported) Unsupported("Parquet scan supports uncompressed and ZSTD pages");
+  if (codec == Codec::Unsupported) Unsupported("unsupported Parquet compression codec");
   if (!supported_encoding) Unsupported("unsupported Parquet encoding");
   if (offset < 4 || length <= 0 || offset > footer_start || length > footer_start - offset)
     Invalid("Parquet column range exceeds data region");
@@ -337,8 +347,7 @@ FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std:
       const auto& column = chunk.meta_data;
       int64_t offset = column.data_page_offset;
       if (column.__isset.dictionary_page_offset) offset = std::min(offset, column.dictionary_page_offset);
-      const auto codec = column.codec == format::CompressionCodec::UNCOMPRESSED ? Codec::Uncompressed :
-                         column.codec == format::CompressionCodec::ZSTD ? Codec::Zstd : Codec::Unsupported;
+      const auto codec = ReadCodec(column.codec);
       const bool supported =
           std::all_of(column.encodings.begin(), column.encodings.end(), [&](auto encoding) {
             return encoding == format::Encoding::PLAIN || encoding == format::Encoding::RLE ||

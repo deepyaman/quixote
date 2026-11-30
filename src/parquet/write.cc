@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "write.h"
+#include "block_codec.h"
 #include "write_values.h"
 #include "utf8.h"
 #include "write_metadata.h"
@@ -51,11 +52,15 @@ namespace quixote::detail::parquet_write {
 namespace {
 class Compressor {
  public:
-  explicit Compressor(std::pmr::memory_resource* resource) : resource_(resource) {}
+  explicit Compressor(std::pmr::memory_resource* resource) : resource_(resource), table_(resource) {}
   Compressor(const Compressor&) = delete;
   Compressor& operator=(const Compressor&) = delete;
   ~Compressor() { ZSTD_freeCCtx(context_); }
-  std::span<const std::byte> Encode(std::span<const std::byte> input, Bytes& output) {
+  std::span<const std::byte> Encode(ParquetCompression codec, std::span<const std::byte> input, Bytes& output) {
+    if (codec != ParquetCompression::Zstd) {
+      parquet_block::Encode(codec, input, table_, output);
+      return output;
+    }
     if (!context_) context_ = ZSTD_createCCtx_advanced({Allocate, Free, this});
     if (error_) std::rethrow_exception(error_);
     if (!context_) throw std::bad_alloc();
@@ -83,6 +88,7 @@ class Compressor {
     static_cast<Compressor*>(opaque)->resource_->deallocate(header, header->size + sizeof(Header), alignof(Header));
   }
   std::pmr::memory_resource* resource_;
+  std::pmr::vector<uint32_t> table_;
   ZSTD_CCtx* context_ = nullptr;
   std::exception_ptr error_;
 };
@@ -368,8 +374,8 @@ class ColumnEncoder {
     auto encoding = EncodePageValues(field.type, values, !column_rows_, dictionary_, dictionary, raw_);
     if (!dictionary.empty()) {
       std::span<const std::byte> payload = dictionary;
-      if (options.compression == ParquetCompression::Zstd)
-        payload = compressor_.Encode(dictionary, encoded_);
+      if (options.compression != ParquetCompression::Uncompressed)
+        payload = compressor_.Encode(options.compression, dictionary, encoded_);
       if (payload.size() > INT32_MAX)
         throw EngineError(ErrorCode::ResourceLimit, "encoded Parquet dictionary exceeds format limit");
       AppendDictionaryHeader(chunk, dictionary_.size(), dictionary.size(), payload.size());
@@ -387,9 +393,9 @@ class ColumnEncoder {
       throw EngineError(ErrorCode::ResourceLimit, "Parquet data page exceeds format size limit");
     const auto raw_values = values.size();
     bool compressed = false;
-    if (compression == ParquetCompression::Zstd && !values.empty()) {
-      // Delta consumed the native words. Reuse their owned buffer for Zstd.
-      auto encoded = compressor_.Encode(values, scratch);
+    if (compression != ParquetCompression::Uncompressed && !values.empty()) {
+      // Delta consumed the native words. Reuse their owned buffer for compression.
+      auto encoded = compressor_.Encode(compression, values, scratch);
       if (encoded.size() < values.size()) { values = encoded; compressed = true; }
     }
     const auto before = chunk.size();
@@ -524,7 +530,8 @@ SinkExecution StartWrite(const Query& query, std::shared_ptr<WriteFile> file,
   if (!file || schema.fields.empty() || schema.fields.size() >= INT32_MAX || !options.row_group_rows ||
       options.row_group_rows > INT32_MAX || !options.page_rows || options.page_rows > options.row_group_rows ||
       options.page_rows > INT32_MAX / 17 ||
-      (options.compression != ParquetCompression::Zstd && options.compression != ParquetCompression::Uncompressed))
+      (options.compression != ParquetCompression::Zstd && options.compression != ParquetCompression::Snappy &&
+       options.compression != ParquetCompression::Lz4Raw && options.compression != ParquetCompression::Uncompressed))
     throw EngineError(ErrorCode::Invalid, "invalid Parquet writer options or schema");
   for (const auto& field : schema.fields)
     if (field.type == Type::Boolean)

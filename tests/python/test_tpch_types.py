@@ -89,7 +89,7 @@ def test_numeric_parquet(tmp_path, nullable, encoding):
 
 
 @pytest.mark.skipif(not os.getenv("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
-@pytest.mark.parametrize("codec", ["uncompressed", "zstd"])
+@pytest.mark.parametrize("codec", ["uncompressed", "zstd", "snappy", "lz4"])
 def test_written_page_encodings(tmp_path, codec):
     values = list(range(1000))
     table = pa.table({

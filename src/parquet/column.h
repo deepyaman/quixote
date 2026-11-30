@@ -6,6 +6,7 @@
 #include "delta.h"
 #include "batch.h"
 #include "page.h"
+#include "block_codec.h"
 #include <unordered_map>
 
 namespace quixote::detail::parquet_scan {
@@ -92,6 +93,7 @@ class ColumnReader {
   uint8_t StorageWidth() const { return encoding_.bytes <= 4 ? 4 : encoding_.bytes <= 8 ? 8 : 16; }
   std::shared_ptr<QueryBudget> budget_;
   ZstdDecoder& decoder_;
+  parquet_block::Decoder block_decoder_;
   DecodedPages* pages_;
   bool save_pages_;
   int64_t page_offset_ = 0;

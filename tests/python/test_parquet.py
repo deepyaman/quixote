@@ -133,7 +133,7 @@ def test_projection_from_wide_flat_schema(tmp_path):
         "flag": [True, False, None, True, False],
         "narrow": pa.array(range(5), type=pa.int32()),
     }), path, row_group_size=2, use_dictionary=True,
-        compression={"note": "snappy", "value": "zstd", "price": "snappy", "day": "NONE", "flag": "NONE", "narrow": "NONE"})
+        compression={"note": "gzip", "value": "zstd", "price": "gzip", "day": "NONE", "flag": "NONE", "narrow": "NONE"})
     with make_runtime(cpu_threads=1, io_threads=1) as runtime, qe.Session(runtime) as session:
         scan = session.scan_parquet(str(path), columns=["day", "value"])
         all_values = pa.table(scan.collect())
@@ -359,10 +359,11 @@ def test_nested_required_field_is_rejected(tmp_path):
             session.scan_parquet(str(path))
 
 
-def test_decoder_allocations_share_budget(tmp_path):
+@pytest.mark.parametrize("codec", ["zstd", "snappy", "lz4"])
+def test_decoder_allocations_share_budget(tmp_path, codec):
     path = tmp_path / "large-page.parquet"
     pq.write_table(pa.table({"x": [1] * 262144}), path, use_dictionary=False,
-                   compression="zstd", data_page_size=4 * 1024**2,
+                   compression=codec, data_page_size=4 * 1024**2,
                    write_batch_size=262144, max_rows_per_page=262144)
     assert path.stat().st_size < 512 * 1024  # Input fits Q; the decoded page does not.
     with make_runtime(memory_limit="2 MiB") as runtime:
@@ -864,14 +865,14 @@ def test_disjunction_of_string_keys_keeps_branch_conditions(tmp_path):
 def test_grouped_semi_join_keeps_outer_payload_unopened(tmp_path):
     path = tmp_path / "sales.parquet"
     pq.write_table(pa.table({"k": [1, 3], "qty": [4, 5], "price": [10, 20]}), path,
-                   compression={"k": "zstd", "qty": "zstd", "price": "snappy"})
+                   compression={"k": "zstd", "qty": "zstd", "price": "gzip"})
     with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
         parts = session.from_arrow(pa.table({"k": [2]}))
         sales = session.scan_parquet(path, columns=["k", "qty"])
         matched = sales.join(parts, "k", how="semi").group_by("k").agg(qe.col("qty").avg())
         outer = session.scan_parquet(path, columns=["k", "qty", "price"])
         assert outer.join(matched, "k").collect().num_rows == 0
-        with pytest.raises(NotImplementedError, match="uncompressed and ZSTD"):
+        with pytest.raises(NotImplementedError, match="unsupported Parquet compression"):
             outer.collect()
 
 

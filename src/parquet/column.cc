@@ -146,7 +146,9 @@ ColumnReader::ColumnReader(std::shared_ptr<QueryBudget> budget, ZstdDecoder& dec
 bool ColumnReader::Prepare(PageInput& input, std::size_t& decode_bytes, uint64_t skip_rows) {
   while (!page_left_) {
     if (decoding_) {
-      if (!decoder_.Advance(decode_bytes)) return false;
+      const bool complete = codec_ == Codec::Zstd ? decoder_.Advance(decode_bytes)
+                                                   : block_decoder_.Advance(decode_bytes);
+      if (!complete) return false;
       auto decoded = std::move(decoded_).Freeze();
       if (save_pages_) pages_->Save(page_offset_, encoded_, decoded);
       encoded_.data = std::move(decoded);
@@ -192,7 +194,7 @@ void ColumnReader::LoadPage(Page page) {
       Invalid("invalid flat Parquet V2 page");
     levels_bytes = page.repetition_bytes + page.definition_bytes;
   }
-  const bool compressed = codec_ == Codec::Zstd && (!v2 || page.compressed);
+  const bool compressed = codec_ != Codec::Uncompressed && (!v2 || page.compressed);
   if (compressed) {
     if (levels_bytes > page.data.size()) Invalid("truncated Parquet V2 levels");
     if (pages_ && !save_pages_) {
@@ -207,11 +209,15 @@ void ColumnReader::LoadPage(Page page) {
     if (levels_bytes) std::memcpy(decoded.data(), page.data.data(), levels_bytes);
     const auto size = page.uncompressed_size - levels_bytes;
     // Some writers use a zero-length compressed area for all-null V2 pages.
-    if (size) {
+    const bool omitted = v2 && page.num_values == page.num_nulls && page.data.size() == size_t(levels_bytes);
+    if (size || (codec_ != Codec::Zstd && !omitted)) {
       encoded_ = std::move(page);
       decoded_ = std::move(decoded);
-      decoder_.Begin({encoded_.data.data() + levels_bytes, encoded_.data.size() - levels_bytes},
-                     {decoded_.data() + levels_bytes, static_cast<std::size_t>(size)});
+      const auto input = std::span(encoded_.data.data(), encoded_.data.size()).subspan(levels_bytes);
+      const auto output = std::span(decoded_.data(), decoded_.size()).subspan(levels_bytes);
+      if (codec_ == Codec::Zstd) decoder_.Begin(input, output);
+      else block_decoder_.Begin(codec_ == Codec::Snappy ? ParquetCompression::Snappy
+                                                       : ParquetCompression::Lz4Raw, input, output);
       decoding_ = true;
       return;
     }

@@ -5,7 +5,7 @@
 
 namespace quixote::detail::parquet_scan {
 class File;
-enum class Codec { Uncompressed, Zstd, Unsupported };
+enum class Codec { Uncompressed, Zstd, Snappy, Lz4Raw, Unsupported };
 struct ValueEncoding { uint8_t bytes; bool big_endian; };
 struct ColumnRange {
   int64_t offset, length, values;

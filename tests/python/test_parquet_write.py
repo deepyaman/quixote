@@ -251,7 +251,7 @@ def test_writer_budget_and_validation(tmp_path):
     with make_runtime() as runtime, qe.Session(runtime) as session:
         query = session.from_arrow(pa.table({"x": range(10000)}))
         for options in ({"page_rows": 0}, {"row_group_rows": 0},
-                        {"page_rows": 2, "row_group_rows": 1}, {"compression": "snappy"}):
+                        {"page_rows": 2, "row_group_rows": 1}, {"compression": "gzip"}):
             with pytest.raises(ValueError):
                 query.sink_parquet(str(path), **options)
         with pytest.raises(qe.ResourceLimitError):
@@ -288,3 +288,46 @@ def test_source_failure_preserves_destination(tmp_path):
         assert len(list(tmp_path.iterdir())) == 1
         assert runtime.stats()["active_reserved_bytes"] == 0
         assert runtime.stats()["working_live_bytes"] == 0
+
+
+@pytest.mark.parametrize("compression", ["snappy", "lz4"])
+@pytest.mark.parametrize("version", ["1.0", "2.0"])
+def test_block_codec_pyarrow(tmp_path, compression, version):
+    source = pa.table({
+        "key": pa.array([None, 1, 4, -2] * 512, pa.int32()),
+        "sequence": range(2048),
+        "value": [None, 1.5, -0.25, 10.0] * 512,
+        "label": ["repeated" * 50, "ä", "", None] * 512,
+        "day": pa.array([1, -2, None, 45] * 512, pa.date32()),
+        "price": pa.array([Decimal("1.23"), None] * 1024, pa.decimal128(24, 2)),
+    })
+    original, output = tmp_path / "original.parquet", tmp_path / "output.parquet"
+    pq.write_table(source, original, compression=compression, data_page_version=version,
+                   use_dictionary=["label", "key"], column_encoding={"sequence": "DELTA_BINARY_PACKED"})
+    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        scan = session.scan_parquet(original)
+        assert pa.table(scan.collect()).equals(source)
+        scan.sink_parquet(output, compression=compression, page_rows=257)
+        assert pa.table(session.scan_parquet(output).collect()).equals(source)
+    group = pq.read_metadata(output).row_group(0)
+    assert all(group.column(i).compression == compression.upper() for i in range(group.num_columns))
+    assert pq.read_table(output).equals(source)
+
+
+@pytest.mark.parametrize("compression", ["snappy", "lz4"])
+def test_block_codec_duckdb(tmp_path, compression):
+    import duckdb
+
+    original, output = tmp_path / "duckdb.parquet", tmp_path / "quixote.parquet"
+    source = pa.table({"id": range(2048), "text": ["a" * 256, "", None, "b"] * 512})
+    with duckdb.connect(config={"threads": 1}) as db:
+        db.register("source", source)
+        # Exercise DuckDB's default Snappy writer.
+        options = "FORMAT PARQUET" if compression == "snappy" else "FORMAT PARQUET, COMPRESSION LZ4_RAW"
+        db.execute(f"COPY source TO ? ({options})", [str(original)])
+        assert pq.read_metadata(original).row_group(0).column(0).compression == compression.upper()
+        with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+            scan = session.scan_parquet(original)
+            assert pa.table(scan.collect()).equals(source)
+            scan.sink_parquet(output, compression=compression, page_rows=257)
+        assert db.read_parquet(str(output)).to_arrow_table().equals(source)
