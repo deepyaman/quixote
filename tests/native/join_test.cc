@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
+#include <array>
 #include <future>
 #include <latch>
+#include <limits>
 #include <semaphore>
 #include <utility>
 #include "array_fixture.h"
@@ -8,12 +10,32 @@
 #include "quixote/error.h"
 #include "runtime_factory.h"
 #include "quixote/query.h"
+#include "string_ops.h"
 
 using namespace quixote;
 
 namespace {
 using namespace quixote::detail;
 using namespace std::chrono_literals;
+
+void RepeatedStringOffsets() {
+  // Exercise the signed 32-bit boundary with offset metadata alone.
+  constexpr auto max = std::numeric_limits<int32_t>::max();
+  constexpr auto half = max / 2;
+  const std::array<int32_t, 3> offsets{0, half, half + 1};
+  const std::array<uint32_t, 4> rows{1, 0, 0, 1};
+  std::array<int32_t, 5> ends{};
+  const auto* source = std::as_bytes(std::span(offsets)).data();
+  GatherStringOffsets(source, std::span(rows).first(3), ends.data());
+  CHECK(ends[0] == 0 && ends[1] == 1 && ends[2] == half + 1 && ends[3] == max);
+  try {
+    GatherStringOffsets(source, rows, ends.data());
+  } catch (const EngineError& e) {
+    CHECK(e.code() == ErrorCode::ResourceLimit);
+    return;
+  }
+  CHECK(false);
+}
 
 class BlockingBuild final : public BatchSource {
  public:
@@ -234,6 +256,7 @@ void DuplicateChainAcrossBatches() {
 }  // namespace
 
 int main() {
+  RepeatedStringOffsets();
   CancelDuringBuild();
   LimitedBuildWithOutstandingIO();
   DuplicateChainBeforeLeftEOF(1, 1, 2, 12000);

@@ -62,6 +62,14 @@ def test_sliced_utf8_join_payloads(how, left_rows, right_rows):
     assert result.equals(expected)
 
 
+def test_utf8_gather_repeats_build_rows_in_probe_order():
+    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        left = session.from_arrow(pa.record_batch({"k": [2, 1, 2]}))
+        right = session.from_arrow(pa.record_batch({"k": [1, 2], "label": ["", "雪"]}))
+        result = pa.table(left.join(right, "k").collect())
+    assert result["label"].to_pylist() == ["雪", "", "雪"]
+
+
 def test_q21_residual_and_downstream_stages():
     with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
         orders = session.from_arrow(pa.record_batch({"k": [1, 2, 3], "supplier": [10, 20, 30]}))
