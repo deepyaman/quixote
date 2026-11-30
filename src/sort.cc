@@ -4,8 +4,10 @@
 #include "kernels_ext.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <tuple>
+#include <variant>
 #include "vendor/arrow/bit_util.h"
 
 namespace quixote::detail {
@@ -37,6 +39,106 @@ Int128 Value(Type type, const Column& column, uint64_t row) {
   throw EngineError(ErrorCode::Internal, "unsupported sort type");
 }
 
+// Encode a low-cardinality compound ordering in one word. Batches retain the
+// storage backing string_view keys until sorting and materialization finish.
+class SortRanks {
+ public:
+  SortRanks(std::pmr::memory_resource* resource, const BoundPlan& plan)
+      : fields_(resource), codes_(resource), bases_(resource), positions_(resource), scratch_(resource) {
+    fields_.resize(plan.order.size());
+  }
+
+  static bool Supports(const BoundPlan& plan) {
+    return !plan.row_limit && plan.order.size() >= 2 && plan.order.size() <= 8 &&
+        std::ranges::all_of(plan.order, [&](const auto& key) {
+          const auto type = plan.schema.fields[key.column].type;
+          return type == Type::Int64 || type == Type::Int32 || type == Type::Date32 || type == Type::Utf8;
+        });
+  }
+
+  bool Append(const BoundPlan& plan, const Batch& batch) {
+    const auto base = codes_.size();
+    bases_.push_back(base);
+    codes_.resize(base + batch.num_rows());
+    for (size_t k = 0; k < plan.order.size(); ++k) {
+      const auto c = plan.order[k].column;
+      const auto type = plan.schema.fields[c].type;
+      const auto& column = Columns(batch)[c];
+      auto& dictionary = fields_[k];
+      for (size_t row = 0; row < batch.num_rows(); ++row) {
+        unsigned code = 255;
+        if (Valid(column, row)) {
+          Key value;
+          if (type == Type::Utf8) value = *StringAt(column, row);
+          else value = static_cast<int64_t>(Value(type, column, row));
+          const auto [it, inserted] = dictionary.try_emplace(value, Entry{static_cast<uint8_t>(dictionary.size()), 0});
+          if (inserted && dictionary.size() > 254) return false;
+          ++it->second.count;
+          code = it->second.code;
+        }
+        codes_[base + row] = (codes_[base + row] << 8) | code;
+      }
+    }
+    return true;
+  }
+
+  void Finish(const BoundPlan& plan) {
+    positions_.resize(fields_.size());
+    for (size_t k = 0; k < fields_.size(); ++k) {
+      const auto& field = fields_[k];
+      std::array<Key, 254> sorted;
+      size_t non_null = 0;
+      for (const auto& [value, entry] : field) {
+        sorted[entry.code] = value;
+        non_null += entry.count;
+      }
+      auto end = sorted.begin() + field.size();
+      std::sort(sorted.begin(), end);
+      if (plan.order[k].descending) std::reverse(sorted.begin(), end);
+      auto& positions = positions_[fields_.size() - 1 - k];
+      positions[255] = plan.order[k].nulls_first ? 0 : non_null;
+      size_t start = plan.order[k].nulls_first ? codes_.size() - non_null : 0;
+      for (auto it = sorted.begin(); it != end; ++it) {
+        const auto& entry = field.at(*it);
+        positions[entry.code] = start;
+        start += entry.count;
+      }
+    }
+  }
+
+  // Stable counting passes from the last column to the first preserve the
+  // input ordinal for ties. Each invocation initializes or scatters one tile.
+  bool Step(std::pmr::vector<SortRow>& rows) {
+    constexpr size_t tile = 32768;
+    if (scratch_.size() < rows.size()) {
+      scratch_.reserve(rows.size());
+      scratch_.resize(scratch_.size() + std::min(tile, rows.size() - scratch_.size()));
+      if (scratch_.size() != rows.size()) return false;
+    }
+    auto& positions = positions_[pass_];
+    const size_t end = offset_ + std::min(tile, rows.size() - offset_);
+    for (; offset_ < end; ++offset_) {
+      const auto row = rows[offset_];
+      const auto code = codes_[bases_[row.batch] + row.row] >> (8 * pass_);
+      scratch_[positions[code & 255]++] = row;
+    }
+    if (offset_ < rows.size()) return false;
+    rows.swap(scratch_);
+    offset_ = 0;
+    return ++pass_ == positions_.size();
+  }
+
+ private:
+  using Key = std::variant<int64_t, std::string_view>;
+  struct Entry { uint8_t code; size_t count; };
+  std::pmr::vector<std::pmr::unordered_map<Key, Entry>> fields_;
+  std::pmr::vector<uint64_t> codes_;
+  std::pmr::vector<size_t> bases_;
+  std::pmr::vector<std::array<size_t, 256>> positions_;
+  std::pmr::vector<SortRow> scratch_;
+  size_t offset_ = 0, pass_ = 0;
+};
+
 class SortState {
  public:
   SortState(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,
@@ -47,6 +149,7 @@ class SortState {
         batches_(resource_.get()), order_(resource_.get()), best_(resource_.get()),
         collected_resource_(std::make_shared<BudgetResource>(budget_)),
         collected_(collected_resource_.get()) {
+    if (SortRanks::Supports(*plan_)) ranks_.emplace(resource_.get(), *plan_);
     if (!input_->channel) throw EngineError(ErrorCode::Internal, "sort requires a stage channel");
   }
 
@@ -75,6 +178,7 @@ class SortState {
         }
         const auto index = batches_.size();
         batches_.push_back(*batch);
+        if (ranks_ && !ranks_->Append(*plan_, *batch)) ranks_.reset();
         for (uint64_t row = 0; row < batch->num_rows(); ++row) order_.rows.push_back({index, row});
         query.Wake();
         return InvokeResult::Ready;
@@ -90,10 +194,17 @@ class SortState {
         std::pmr::vector<Winner>(resource_.get()).swap(best_);
         sorted_ = true;
       }
+      if (order_.rows.size() < RowOrder::run_rows) ranks_.reset();
+      if (ranks_) ranks_->Finish(*plan_);
       input_finished_ = true;
       return InvokeResult::Ready;
     }
     if (!sorted_) {
+      if (ranks_) {
+        sorted_ = ranks_->Step(order_.rows);
+        if (sorted_) ranks_.reset();
+        return InvokeResult::Ready;
+      }
       std::size_t comparisons = 0;
       sorted_ = order_.Step([&](const SortRow& left, const SortRow& right) {
         if (++comparisons % 4096 == 0 && query.IsTerminal())
@@ -249,6 +360,7 @@ class SortState {
   bool collect_, input_finished_ = false, sorted_ = false, published_ = false;
   std::pmr::vector<Batch> batches_;
   RowOrder order_;
+  std::optional<SortRanks> ranks_;
   std::pmr::vector<Winner> best_;
   std::optional<Batch> pending_;
   uint64_t batch_number_ = 0, next_row_ = 0;

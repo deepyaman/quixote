@@ -92,13 +92,27 @@ class GroupState {
   bool ReuseDecimalColumn(size_t aggregate);
   void AddDecimals(size_t aggregate, const Vector&, std::span<const uint32_t> ids);
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+  // A nonempty, index-free integer state has strictly increasing, non-null keys.
+  std::span<const int64_t> OrderedKeys() const {
+    return slots_.empty() && distinct_bits_.empty() ? std::span<const int64_t>(keys_) : std::span<const int64_t>{};
+  }
+  bool CoversDistinct(const GroupState& other) const {
+    return !distinct_bits_.empty() && (other.size() == 0 ||
+        (!other.distinct_bits_.empty() && distinct_base_ == other.distinct_base_ &&
+         distinct_bits_.size() >= other.distinct_bits_.size()));
+  }
+  void CountPrefixes(const GroupState& distinct, size_t begin);
+  bool AccumulateNarrowSum(std::span<const Column>, uint64_t begin, uint64_t count);
+  size_t DistinctWords() const { return distinct_bits_.size(); }
+  void MergeDistinctWords(const GroupState&, size_t begin, size_t count);
   bool MapFixedKeys(std::span<const Column>, uint64_t begin, uint64_t count, Selection);
   bool MapBytePairs(std::span<const Column>, uint64_t begin, uint64_t count, Selection);
 #endif
   using Buckets = std::pmr::vector<std::pmr::vector<uint32_t>>;
-  void Partition(std::size_t begin, std::size_t count, Buckets&) const;
+  void Partition(std::size_t begin, std::size_t count, Buckets&, size_t prefix = 0) const;
   void Merge(const GroupState&, std::size_t begin, std::size_t count,
              std::span<const uint32_t> selected = {});
+  void MergeRow(size_t destination, const GroupState& source, size_t row);
   void Reset();
   void DropLookup();
 #if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
@@ -121,7 +135,6 @@ class GroupState {
   StringExtrema extrema;
   const BoundPlan& plan;
  private:
-  GroupHash RemapStrings(std::span<int64_t> key, std::span<const uint8_t> valid, const StringPool& source);
 #if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   struct Lookup {
     explicit Lookup(std::pmr::memory_resource* resource)
@@ -145,9 +158,22 @@ class GroupState {
   std::pmr::vector<GroupHash> hashes_;
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   std::pmr::vector<uint32_t> slots_;
+  std::pmr::vector<uint64_t> distinct_bits_;
+  int64_t distinct_base_ = 0;
+  void AddDistinct(int64_t value);
 #endif
   std::pmr::vector<std::size_t> decimal_indices_;
   std::pmr::vector<DecimalSum> decimal_sums_;
   std::size_t decimal_count_ = 0;
+};
+// Keep the downstream predicate in place. For sparse HAVING results the
+// group publisher can avoid constructing rows that the next stage discards.
+struct SumFilter {
+  Int128 constant;
+  unsigned outcomes;  // bits for sum less than, equal to, or greater than the constant
+
+  static std::optional<SumFilter> Bind(const BoundPlan&, const BoundPlan*);
+  std::optional<Batch> Reduce(const std::shared_ptr<QueryBudget>&, BudgetResource*,
+                              const GroupState&, size_t begin, size_t count) const;
 };
 }  // namespace quixote::detail

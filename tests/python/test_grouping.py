@@ -155,3 +155,148 @@ def test_parallel_merge_uses_string_values_across_batches():
             assert result["first"].to_pylist() == ["alpha"] * len(names)
             assert result["n"].to_pylist() == [4] * len(names)
             assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0
+
+
+@pytest.mark.parametrize("threads", [1, 8])
+@pytest.mark.parametrize("key_type", [pa.int32(), pa.int64()])
+def test_integer_runs_across_batches_and_disordered_tail(threads, key_type):
+    from decimal import Decimal
+    from random import Random
+
+    low = -(1 << (key_type.bit_width - 1))
+    high = -(low + 1)
+    keys = [low] + [i // 3 for i in range(135001)] + [high]
+    random = Random(742)
+    tail = [random.randrange(-200, 200) for _ in range(65539)] + [high, None, None]
+    with make_runtime(cpu_threads=threads, memory_limit="96 MiB") as runtime, qe.Session(runtime, query_memory_limit="64 MiB") as session:
+        for input_keys in (keys, keys + tail):
+            values = [None if k == high or i % 9 == 0 else Decimal(i % 11 - 5)
+                      for i, k in enumerate(input_keys)]
+            table = pa.table({"k": pa.array(input_keys, key_type),
+                              "v": pa.array(values, pa.decimal128(15, 2))})
+            batches = table.to_batches(max_chunksize=16385)
+            def source():
+                return session.from_arrow(pa.Table.from_batches(batches))
+            def sums():
+                return source().group_by("k").agg(qe.col("v").sum().alias("total"))
+            with pytest.raises(qe.ResourceLimitError):
+                sums().collect(memory_limit="128 KiB")
+            assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0
+            expected = {}
+            for k, v in zip(input_keys, values):
+                total = expected.setdefault(k, None)
+                if v is not None:
+                    expected[k] = (total or 0) + v
+            result = pa.table(sums().collect())
+            assert result.num_rows == len(expected)
+            assert dict(zip(result["k"].to_pylist(), result["total"].to_pylist())) == expected
+            distinct = pa.table(source().group_by("k").agg().collect())
+            assert Counter(distinct["k"].to_pylist()) == Counter(expected.keys())
+            assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0
+
+
+@pytest.mark.parametrize("threads", [1, 8])
+def test_dense_integer_distinct_with_sparse_batches(threads):
+    from random import Random
+
+    gen = Random(289)
+    dense = [gen.randrange(-2048, 2048) for _ in range(32768)]
+    tail = [None, -(1 << 63), 1 << 42, (1 << 63) - 1, 0, -2048]
+    batches = [pa.record_batch({"k": dense})] * 4 + [pa.record_batch({"k": tail})]
+    table = pa.Table.from_batches(batches)
+    with make_runtime(cpu_threads=threads) as runtime, qe.Session(runtime) as session:
+        got = pa.table(session.from_arrow(table).group_by("k").agg().collect())
+        assert Counter(got["k"].to_pylist()) == Counter(set(dense + tail))
+
+
+def test_decimal_sum_filter_preserves_nulls_scales_and_overflow():
+    from decimal import Decimal
+
+    data = pa.table({"k": [1, 2, 3, 4, 5, 5],
+                     "v": pa.array([None, -120, 0, 201, 200, 2], pa.decimal128(15, 2))})
+    with make_runtime(cpu_threads=4) as runtime, qe.Session(runtime) as session:
+        def summed(table):
+            return session.from_arrow(table).group_by("k").agg(qe.col("v").sum().alias("s"))
+        for threshold, expected in ((Decimal("200"), [4, 5]), (Decimal("-0.001"), [3, 4, 5]),
+                                    (Decimal("1000"), [])):
+            result = summed(data).filter(qe.col("s") > threshold).collect()
+            assert sorted(pa.table(result)["k"].to_pylist()) == expected
+        maximum = Decimal("9" * 38)
+        bad = pa.table({"k": [1, 1], "v": pa.array([maximum, maximum], pa.decimal128(38, 0))})
+        with pytest.raises(ValueError, match="decimal sum overflow"):
+            summed(bad).filter(qe.col("s") < Decimal("0")).collect()
+        assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0
+
+
+@pytest.mark.parametrize("precision", [9, 18])
+@pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
+def test_sum_of_narrow_decimal_runs_with_null_key(tmp_path, precision):
+    from decimal import Decimal
+
+    count = 131073
+    keys = [i // 3 if i % 4096 else None for i in range(count)]
+    limit = 10 ** precision - 1
+    values = [1 if key is None else limit if i % 9 < 4 else -limit for i, key in enumerate(keys)]
+    amounts = pa.array(values, pa.decimal128(precision, 0))
+    path = tmp_path / "narrow.parquet"
+    pq.write_table(pa.table({"k": pa.array(keys, pa.int32()), "v": amounts}), path,
+                   row_group_size=16385, compression="zstd", store_decimal_as_integer=True, use_dictionary=False)
+    expected = Counter()
+    for k, v in zip(keys, values):
+        expected[k] += v
+    with make_runtime(cpu_threads=8) as rt, qe.Session(rt) as session:
+        grouped = session.scan_parquet(str(path)).group_by("k").agg(qe.col("v").sum().alias("s"))
+        for contexts in (1, 8):
+            for bound in (0, expected[None]):
+                result = pa.table(grouped.filter(qe.col("s") == Decimal(bound)).collect(max_contexts=contexts))
+                assert rows(result) == Counter((k, total) for k, total in expected.items() if total == bound)
+        assert rt.stats()["working_live_bytes"] == rt.stats()["active_reserved_bytes"] == 0
+
+
+@pytest.mark.parametrize("threads", [1, 8])
+def test_count_distinct_tuples_by_prefix(threads):
+    names = ["", "blue", "red", None]
+    keys = [(names[i % 4], (i // 4) % 9, None if i % 31 == 0 else i % 16003)
+            for i in range(80001)]
+    first = pa.record_batch(dict(zip(("label", "n", "entity"), zip(*keys))))
+    reverse = first.take(pa.array(range(len(keys) - 1, -1, -1)))
+    data = pa.Table.from_batches([first, reverse, first])
+    expected = Counter((label, n) for label, n, entity in set(keys))
+    with make_runtime(cpu_threads=threads, memory_limit="256 MiB") as rt, qe.Session(rt, query_memory_limit="128 MiB") as session:
+        distinct = session.from_arrow(data).group_by("label", "n", "entity").agg()
+        counted = distinct.group_by("label", "n").agg(qe.count_rows().alias("number"))
+        result = pa.table(counted.collect())
+        assert rows(result) == Counter((label, n, count) for (label, n), count in expected.items())
+        assert result.column_names == ["label", "n", "number"]
+        assert rt.stats()["working_live_bytes"] == rt.stats()["active_reserved_bytes"] == 0
+
+
+def test_mixed_column_groups_preserve_empty_nulls_and_offsets():
+    from random import Random
+
+    gen = Random(484)
+    keys = [(gen.choice(["", "m", None, "é"]), gen.choice([None, 3, -(1 << 31)]),
+             gen.choice(["", "m", None, "æ"]), gen.choice([None, 0, (1 << 63) - 1]))
+            for _ in range(20001)]
+    batch = pa.record_batch([pa.array(c, t) for c, t in zip(zip(*keys),
+                             (pa.string(), pa.int32(), pa.string(), pa.int64()))],
+                            names=["a", "b", "c", "d"]).slice(1)
+    expected = Counter(keys[1:])
+    with make_runtime(cpu_threads=8) as rt, qe.Session(rt) as session:
+        q = session.from_arrow(batch).group_by("a", "b", "c", "d").agg(qe.count_rows())
+        assert rows(pa.table(q.collect())) == Counter((*k, n) for k, n in expected.items())
+
+
+def test_wide_grouped_sum_cancels_intermediate_overflow():
+    from decimal import Decimal
+
+    maximum = 10 ** 38 - 1
+    values = [maximum, -maximum, maximum, -maximum, -maximum, maximum,
+              -maximum, maximum, None, None, 7, -7]
+    source = pa.table({"k": [0, 1] * 6,
+                       "v": pa.array([None if x is None else Decimal(x) for x in values],
+                                     pa.decimal128(38, 0))})
+    with make_runtime(cpu_threads=1) as rt, qe.Session(rt) as session:
+        grouped = session.from_arrow(source).group_by("k").agg(qe.col("v").sum().alias("s"))
+        assert rows(pa.table(grouped.collect())) == Counter([(0, 7), (1, -7)])
+        assert rt.stats()["working_live_bytes"] == rt.stats()["active_reserved_bytes"] == 0

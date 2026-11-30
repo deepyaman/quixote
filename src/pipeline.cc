@@ -89,6 +89,23 @@ struct GroupContext {
   }
 };
 
+// DISTINCT(a, b, ...) followed by GROUP BY(a, ...) COUNT(*) can count each
+// newly merged tuple in the partition that owns its prefix. Null is a key in
+// both stages; two null suffixes still represent just one distinct tuple.
+bool CanCountPrefixes(const BoundPlan& distinct, const BoundPlan& count) {
+#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+  return false;
+#else
+  if (!distinct.aggregate || !distinct.values.empty() || distinct.row_limit ||
+      !count.aggregate || !count.predicates.empty() || count.keys.empty() ||
+      count.keys.size() >= distinct.keys.size() || count.values.size() != 1 ||
+      count.values[0]->op != Op::CountRows || count.row_limit) return false;
+  for (size_t i = 0; i < count.keys.size(); ++i)
+    if (count.keys[i]->op != Op::Column || count.keys[i]->column != i) return false;
+  return true;
+#endif
+}
+
 // After input settles each context distributes its dense group IDs. A single
 // context then owns each destination table. Both phases yield every 32K IDs.
 struct ParallelGroupMerge {
@@ -101,11 +118,16 @@ struct ParallelGroupMerge {
   };
   struct Cursor { size_t source = 0, offset = 0; };
   ParallelGroupMerge(std::pmr::memory_resource* resource, const BoundPlan& plan,
-                     size_t inputs, size_t partitions)
-      : sources(resource), targets(partitions, resource), cursors(partitions, resource) {
+                     size_t inputs, size_t partitions, const BoundPlan* prefix)
+      : sources(resource), targets(partitions, resource), cursors(partitions, resource),
+        counts(resource) {
     sources.reserve(inputs);
     for (size_t i = 0; i < inputs; ++i) sources.emplace_back(resource, partitions);
-    for (auto& target : targets) target.Init(resource, plan);
+    if (prefix) counts.reserve(partitions);
+    for (auto& target : targets) {
+      target.Init(resource, plan);
+      if (prefix) counts.emplace_back(target.state->scratch.ids.get_allocator().resource(), *prefix);
+    }
   }
 
   void Merge(size_t partition, const std::pmr::vector<GroupContext>& groups) {
@@ -115,8 +137,15 @@ struct ParallelGroupMerge {
     while (remaining && cursor.source < groups.size()) {
       const auto& rows = sources[cursor.source].buckets[partition];
       const auto count = std::min(remaining, rows.size() - cursor.offset);
+      const auto first_new = target.size();
       target.Merge(*groups[cursor.source].state, 0, count,
                    std::span(rows).subspan(cursor.offset, count));
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+      if (!counts.empty()) {
+        auto& subtotal = counts[partition];
+        subtotal.CountPrefixes(target, first_new);
+      }
+#endif
       remaining -= count;
       cursor.offset += count;
       if (cursor.offset == rows.size()) {
@@ -124,11 +153,21 @@ struct ParallelGroupMerge {
         ++cursor.source;
       }
     }
-    if (cursor.source == groups.size()) target.DropLookup();
+    if (cursor.source == groups.size()) {
+      if (!counts.empty()) {
+        // Both states use this partition's pool. Keep the same intern IDs and
+        // the storage their views point into through final publication.
+        auto& subtotal = counts[partition];
+        subtotal.strings = std::move(target.strings);
+        targets[partition].state.emplace(std::move(subtotal));
+      }
+      targets[partition].state->DropLookup();
+    }
   }
   std::pmr::vector<Source> sources;
   std::pmr::vector<GroupContext> targets;
   std::pmr::vector<Cursor> cursors;
+  std::pmr::vector<GroupState> counts;
   size_t sources_done = 0, targets_done = 0;
 };
 
@@ -151,9 +190,10 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   Pipeline(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,
       std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
       std::shared_ptr<OutputState> output, bool collect, std::size_t contexts,
-      ScanProjection& projection, const JoinFilters* filters)
+      ScanProjection& projection, const JoinFilters* filters, std::optional<SumFilter> sum_filter,
+      std::shared_ptr<const BoundPlan> prefix)
       : resource_(std::move(resource)), budget_(std::move(budget)), input_(std::move(input)),
-        plan_(std::move(plan)), output_(std::move(output)), collect_(collect),
+        plan_(std::move(plan)), output_(std::move(output)), collect_(collect), sum_filter_(sum_filter), prefix_(std::move(prefix)),
         locals_(resource_.get()), groups_(plan_->keys.empty() ? 0 : contexts, resource_.get()),
         runtime_filters_(resource_.get()),
         scan_ahead_(contexts > 1 && input_->scan && projection.filtering && output_->internal_sink &&
@@ -351,7 +391,11 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     std::optional<Batch> result;
     if (!reduced) {
       if (!groups_.empty()) {
-        AccumulateGroups(local.scratch, *plan_, columns, begin, count, selection, *groups_[index].state);
+        auto& group = *groups_[index].state;
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+        if (selection || !group.AccumulateNarrowSum(columns, begin, count))
+#endif
+          AccumulateGroups(local.scratch, *plan_, columns, begin, count, selection, group);
       } else if (plan_->aggregate) {
         if (local.accumulators.empty()) local.accumulators.resize(plan_->values.size());
         if (has_decimal_sums_ && local.decimals.empty()) local.decimals.resize(plan_->values.size());
@@ -526,6 +570,64 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     }
   }
 
+  struct GroupSlice {
+    size_t source, begin, end;
+    bool last;
+  };
+
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+  // Plan contiguous output slices without copying the group payloads. Abort
+  // before combining any rows if interleaved ranges would make tiny batches.
+  bool PrepareOrderedGroups(size_t to_merge) {
+    if (std::ranges::any_of(plan_->values, [](const auto& expr) {
+          return ExtendedAggregate(*expr);
+        })) return false;
+    for (const auto& group : groups_)
+      if (group.state->OrderedKeys().size() != group.state->size()) return false;
+    auto* resource = resource_.get();
+    struct Cursor { size_t source, begin; int64_t key; };
+    std::pmr::vector<Cursor> cursors(resource);
+    for (size_t i = 0; i < groups_.size(); ++i) {
+      const auto keys = groups_[i].state->OrderedKeys();
+      if (!keys.empty()) cursors.push_back({i, 0, keys.front()});
+    }
+    const auto later = [](const Cursor& a, const Cursor& b) { return a.key > b.key; };
+    std::make_heap(cursors.begin(), cursors.end(), later);
+    std::pmr::vector<GroupSlice> slices(resource);
+    const auto max_slices = std::min<size_t>(4096, groups_.size() + to_merge / 256);
+    while (!cursors.empty()) {
+      if (slices.size() == max_slices) return false;
+      std::pop_heap(cursors.begin(), cursors.end(), later);
+      const auto cursor = cursors.back();
+      cursors.pop_back();
+      const auto keys = groups_[cursor.source].state->OrderedKeys();
+      const size_t end = cursors.empty() ? keys.size() :
+          std::upper_bound(keys.begin() + cursor.begin, keys.end(), cursors.front().key) - keys.begin();
+      slices.push_back({cursor.source, cursor.begin, end, end == keys.size()});
+      if (end < keys.size()) {
+        cursors.push_back({cursor.source, end, keys[end]});
+        std::push_heap(cursors.begin(), cursors.end(), later);
+      }
+    }
+    // Adjacent slices can share exactly their boundary key. Fold left to
+    // right so a key split across three or more contexts is emitted once.
+    for (size_t i = 1; i < slices.size(); ++i) {
+      auto& prev = slices[i - 1];
+      const auto& next = slices[i];
+      auto& a = *groups_[prev.source].state;
+      auto& b = *groups_[next.source].state;
+      if (a.Key(prev.end - 1)[0] == b.Key(next.begin)[0])
+        b.MergeRow(next.begin, a, --prev.end);
+    }
+    std::reverse(slices.begin(), slices.end());
+    group_slices_.swap(slices);
+    merge_target_ = group_slices_.back().source;
+    group_output_ = group_slices_.back().begin;
+    merged_ = true;
+    return true;
+  }
+#endif
+
   void PrepareMerge() {
     std::size_t largest = 0;
     for (std::size_t i = 1; i < groups_.size(); ++i)
@@ -543,9 +645,17 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     size_t to_merge = 0;
     for (size_t i = 0; i < groups_.size(); ++i)
       if (i != largest) to_merge += groups_[i].state->size();
-    if (to_merge >= 32768) {
+    if (prefix_) {
+      const auto partitions = std::min<size_t>({8, groups_.size(), 1 + to_merge / 4096});
+      parallel_merge_.emplace(resource_.get(), *plan_, groups_.size(), partitions, prefix_.get());
+    } else if (to_merge >= 32768) {
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+      const auto& target = *groups_[largest].state;
+      if (std::ranges::all_of(groups_, [&](const auto& g) { return target.CoversDistinct(*g.state); }) ||
+          PrepareOrderedGroups(to_merge)) return;
+#endif
       const auto partitions = std::min<size_t>({8, groups_.size(), 1 + to_merge / 32768});
-      parallel_merge_.emplace(resource_.get(), *plan_, groups_.size(), partitions);
+      parallel_merge_.emplace(resource_.get(), *plan_, groups_.size(), partitions, nullptr);
     }
   }
 
@@ -557,7 +667,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       const auto& state = *groups_[index].state;
       const auto count = std::min<size_t>(32768, state.size() - source.offset);
       lock.unlock();
-      state.Partition(source.offset, count, source.buckets);
+      state.Partition(source.offset, count, source.buckets, prefix_ ? prefix_->keys.size() : 0);
       lock.lock();
       source.offset += count;
       if (source.offset == state.size()) {
@@ -589,11 +699,23 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       while (merge_source_ < groups_.size() && remaining) {
         if (merge_source_ == *merge_target_) { ++merge_source_; continue; }
         auto& source = *groups_[merge_source_].state;
-        const auto count = std::min(remaining, source.size() - merge_offset_);
-        target.Merge(source, merge_offset_, count);
-        merge_offset_ += count;
-        remaining -= count;
-        if (merge_offset_ == source.size()) {
+        size_t extent = source.size();
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+        if (target.CoversDistinct(source)) {
+          extent = source.DistinctWords();
+          const auto words = std::min((remaining + 63) / 64, extent - merge_offset_);
+          target.MergeDistinctWords(source, merge_offset_, words);
+          merge_offset_ += words;
+          remaining -= std::min(remaining, words * 64);
+        } else
+#endif
+        {
+          const auto count = std::min(remaining, extent - merge_offset_);
+          target.Merge(source, merge_offset_, count);
+          merge_offset_ += count;
+          remaining -= count;
+        }
+        if (merge_offset_ == extent) {
           groups_[merge_source_].Reset();
           ++merge_source_;
           merge_offset_ = 0;
@@ -607,15 +729,28 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     std::lock_guard output_lock(output_->mutex);
     if (output_->failed) return InvokeResult::Cancelled;
     if (output_->batch) return InvokeResult::OutputBlocked;
-    const auto count = std::min<std::size_t>(32768, target.size() - group_output_);
+    const size_t end = group_slices_.empty() ? target.size() : group_slices_.back().end;
+    const auto count = std::min<std::size_t>(32768, end - group_output_);
     if (count) {
-      auto batch = ReduceGroups(budget_, resource_.get(), *plan_, target, group_output_, count);
+      auto batch = sum_filter_ ? sum_filter_->Reduce(budget_, resource_.get(), target, group_output_, count) :
+          std::optional(ReduceGroups(budget_, resource_.get(), target.plan, target, group_output_, count));
       group_output_ += count;
-      if (collect_) collected_.push_back(std::move(batch));
-      else output_->batch.emplace(std::move(batch));
+      if (batch) {
+        if (collect_) collected_.push_back(std::move(*batch));
+        else output_->batch.emplace(std::move(*batch));
+      }
     }
-    if (group_output_ == target.size()) {
-      groups_[*merge_target_].Reset();
+    if (group_output_ == end) {
+      if (group_slices_.empty() || group_slices_.back().last) groups_[*merge_target_].Reset();
+      if (!group_slices_.empty()) {
+        group_slices_.pop_back();
+        if (!group_slices_.empty()) {
+          merge_target_ = group_slices_.back().source;
+          group_output_ = group_slices_.back().begin;
+          output_->Notify();
+          return InvokeResult::Ready;
+        }
+      }
       if (publish_partitions_ && *merge_target_ + 1 < groups_.size()) {
         ++*merge_target_;
         group_output_ = 0;
@@ -623,7 +758,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         return InvokeResult::Ready;
       }
       if (collect_) {
-        output_->table.emplace(MakeTable(plan_->schema, collected_resource_, std::move(collected_)));
+        output_->table.emplace(MakeTable(prefix_ ? prefix_->schema : plan_->schema, collected_resource_, std::move(collected_)));
         QUIXOTE_TRACE(task_trace::MarkQuery(task_trace::Kind::output_publish);)
       }
       finished_ = true;
@@ -679,11 +814,14 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   std::shared_ptr<const BoundPlan> plan_;
   std::shared_ptr<OutputState> output_;
   bool collect_;
+  std::optional<SumFilter> sum_filter_;
+  std::shared_ptr<const BoundPlan> prefix_;
   bool masked_reduction_ = false;
   std::optional<DecimalProduct> decimal_product_;
   bool has_decimal_sums_ = false;
   std::pmr::vector<Local> locals_;
   std::pmr::vector<GroupContext> groups_;
+  std::pmr::vector<GroupSlice> group_slices_{resource_.get()};
   std::optional<std::size_t> merge_target_;
   std::size_t merge_source_ = 0, merge_offset_ = 0, group_output_ = 0;
   std::optional<ParallelGroupMerge> parallel_merge_;
@@ -713,7 +851,8 @@ struct LazyPipeline {
 
 static PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,
-    bool restrict_memory, std::shared_ptr<JoinFilters> filters = {}) {
+    bool restrict_memory, std::shared_ptr<JoinFilters> filters = {}, std::optional<SumFilter> sum_filter = {},
+    std::shared_ptr<const BoundPlan> prefix = {}) {
   if (!plan->order.empty())
     return {MakeSortPipeline(std::move(input), std::move(plan), std::move(output), collect), limit};
   if (collect && input->table && !plan->predicates.empty() && !plan->aggregate && plan->keys.empty())
@@ -730,7 +869,7 @@ static PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::sha
   const auto reservation = restrict_memory ?
       Pipeline::InitialWorkingBytes(*input, *plan, lazy->projection, contexts, limit) : limit;
   return {[input = std::move(input), plan = std::move(plan), output = std::move(output),
-          collect, contexts, lazy = std::move(lazy), restrict_memory, filters = std::move(filters)](QueryState& query, std::size_t index) {
+          collect, contexts, lazy = std::move(lazy), restrict_memory, sum_filter, prefix = std::move(prefix), filters = std::move(filters)](QueryState& query, std::size_t index) {
     std::shared_ptr<Pipeline> pipeline;
     {
       QUIXOTE_TRACE(task_trace::InitializationScope initialization(
@@ -742,7 +881,7 @@ static PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::sha
         auto resource = std::make_shared<BudgetResource>(budget);
         auto created = std::allocate_shared<Pipeline>(
             ResourceAllocator<Pipeline, Pipeline::AllocationBytes()>(resource),
-            resource, std::move(budget), input, plan, output, collect, contexts, lazy->projection, filters.get());
+            resource, std::move(budget), input, plan, output, collect, contexts, lazy->projection, filters.get(), sum_filter, prefix);
         QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::initialization_constructed);)
         if (restrict_memory && input->scan) query.RestrictWorkingMemory(created->ReductionWorkingBytes());
         if (input->source) {
@@ -824,12 +963,18 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       stage = std::move(top);
       ++it;
     }
+    std::shared_ptr<const BoundPlan> prefix;
+    if (contexts > 1 && next != plans.rend() && CanCountPrefixes(*stage, **next)) {
+      prefix = *next;
+      ++it;
+    }
     const bool last = *it == plan;
     auto destination = last ? output : Channel();
     if ((*it)->row_limit == 0)
       for (auto j = begin; j < stages.size(); ++j) stages[j].output->stopped = true;
     auto prepared = MakeStagePipeline(input, stage, destination, last && collect,
-                                      contexts, limit, false, filters);
+                                      contexts, limit, false, filters,
+                                      SumFilter::Bind(*stage, next == plans.rend() ? nullptr : next->get()), prefix);
     stages.push_back({std::move(prepared.invoke), destination, begin, input->source});
     input = std::make_shared<Input>((*it)->schema, destination);
   }

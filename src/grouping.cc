@@ -6,6 +6,8 @@
 #include "quixote/error.h"
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <bitset>
 #include <cstring>
 #include <limits>
 
@@ -23,7 +25,7 @@ GroupState::GroupState(std::pmr::memory_resource* resource, const BoundPlan& pla
       accumulators_(resource),
       hashes_(resource),
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-      slots_(resource),
+      slots_(resource), distinct_bits_(resource),
 #endif
       decimal_indices_(resource),
       decimal_sums_(resource) {
@@ -140,6 +142,13 @@ struct IntegerKeyLanes {
   uint64_t offset;
   size_t width;
 
+  template <typename T>
+  int64_t Read(size_t row) const {
+    T value;
+    std::memcpy(&value, data + (offset + row) * sizeof(T), sizeof(T));
+    return value;
+  }
+
   void Load(size_t first, size_t count, Selection selection, int64_t* keys, uint8_t* valid) const {
     if (!selection && !validity && width == 8) {
       std::memcpy(keys, data + (offset + first) * 8, count * 8);
@@ -159,10 +168,66 @@ struct IntegerKeyLanes {
     }
   }
 };
+
+// Work on a small tile of physical columns. A join often repeats a string
+// for several adjacent matches; its interned ID is reusable within the tile.
+template <size_t N>
+bool MapColumnTuple(GroupState& group, std::span<const Column> input, uint64_t begin,
+                    uint64_t count, Selection selection) {
+  const auto& exprs = group.plan.keys;
+  for (const auto& key : exprs) {
+    if (key->op != Op::Column || (key->type != Type::Utf8 && key->type != Type::Int32 &&
+        key->type != Type::Int64 && key->type != Type::Date32)) return false;
+  }
+  constexpr size_t tile = 64;
+  const size_t rows = selection ? selection->size() : count;
+  for (size_t first = 0; first < rows; first += tile) {
+    const auto n = std::min(rows - first, tile);
+    std::array<int64_t, N> keys[tile];
+    std::array<uint8_t, N> valid[tile];
+    uint64_t hashes[tile]{};
+    for (size_t c = 0; c < N; ++c) {
+      const auto& column = input[exprs[c]->column];
+      const auto type = exprs[c]->type;
+      const auto* bitmap = reinterpret_cast<const uint8_t*>(column.validity.data());
+      const IntegerKeyLanes lanes{column.values.data(), bitmap, begin + column.offset,
+                                  type == Type::Int64 ? 8u : 4u};
+      StringValue previous;
+      int64_t previous_id = 0;
+      for (size_t i = 0; i < n; ++i) {
+        const auto r = selection ? (*selection)[first + i] : first + i;
+        bool present;
+        int64_t value = 0;
+        if (type == Type::Utf8) {
+          const auto text = StringAt(column, begin + r);
+          present = text.has_value();
+          if (present) {
+            if (text != previous) {
+              previous_id = group.strings.Intern(*text);
+              previous = text;
+            }
+            value = previous_id;
+          }
+        } else {
+          present = !column.validity.size() || bits::GetBit(bitmap, lanes.offset + r);
+          if (present) value = lanes.width == 8 ? lanes.Read<int64_t>(r) : lanes.Read<int32_t>(r);
+        }
+        keys[i][c] = value;
+        valid[i][c] = present;
+        hashes[i] = HashGroupKey(hashes[i], value, present);
+      }
+    }
+    for (size_t i = 0; i < n; ++i)
+      group.scratch.ids[first + i] = group.FindOrInsert(keys[i], valid[i], hashes[i]);
+  }
+  return true;
+}
 }  // namespace
 
 bool GroupState::MapFixedKeys(std::span<const Column> input, uint64_t begin, uint64_t count,
                               Selection selection) {
+  if (key_count_ == 3) return MapColumnTuple<3>(*this, input, begin, count, selection);
+  if (key_count_ == 4) return MapColumnTuple<4>(*this, input, begin, count, selection);
   if (key_count_ > 2) return false;
   std::array<IntegerKeyLanes, 2> lanes;
   for (size_t c = 0; c < key_count_; ++c) {
@@ -174,6 +239,67 @@ bool GroupState::MapFixedKeys(std::span<const Column> input, uint64_t begin, uin
     lanes[c] = {col.values.data(), col.validity.size() ?
         reinterpret_cast<const uint8_t*>(col.validity.data()) : nullptr, begin + col.offset,
         key.type == Type::Int64 ? 8u : 4u};
+  }
+  // Distinct needs no row-to-group IDs. A compact numeric domain can record
+  // membership in bits and keep just the first occurrence in the payload.
+  if (key_count_ == 1 && !aggregate_count_ && !selection && !lanes[0].validity &&
+      count && (size() == 0 || !distinct_bits_.empty())) {
+    auto map_distinct = [&]<typename T>() {
+      auto low = lanes[0].Read<T>(0), high = low;
+      for (size_t i = 1; i < count; ++i) {
+        const auto value = lanes[0].Read<T>(i);
+        low = std::min(low, value);
+        high = std::max(high, value);
+      }
+      if (distinct_bits_.empty()) {
+        const auto base = low & ~int64_t{4095};
+        const uint64_t width = uint64_t(high) - uint64_t(base);
+        // At most 128 KiB and at most eight bytes per row in the first batch.
+        if (width >= std::min<uint64_t>(1 << 20, count * 64)) return false;
+        distinct_base_ = base;
+        distinct_bits_.resize(std::bit_ceil(width / 64 + 1));
+      }
+      if (low < distinct_base_ || (uint64_t(high) - uint64_t(distinct_base_)) / 64 >= distinct_bits_.size())
+        return false;
+      for (size_t i = 0; i < count; ++i) AddDistinct(lanes[0].Read<T>(i));
+      valid_.resize(size(), 1);
+      return true;
+    };
+    if (lanes[0].width == 8 ? map_distinct.template operator()<int64_t>()
+                            : map_distinct.template operator()<int32_t>()) return true;
+  }
+  if (!distinct_bits_.empty()) {
+    // All earlier keys are already in keys_ and hashes_. Before normal lookups
+    // (including nulls), index those keys exactly once.
+    Grow();
+    std::pmr::vector<uint64_t>(resource_).swap(distinct_bits_);
+  }
+  // Append a sorted prefix without building a lookup table. A later unsorted
+  // batch builds the ordinary index from the retained canonical hashes.
+  if (key_count_ == 1 && slots_.empty() && !selection && !lanes[0].validity) {
+    auto append_ordered = [&]<typename T>() {
+      bool ordered = true;
+      for (size_t row = 0; row < count; ++row) {
+        const auto value = lanes[0].Read<T>(row);
+        if (!keys_.empty() && value < keys_.back()) {
+          ordered = false;
+          break;
+        }
+        if (keys_.empty() || value != keys_.back()) {
+          if (keys_.size() == UINT32_MAX)
+            throw EngineError(ErrorCode::ResourceLimit, "too many groups");
+          keys_.push_back(value);
+          hashes_.push_back(HashNumericGroupKey(value, true));
+        }
+        scratch.ids[row] = static_cast<uint32_t>(keys_.size() - 1);
+      }
+      valid_.resize(size(), 1);
+      accumulators_.resize(CheckedSize(size(), aggregate_count_));
+      decimal_sums_.resize(CheckedSize(size(), decimal_count_));
+      return ordered;
+    };
+    if (lanes[0].width == 8 ? append_ordered.template operator()<int64_t>()
+                            : append_ordered.template operator()<int32_t>()) return true;
   }
   constexpr size_t tile = 128;
   int64_t values[2][tile];
@@ -262,8 +388,72 @@ bool GroupState::MapBytePairs(std::span<const Column> input, uint64_t begin, uin
   return true;
 }
 
+void GroupState::CountPrefixes(const GroupState& distinct, size_t begin) {
+  for (size_t id = begin; id < distinct.size(); ++id) {
+    const auto keys = distinct.Key(id).first(key_count_);
+    const auto valid = distinct.Valid(id).first(key_count_);
+    uint64_t hash = 0;
+    for (size_t c = 0; c < key_count_; ++c) hash = HashGroupKey(hash, keys[c], valid[c]);
+    ++accumulators_[FindOrInsert(keys, valid, hash)].count;
+  }
+}
+
+bool GroupState::AccumulateNarrowSum(std::span<const Column> input, uint64_t begin, uint64_t count) {
+  if (aggregate_count_ != 1 || key_count_ != 1) return false;
+  const auto& sum = *plan.values.front();
+  if (sum.op != Op::Sum || sum.type.id() != TypeId::Decimal128 || sum.left->op != Op::Column) return false;
+  const auto& col = input[sum.left->column];
+  if ((col.value_width != 4 && col.value_width != 8) || col.validity.size()) return false;
+  scratch.ids.resize(count);
+  if (!MapFixedKeys(input, begin, count, {})) return false;
+  if (!count) return true;
+  // A morsel of signed 32/64-bit lanes fits in a signed 128-bit partial.
+  const IntegerKeyLanes lanes{col.values.data(), nullptr, col.offset + begin, col.value_width};
+  auto add_runs = [&]<typename T>() {
+    size_t row = 0;
+    while (row < count) {
+      const auto id = scratch.ids[row];
+      const size_t start = row;
+      Int128 partial = 0;
+      do { partial += lanes.Read<T>(row++); } while (row < count && scratch.ids[row] == id);
+      auto& n = accumulators_[id].count;
+      if (row - start > UINT64_MAX - n) throw EngineError(ErrorCode::Invalid, "decimal sum row count overflow");
+      n += row - start;
+      decimal_sums_[id].Add(partial);
+    }
+  };
+  if (col.value_width == 8) add_runs.template operator()<int64_t>();
+  else add_runs.template operator()<int32_t>();
+  return true;
+}
+
+void GroupState::MergeDistinctWords(const GroupState& other, size_t begin, size_t count) {
+  for (size_t w = begin; w < begin + count; ++w) {
+    auto missing = other.distinct_bits_[w] & ~distinct_bits_[w];
+    distinct_bits_[w] |= missing;
+    while (missing) {
+      const auto value = distinct_base_ + static_cast<int64_t>(w * 64 + std::countr_zero(missing));
+      keys_.push_back(value);
+      hashes_.push_back(HashNumericGroupKey(value, true));
+      missing &= missing - 1;
+    }
+  }
+  valid_.resize(size(), 1);
+}
+
+void GroupState::AddDistinct(int64_t value) {
+  const auto offset = uint64_t(value) - uint64_t(distinct_base_);
+  auto& word = distinct_bits_[offset / 64];
+  const uint64_t bit = uint64_t{1} << (offset % 64);
+  if (word & bit) return;
+  word |= bit;
+  keys_.push_back(value);
+  hashes_.push_back(HashNumericGroupKey(value, true));
+}
+
 void GroupState::Grow() {
-  const auto capacity = slots_.empty() ? 32 : CheckedSize(slots_.size(), 2);
+  auto capacity = slots_.empty() ? 32 : CheckedSize(slots_.size(), 2);
+  while (size() + 1 > capacity / 2) capacity = CheckedSize(capacity, 2);
   std::pmr::vector<uint32_t> slots(capacity, resource_);
   for (std::size_t id = 0; id < size(); ++id) {
     auto slot = hashes_[id] & (capacity - 1);
@@ -285,7 +475,7 @@ uint32_t GroupState::Insert(std::span<const int64_t> key, std::span<const uint8_
   const auto id = static_cast<uint32_t>(size());
   keys_.insert(keys_.end(), key.begin(), key.end());
   valid_.insert(valid_.end(), valid.begin(), valid.end());
-  accumulators_.resize(CheckedSize(std::size_t(id) + 1, aggregate_count_));
+  if (aggregate_count_) accumulators_.resize(CheckedSize(std::size_t(id) + 1, aggregate_count_));
   if (decimal_count_) decimal_sums_.resize(CheckedSize(std::size_t(id) + 1, decimal_count_));
   hashes_.push_back(hash);
   slots_[slot] = id + 1;
@@ -313,17 +503,40 @@ bool GroupState::ReuseDecimalColumn(size_t aggregate) {
 
 void GroupState::AddDecimals(size_t aggregate, const Vector& v, std::span<const uint32_t> ids) {
   const auto aggregates = plan.values.size();
-  if (v.kind == Vector::Decimal64 && !v.validity) {
-    // A block of at most 512 signed 64-bit addends fits exactly in 128 bits.
+  if (v.kind == Vector::Decimal32 || v.kind == Vector::Decimal64 || v.kind == Vector::Decimal128) {
     std::array<Int128, small_groups> sums{};
     std::array<unsigned, small_groups> counts{};
-    const auto* values = v.values + v.offset * 8;
-    for (size_t i = 0; i < ids.size(); ++i) {
-      int64_t value;
-      std::memcpy(&value, values + i * 8, 8);
-      sums[ids[i]] += value;
-      ++counts[ids[i]];
-    }
+    auto accumulate = [&]<class T, bool nullable>() {
+      const auto* data = v.values + v.offset * sizeof(T);
+      for (size_t i = 0; i < ids.size(); ++i) {
+        if constexpr (nullable)
+          if (!bits::GetBit(v.validity, v.offset + i)) continue;
+        const auto id = ids[i];
+        T value;
+        std::memcpy(&value, data + i * sizeof(T), sizeof(T));
+        if constexpr (sizeof(T) == sizeof(Int128)) {
+          // A partial can overflow even when later rows cancel it. Move its
+          // exact previous value into the wide accumulator and start again.
+          Int128 next;
+          if (__builtin_add_overflow(sums[id], value, &next)) {
+            Decimal(id, aggregate).Add(sums[id]);
+            next = value;
+          }
+          sums[id] = next;
+        } else {
+          // A 512-row block of signed 32/64-bit lanes fits in 128 bits.
+          sums[id] += value;
+        }
+        ++counts[id];
+      }
+    };
+    auto visit = [&]<class T>() {
+      if (v.validity) accumulate.template operator()<T, true>();
+      else accumulate.template operator()<T, false>();
+    };
+    if (v.kind == Vector::Decimal128) visit.template operator()<Int128>();
+    else if (v.kind == Vector::Decimal64) visit.template operator()<int64_t>();
+    else visit.template operator()<int32_t>();
     for (size_t id = 0; id < size(); ++id) {
       auto& count = accumulators_[id * aggregates + aggregate].count;
       if (counts[id] > UINT64_MAX - count) throw EngineError(ErrorCode::Invalid, "decimal sum row count overflow");
@@ -340,34 +553,30 @@ void GroupState::AddDecimals(size_t aggregate, const Vector& v, std::span<const 
   }
 }
 
-GroupHash GroupState::RemapStrings(std::span<int64_t> key, std::span<const uint8_t> valid,
-                                   const StringPool& source) {
-  GroupHash hash = 0;
-  for (std::size_t c = 0; c < key_count_; ++c) {
-    if (valid[c] && plan.keys[c]->type == Type::Utf8) key[c] = strings.Intern(source.Get(key[c]));
-#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-    const auto part = HashNumericGroupKey(key[c], valid[c]);
-    hash = c == 0 ? part : CombineGroupHashes(hash, part);
-#else
-    hash = HashGroupKey(hash, key[c], valid[c]);
-#endif
-  }
-  return hash;
-}
-
-void GroupState::Partition(std::size_t begin, std::size_t count, Buckets& buckets) const {
+void GroupState::Partition(std::size_t begin, std::size_t count, Buckets& buckets, size_t prefix) const {
   const bool strings_in_key = std::ranges::any_of(plan.keys,
       [](const auto& key) { return key->type == Type::Utf8; });
+  std::array<uint32_t, 256> text_hashes;
+  std::bitset<256> known;
+  const auto width = prefix ? prefix : key_count_;
   for (size_t i = begin; i < begin + count; ++i) {
     auto hash = static_cast<uint32_t>(hashes_[i]);
-    if (strings_in_key) {
-      // Context-local intern IDs can differ for the same text.
+    if (strings_in_key || prefix) {
+      // Use the text behind each context-local ID for partition membership.
       hash = 0;
-      for (size_t c = 0; c < key_count_; ++c) {
+      for (size_t c = 0; c < width; ++c) {
         const auto key = Key(i)[c];
-        const uint32_t part = plan.keys[c]->type == Type::Utf8 && Valid(i)[c]
-            ? static_cast<uint32_t>(std::hash<std::string_view>{}(strings.Get(key)))
-            : HashNumericGroupKey(key, Valid(i)[c]);
+        const bool valid = Valid(i)[c];
+        uint32_t part;
+        if (plan.keys[c]->type != Type::Utf8 || !valid) part = HashNumericGroupKey(key, valid);
+        else if (uint64_t(key) < known.size() && known[key]) part = text_hashes[key];
+        else {
+          part = static_cast<uint32_t>(std::hash<std::string_view>{}(strings.Get(key)));
+          if (uint64_t(key) < known.size()) {
+            text_hashes[key] = part;
+            known.set(key);
+          }
+        }
         hash ^= part + 0x9e3779b9u + (hash << 6) + (hash >> 2);
       }
     } else if (key_count_ == 1) {
@@ -381,8 +590,39 @@ void GroupState::Partition(std::size_t begin, std::size_t count, Buckets& bucket
 void GroupState::Merge(const GroupState& other, std::size_t begin, std::size_t count,
                        std::span<const uint32_t> selected) {
   if (!count) return;
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+  if (!distinct_bits_.empty()) {
+    Grow();
+    std::pmr::vector<uint64_t>(resource_).swap(distinct_bits_);
+  }
+#endif
   const bool remap = std::any_of(plan.keys.begin(), plan.keys.end(),
                                  [](const auto& key) { return key->type == Type::Utf8; });
+  // Low-cardinality UTF-8 keys repeatedly visit the same source intern IDs.
+  // Cache the translation only for this source and destination.
+  std::array<int64_t, 256> translated;
+  if (remap) translated.fill(-1);
+  auto remap_strings = [&](std::span<int64_t> key, std::span<const uint8_t> valid) {
+    GroupHash hash = 0;
+    for (size_t c = 0; c < key_count_; ++c) {
+      if (valid[c] && plan.keys[c]->type == Type::Utf8) {
+        const auto local = static_cast<size_t>(key[c]);
+        if (local >= translated.size()) key[c] = strings.Intern(other.strings.Get(local));
+        else {
+          auto& mapped = translated[local];
+          if (mapped < 0) mapped = strings.Intern(other.strings.Get(local));
+          key[c] = mapped;
+        }
+      }
+#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+      const auto part = HashNumericGroupKey(key[c], valid[c]);
+      hash = c == 0 ? part : CombineGroupHashes(hash, part);
+#else
+      hash = HashGroupKey(hash, key[c], valid[c]);
+#endif
+    }
+    return hash;
+  };
 #if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   scratch.ids.resize(count);
   for (std::size_t offset = 0; offset < count;) {
@@ -409,8 +649,8 @@ void GroupState::Merge(const GroupState& other, std::size_t begin, std::size_t c
       if (selected.empty()) scratch.keys.assign(keys.begin(), keys.end());
       scratch.hashes.resize(n);
       for (std::size_t r = 0; r < n; ++r) {
-        scratch.hashes[r] = RemapStrings(std::span(scratch.keys).subspan(r * key_count_, key_count_),
-                                         valid.subspan(r * key_count_, key_count_), other.strings);
+        scratch.hashes[r] = remap_strings(std::span(scratch.keys).subspan(r * key_count_, key_count_),
+                            valid.subspan(r * key_count_, key_count_));
       }
       keys = scratch.keys;
       hashes = scratch.hashes;
@@ -419,7 +659,6 @@ void GroupState::Merge(const GroupState& other, std::size_t begin, std::size_t c
     offset += n;
   }
 #endif
-  bool failed = false;
   for (std::size_t row = 0; row < count; ++row) {
     const size_t i = selected.empty() ? begin + row : selected[row];
 #if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
@@ -430,29 +669,33 @@ void GroupState::Merge(const GroupState& other, std::size_t begin, std::size_t c
     auto hash = other.hashes_[i];
     if (remap) {
       scratch.keys.assign(key.begin(), key.end());
-      hash = RemapStrings(scratch.keys, valid, other.strings);
+      hash = remap_strings(scratch.keys, valid);
       key = scratch.keys;
     }
     const auto id = FindOrInsert(key, valid, hash);
 #endif
-    for (std::size_t c = 0; c < aggregate_count_; ++c) {
-      auto& target = accumulators_[std::size_t(id) * aggregate_count_ + c];
-      const auto& source = other.accumulators_[i * aggregate_count_ + c];
-      const auto& expr = *plan.values[c];
-      if (ExtendedAggregate(expr)) {
-        MergeExtended(expr, target, WideAggregate(expr) ? &Decimal(id, c) : nullptr, extrema, source,
-                      WideAggregate(expr) ? &other.Decimal(i, c) : nullptr, other.extrema);
-        continue;
-      }
-      target.sum += source.sum;
-      if (decimal_count_ && decimal_indices_[c] != SIZE_MAX) {
-        failed |= source.count > UINT64_MAX - target.count;
-        Decimal(id, c).Merge(other.Decimal(i, c));
-      }
-      target.count += source.count;
-    }
+    MergeRow(id, other, i);
   }
-  if (failed) throw EngineError(ErrorCode::Invalid, "decimal sum row count overflow");
+}
+
+void GroupState::MergeRow(size_t id, const GroupState& other, size_t i) {
+  for (std::size_t c = 0; c < aggregate_count_; ++c) {
+    auto& target = accumulators_[std::size_t(id) * aggregate_count_ + c];
+    const auto& source = other.accumulators_[i * aggregate_count_ + c];
+    const auto& expr = *plan.values[c];
+    if (ExtendedAggregate(expr)) {
+      MergeExtended(expr, target, WideAggregate(expr) ? &Decimal(id, c) : nullptr, extrema, source,
+                    WideAggregate(expr) ? &other.Decimal(i, c) : nullptr, other.extrema);
+      continue;
+    }
+    target.sum += source.sum;
+    if (decimal_count_ && decimal_indices_[c] != SIZE_MAX) {
+      if (source.count > UINT64_MAX - target.count)
+        throw EngineError(ErrorCode::Invalid, "decimal sum row count overflow");
+      Decimal(id, c).Merge(other.Decimal(i, c));
+    }
+    target.count += source.count;
+  }
 }
 
 void GroupState::DropLookup() {
@@ -461,6 +704,7 @@ void GroupState::DropLookup() {
   std::pmr::vector<GroupHash>(resource_).swap(hashes_);
 #else
   std::pmr::vector<uint32_t>(resource_).swap(slots_);
+  std::pmr::vector<uint64_t>(resource_).swap(distinct_bits_);
 #endif
   scratch = GroupScratch(resource_);
 }
@@ -476,5 +720,82 @@ void GroupState::Reset() {
   std::pmr::vector<GroupHash>(resource_).swap(hashes_);
 #endif
   DropLookup();
+}
+
+std::optional<SumFilter> SumFilter::Bind(const BoundPlan& group, const BoundPlan* next) {
+  if (!next || next->predicates.size() != 1 || group.keys.size() != 1 ||
+      (group.keys[0]->type != Type::Int32 && group.keys[0]->type != Type::Int64) ||
+      group.values.size() != 1 || group.values[0]->op != Op::Sum ||
+      group.values[0]->type.id() != TypeId::Decimal128) return {};
+  const auto& pred = *next->predicates[0];
+  if (!pred.left || !pred.right) return {};
+  const bool swapped = pred.left->op == Op::Literal;
+  const auto& key = swapped ? *pred.right : *pred.left;
+  const auto& lit = swapped ? *pred.left : *pred.right;
+  if (key.op != Op::Column || key.column != 1 || lit.op != Op::Literal ||
+      lit.type.id() != TypeId::Decimal128) return {};
+  // Bits 0, 1 and 2 accept a sum below, equal to or above the constant.
+  unsigned outcomes;
+  switch (pred.op) {
+    case Op::Less: outcomes = swapped ? 4 : 1; break;
+    case Op::LessEqual: outcomes = swapped ? 6 : 3; break;
+    case Op::Equal: outcomes = 2; break;
+    case Op::NotEqual: outcomes = 5; break;
+    default: return {};
+  }
+  Int128 value = lit.decimal;
+  const int delta = key.type.scale() - lit.type.scale();
+  if (delta >= 0) {
+    if (__builtin_mul_overflow(value, DecimalPower(delta), &value)) return {};
+  } else {
+    const auto divisor = DecimalPower(-delta);
+    if (value % divisor) return {};
+    value /= divisor;
+  }
+  return SumFilter{value, outcomes};
+}
+
+std::optional<Batch> SumFilter::Reduce(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
+                                      const GroupState& group, size_t begin, size_t count) const {
+  std::array<uint32_t, 128> selected;
+  std::array<Int128, 128> sums;
+  size_t matches = 0;
+  const auto type = group.plan.values[0]->type;
+  for (size_t id = begin; id < begin + count; ++id) {
+    if (!group.accumulators()[id].count) continue;
+    Int128 value;
+    if (!group.Decimal(id, 0).Get(type, value))
+      throw EngineError(ErrorCode::Invalid, "decimal sum overflow");
+    const int comparison = (value > constant) - (value < constant);
+    if (!(outcomes & (1u << (1 + comparison)))) continue;
+    if (matches == selected.size()) return ReduceGroups(budget, resource, group.plan, group, begin, count);
+    sums[matches] = value;
+    selected[matches++] = static_cast<uint32_t>(id);
+  }
+  if (!matches) return {};
+  const auto& schema = group.plan.schema;
+  const size_t width = schema.fields[0].type == Type::Int64 ? 8 : 4;
+  auto keys = MutableBuffer::Allocate(budget, matches * width);
+  auto totals = MutableBuffer::Allocate(budget, matches * sizeof(Int128));
+  std::memcpy(totals.data(), sums.data(), totals.size());
+  MutableBuffer validity;
+  if (schema.fields[0].nullable) {
+    validity = MutableBuffer::Allocate(budget, (matches + 7) / 8);
+    std::memset(validity.data(), 0, validity.size());
+  }
+  for (size_t i = 0; i < matches; ++i) {
+    const auto id = selected[i];
+    const auto key = group.Key(id).front();
+    if (width == 8) std::memcpy(keys.data() + i * 8, &key, 8);
+    else {
+      const auto narrow = static_cast<int32_t>(key);
+      std::memcpy(keys.data() + i * 4, &narrow, 4);
+    }
+    if (validity.size())
+      bits::SetBitTo(reinterpret_cast<uint8_t*>(validity.data()), i, group.Valid(id).front());
+  }
+  const Column columns[]{{std::move(keys).Freeze(), std::move(validity).Freeze()},
+                         {std::move(totals).Freeze(), {}}};
+  return MakeBatch(budget, schema, matches, columns);
 }
 }  // namespace quixote::detail

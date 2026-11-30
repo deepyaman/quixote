@@ -157,3 +157,18 @@ def test_sort_stable_ties_across_runs_and_partial_merge_quanta():
     with make_runtime(cpu_threads=4) as runtime, qe.Session(runtime) as session:
         query = session.from_arrow(pa.Table.from_batches(batches)).sort("key")
         assert pa.table(query.collect()).column("id").to_pylist() == expected
+
+
+@pytest.mark.parametrize("cardinality", [11, 301])
+def test_compound_string_order_with_ties_and_late_keys(cardinality):
+    size = 5001
+    values = ["", "a", "a\0", "a\0b", "á", None] + [f"type-{i}" for i in range(cardinality)]
+    keys = [(i % 4, values[(i // 4) % len(values)], i % 3) for i in range(size)]
+    source = pa.table(dict(zip(("x", "s", "z"), zip(*keys)), ordinal=range(size)))
+    expected = sorted(range(size), key=lambda i: (-keys[i][0], keys[i][1] is not None,
+                                                  keys[i][1] or "", -keys[i][2]))
+    with make_runtime(cpu_threads=4) as runtime, qe.Session(runtime) as session:
+        query = session.from_arrow(pa.Table.from_batches(source.to_batches(max_chunksize=1001)))
+        result = pa.table(query.sort("x", "s", "z", descending=[True, False, True],
+                                     nulls_first=True).collect())
+        assert result["ordinal"].to_pylist() == expected

@@ -4,6 +4,46 @@ Updated 2026-11-30. Development uses feature branches and PRs against `main`.
 Frozen source/binary manifests identify tested revisions. The
 [development goal](development-goal.md) remains active as `quixote#hmn6`.
 
+**Clustered grouping and compound distinct counts.** At TPC-H SF 1.0,
+Q18 fell from 136.55 to 55.93 ms and Q16 from 59.21 to 29.67 ms. Q22 fell
+from 38.83 to 32.39 ms. The sum across 22 queries fell from 1,085.72 to
+952.66 ms. These are means of four block medians on Linux x86-64 with
+eight CPU workers, two I/O workers and matching GCC `-O2` builds. The
+control was `b639e6c`. The two series ran ABBA and BAAB. Each block used
+one warm-up and three measured collections per query.
+
+| Query | Control wall ms | Candidate wall ms | Control CPU ms | Candidate CPU ms |
+| --- | ---: | ---: | ---: | ---: |
+| Q01 | 36.03 | 30.46 | 269.66 | 225.79 |
+| Q03 | 44.31 | 44.68 | 255.92 | 251.96 |
+| Q04 | 28.04 | 25.02 | 156.49 | 148.78 |
+| Q06 | 13.20 | 13.00 | 96.00 | 93.35 |
+| Q13 | 60.34 | 57.76 | 385.33 | 377.50 |
+| Q16 | 59.21 | 29.67 | 151.59 | 109.52 |
+| Q18 | 136.55 | 55.93 | 555.72 | 256.00 |
+| Q22 | 38.83 | 32.39 | 156.92 | 117.36 |
+
+In the Q18 control profile, fixed-key lookup accounted for 29.39% of CPU
+and merging for 31.63%. Ordered integer runs can now share a local group,
+and workers can publish contiguous ranges after combining shared endpoints.
+Sparse decimal sum filters check overflow before emitting matching groups.
+Q16 partitions distinct tuples by their grouping prefix, counts each new
+tuple once, and sorts the compound result with stable counting passes.
+Effective CPU use rose from 2.56 to 3.69 cores. Q22 combines bitmaps when
+worker tables cover compatible integer ranges.
+
+All four candidate blocks met the Q18, Q16 and Q01 limits. Q06 took
+12.66 / 12.58 / 13.69 / 13.06 ms against its 13.50 ms limit. Q14 had the
+largest relative slowdown across the blocks (4.8%). The SF 1.0 manifest
+records a 961.19 ms DuckDB total. The separate 945.57 ms reference remains
+7.09 ms faster than this candidate mean.
+
+All 22 queries matched DuckDB at SF 0.01, 0.1 and 1.0 with one and eight
+CPU workers. Every timed collection also matched and released its working
+bytes and reservation. The x86 SIMD audit reported zero baseline leaks
+and zero NEON gaps. Portable and NEON guard-page tests passed under
+AArch64 QEMU. Native Apple Silicon performance remains unmeasured.
+
 **Compact integer joins and Parquet selection.** At TPC-H SF 1.0 on Linux
 x86-64, the sum of 22 query medians fell 1.4% and 1.1% in two ABBA series
 against `b639e6c`. Q08 fell from 53.10 to 50.67 ms and Q14 from 35.15 to
