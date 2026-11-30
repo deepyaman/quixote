@@ -71,7 +71,7 @@ struct DelayedScan : ScanPlan {
     }
   };
   std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget> budget,
-      const ScanProjection& projection, std::size_t contexts) const override {
+      const ScanProjection& projection, std::size_t contexts, std::span<const ScanKeyFilter>) const override {
     CHECK(contexts == 2 && projection.outputs == std::vector<std::size_t>{0});
     return std::make_unique<State>(*this, std::move(budget));
   }
@@ -113,7 +113,7 @@ struct SmallPageScan : ScanPlan {
     }
   };
   std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget> budget,
-      const ScanProjection& projection, std::size_t contexts) const override {
+      const ScanProjection& projection, std::size_t contexts, std::span<const ScanKeyFilter>) const override {
     CHECK(contexts == 1 && projection.outputs == std::vector<std::size_t>{0});
     return std::make_unique<State>(*this, std::move(budget));
   }

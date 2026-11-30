@@ -402,6 +402,26 @@ bool ColumnReader::CanBorrow(uint32_t count) const {
   return !legacy_levels_ && levels.ConsumeRepeated(1, count);
 }
 
+bool ColumnReader::ContainsConsecutiveKeys(int64_t first, uint32_t rows) const {
+  if constexpr (std::endian::native != std::endian::little) return false;
+  if (page_left_ != rows || !plain_ || (type_ != Type::Int64 && type_ != Type::Int32) ||
+      encoding_.big_endian || (encoding_.bytes != 4 && encoding_.bytes != 8) ||
+      uint64_t(rows) * encoding_.bytes > uint64_t(plain_bytes_)) return false;
+  if (nullable_) {
+    auto levels = definitions_;
+    if (legacy_levels_ || !levels.ConsumeRepeated(1, rows)) return false;
+  }
+  auto matches = [&]<typename T>() {
+    for (uint32_t i = 0; i < rows; ++i) {
+      T value;
+      std::memcpy(&value, plain_ + size_t(i) * sizeof(T), sizeof(T));
+      if (uint64_t(value) != uint64_t(first) + i) return false;
+    }
+    return true;
+  };
+  return encoding_.bytes == 4 ? matches.template operator()<int32_t>() : matches.template operator()<int64_t>();
+}
+
 ColumnReader::ReadBuffers ColumnReader::ReserveRead(uint32_t count) const {
   ReadBuffers buffers;
   if (CanBorrow(count)) return buffers;

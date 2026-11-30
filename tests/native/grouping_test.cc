@@ -226,7 +226,8 @@ struct MergeInput : quixote::detail::ScanPlan {
     }
   };
   std::unique_ptr<quixote::detail::ScanState> Open(std::shared_ptr<quixote::detail::QueryBudget>,
-      const quixote::detail::ScanProjection&, std::size_t contexts) const override {
+      const quixote::detail::ScanProjection&, std::size_t contexts,
+      std::span<const quixote::detail::ScanKeyFilter>) const override {
     CHECK(contexts >= 2);
     return std::make_unique<State>(*this);
   }

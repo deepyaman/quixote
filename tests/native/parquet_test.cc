@@ -1294,8 +1294,8 @@ void CompressedPageYieldsToShortQuery() {
       }
     };
     std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget> budget,
-        const ScanProjection& projection, std::size_t contexts) const override {
-      return std::make_unique<State>(source->Open(std::move(budget), projection, contexts), ready_rows);
+        const ScanProjection& projection, std::size_t contexts, std::span<const ScanKeyFilter> keys) const override {
+      return std::make_unique<State>(source->Open(std::move(budget), projection, contexts, keys), ready_rows);
     }
   };
   constexpr int rows = 262144;

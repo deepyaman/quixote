@@ -42,7 +42,14 @@ std::shared_ptr<Input> ReuseGroupedProbePages(const std::shared_ptr<Input>& inpu
       !outer->right.plan->aggregate || outer->right.plan->keys.empty()) return input;
   const auto& inner = outer->right.input->join;
   if (!inner || !inner->left.input->scan) return input;
-  auto [writer, reader] = inner->left.input->scan->ReusePagesWith(*outer->left.input->scan);
+  const auto& aggregate = *outer->right.plan;
+  const bool complete_semi_probe = outer->type == JoinType::Inner && inner->type == JoinType::LeftSemi &&
+      !aggregate.upstream && !inner->filter && !inner->left.plan->upstream &&
+      !inner->left.plan->aggregate && !inner->left.plan->row_limit &&
+      inner->left.plan->order.empty() && !outer->left.plan->aggregate &&
+      !outer->left.plan->row_limit && outer->left.plan->order.empty();
+  auto [writer, reader] = inner->left.input->scan->ReusePagesWith(*outer->left.input->scan,
+                                                                 complete_semi_probe);
   if (!writer) return input;
   auto build = std::make_shared<JoinPlan>(*inner);
   build->left.input = std::make_shared<Input>(std::move(writer));

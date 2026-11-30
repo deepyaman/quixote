@@ -69,6 +69,7 @@ class ColumnReader {
   void Skip(uint32_t rows, std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices);
   uint32_t BatchSize() const { return std::min<int32_t>(32768, page_left_); }
   bool CanBorrow(uint32_t count) const;
+  bool ContainsConsecutiveKeys(int64_t first, uint32_t rows) const;
   uint8_t PrivateWidth() const { return type_.id() == TypeId::Decimal128 && StorageWidth() < 16 ? StorageWidth() : 0; }
  private:
   void LoadPage(Page);

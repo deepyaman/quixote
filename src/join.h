@@ -12,6 +12,8 @@ struct JoinFilters {
   std::shared_ptr<const ScanPlan> scan;
   std::vector<JoinKeyFilter> keys;
   std::shared_ptr<const JoinFilters> downstream;
+  // Only a build scan that can prove full coverage has a separate probe gate.
+  std::shared_ptr<std::atomic<bool>> probe_gate;
 };
 
 struct JoinChild {

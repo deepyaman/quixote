@@ -229,7 +229,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         if (pos == projection.filters.end()) projection.filters.push_back(binding.source_column);
       }
     }
-    if (input_->scan && !eof_) scan_ = input_->scan->Open(budget_, projection, contexts);
+    if (input_->scan && !eof_) scan_ = input_->scan->Open(budget_, projection, contexts, runtime_filters_);
     decimal_product_ = BindDecimalProduct(*plan_);
     masked_reduction_ = SupportsMaskedReduction(*plan_);
     if (plan_->row_limit == 0) eof_ = true;
@@ -1038,8 +1038,28 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     filters.reset();
     // The leftmost input needs all probe-side filters before it opens. Each
     // nested right branch can read and build its index independently.
-    if (!join->left.input->shared) stages[begin].build_gates.push_back(built);
-    AppendStages(stages, join->right.input, join->right.plan, right, false, contexts, limit);
+    auto build_input = join->right.input;
+    if (contexts > 1 && probe_filters && probe_filters->keys.size() == 1 && join->type == JoinType::Inner &&
+        join->left.input->scan && !join->left.plan->predicates.empty() && join->right_keys.size() == 1 &&
+        build_input->scan && IsIdentityProjection(*join->right.plan, build_input->schema)) {
+      auto gate = std::make_shared<std::atomic<bool>>(false);
+      auto publish = [probe_filters, gate](QueryState& query, int64_t low, int64_t high) {
+        auto resource = std::make_shared<BudgetResource>(query.budget());
+        probe_filters->keys.front().filter = std::allocate_shared<RuntimeFilter>(
+            ResourceAllocator<RuntimeFilter>(resource), low, high, 0, 0, resource.get());
+        *gate = true;
+        query.Wake();
+      };
+      auto observed = build_input->scan->ObserveCoveringRange(join->right_keys.front(), contexts,
+          *probe_filters->scan, probe_filters->keys.front().source_column, std::move(publish));
+      if (observed) {
+        probe_filters->probe_gate = std::move(gate);
+        build_input = std::make_shared<Input>(std::move(observed));
+      }
+    }
+    if (!join->left.input->shared)
+      stages[begin].build_gates.push_back(probe_filters && probe_filters->probe_gate ? probe_filters->probe_gate : built);
+    AppendStages(stages, std::move(build_input), join->right.plan, right, false, contexts, limit);
     stages.push_back({MakeJoinPipeline(join, left, right, joined, built, contexts, std::move(probe_filters)), joined, begin});
     if (forward) return;
     input = std::make_shared<Input>(join->schema, joined);

@@ -4,6 +4,42 @@ Updated 2026-11-30. Development uses feature branches and PRs against `main`.
 Frozen source/binary manifests identify tested revisions. The
 [development goal](development-goal.md) remains active as `quixote#hmn6`.
 
+**Parquet probes in grouped and covering joins.** On Linux x86-64 at SF 1.0,
+the 22-query sum fell from 779.04 ms on `387bb2a` to 752.21 ms. All 22
+candidate means beat the saved DuckDB 1.5.6 medians (961.19 ms total).
+Both images used GCC 15.2, `-O2 -g0 -DNDEBUG`, eight CPU workers and two
+I/O workers. Each arm contributed four five-run block medians in ABBA/BAAB order.
+
+| Query | Full control ms | Full candidate ms | Guard control ms | Guard candidate ms |
+| --- | ---: | ---: | ---: | ---: |
+| Q03 | 34.96 | 33.77 | 34.79 | 33.14 |
+| Q05 | 38.99 | 37.18 | 36.03 | 36.16 |
+| Q08 | 49.92 | 45.01 | 46.56 | 44.46 |
+| Q09 | 77.47 | 81.37 | 73.27 | 72.74 |
+| Q14 | 33.35 | 29.32 | 32.04 | 28.01 |
+| Q17 | 32.11 | 30.38 | 32.05 | 30.41 |
+| Q21 | 71.41 | 69.43 | 68.19 | 69.28 |
+
+Q17 retains selected positions and compact values when the grouped probe
+and outer probe apply identical sparse integer filters to the same file.
+The outer probe reads the additional payload only after grouping. Reads
+of the shared key and quantity fell from 45,119,104 to 22,559,552 bytes.
+Extended price still needed 20,781,422 bytes across all 92 groups.
+Sampled peak working storage at a 1 GiB query limit fell from 82.9 to
+11.0 MiB. Both images completed at 32 MiB and returned a resource-limit
+error at 8 MiB.
+
+On Q14, checking the decoded build keys and their validity levels proved
+that the build covered the probe range. In a separate trace the probe
+opened 7.06 ms before the join index was ready. The full-run Q09 mean
+includes a 100.21 ms candidate block. Native Apple Silicon performance
+remains unmeasured. The 730 ms total and 24 ms Q17 targets remain open.
+
+All 44 CTests, 629 Python engine tests and 132 DuckDB golden comparisons
+passed. The x86 SIMD audit found zero baseline AVX leaks and zero NEON
+source symmetry gaps. Verified evidence SHA-256
+`f01a209d476025d7e06edb6104ded611f4ee001555f21f06425d8e48e61416ac`.
+
 **UTF-8 grouping at the query memory limit.** The Linux crash on `37f5d80`
 matched [GCC PR 128264](https://github.com/gcc-mirror/gcc/commit/4a051eb720e9).
 Grouping now allocates interned keys from a context-owned monotonic arena.

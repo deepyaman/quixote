@@ -155,7 +155,7 @@ void SharedLeafKeepsProbeFilters() {
     const Schema fields{{{"k", Type::Int64, false, {}}}, {}};
     const Schema& schema() const override { return fields; }
     std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget>, const ScanProjection&,
-                                    size_t) const override {
+                                    size_t, std::span<const ScanKeyFilter>) const override {
       throw std::logic_error("opened a probe with an empty build");
     }
   };
@@ -212,7 +212,7 @@ struct SlowTailScan final : ScanPlan {
     }
   };
   std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget>,
-      const ScanProjection&, std::size_t) const override {
+      const ScanProjection&, std::size_t, std::span<const ScanKeyFilter>) const override {
     return std::make_unique<State>(*this);
   }
 };

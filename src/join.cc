@@ -819,11 +819,15 @@ class JoinState {
   InvokeResult Invoke(QueryState& query, std::size_t index, OutputState& left, OutputState& right,
                       OutputState& output, std::atomic<bool>& built, JoinFilters* filters) {
     if (!built) {
-      // Publish only after the last partition has contributed its distinct count
-      // and all filter storage is initialized. The left subtree waits on built.
+      // Probe batches may queue behind a covering filter. Only a finished
+      // index may consume them.
       auto publish = [&] {
-        if (filters) store_.MakeFilters(*filters, resource_, query, Local(index).lookup);
-        if (!query.IsTerminal()) built = true;
+        if (filters && (!filters->probe_gate || !*filters->probe_gate))
+          store_.MakeFilters(*filters, resource_, query, Local(index).lookup);
+        if (!query.IsTerminal()) {
+          built = true;
+          if (filters && filters->probe_gate) *filters->probe_gate = true;
+        }
       };
       const auto partitions = partitions_.load();
       if (!partitions) {

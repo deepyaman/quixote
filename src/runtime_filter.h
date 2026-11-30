@@ -17,6 +17,10 @@ class RuntimeFilter {
   bool Contains(int64_t key) const;
   uint64_t Mask(const std::byte* values, unsigned width, unsigned count) const;
   bool empty() const { return low > high; }
+  bool sparse_exact() const { return dense_ && distinct_ <= (uint64_t(high) - uint64_t(low)) / 8; }
+  bool same_members(const RuntimeFilter& other) const {
+    return dense_ && other.dense_ && low == other.low && high == other.high && words_ == other.words_;
+  }
   bool dense() const { return dense_; }
   bool covers(int64_t first, int64_t last) const;
   const int64_t low, high;

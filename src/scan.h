@@ -80,7 +80,12 @@ class ScanPlan {
   // Two execution-local views may reuse pages when the first scan feeds the
   // build side of a join and the second scans the same open file afterwards.
   virtual std::pair<std::shared_ptr<ScanPlan>, std::shared_ptr<ScanPlan>>
-  ReusePagesWith(const ScanPlan&) const { return {}; }
+  ReusePagesWith(const ScanPlan&, bool /*complete_semi_probe*/) const { return {}; }
+  // An unfiltered build can release a probe after observing every integer key
+  // in a covering range. The callback runs before the build emits its last batch.
+  using PublishRange = std::function<void(QueryState&, int64_t, int64_t)>;
+  virtual std::shared_ptr<ScanPlan> ObserveCoveringRange(size_t, size_t, const ScanPlan&, size_t,
+                                                        PublishRange) const { return {}; }
   // Distributed endpoints from ordered row groups, for estimating the cost of
   // a second membership check. A scan may decline to supply a sample.
   virtual size_t SampleKeyBounds(size_t, std::span<int64_t>) const { return 0; }
@@ -92,6 +97,6 @@ class ScanPlan {
   virtual uint64_t ReductionWorkingBytes(const ScanProjection&, std::size_t contexts,
                                          uint64_t cap) const { return cap; }
   virtual std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget>,
-      const ScanProjection&, std::size_t contexts) const = 0;
+      const ScanProjection&, std::size_t contexts, std::span<const ScanKeyFilter>) const = 0;
 };
 }  // namespace quixote::detail

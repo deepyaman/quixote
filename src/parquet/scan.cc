@@ -7,6 +7,7 @@
 #include "file_metadata.h"
 #include "range_selection.h"
 #include "runtime_filter.h"
+#include "selected_rows.h"
 #include "simd_filter.h"
 #include <bit>
 #include "pipeline.h"
@@ -40,9 +41,14 @@ class LocalFile final : public File {
       const auto error = errno; ::close(fd_); errno = error; IOError();
     }
     size_ = stat.st_size;
+    stamp_ = ChangeTime(stat);
     if (S_ISREG(stat.st_mode)) identity_ = std::pair{stat.st_dev, stat.st_ino};
   }
   bool SameFile(const LocalFile& other) const { return identity_ && identity_ == other.identity_; }
+  bool Unchanged() const {
+    struct stat current;
+    return ::fstat(fd_, &current) == 0 && stamp_ == ChangeTime(current);
+  }
   ~LocalFile() override { ::close(fd_); }
   int64_t size() const override { return size_; }
   bool CanReadAvailable() const noexcept override {
@@ -76,6 +82,14 @@ class LocalFile final : public File {
     }
   }
  private:
+  static std::pair<time_t, long> ChangeTime(const struct stat& stat) {
+#if defined(__APPLE__)
+    return {stat.st_ctimespec.tv_sec, stat.st_ctimespec.tv_nsec};
+#else
+    return {stat.st_ctim.tv_sec, stat.st_ctim.tv_nsec};
+#endif
+  }
+  std::pair<time_t, long> stamp_;
   std::optional<std::pair<dev_t, ino_t>> identity_;
   int fd_;
   int64_t size_;
@@ -104,6 +118,8 @@ struct Context {
   int64_t row = 0, payload_row = 0;
   uint32_t filter_rows = 0, filter_offset = 0, advance = 0;
   std::span<uint32_t> matches;
+  size_t slice = 0, saved_offset = 0;
+  bool observe_keys = false;
   bool dictionary_filter = false, fused = false;
   QueryState* io_query = nullptr;
   bool active = false, reading = false;
@@ -119,7 +135,7 @@ struct Context {
 class State final : public ScanState {
  public:
   State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
-        const ScanProjection& projection, std::size_t contexts);
+        const ScanProjection& projection, std::size_t contexts, std::span<const ScanKeyFilter> keys);
   ScanResult Next(QueryState&, std::size_t, uint64_t max_rows, ScanWork&) override;
   std::optional<std::span<const Column>> BorrowOutput(std::size_t, uint32_t) override;
   std::optional<std::span<const Column>> ReadNarrowDecimalOutput(std::size_t, uint32_t) override;
@@ -152,6 +168,9 @@ class State final : public ScanState {
     return !column_terms_[c].empty() && ctx.columns[c].reader.HasDictionaryIds();
   }
   std::pmr::vector<Context> contexts_;
+  SelectedRows* saving_ = nullptr;
+  const SelectedRows* replay_ = nullptr;
+  std::pmr::vector<size_t> saved_columns_{&resource_};
   DecodedPages* pages_ = nullptr;
   bool preserve_storage_;
   std::atomic<std::size_t> next_group_{0};
@@ -170,8 +189,17 @@ struct BoundMetadata {
 };
 
 struct PageReuse {
+  const LocalFile* complete_probe = nullptr;
   std::once_flag opened;
   std::optional<DecodedPages> pages;
+  std::optional<SelectedRows> rows;
+};
+
+struct CoveringRange {
+  size_t column;
+  int64_t low, high;
+  std::atomic<size_t> remaining;
+  ScanPlan::PublishRange publish;
 };
 
 class Plan final : public ScanPlan {
@@ -181,7 +209,7 @@ class Plan final : public ScanPlan {
       : file(std::move(input)), bound(std::make_shared<BoundMetadata>(*file, std::move(ledger), columns)),
         metadata(bound->data) {}
   std::pair<std::shared_ptr<ScanPlan>, std::shared_ptr<ScanPlan>>
-  ReusePagesWith(const ScanPlan& next) const override {
+  ReusePagesWith(const ScanPlan& next, bool complete_semi_probe) const override {
     const auto* peer = dynamic_cast<const Plan*>(&next);
     if (!peer) return {};
     const auto* first = dynamic_cast<const LocalFile*>(file.get());
@@ -194,9 +222,32 @@ class Plan final : public ScanPlan {
     auto writer = std::make_shared<Plan>(*this);
     auto reader = std::make_shared<Plan>(*peer);
     writer->reuse = reader->reuse = std::make_shared<PageReuse>();
+    if (complete_semi_probe) writer->reuse->complete_probe = first;
     writer->save_pages = true;
     writer->cached_columns = std::move(common);
     return {std::move(writer), std::move(reader)};
+  }
+  std::shared_ptr<ScanPlan> ObserveCoveringRange(size_t key, size_t contexts, const ScanPlan& probe,
+                                                size_t probe_key, PublishRange publish) const override {
+    if (metadata.groups.empty() || metadata.groups.size() > contexts || schema().fields.size() < 2) return {};
+    int64_t low = 0, high = 0;
+    for (size_t i = 0; i < metadata.groups.size(); ++i) {
+      const auto& group = metadata.groups[i];
+      const auto bounds = IntegerBounds(group.columns[key], metadata.encodings[key]);
+      // Statistics nominate a short run of contiguous groups. Release requires
+      // proof from the data and definition levels of every group.
+      if (!bounds || group.rows <= 0 || group.rows > 131072 ||
+          Int128(bounds->second) - bounds->first + 1 != group.rows ||
+          (i && Int128(high) + 1 != bounds->first)) return {};
+      if (!i) low = bounds->first;
+      high = bounds->second;
+    }
+    RuntimeFilter bounds(low, high, 0, 0, std::pmr::null_memory_resource());
+    if (probe.NeedsRuntimeFilter(probe_key, bounds)) return {};
+    auto observed = std::make_shared<Plan>(*this);
+    observed->coverage = std::make_shared<CoveringRange>(
+        key, low, high, metadata.groups.size(), std::move(publish));
+    return observed;
   }
   const Schema& schema() const override { return metadata.schema; }
   uint64_t ReductionWorkingBytes(const ScanProjection& projection, std::size_t contexts,
@@ -235,29 +286,64 @@ class Plan final : public ScanPlan {
     return false;
   }
   std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget> budget,
-      const ScanProjection& projection, std::size_t contexts) const override {
-    return std::make_unique<State>(*this, std::move(budget), projection, contexts);
+      const ScanProjection& projection, std::size_t contexts, std::span<const ScanKeyFilter> keys) const override {
+    return std::make_unique<State>(*this, std::move(budget), projection, contexts, keys);
   }
   std::shared_ptr<File> file;
   std::shared_ptr<const BoundMetadata> bound;
   const FileMetadata& metadata;
   std::shared_ptr<PageReuse> reuse;
+  std::shared_ptr<CoveringRange> coverage;
   std::vector<bool> cached_columns;
   bool save_pages = false;
 };
 
 State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
-    const ScanProjection& projection, std::size_t contexts)
+    const ScanProjection& projection, std::size_t contexts, std::span<const ScanKeyFilter> keys)
     : plan_(plan), predicates_(projection.predicates), budget_(std::move(budget)), resource_(budget_),
       selected_(&resource_), output_columns_(&resource_), dictionary_filters_(&resource_), column_terms_(&resource_), contexts_(&resource_),
       preserve_storage_(projection.preserve_storage) {
+  // The grouped build finishes before the probe opens. Reuse compact rows only
+  // when both scans apply exactly the same key test to the same file version.
   if (plan.reuse) {
-    std::call_once(plan.reuse->opened, [&] { plan.reuse->pages.emplace(budget_); });
-    pages_ = &*plan.reuse->pages;
+    const auto* file = dynamic_cast<const LocalFile*>(plan.file.get());
+    const bool candidate = keys.size() == 1 && projection.filters.size() == 1 &&
+        predicates_.empty() && keys.front().filter->sparse_exact() && file && file->Unchanged();
+    auto& reuse = *plan.reuse;
+    if (!reuse.complete_probe) {
+      std::call_once(reuse.opened, [&] { reuse.pages.emplace(budget_); });
+    } else if (plan.save_pages) {
+      if (candidate && std::ranges::find(projection.outputs, projection.filters.front()) != projection.outputs.end() &&
+          std::ranges::all_of(projection.outputs, [&](size_t c) {
+            return plan.cached_columns[c] && plan.schema().fields[c].type != Type::Utf8;
+          })) {
+        try {
+          reuse.rows.emplace(budget_, plan.metadata.groups.size(), *keys.front().filter,
+                             plan.schema().fields[projection.filters.front()], plan.schema(), projection.outputs);
+          saving_ = &*reuse.rows;
+        } catch (const EngineError& e) {
+          if (e.code() != ErrorCode::ResourceLimit) throw;
+        }
+      } else reuse.pages.emplace(budget_);
+    } else if (candidate && reuse.rows && reuse.complete_probe->Unchanged() &&
+               reuse.rows->Matches(*keys.front().filter, plan.schema().fields[projection.filters.front()])) {
+      replay_ = &*reuse.rows;
+    }
+    if (reuse.pages) pages_ = &*reuse.pages;
   }
   const auto& eager = projection.filtering ? projection.filters : projection.outputs;
   selected_.assign(eager.begin(), eager.end());
   eager_columns_ = eager.size();
+  if (replay_) {
+    for (auto c : projection.outputs) {
+      const auto field = replay_->Index(plan.schema().fields[c]);
+      saved_columns_.push_back(field);
+      if (field != SelectedRows::absent && std::ranges::find(selected_, c) == selected_.end())
+        selected_.push_back(c);
+    }
+    // The key must be among the captured output columns to bypass its reader.
+    eager_columns_ = selected_.size();
+  }
   for (auto c : projection.outputs) {
     const auto found = std::find(selected_.begin(), selected_.end(), c);
     output_columns_.push_back(found - selected_.begin());
@@ -449,6 +535,8 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
                                                         bounds->first > binding.filter->high)))
         return {ScanStatus::Skipped, {}, static_cast<uint64_t>(group.rows), group.ordinal};
     }
+    context.observe_keys = plan_.coverage != nullptr;
+    context.slice = 0;
     context.row = context.payload_row = 0;
 #if defined(__APPLE__)
     context.read_ahead = {};
@@ -504,6 +592,18 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
   }
   const auto& group = plan_.metadata.groups[context.group];
   auto cursors = std::span(context.columns);
+  if (context.observe_keys) {
+    const auto& range = *plan_.coverage;
+    // The build is an identity projection. Its key cursor owns this same
+    // page until the ordinary build scan consumes it, including after a yield.
+    const auto slot = output_columns_[range.column];
+    auto status = Prepare(query, context, index, cursors.subspan(slot, 1), work);
+    if (status != ScanStatus::Ready) return {status, {}, 0};
+    context.observe_keys = false;
+    const auto low = IntegerBounds(group.columns[range.column], plan_.metadata.encodings[range.column])->first;
+    if (cursors[slot].reader.ContainsConsecutiveKeys(low, group.rows) &&
+        --plan_.coverage->remaining == 0) range.publish(query, range.low, range.high);
+  }
   auto filters = cursors.first(eager_columns_);
   const bool deferred = work.filter_plan != nullptr;
   auto page_rows = [](auto columns, uint64_t count) {
@@ -511,6 +611,24 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
     return static_cast<uint32_t>(count);
   };
   std::optional<uint32_t> first_match;
+  if (!context.filter_rows && replay_) {
+    const auto& slices = replay_->groups[context.group];
+    while (context.slice < slices.size() && slices[context.slice].end <= context.row) ++context.slice;
+    auto end = context.row + std::min<uint64_t>(max_rows, group.rows - context.row);
+    auto& selected = *work.selection;
+    selected.clear();
+    if (context.slice < slices.size()) {
+      const auto& slice = slices[context.slice];
+      end = std::min<uint64_t>(end, slice.end);
+      auto first = std::lower_bound(slice.positions.begin(), slice.positions.end(), context.row);
+      context.saved_offset = first - slice.positions.begin();
+      for (; first != slice.positions.end() && *first < end; ++first)
+        selected.push_back(*first - context.row);
+    }
+    context.matches = selected;
+    context.filter_rows = end - context.row;
+    context.filter_offset = 0;
+  }
   if (!context.filter_rows) {
     auto eager = deferred ? filters : cursors;
     auto status = Prepare(query, context, index, eager, work);
@@ -766,7 +884,22 @@ ScanOutput State::Hydrate(std::size_t index, uint32_t rows,
   auto& output = context.output;
   output.reserve(output_columns_.size());
   bool compact = true;
-  if (!selection.empty() && selection.size() < rows) {
+  if (replay_) {
+    const auto& slice = replay_->groups[context.group][context.slice];
+    for (size_t i = 0; i < output_columns_.size(); ++i) {
+      if (saved_columns_[i] != SelectedRows::absent) {
+        auto col = slice.columns[saved_columns_[i]];
+        col.offset += context.saved_offset;
+        output.push_back(std::move(col));
+      } else {
+        output.push_back(context.columns[output_columns_[i]].reader.ReadSelected(
+            rows, selection, context.levels, context.indices));
+      }
+    }
+    context.saved_offset += selection.size();
+    return {output, true};
+  }
+  if (!saving_ && !selection.empty() && selection.size() < rows) {
     compact = false;
     for (auto c : output_columns_) {
       if (c >= eager_columns_ && !context.columns[c].reader.CanBorrow(rows)) { compact = true; break; }
@@ -786,6 +919,7 @@ ScanOutput State::Hydrate(std::size_t index, uint32_t rows,
                                 reader.Read(rows, context.levels));
     }
   }
+  if (saving_) saving_->Save(context.group, context.row - rows, rows, selection, output);
   return {output, compact};
 }
 }  // namespace

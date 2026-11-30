@@ -910,3 +910,70 @@ def test_nested_join_defers_later_key_in_rejected_group(tmp_path):
         matched = session.scan_parquet(path).join(first, "k", how="semi")
         rows = pa.table(matched.join(later, "seq").collect())
         assert rows["seq"].to_pylist() == [1, 5, 29]
+
+
+@pytest.mark.skipif(not os.path.exists("/proc/self/io"), reason="Linux read accounting")
+@pytest.mark.parametrize("workers", [1, 4])
+def test_grouped_semi_join_reads_shared_columns_once(tmp_path, workers):
+    path = tmp_path / "fact.parquet"
+    rows = 131072
+    keys = pa.array([None if i % 257 == 0 else i % 512 for i in range(rows)], pa.int32())
+    pq.write_table(pa.table({"key": keys, "qty": range(rows), "price": range(rows)}), path,
+                   compression="NONE", use_dictionary=False, row_group_size=8192, data_page_size=8192,
+                   write_batch_size=256)
+
+    def bytes_read():
+        with open("/proc/self/io") as counters:
+            return int(counters.readline().split()[1])
+
+    with make_runtime(cpu_threads=workers) as runtime, qe.Session(runtime, query_memory_limit="8 MiB") as session:
+        parts = session.from_arrow(pa.table({"key": pa.array([7, None, 7, 35], pa.int32())}))
+        narrow = session.scan_parquet(path, columns=["key", "qty"])
+        wide = session.scan_parquet(path, columns=["price", "key", "qty"])
+        groups = narrow.join(parts, "key", how="semi").group_by("key").agg(qe.col("qty").min().alias("first"))
+        reference_keys = session.from_arrow(pa.table({"key": pa.array([7, 35], pa.int32())}))
+        single = wide.join(reference_keys, "key", how="semi")
+        query = wide.join(groups, "key")
+        before = bytes_read()
+        expected = pa.table(single.collect())
+        one_scan = bytes_read() - before
+        before = bytes_read()
+        actual = pa.table(query.collect())
+        joined = bytes_read() - before
+        assert actual.select(expected.column_names).equals(expected)
+        assert actual["first"].to_pylist() == expected["key"].to_pylist()
+        assert joined < one_scan * 1.1
+
+
+@pytest.mark.parametrize("matches", [False, True])
+def test_grouped_semi_join_corrupt_outer_page(tmp_path, matches):
+    path = tmp_path / "fact.parquet"
+    pq.write_table(pa.table({"k": [1, 73], "qty": [4, 5], "price": [10, 20]}), path,
+                   compression="zstd", use_dictionary=False)
+    corrupt_data_page(path, 0, 2)
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+        parts = session.from_arrow(pa.table({"k": [1, 73] if matches else [2, 71]}))
+        narrow = session.scan_parquet(path, columns=["k", "qty"])
+        groups = narrow.join(parts, "k", how="semi").group_by("k").agg(qe.col("qty").min())
+        joined = session.scan_parquet(path).join(groups, "k")
+        if not matches:
+            assert joined.collect().num_rows == 0
+        else:
+            with pytest.raises(ValueError):
+                joined.collect()
+
+
+@pytest.mark.parametrize(("middle", "expected"), [(1, [11, 11, 13]), (None, [11, 13])])
+def test_filtered_probe_waits_for_build_with_holes(tmp_path, middle, expected):
+    path = tmp_path / "holes.parquet"
+    pq.write_table(pa.table({"k": [1, 3, 2, 2], "flag": [1] * 4, "v": [11, 13, 1, 2]}),
+                   path, row_group_size=2, use_dictionary=False, compression="zstd")
+    corrupt_data_page(path, 1, 2)
+    build_path = tmp_path / "keys.parquet"
+    pq.write_table(pa.table({"k": [1, middle, 3], "v2": [4, 5, 6]}), build_path,
+                   compression="zstd", use_dictionary=False)
+    with make_runtime(cpu_threads=8) as runtime, qe.Session(runtime) as session:
+        # Count and extrema look like a full range, but the middle key is absent.
+        build = session.scan_parquet(build_path)
+        probe = session.scan_parquet(path).filter(qe.col("flag") == 1)
+        assert pa.table(probe.join(build, "k").collect())["v"].to_pylist() == expected
