@@ -458,7 +458,7 @@ def test_outer_join_against_duckdb(workers, how, dtype):
     with duckdb.connect(config={"threads": workers}) as db:
         db.register("l", left)
         db.register("r", right)
-        expected = db.execute(f"""
+        expected = db.sql(f"""
             SELECT lk, l.tag, i, rk, r.tag, j FROM l {how} JOIN r
             ON lk = rk AND l.tag = r.tag AND i < j
             ORDER BY i NULLS LAST, j NULLS LAST

@@ -19,7 +19,7 @@ dev = [
     "pytest==9.1.1",
     "ty==0.0.100",
 ]
-interop = ["pyarrow==26.0.0", "polars==2.0.0", "duckdb==1.5.6"]
+interop = ["pyarrow==26.0.0", "polars==2.0.0", "duckdb==2.0.1"]
 release = ["cibuildwheel==4.3.5", "packaging==26.3", "delocate==0.13.0; sys_platform == 'darwin'"]
 wheel-test = [{include-group = "dev"}, {include-group = "interop"}, "ninja==1.13.2"]
 docs = ["zensical==0.1.1"]

@@ -401,6 +401,7 @@ def run_eval(
         "mode": mode,
         "threads": threads,
         "duckdb_threads": duckdb_threads,
+        "duckdb_package": manifest.get("duckdb_package"),
         "summary": {
             "passed": passed,
             "failed": failed,
@@ -418,7 +419,13 @@ def _print_report(report: dict) -> None:
     s = report["summary"]
     simd_label = s["simd_status"].upper()
     ddb_t = report.get("duckdb_threads")
-    thread_note = f", duckdb_threads={ddb_t}" if ddb_t is not None else ""
+    ddb_pkg = report.get("duckdb_package")
+    ddb_parts: list[str] = []
+    if ddb_pkg:
+        ddb_parts.append(f"duckdb={ddb_pkg}")
+    if ddb_t is not None:
+        ddb_parts.append(f"duckdb_threads={ddb_t}")
+    thread_note = (", " + ", ".join(ddb_parts)) if ddb_parts else ""
     print(
         f"TPC-H Eval (SF={report['scale']}, mode={report['mode']}, "
         f"threads={report['threads']}{thread_note}): "

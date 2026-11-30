@@ -465,3 +465,38 @@ def test_q11_strict_inventory_threshold(tmp_path):
         io_threads=1, memory_limit="64 MiB", query_memory_limit="32 MiB",
     )
     assert result.to_pydict() == {"ps_partkey": [4, 3], "value": [Decimal("99970.00"), Decimal("10.01")]}
+
+
+def test_retime_dataset_rejects_corrupt_and_escaping_tables(tmp_path: Path):
+    from benchmarks.tpch.generate import retime_dataset, sha256_file
+    from benchmarks.tpch.spec import TPCH_TABLES
+
+    tables_dir = tmp_path / "tables"
+    tables_dir.mkdir()
+    tables_info = {}
+    for table in TPCH_TABLES:
+        path = tables_dir / f"{table}.parquet"
+        path.write_bytes(f"table-{table}".encode())
+        tables_info[table] = {"file": f"tables/{table}.parquet", "sha256": sha256_file(path)}
+    manifest = {
+        "scale": "0.01",
+        "threads": 4,
+        "duckdb_package": "1.5.6",
+        "tables": tables_info,
+        "queries": {f"Q{i:02d}": {"query_id": i, "rows": 1} for i in range(1, 23)},
+    }
+    manifest_path = tmp_path / "manifest.json"
+
+    # Mutating a table must fail before DuckDB touches anything.
+    (tables_dir / "lineitem.parquet").write_bytes(b"corrupted")
+    manifest_path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="corrupt table lineitem"):
+        retime_dataset(tmp_path, threads=2, timing_runs=1)
+
+    # Path escaping the dataset directory must be rejected.
+    escape = tmp_path.parent / "outside.parquet"
+    escape.write_bytes(b"outside")
+    manifest["tables"]["lineitem"] = {"file": "../outside.parquet", "sha256": sha256_file(escape)}
+    manifest_path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="escapes dataset dir"):
+        retime_dataset(tmp_path, threads=2, timing_runs=1)
