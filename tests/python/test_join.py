@@ -329,6 +329,35 @@ def test_shared_projection_keeps_unused_expressions_lazy():
     assert result["k"].to_pylist() == [1, 2]
 
 
+def test_shared_one_shot_filter_below_pruned_projection():
+    from decimal import Decimal
+
+    batch = pa.record_batch({"k": [0, 1, 2]})
+    reader = pa.RecordBatchReader.from_batches(batch.schema, [batch])
+    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        filtered = session.from_arrow(reader).filter(qe.col("k") > 0)
+        overflow = qe.lit(Decimal("9" * 38)) + Decimal("1")
+        projected = filtered.select("k", overflow.alias("unused"))
+        left = projected.select("k")
+        right = projected.select("k")
+        result = pa.table(left.join(right, "k", how="semi").collect())
+    assert result.to_pydict() == {"k": [1, 2]}
+
+
+def test_shared_projection_preserves_validity_only_count():
+    from decimal import Decimal
+
+    values = pa.array([Decimal("9" * 38), None, Decimal("0")], pa.decimal128(38, 0))
+    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        rows = session.from_arrow(pa.record_batch({"v": values}))
+        projected = rows.select((qe.col("v") + Decimal("1")).alias("v"))
+        left = projected.select(qe.col("v").count().alias("a"))
+        right = projected.select(qe.col("v").count().alias("b"))
+        assert pa.table(left.collect()).to_pydict() == {"a": [2]}
+        result = pa.table(left.join(right, how="cross").collect())
+    assert result.to_pydict() == {"a": [2], "b": [2]}
+
+
 @pytest.mark.parametrize("workers", [1, 8])
 def test_nested_shared_stream_retains_arrow_results(workers):
     batches = [pa.record_batch({"k": [i, None], "v": [f"row-{i}", None]}) for i in range(64)]

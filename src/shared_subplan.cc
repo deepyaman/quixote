@@ -59,41 +59,53 @@ bool NeedsValues(const QueryData& parent, const QueryData& child) {
     if (!reads_file && IsNonThrowingScanExpr(*expr)) return true;
     if (!reduces_rows) return false;
     if (std::ranges::find(next.keys, expr) != next.keys.end()) return true;
-    return std::ranges::any_of(next.values, [&](const auto& value) { return value->left == expr; });
+    // A fused Count can read validity without evaluating the arithmetic.
+    return std::ranges::any_of(next.values, [&](const auto& value) {
+      return value->left == expr && (value->op != Op::Count || IsNonThrowingScanExpr(*expr));
+    });
   });
 }
 
 class SharedPlanner {
  public:
-  void Visit(const QueryData& node, const QueryData* parent = nullptr) {
-    auto& use = uses_[&node];
-    if (use.first_parent) {
-      if (!use.share && (NeedsValues(*use.first_parent, node) || NeedsValues(*parent, node))) {
-        use.share = true;
-        has_shared_work = true;
-      }
+  void Visit(const QueryData& node) {
+    if (!uses_.try_emplace(&node).second) {
+      has_repeated_node = true;
       return;
     }
-    use.first_parent = parent;
     // A streaming limit may stop its inputs before their first read, or
     // after a prefix of an unbounded stream. Keep those pipelines pull-based.
     if (node.plan->row_limit &&
         (!*node.plan->row_limit || !node.left || node.left->plan->order.empty()))
       streaming_limit = true;
+    if (node.left) Visit(*node.left);
+    if (node.right) Visit(*node.right);
     if (node.right && node.left->input->scan && !node.left->plan->upstream &&
         !node.left->plan->aggregate && (node.input->join->type == JoinType::Inner ||
         node.input->join->type == JoinType::LeftSemi)) {
       // A keyed probe may use a different filter in each branch. Preserve
       // access to Parquet even if the common prefix contains a projection.
       for (auto probe = node.left.get(); probe; probe = probe->left.get())
-        uses_[probe].probe = true;
+        uses_.at(probe).probe = true;
     }
-    if (node.left) Visit(*node.left, &node);
-    if (node.right) Visit(*node.right, &node);
     order_.push_back(&node);
   }
 
   JoinChild Build() {
+    // Visit consumers first. A materialized producer reads each input once,
+    // while a fused node passes all of its readers through to its inputs.
+    uses_.at(order_.back()).readers = 1;
+    for (auto it = order_.rbegin(); it != order_.rend(); ++it) {
+      const auto& node = **it;
+      auto& use = uses_.at(&node);
+      use.share = use.readers > 1 && !use.probe && use.needs_values && HasSharedWork(node);
+      for (const auto* input : {node.left.get(), node.right.get()}) {
+        if (!input) continue;
+        auto& upstream = uses_.at(input);
+        upstream.readers = std::min(2, upstream.readers + (use.share ? 1 : use.readers));
+        upstream.needs_values = upstream.needs_values || NeedsValues(node, *input);
+      }
+    }
     for (const auto* node : order_) {
       auto& use = uses_.at(node);
       JoinChild result{node->input, node->plan};
@@ -113,7 +125,7 @@ class SharedPlanner {
           result.plan = std::make_shared<BoundPlan>(node->bind(*parent.plan));
       }
       const auto& plan = *node->plan;
-      if (use.share && !use.probe && HasSharedWork(*node)) {
+      if (use.share) {
         auto shared = std::make_shared<SharedResult>();
         shared->output->internal_sink = true;
         producers.push_back({result.input, result.plan, shared});
@@ -124,12 +136,12 @@ class SharedPlanner {
     }
     return uses_.at(order_.back()).result;
   }
-  bool streaming_limit = false, has_shared_work = false;
+  bool streaming_limit = false, has_repeated_node = false;
   std::vector<SharedProducer> producers;
  private:
   struct Use {
-    const QueryData* first_parent = nullptr;
-    bool share = false, probe = false;
+    int readers = 0;
+    bool needs_values = false, share = false, probe = false;
     JoinChild result;
   };
   std::unordered_map<const QueryData*, Use> uses_;
@@ -142,7 +154,7 @@ PreparedPipeline PrepareQuery(const QueryData& data, std::shared_ptr<OutputState
   if (data.input->join) {
     SharedPlanner planner;
     planner.Visit(data);
-    if (planner.has_shared_work && !planner.streaming_limit) {
+    if (planner.has_repeated_node && !planner.streaming_limit) {
       auto root = planner.Build();
       if (!planner.producers.empty())
         return MakePipeline(root.input, root.plan, std::move(output), collect, contexts, limit,
