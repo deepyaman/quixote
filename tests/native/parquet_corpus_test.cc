@@ -15,6 +15,8 @@
 #include <fstream>
 #include <iostream>
 #include <sstream>
+#include <stdlib.h>
+#include <unistd.h>
 
 namespace {
 // Cancellation arrives after the first blocking read or available cached prefix.
