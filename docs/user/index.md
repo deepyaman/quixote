@@ -1,31 +1,35 @@
 # Quixote
 
-Quixote runs queries on Arrow data and local Parquet files. Build a query in
-Python or C++, filter rows, select columns, compute sums or counts, then return
-Arrow results or write Parquet. Query execution runs in C++.
+Quixote runs queries on Arrow data and local Parquet files. Build the query in
+Python or C++, then collect the result, stream its batches or write a Parquet file.
 
 ## Start here
 
-1. [Install Quixote](installation.md) from a candidate wheel or source.
+1. [Install Quixote](installation.md) from source or a candidate wheel.
 2. Run the [Python](python.md) or [C++](cpp.md) quickstart.
-3. [Read and write Parquet](parquet.md) with a complete working example.
-
-The Python distribution is `quixote-engine`; the import is `quixote`. It is not
-published on PyPI yet. Python wheels include Parquet and need no compiler.
-PyArrow and Polars are optional ways to supply or consume Arrow data.
+3. [Read and write Parquet](parquet.md).
 
 ## Current scope
 
-The alpha supports int64, boolean, Date32 and decimal128 columns, including
-nulls. Queries support filtering, projection, scalar/grouped sum and count,
-joins, stable sorting and limits. You can continue a query after aggregation and choose collection
-or streaming for its results.
+The query engine supports nullable Int32, Int64, Float64, Boolean, Date32,
+Decimal128 and Utf8 columns.
 
-APIs may change. SQL, spilling, strings and floating point are
-not implemented. The TPC-H example covers exact decimal Q6. The
-[Parquet matrix](parquet.md#supported-files) lists file support;
-[behavior and limits](semantics.md) covers nulls, ownership and memory.
+- Filter rows, select columns and compute expressions.
+- Compute sum, count, average, minimum and maximum across all rows or by group.
+  Use the grouped result in another query, for example to filter by a total.
+- Join two queries with an inner, left, semi, anti or cross join. An optional
+  filter on fields from both sides determines which candidate pairs match.
+- Sort rows by one or more keys and limit the result. Sorting preserves the
+  input order of rows with equal keys.
 
-For coding agents, start with [llms.txt](llms.txt), or read the
-[complete guide as text](llms-full.txt). These exports include the same examples
-as the pages above.
+The standalone [Parquet reader and writer](parquet.md#supported-files) support
+plain, dictionary and delta encodings. Scans can skip row groups, filter
+dictionary IDs and use runtime filters from joins.
+
+The current APIs have no SQL parser, nested types, window functions, right or
+full outer joins, or disk spilling. The Python distribution, `quixote-engine`,
+has no PyPI release yet. See [behavior and limits](semantics.md) for type,
+ordering and memory rules. The source checkout includes Python query plans for
+TPC-H Q1 through Q22 in `benchmarks/tpch/`.
+
+Download the [page index](llms.txt) or the [complete guide with examples](llms-full.txt).

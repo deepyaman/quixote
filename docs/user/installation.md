@@ -1,70 +1,48 @@
 # Installation
 
-The candidate distribution is `quixote-engine`, imported as `quixote`. It is not
-published on PyPI yet. Install a supplied candidate wheel in an
-isolated environment; `uv pip install quixote` would select an unrelated web
-framework. Do not install both distributions in the same environment.
+Install `quixote-engine` and import it as `quixote`. The engine has no PyPI
+release yet. Use an isolated environment because the unrelated `quixote`
+distribution uses the same import name.
 
 ## Python wheel
 
+Choose a candidate wheel that matches your interpreter and platform. Candidates
+target regular CPython 3.11 through 3.14 on Linux x86-64 (manylinux 2.28) and
+Apple Silicon (macOS 15 or later). Each candidate bundle identifies the source
+revision it contains. To use features added since that revision, build from
+the current source.
+
+Replace the wheel path below with the actual filename. The engine wheel needs
+no compiler. PyArrow supplies the Arrow data for the Python examples.
+
 ```sh
 uv venv .venv --python 3.14
-uv pip install --python .venv/bin/python /path/to/quixote-candidate.whl
+uv pip install --python .venv/bin/python /path/to/quixote-candidate.whl pyarrow==26.0.0
 uv run --no-project --python .venv/bin/python python -I -c 'import quixote; print(quixote.__version__)'
 ```
 
-Use the wheel's actual filename in place of the example path. No compiler is
-needed. The candidate matrix covers regular CPython 3.11–3.14:
-
-| Platform | Candidate target | Execution qualification |
-| --- | --- | --- |
-| Linux x86-64 | manylinux 2.28 | Repaired wheels tested in glibc 2.28 |
-| Apple Silicon | macOS 15.0+ arm64 (Sequoia) | Repaired wheels tested natively on macOS 15.8.2 |
-
-macOS 15 is the minimum supported target. Windows, Linux ARM, Intel Mac, free-threaded Python
-and Python 3.15 are not qualified. These are development candidates, not a final
-alpha release. Check the supplied qualification receipt for the exact source and
-execution results.
-
-The `quixote-alpha-candidate` artifact from a successful Wheel candidates CI run
-bundles all eight wheels, both C++ SDKs, examples and this guide. Its `README.md`
-gives commands to install from the bundle without a package index.
-
-For the Python quickstart, add the optional consumer:
-
-```sh
-uv pip install --python .venv/bin/python pyarrow==26.0.0
-```
-
-Polars 2.0.0 is also tested as a consumer. Neither library supplies execution
-kernels to Quixote.
+The `quixote-alpha-candidate` artifact from a successful Wheel candidates CI
+run contains the wheels, C++ SDKs, examples and matching guide. Its README
+gives offline installation commands.
 
 ## Python from source
 
-If you do not have a wheel, use a source checkout or unpacked source
-archive. You need uv and a C/C++20 compiler. Run from the project root:
+From a checkout or unpacked source archive, use uv and a C11/C++20 toolchain:
 
 ```sh
 uv venv .venv --python 3.14
-uv pip install --python .venv/bin/python .
-uv pip install --python .venv/bin/python pyarrow==26.0.0
+uv pip install --python .venv/bin/python . pyarrow==26.0.0
 uv run --no-project --python .venv/bin/python python -I examples/getting_started.py
-uv run --no-project --python .venv/bin/python python -I examples/parquet_roundtrip.py
 ```
 
-The build installs CMake, Ninja and Python build tools in an isolated build
-environment as needed. The first example returns total **36** and rows **3**.
-The second writes temporary Parquet files, filters out a null, and returns
-`{"id": [1, 3], "value": [10, 30]}`.
+The quickstart prints a total of 36 for three rows. The build installs CMake,
+Ninja and the Python build tools in an isolated environment as needed.
 
 ## C++ SDK
 
-Use a supplied SDK prefix with CMake 3.28+, Ninja and a C++20 toolchain. The
-libraries are PIC static archives; build the application with a compatible C++
-standard library. There is no stable C++ ABI promise during the experimental phase.
-The core needs the platform's C/C++ runtimes and threads, not libarrow or Python.
-
-To build/install an SDK from a source distribution:
+Use the supplied SDK with CMake 3.28 or later and a compatible C++20 toolchain.
+The SDK contains static libraries. Its C++ ABI can change between revisions.
+To build the SDK from source with Parquet support:
 
 ```sh
 cmake -S . -B build/sdk -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -73,18 +51,19 @@ cmake --build build/sdk --parallel 4
 cmake --install build/sdk --prefix "$PWD/prefix" --component Development
 ```
 
-Apple source builds default to macOS 15 and reject lower targets. Parquet carries
-its private static Zstd/Thrift implementation; no external codec prefix is needed.
-Follow the [C++ quickstart](cpp.md) to consume the installed prefix.
+Pass the installed prefix to CMake as `CMAKE_PREFIX_PATH` when building the C++ quickstart. The core and Arrow C
+interchange targets work without libarrow or Python. The Parquet target includes
+its private Zstd and Thrift dependencies.
 
 ## Optional native components
 
-The standard wheel uses the plain CPU pool. Shared oneTBB is a separate native
-build choice (`QUIXOTE_BUILD_TBB=ON`), not a required wheel dependency. Request
-CMake component `tbb` and link `Quixote::tbb`; Python builds that enable it accept
-`Runtime(cpu_executor="tbb")`.
+| Build option | CMake component | Link target | Use |
+| --- | --- | --- | --- |
+| `QUIXOTE_BUILD_PARQUET=ON` | `parquet` | `Quixote::parquet` | Read and write local Parquet files |
+| `QUIXOTE_BUILD_TBB=ON` | `tbb` | `Quixote::tbb` | Use shared oneTBB in place of the default thread pool |
+| `QUIXOTE_BUILD_ARROW_ADAPTER=ON` | `arrow_adapter` | `Quixote::arrow` | Use Apache Arrow C++ RecordBatch and reader objects |
 
-The official Arrow C++ adapter is another separate choice
-(`QUIXOTE_BUILD_ARROW_ADAPTER=ON`). Request CMake component `arrow_adapter` and
-link `Quixote::arrow`. It requires an official Arrow SDK. Arrow C Data/C Stream
-interchange works without this adapter.
+Request installed components with `find_package`, for example
+`find_package(Quixote CONFIG REQUIRED COMPONENTS parquet)`. TBB and the Arrow
+adapter require their respective libraries. Python builds with TBB enabled
+accept `Runtime(cpu_executor="tbb")`.

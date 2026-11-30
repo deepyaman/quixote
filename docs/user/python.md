@@ -1,88 +1,44 @@
 # Python
 
-Install a candidate wheel and the optional PyArrow consumer as described in
-[installation](installation.md). This complete example is also supplied as
-`examples/getting_started.py` in the source distribution:
+With Quixote and PyArrow installed, run `examples/getting_started.py`
+to filter a nullable Arrow column, compute a total and stream the selected values.
 
 ```python
 --8<-- "examples/getting_started.py"
 ```
 
-The result is `{"total": [36], "rows": [3]}`. The null and the value 600 do not
-pass the filter. The streamed values are 11, 12 and 13; retained results remain
-valid after closing the session and runtime.
+The filter keeps 1, 2 and 3. Adding 10 gives 11, 12 and 13, for a total of 36.
+The example reads the result after the session and runtime close.
 
-`from_arrow()` imports an object implementing `__arrow_c_array__` or
-`__arrow_c_stream__`. Inputs must remain immutable. Array inputs can execute
-repeatedly; a stream input accepts one admitted execution. PyArrow 26 Tables use
-the stream interface: import the table again for a second execution. Copying or
-modifying its existing query does not reset the cursor. Result/Batch objects use
-the same standard capsules for consumers:
-`pa.table(result)`, `pa.record_batch(batch)` or `polars.from_arrow(result)`.
+## Group and sort
 
-## Query composition
-
-Each query call returns a new plan. Rows are processed when you call
-`collect()`, `stream()` or `sink_parquet()`. Fields and types are checked before
-execution. `query.schema` inspects output fields and `query.explain()` describes
-the plan without pulling input batches. Parquet scan construction reads file
-metadata.
+To find the two regions with the highest average sale, group by region and sort
+the averages. The second sort key breaks ties by region name.
 
 ```python
-import pyarrow as pa
-import quixote as qe
-
-with qe.Runtime() as runtime, qe.Session(runtime) as session:
-    grouped = session.from_arrow(pa.record_batch({
-        "key": [1, 1, 2], "value": [10, None, 30],
-    })).group_by("key").agg(
-        qe.col("value").sum().alias("total"),
-        qe.count_rows().alias("rows"),
-    )
-    finished = grouped.filter(qe.col("total") > 20).select("key", "total").limit(1)
-    result = finished.collect()
-assert pa.table(result).to_pydict() == {"key": [2], "total": [30]}
+--8<-- "examples/grouped_averages.py"
 ```
 
-Group order is unspecified. You can filter, select, sort, limit or aggregate again
-after a grouped result. Operations run in their written order: limit then
-filter can return fewer rows than filter then limit.
+You can also filter, select or aggregate again after grouping. Operations run
+in their written order. Filtering before a limit can give a different result
+from limiting before the filter.
 
-Use `grouped.sort("total", descending=True).limit(10)` for the largest totals.
-For multiple keys, pass column names as positional arguments and one direction
-per key: `query.sort("key", "total", descending=[False, True])`.
-Sorting consumes all input before output; see [limits](semantics.md).
+## Build and run a query
 
-Use `&`, `|` and `~` with parenthesized comparisons; Python `and`, `or`, `not`
-and chained comparisons cannot build expression trees. Use `datetime.date` and
-`decimal.Decimal` literals for dates and exact decimals, not floats.
+- Use `session.from_arrow()` with an Arrow C Array or C Stream producer. A
+  PyArrow RecordBatch can run repeatedly. Import a PyArrow Table again for a
+  separate execution because it supplies a single-use stream.
+- Pass names or expressions to `select()`. Use `qe.col("amount")` to refer to a
+  column and `.alias("name")` to name an output. Use `datetime.date` and
+  `decimal.Decimal` for date and exact decimal literals.
+- Combine parenthesized comparisons with `&`, `|` and `~`.
+- Read `query.schema` or call `query.explain()` to inspect a plan before
+  execution. Call `collect()`, `stream()` or `sink_parquet()` to execute it.
+- Read a collected result with `pa.table(result)` or `polars.from_arrow(result)`.
+  To read incrementally, use `with query.stream() as stream:` and pass each
+  batch to `pa.record_batch(batch)`. The context manager closes the stream
+  even if you stop early.
 
-## Public API
-
-| Names | Operations |
-| --- | --- |
-| `Runtime` | `cpu_threads`, `io_threads`, `memory_limit`, `cpu_executor`; `stats()`, `close()`, context manager |
-| `Session` | `from_arrow()`, `scan_parquet(path, columns=...)`, `cancel()`, `close()`; default `query_memory_limit` |
-| `Query` | `schema`, `explain()`, `filter()`, `select()`, `group_by()`, `join()`, `sort()`, `limit()`, `collect()`, `stream()`, `sink_parquet()` |
-| `GroupedQuery` | `agg(*expressions)` reduces each group. Call `agg()` for distinct keys. |
-| `Expr` | `+`, `-`, `*`, `/`, unary `-`, comparisons, `&`, `|`, `~`; `is_null()`, `is_not_null()`, `cast(type)`, `year()`, `is_in()`, `starts_with()`, `ends_with()`, `contains()`, `like()`, `substr()`, `sum()`, `avg()`, `min()`, `max()`, `count()`, `alias()` |
-| `col`, `lit`, `if_else`, `count_rows` | Column references, typed literals, conditional values, row count |
-| `Result` | `num_rows`, `schema`, repeatable `iter_batches()`, Arrow C Stream export |
-| `Stream` | `schema`, single-consumer iteration, `close()`, context manager, Arrow C Stream export |
-| `Batch` | `num_rows`, `schema`, Arrow C Array export |
-| `Schema`, `Field` | Immutable field/metadata descriptors; field `name`, `type`, `nullable` |
-| `Type`, `TypeId` | `Type.int32`, `.int64`, `.float64`, `.utf8`, `.boolean`, `.date32`, `.decimal128(precision, scale)`; `id`, `precision`, `scale` |
-| `ResourceLimitError`, `CancelledError` | Budget failures (`MemoryError` subclass) and cancellation (`RuntimeError` subclass) |
-| `__version__` | Installed native/package version |
-
-`select()` accepts column-name strings or expressions. Metadata is a tuple of
-byte key/value pairs. Typed stubs and `py.typed` ship with the wheel.
-
-`collect()` and `stream()` accept `memory_limit` and `max_contexts`; the latter
-limits execution contexts, not additional CPU threads. Use `max_contexts=1` for
-a sequential control. Byte limits accept integers or strings such as `"64 MiB"`.
-
-Close a partially consumed stream with `with query.stream() as stream:` or
-`stream.close()`. Ctrl-C is polled during execution, cancels/drains accepted work
-and raises `KeyboardInterrupt`. `session.cancel()` affects that session's active
-queries. See [semantics](semantics.md) for ownership and budget behavior.
+Set `memory_limit` on an execution to override the session's query budget.
+Byte limits accept integers or strings such as `"64 MiB"`. Set `max_contexts=1`
+to run with one execution context. The wheel includes typed Python signatures.

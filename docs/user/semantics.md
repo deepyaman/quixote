@@ -2,33 +2,31 @@
 
 ## Values and reductions
 
-**An empty/all-null sum returns null, unlike Polars' zero.** Counts return zero.
-Scalar reductions return one row on empty input; grouped aggregation returns no
-groups. `count()` counts non-null values, including false; `count_rows()` counts
-all selected rows.
+On empty input, a scalar aggregate returns one row and a grouped aggregate
+returns no groups. Sum, average, minimum and maximum ignore nulls and return
+null when there are no non-null values. `count()` counts non-null values,
+including false. `count_rows()` counts every selected row. Both counts return
+zero on empty input.
 
 | Type | Operations and limits |
 | --- | --- |
-| Int32 | Arithmetic wraps modulo 2³². Sum returns Int64. |
-| Float64 | Numeric arithmetic, comparisons and reductions. All NaNs compare equal and sort after numbers in ascending order. |
-| Utf8 | Bytewise comparisons, sorting, grouping, min, max and count. |
-| Int64 | Arithmetic/sum wrap modulo 2⁶⁴ and interpret the bits as signed int64 |
-| Boolean | Comparisons, null tests, three-valued `&`/`|`/`~`, grouping/counts |
-| Date32 | Signed days since 1970-01-01; comparisons, grouping/counts, no date arithmetic/sum |
-| Decimal128 | Precision 1–38, scale 0–precision; exact arithmetic/comparisons/sum/count, no decimal grouping keys |
+| Int32, Int64 | Addition, subtraction, multiplication and negation wrap at the input width. Integer sums return Int64. |
+| Float64 | Arithmetic, comparisons and reductions. NaNs compare equal to each other and sort after numbers in ascending order. |
+| Utf8 | Bytewise comparisons, sorting, grouping and string operations. |
+| Boolean | Equality, null tests and three-valued logic. |
+| Date32 | Signed days since 1970-01-01. Supports comparisons and year extraction. |
+| Decimal128 | Precision 1 to 38 and scale 0 to precision. Supports exact addition, subtraction and multiplication. |
 
-Decimal operations derive precision/scale and fail on overflow; sum uses
-precision 38 and preserves the input scale. There are no implicit numeric casts.
-Division and average return Float64. Average, min and max ignore nulls and
-return null for an empty or all-null input. Use `cast(type)` to convert numeric
-operands explicitly. Reducing the scale truncates toward zero.
+Division and average return Float64. Decimal sum uses precision 38 and keeps
+the input scale. Decimal arithmetic raises an error if the exact result of an
+addition, subtraction or multiplication overflows. Use `cast(type)` to convert
+between numeric types. Reducing a decimal's scale truncates toward zero.
 
 Arithmetic and comparisons with a null return null. Filters keep only true,
 non-null values.
-`false & null` is false and `true | null` is true; the other value/null cases
-remain null. Boolean operations evaluate both arguments. A decisive boolean
-does not suppress an arithmetic failure in the other argument; null tests also
-preserve such failures.
+`false & null` is false and `true | null` is true. Other combinations with null
+return null. Boolean operations evaluate both arguments, so an error in either
+argument can fail the query.
 
 `if_else(condition, yes, no)` selects `yes` for true and `no` for false or null.
 Decimal branches use a common scale and can include integer literals. A selected
@@ -51,22 +49,24 @@ and mixed scalar/reduction projections are errors.
 
 `sort("key", "other", descending=[False, True])` orders rows by named columns.
 Equal keys keep incoming order. Nulls come last by default in either direction;
-use `nulls_first=True` to put them first. Sorting consumes all input before
-producing output. Its index and engine-owned buffers must fit the query budget;
-foreign Arrow buffers retain the usual imported-buffer accounting. There is no spill or
-top-k optimization; `sort(...).limit(n)` still sorts the whole input.
+use `nulls_first=True` to put them first. With a positive limit immediately
+after the sort, Quixote scans all rows but keeps only the best candidates and
+the batches they reference. Both limited and full sorts must fit their working
+state in memory.
 
 ## Joining queries
 
 Both inputs must come from the same session. Use `left.join(right, on="id")`
 for shared key names, or pass `left_on` and `right_on` for different names.
-Lists match keys in order. Join keys support Int32, Int64, Float64, Utf8, Boolean, Date32 and Decimal128. Key types must agree. A null in any key prevents a match.
+For composite keys, list the columns in matching order. All seven query types
+can serve as join keys. Corresponding types must agree. A null in any key
+prevents a match.
 
 The default inner join returns every matching pair. A left join also returns
 each unmatched left row with null right fields. Both retain all input columns.
 Right fields that share a left name get `suffix` (default `"_right"`).
-The resulting names must be unique. A cross join takes no keys and returns
-every pair. The right input and its index must fit in working memory.
+The resulting names must be unique. A cross join takes no keys and considers
+every pair. The join build state must fit in the query budget.
 
 Use `how="semi"` to keep left rows with a match or `how="anti"` to keep
 those without one. The optional `filter` expression sees fields from both
@@ -106,14 +106,15 @@ buffers and results that have not been handed to the caller.
 - A slice keeps its entire backing allocation alive; two views of the same
   allocation count it once.
 
-The runtime's `memory_limit` controls which queries can start. A query reserves
-its full working budget at admission. A request fails immediately if its budget
+The runtime's `memory_limit` controls which queries can start. Most queries
+reserve their full working budget. A scalar aggregate over a Parquet scan can
+reserve less. A request fails immediately if its budget
 exceeds the runtime limit, or if results you still hold leave too little space.
 Release those results and retry. If active queries are the blocker, it may wait.
 Smaller fitting queries can pass a larger waiting query.
 
 An admitted stream keeps progressing even if the results you hold grow beyond
-the runtime limit. **The runtime limit is not a cap on process memory.** Imported
+the runtime limit. Process memory can exceed the runtime limit. Imported
 Arrow data, some metadata, adapter/codec allocations and allocator overhead are
 outside the working budget. The engine does not spill data to disk. A large
 page, dictionary or group table can exhaust the budget even when streaming.
@@ -140,5 +141,5 @@ release all exported objects.
 | A query exceeds its budget | Use streaming for a large output, or increase the query budget and runtime limit together. Streaming still needs enough working memory for pages and group tables. |
 | A second query cannot start while you hold results | Release unneeded results and retry. Raising the runtime limit allows more admission space. |
 | An imported stream cannot run a second time | Import the producer again. A PyArrow RecordBatch input is repeatable; an imported Table uses its one-shot stream interface. |
-| A Parquet field is unsupported | Select supported numeric/date fields with `columns=[...]`; see the [file matrix](parquet.md#supported-files). |
+| A Parquet field is unsupported | For a flat schema, pass `columns=[...]` with only the fields you need. Nested schemas cannot be read. |
 | Output already exists | Choose another path or explicitly pass `overwrite=True`. Failed writes preserve the existing destination. |

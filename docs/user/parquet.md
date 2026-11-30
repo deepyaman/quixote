@@ -1,88 +1,78 @@
 # Parquet
 
-The default Python wheel includes the standalone reader/writer. In C++, link the
-SDK's `Quixote::parquet` component and include `<quixote/parquet.h>`.
+The standard Python build includes the standalone Parquet reader and writer.
+In C++, link `Quixote::parquet` and include `<quixote/parquet.h>`.
 
 ## Read, query and write
 
-This complete example creates its own input, filters it, writes a second file
-and reads the result. It cleans up its temporary files when finished.
-The source distribution supplies it as `examples/parquet_roundtrip.py`:
+Run `examples/parquet_roundtrip.py` to write a file, filter out null values and
+save the matching rows. It reads back IDs 1 and 3 with values 10 and 30.
 
 ```python
 --8<-- "examples/parquet_roundtrip.py"
 ```
 
-Expected result: `{"id": [1, 3], "value": [10, 30]}`. PyArrow supplies the input
-array and displays the output; Quixote reads, queries and writes the files.
+`session.scan_parquet(path, columns=["x", "y"])` reads the footer and exposes
+those fields in that order. Include fields used by filters as well as outputs.
+Omit `columns` to select every field. Use `columns=[]` to count rows without
+reading value columns. Keep the local file unchanged while its queries exist.
 
-For your own file, use `session.scan_parquet("input.parquet", columns=["x"])`
-inside a live session. Keep the input unchanged while the query exists. Write
-with `query.sink_parquet("output.parquet")`. An existing destination is an
-error unless you explicitly pass `overwrite=True`.
+`query.sink_parquet(path)` writes row groups without collecting the whole
+result. The defaults are Zstd compression, 131072 rows per group and 8192 rows
+per page. Set `compression="uncompressed"` for uncompressed pages. Set
+`row_group_rows` and `page_rows` to positive sizes with at least as many rows
+per group as per page. The writer closes the temporary file before publishing
+it. To replace an existing destination, pass `overwrite=True`.
 
-`columns=None` selects every field. An explicit list defines order and can omit
-unsupported flat fields in a wider schema. Every expression's input column must
-be selected. `columns=[]` preserves row counts without reading value columns.
+In C++, use `ScanParquet(session, path, columns)` and
+`WriteParquet(query, path, write_options, execution_options)`.
 
 ## Supported files
 
-| File feature | Reader | Writer |
+Use a flat schema. The reader can omit an unsupported flat field, such as a
+Boolean, when you select other fields. A nested or repeated field anywhere in
+the schema prevents the scan.
+
+| Feature | Reader | Writer |
 | --- | --- | --- |
-| Flat signed Int32, Int64, Float64, Utf8, Date32 | Required/optional | Nullable output |
-| Decimal128 | INT32, INT64, fixed byte widths 1–16 with valid annotations | Exact decimal output |
-| PLAIN / dictionary | Supported, including transitions | PLAIN or dictionary for Int32, Float64 and Utf8 |
-| DELTA_BINARY_PACKED | INT32/INT64 storage, including dates/decimals | Adaptive integer encoding |
+| Int32, Int64, Float64, Utf8, Date32 | Required or optional fields | Preserves field nullability |
+| Decimal128 | Annotated INT32, INT64 or fixed-length bytes (1 to 16) | Chooses physical storage by precision |
+| PLAIN and dictionary | Reads both, including dictionary fallback | PLAIN for all supported types. Dictionary for Int32, Float64 and Utf8 when smaller |
+| DELTA_BINARY_PACKED | INT32 and INT64 storage, including dates and integer-backed decimals | Can choose delta for integer storage |
+| DELTA_BYTE_ARRAY and DELTA_LENGTH_BYTE_ARRAY | Utf8 | Can choose either for Utf8 |
 | Data pages | V1 and V2 | V2 |
-| Compression | Uncompressed, Zstd | Uncompressed, Zstd |
-| DELTA_BYTE_ARRAY / DELTA_LENGTH_BYTE_ARRAY | UTF-8 strings | Adaptive string encoding |
-| Booleans, nested values | Unsupported selected columns | Unsupported |
-| Encryption, external column files, other codecs | Unsupported | Unsupported |
+| Compression | Uncompressed or Zstd | Uncompressed or Zstd |
 
-There is no statistics-based skipping. Filtering can avoid hydrating discarded
-payload values, but it does not promise to avoid reading/decompressing their
-pages. A large compressed page or dictionary can exceed the query budget.
+The writer requires at least one output field. Neither direction supports
+Boolean values, encryption or external column files for the columns it processes.
 
-`sink_parquet()` accepts `compression="zstd"` or `"uncompressed"`,
-`row_group_rows=131072`, `page_rows=8192`, `overwrite=False`, and the normal
-`memory_limit`/`max_contexts` overrides. Values must be positive where applicable.
-It writes bounded groups without first collecting the full result. Completion
-includes footer and close; publication atomically installs the completed file.
-Failure/cancellation removes the temporary output and leaves an existing
-destination intact. Completion is not an fsync durability guarantee.
+## When a scan can skip data
 
-C++ equivalents are `ScanParquet(session, path, columns)` and
-`WriteParquet(query, path, write_options, execution_options)`.
+- Row-group null counts and usable min/max bounds can rule out entire groups
+  before the scan reads their pages. For example, a date range can exclude a
+  group whose latest date is too early. The scan does not use Float64 min/max
+  bounds or page-level statistics. Quixote's writer omits row-group statistics.
+- On dictionary-encoded Utf8 pages, the scan can test dictionary entries for
+  equality, membership or a string pattern and filter rows by dictionary ID.
+  It can still evaluate the predicate when a later page uses plain encoding.
+- Inner and semi joins on Int32, Int64 or Date32 keys can pass a runtime
+  filter from the right input to the left scan. The scan can skip groups
+  outside the key range and discard rows before reading other columns.
 
-## Exact TPC-H Q6
+A surviving row may still require reading and decompressing a whole page.
+A large page or dictionary can exceed the query's memory budget.
 
-Quixote can read the needed numeric/date columns from an ordinary wide lineitem
-file, omitting its strings. The source distribution includes
-`examples/tpch/q6.py`; its query is:
+## Run TPC-H Q6
 
-```python
-import datetime as dt
-from decimal import Decimal
+From the source tree, run the shipped query on the small lineitem fixture:
 
-query = session.scan_parquet("lineitem.parquet", columns=[
-    "l_shipdate", "l_quantity", "l_extendedprice", "l_discount",
-])
-selected = query.filter(
-    (qe.col("l_shipdate") >= dt.date(1994, 1, 1))
-    & (qe.col("l_shipdate") < dt.date(1995, 1, 1))
-    & (qe.col("l_discount") >= Decimal("0.05"))
-    & (qe.col("l_discount") <= Decimal("0.07"))
-    & (qe.col("l_quantity") < Decimal("24"))
-)
-revenue = selected.select(
-    (qe.col("l_extendedprice") * qe.col("l_discount")).sum().alias("revenue"),
-)
-print(pa.table(revenue.collect()))
+```sh
+uv run --no-sync python examples/tpch/q6.py tests/fixtures/tpch_q6.parquet
 ```
 
-Run inside a live session with `import pyarrow as pa` and `import quixote as qe`. Revenue is
-decimal128(38, 4) for the usual Q6 decimal inputs. The supplied tiny
-`tests/fixtures/tpch_q6.parquet` fixture returns exactly **19.0000**; a real
-lineitem file has its own result. `examples/tpch/generate_q6.py` uses a separate
-DuckDB tool to generate data. Quixote executes Q6; this does not imply support
-for every TPC-H plan or benchmark certification.
+The fixture returns one Decimal128 revenue value, `19.0000`. Pass your own
+lineitem file in place of the fixture to run the query on its date, quantity, price and discount columns.
+
+```python
+--8<-- "examples/tpch/q6.py"
+```
