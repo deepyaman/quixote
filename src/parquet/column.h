@@ -6,8 +6,27 @@
 #include "delta.h"
 #include "batch.h"
 #include "page.h"
+#include <unordered_map>
 
 namespace quixote::detail::parquet_scan {
+// Retain successful decompressions only. An exact comparison of compressed
+// bytes also detects an in-place edit between the two reads.
+class DecodedPages {
+ public:
+  explicit DecodedPages(std::shared_ptr<QueryBudget> budget)
+      : budget_(std::move(budget)), resource_(budget_), pages_(&resource_),
+        limit_(std::min<uint64_t>(128ULL << 20, budget_->state()->limit / 8)) {}
+  void Save(int64_t offset, const Page&, const Buffer& decoded);
+  Buffer Take(int64_t offset, const Page&);
+ private:
+  struct Entry { Buffer compressed, decoded; int32_t prefix; };
+  std::shared_ptr<QueryBudget> budget_;
+  BudgetResource resource_;
+  std::mutex mutex_;
+  std::pmr::unordered_map<int64_t, Entry> pages_;
+  uint64_t bytes_ = 0, limit_;
+};
+
 // One scratch owner per scan context, reused across sequential columns/pages.
 class ZstdDecoder {
  public:
@@ -33,7 +52,7 @@ class ColumnReader {
   };
   ColumnReader(std::shared_ptr<QueryBudget>, ZstdDecoder&,
       Type type, bool nullable, int64_t rows,
-      Codec, ValueEncoding);
+      Codec, ValueEncoding, DecodedPages* pages = nullptr, bool save_pages = false);
   // False means codec suspension when decoding(), otherwise a pending input read.
   bool Prepare(PageInput&, std::size_t& decode_bytes, uint64_t skip_rows = 0);
   bool decoding() const { return decoding_; }
@@ -72,6 +91,9 @@ class ColumnReader {
   uint8_t StorageWidth() const { return encoding_.bytes <= 4 ? 4 : encoding_.bytes <= 8 ? 8 : 16; }
   std::shared_ptr<QueryBudget> budget_;
   ZstdDecoder& decoder_;
+  DecodedPages* pages_;
+  bool save_pages_;
+  int64_t page_offset_ = 0;
   Page encoded_;
   MutableBuffer decoded_;
   bool decoding_ = false;

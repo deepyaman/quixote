@@ -25,6 +25,7 @@ struct Page {
   int32_t definition_encoding = 0, num_rows = 0, num_nulls = 0;
   int32_t definition_bytes = 0, repetition_bytes = 0;
   bool compressed = true, skipped = false;
+  size_t backing_bytes = 0;  // Full allocation, or unknown for an externally supplied window.
 };
 
 // CPU owns decoding state. A pending request allocates storage on first use;
@@ -39,6 +40,7 @@ class PageInput {
 #endif
   bool Prepare(uint64_t skip_rows = 0);
   Page Take();
+  int64_t page_offset() const { return offset_; }
   void EnableReadAhead() noexcept {
 #if defined(__APPLE__)
     read_ahead_ = true;
@@ -54,6 +56,7 @@ class PageInput {
   std::shared_ptr<QueryBudget> budget_;
   int64_t offset_, remaining_;
   Buffer window_;
+  size_t backing_bytes_ = 0;
   MutableBuffer pending_;
   Page page_;
   std::size_t header_bytes_ = 0, page_bytes_ = 0;

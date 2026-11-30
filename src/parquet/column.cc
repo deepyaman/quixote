@@ -99,10 +99,41 @@ bool ZstdDecoder::Advance(std::size_t& available_bytes) {
   return false;
 }
 
+void DecodedPages::Save(int64_t offset, const Page& page, const Buffer& decoded) {
+  // Borrow an ordinary page-sized read. A small slice of a larger read-ahead
+  // window gets an exact copy so it cannot retain that entire allocation.
+  const bool borrow = page.backing_bytes && page.backing_bytes - page.data.size() <= PageInput::kLookahead;
+  const auto bytes = (borrow ? page.backing_bytes : page.data.size()) + decoded.size() + sizeof(Entry);
+  std::lock_guard lock(mutex_);
+  if (bytes > limit_ - bytes_ || pages_.contains(offset)) return;
+  try {
+    auto compressed = borrow ? page.data : Buffer::Copy(budget_, {page.data.data(), page.data.size()});
+    pages_.emplace(offset, Entry{std::move(compressed), decoded, page.definition_bytes + page.repetition_bytes});
+    bytes_ += bytes;
+  } catch (const EngineError& error) {
+    if (error.code() != ErrorCode::ResourceLimit) throw;
+  }
+}
+
+Buffer DecodedPages::Take(int64_t offset, const Page& page) {
+  Entry saved;
+  {
+    std::lock_guard lock(mutex_);
+    auto entry = pages_.extract(offset);
+    if (entry.empty()) return {};
+    saved = std::move(entry.mapped());
+  }
+  if (saved.decoded.size() != size_t(page.uncompressed_size) ||
+      saved.prefix != page.definition_bytes + page.repetition_bytes ||
+      saved.compressed.size() != page.data.size() ||
+      std::memcmp(saved.compressed.data(), page.data.data(), page.data.size())) return {};
+  return std::move(saved.decoded);
+}
+
 ColumnReader::ColumnReader(std::shared_ptr<QueryBudget> budget, ZstdDecoder& decoder,
     Type type, bool nullable, int64_t rows,
-    Codec codec, ValueEncoding encoding)
-    : budget_(std::move(budget)), decoder_(decoder), codec_(codec), type_(type), physical_(encoding), encoding_(encoding), rows_left_(rows),
+    Codec codec, ValueEncoding encoding, DecodedPages* pages, bool save_pages)
+    : budget_(std::move(budget)), decoder_(decoder), pages_(pages), save_pages_(save_pages), codec_(codec), type_(type), physical_(encoding), encoding_(encoding), rows_left_(rows),
       nullable_(nullable) {
   if (type == Type::Utf8 && !encoding.bytes) return;
   if ((type != Type::Int32 && type != Type::Float64 && type != Type::Int64 && type != Type::Date32 &&
@@ -116,7 +147,9 @@ bool ColumnReader::Prepare(PageInput& input, std::size_t& decode_bytes, uint64_t
   while (!page_left_) {
     if (decoding_) {
       if (!decoder_.Advance(decode_bytes)) return false;
-      encoded_.data = std::move(decoded_).Freeze();
+      auto decoded = std::move(decoded_).Freeze();
+      if (save_pages_) pages_->Save(page_offset_, encoded_, decoded);
+      encoded_.data = std::move(decoded);
       decoding_ = false;
       FinishPage(std::move(encoded_));
       continue;
@@ -125,6 +158,7 @@ bool ColumnReader::Prepare(PageInput& input, std::size_t& decode_bytes, uint64_t
     plain_ = nullptr;
     borrowed_ = false;
     if (!input.Prepare(skip_rows)) return false;
+    page_offset_ = input.page_offset();
     auto page = input.Take();
     skipped_page_ = page.skipped;
     if (skipped_page_) {
@@ -161,6 +195,14 @@ void ColumnReader::LoadPage(Page page) {
   const bool compressed = codec_ == Codec::Zstd && (!v2 || page.compressed);
   if (compressed) {
     if (levels_bytes > page.data.size()) Invalid("truncated Parquet V2 levels");
+    if (pages_ && !save_pages_) {
+      auto decoded = pages_->Take(page_offset_, page);
+      if (decoded.size()) {
+        page.data = std::move(decoded);
+        FinishPage(std::move(page));
+        return;
+      }
+    }
     auto decoded = MutableBuffer::Allocate(budget_, page.uncompressed_size);
     if (levels_bytes) std::memcpy(decoded.data(), page.data.data(), levels_bytes);
     const auto size = page.uncompressed_size - levels_bytes;

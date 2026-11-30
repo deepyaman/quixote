@@ -13,4 +13,11 @@ struct DecimalProduct {
                   uint64_t begin, uint64_t count, DecimalSum&, Accumulator&) const;
 };
 std::optional<DecimalProduct> BindDecimalProduct(const BoundPlan&);
+
+struct Vector;
+using EvaluateOperand = Vector (*)(KernelScratch&, const BoundExpr&, std::span<const Column>,
+                                   uint64_t, uint64_t, Selection, bool);
+bool AccumulateConditionalTotal(KernelScratch&, const BoundPlan&, std::span<const Column>,
+                                uint64_t begin, uint64_t count, Selection, std::span<Accumulator>,
+                                std::span<DecimalSum>, EvaluateOperand);
 }

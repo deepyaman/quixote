@@ -40,7 +40,9 @@ class LocalFile final : public File {
       const auto error = errno; ::close(fd_); errno = error; IOError();
     }
     size_ = stat.st_size;
+    if (S_ISREG(stat.st_mode)) identity_ = std::pair{stat.st_dev, stat.st_ino};
   }
+  bool SameFile(const LocalFile& other) const { return identity_ && identity_ == other.identity_; }
   ~LocalFile() override { ::close(fd_); }
   int64_t size() const override { return size_; }
   bool CanReadAvailable() const noexcept override {
@@ -74,6 +76,7 @@ class LocalFile final : public File {
     }
   }
  private:
+  std::optional<std::pair<dev_t, ino_t>> identity_;
   int fd_;
   int64_t size_;
 };
@@ -149,6 +152,7 @@ class State final : public ScanState {
     return !column_terms_[c].empty() && ctx.columns[c].reader.HasDictionaryIds();
   }
   std::pmr::vector<Context> contexts_;
+  DecodedPages* pages_ = nullptr;
   bool preserve_storage_;
   std::atomic<std::size_t> next_group_{0};
 #if defined(__APPLE__)
@@ -157,12 +161,43 @@ class State final : public ScanState {
 #endif
 };
 
+struct BoundMetadata {
+  BoundMetadata(const File& file, std::shared_ptr<MemoryLedger> ledger,
+                const std::optional<std::vector<std::string>>& columns)
+      : data(ReadMetadata(file, columns)), charge(std::move(ledger), data.footer_bytes) {}
+  FileMetadata data;
+  MetadataCharge charge;
+};
+
+struct PageReuse {
+  std::once_flag opened;
+  std::optional<DecodedPages> pages;
+};
+
 class Plan final : public ScanPlan {
  public:
   Plan(std::shared_ptr<File> input, std::shared_ptr<MemoryLedger> ledger,
        const std::optional<std::vector<std::string>>& columns)
-      : file(std::move(input)), metadata(ReadMetadata(*file, columns)),
-        metadata_charge(std::make_unique<MetadataCharge>(std::move(ledger), metadata.footer_bytes)) {}
+      : file(std::move(input)), bound(std::make_shared<BoundMetadata>(*file, std::move(ledger), columns)),
+        metadata(bound->data) {}
+  std::pair<std::shared_ptr<ScanPlan>, std::shared_ptr<ScanPlan>>
+  ReusePagesWith(const ScanPlan& next) const override {
+    const auto* peer = dynamic_cast<const Plan*>(&next);
+    if (!peer) return {};
+    const auto* first = dynamic_cast<const LocalFile*>(file.get());
+    const auto* second = dynamic_cast<const LocalFile*>(peer->file.get());
+    if (!first || !second || !first->SameFile(*second)) return {};
+    std::vector<bool> common;
+    for (const auto& field : schema().fields)
+      common.push_back(std::ranges::find(peer->schema().fields, field) != peer->schema().fields.end());
+    if (std::ranges::none_of(common, [](bool found) { return found; })) return {};
+    auto writer = std::make_shared<Plan>(*this);
+    auto reader = std::make_shared<Plan>(*peer);
+    writer->reuse = reader->reuse = std::make_shared<PageReuse>();
+    writer->save_pages = true;
+    writer->cached_columns = std::move(common);
+    return {std::move(writer), std::move(reader)};
+  }
   const Schema& schema() const override { return metadata.schema; }
   uint64_t ReductionWorkingBytes(const ScanProjection& projection, std::size_t contexts,
                                  uint64_t cap) const override {
@@ -204,8 +239,11 @@ class Plan final : public ScanPlan {
     return std::make_unique<State>(*this, std::move(budget), projection, contexts);
   }
   std::shared_ptr<File> file;
-  FileMetadata metadata;
-  std::unique_ptr<MetadataCharge> metadata_charge;
+  std::shared_ptr<const BoundMetadata> bound;
+  const FileMetadata& metadata;
+  std::shared_ptr<PageReuse> reuse;
+  std::vector<bool> cached_columns;
+  bool save_pages = false;
 };
 
 State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
@@ -213,6 +251,10 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
     : plan_(plan), predicates_(projection.predicates), budget_(std::move(budget)), resource_(budget_),
       selected_(&resource_), output_columns_(&resource_), dictionary_filters_(&resource_), column_terms_(&resource_), contexts_(&resource_),
       preserve_storage_(projection.preserve_storage) {
+  if (plan.reuse) {
+    std::call_once(plan.reuse->opened, [&] { plan.reuse->pages.emplace(budget_); });
+    pages_ = &*plan.reuse->pages;
+  }
   const auto& eager = projection.filtering ? projection.filters : projection.outputs;
   selected_.assign(eager.begin(), eager.end());
   eager_columns_ = eager.size();
@@ -418,10 +460,11 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
     for (auto c : selected_) {
       const auto& column = group.columns[c];
       column.Validate(group.rows, plan_.metadata.footer_start);
+      auto* cache = plan_.save_pages && !plan_.cached_columns[c] ? nullptr : pages_;
       context.columns.push_back({PageInput(budget_, column.offset, column.length),
           ColumnReader(budget_, context.decoder, plan_.metadata.schema.fields[c].type,
               plan_.metadata.schema.fields[c].nullable,
-              group.rows, column.codec, plan_.metadata.encodings[c])});
+              group.rows, column.codec, plan_.metadata.encodings[c], cache, cache && plan_.save_pages)});
     }
     context.active = true;
 #if defined(__APPLE__)

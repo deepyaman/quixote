@@ -236,3 +236,34 @@ def test_short_string_membership_lengths_and_nulls():
             assert out[str(i)].to_pylist() == [
                 None if v is None else True if v in members else None if None in members else False
                 for v in values]
+
+
+@pytest.mark.parametrize("swapped", [False, True])
+def test_conditional_and_total_decimal_sums(swapped):
+    dtype = pa.decimal128(12, 2)
+    table = pa.table({"x": pa.array([None, Decimal("1.20"), None, Decimal("3.50"), None], dtype),
+                      "k": [None, "part", "part", None, "other"]}).slice(1)
+    value = qe.col("x") * Decimal("2")
+    conditional = qe.if_else(qe.col("k").starts_with("pa"), value, 0).sum().alias("some")
+    total = value.sum().alias("total")
+    sums = (total, conditional) if swapped else (conditional, total)
+    with make_runtime(cpu_threads=1) as rt, qe.Session(rt) as session:
+        for batch, some, all_values in [(table, Decimal("2.40"), Decimal("9.40")),
+                                        (table.slice(1, 1), None, None),
+                                        (table.slice(3, 1), Decimal(0), None),
+                                        (table.slice(0, 0), None, None)]:
+            out = pa.table(session.from_arrow(batch).select(*sums).collect())
+            assert out.to_pydict() == {"some": [some], "total": [all_values]}
+
+
+def test_conditional_sum_with_an_independent_total_keeps_overflow():
+    batch = pa.table({"flag": [False], "x": pa.array([Decimal("9" * 38)], pa.decimal128(38, 0))})
+    x = qe.col("x")
+    overflow = x + Decimal(1)
+    with make_runtime(cpu_threads=1) as rt, qe.Session(rt) as session:
+        cond = qe.if_else(qe.col("flag"), overflow, 0).sum().alias("some")
+        ok = session.from_arrow(batch).select(cond, x.sum().alias("total"))
+        assert pa.table(ok.collect()).to_pydict() == {"some": [0], "total": [Decimal("9" * 38)]}
+        bad = session.from_arrow(batch).select(cond, overflow.sum().alias("total"))
+        with pytest.raises(ValueError, match="overflow"):
+            bad.collect()

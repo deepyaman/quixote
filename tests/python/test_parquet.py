@@ -843,3 +843,54 @@ def test_exact_scan_semi_join_repeated_build_and_null_probe(tmp_path, workers):
             retained = pa.table(scan.join(keys, "k", how="semi").stream())
             assert retained.equals(probe.take(indices))
             assert runtime.stats()["active_reserved_bytes"] == runtime.stats()["working_live_bytes"] == 0
+
+
+def test_disjunction_of_string_keys_keeps_branch_conditions(tmp_path):
+    path = tmp_path / "branches.parquet"
+    pq.write_table(pa.table({"k": ["a", "a", "b", "c", None, "d"],
+                             "v": pa.array([0, 3, 2, 4, 0, -1], pa.int32())}), path, compression="zstd")
+    key, v = qe.col("k"), qe.col("v").cast(qe.Type.int64)
+    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        scan = session.scan_parquet(path)
+        choices = ((key == "a") & (v < 2)) | ((key == "b") & (v >= 2))
+        assert pa.table(scan.filter((v >= 0) & choices).collect())["v"].to_pylist() == [0, 2]
+        assert pa.table(scan.filter(choices | (v == -1)).collect())["v"].to_pylist() == [0, 2, -1]
+        overflow = qe.lit(Decimal("9" * 38)) + Decimal(1)
+        checked = ((key == "missing") & (overflow < Decimal(0))) | ((key == "absent") & (v == 0))
+        with pytest.raises(ValueError, match="overflow"):
+            scan.filter(checked).collect()
+
+
+def test_grouped_semi_join_keeps_outer_payload_unopened(tmp_path):
+    path = tmp_path / "sales.parquet"
+    pq.write_table(pa.table({"k": [1, 3], "qty": [4, 5], "price": [10, 20]}), path,
+                   compression={"k": "zstd", "qty": "zstd", "price": "snappy"})
+    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        parts = session.from_arrow(pa.table({"k": [2]}))
+        sales = session.scan_parquet(path, columns=["k", "qty"])
+        matched = sales.join(parts, "k", how="semi").group_by("k").agg(qe.col("qty").avg())
+        outer = session.scan_parquet(path, columns=["k", "qty", "price"])
+        assert outer.join(matched, "k").collect().num_rows == 0
+        with pytest.raises(NotImplementedError, match="uncompressed and ZSTD"):
+            outer.collect()
+
+
+@pytest.mark.parametrize("replace_path", [False, True])
+def test_grouped_semi_join_reads_each_file_projection(tmp_path, replace_path):
+    path = tmp_path / "fact.parquet"
+    rows = pa.table({"k": [1, 1, 2, 2, None], "qty": [0, 4, 6, 8, 10],
+                     "price": [10, 20, 30, 40, 50]})
+    pq.write_table(rows, path, compression="zstd")
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+        groups = (session.scan_parquet(path, columns=["qty", "k"])
+                  .filter(qe.col("qty") > 0)
+                  .join(session.from_arrow(pa.table({"k": [1, 1, None]})), "k", how="semi")
+                  .group_by("k").agg(qe.col("qty").avg().alias("avg")))
+        if replace_path:
+            other = tmp_path / "replacement.parquet"
+            pq.write_table(pa.table({"k": [2, 1], "price": [80, 90]}), other, compression="zstd")
+            other.replace(path)
+        out = session.scan_parquet(path, columns=["k", "price"]).join(groups, "k")
+        values = pa.table(out.select("price", "avg").collect()).to_pydict()
+        assert values == ({"price": [90], "avg": [4.0]} if replace_path else
+                          {"price": [10, 20], "avg": [4.0, 4.0]})

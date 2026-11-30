@@ -111,6 +111,7 @@ bool IsNonThrowingScanExpr(const BoundExpr& e) {
   switch (e.op) {
     case Op::Column: case Op::Literal: return true;
     case Op::Cast:
+      if (e.type == Type::Int64 && e.left->type == Type::Int32 && e.left->op == Op::Column) return true;
       return e.type == Type::Int32 && e.left->op == Op::Literal && e.left->type == Type::Int64 &&
              e.left->value >= INT32_MIN && e.left->value <= INT32_MAX;
     case Op::Equal: case Op::NotEqual: case Op::Less: case Op::LessEqual:
@@ -121,8 +122,41 @@ bool IsNonThrowingScanExpr(const BoundExpr& e) {
   }
 }
 
+namespace {
+// For (key = a AND ...) OR (key = b AND ...), reject other keys before
+// evaluating the remaining expressions. Keep the full predicate on survivors.
+std::shared_ptr<const BoundExpr> CommonStringKeys(const BoundExpr& disjunction) {
+  std::shared_ptr<const BoundExpr> key;
+  InList list;
+  auto visit = [&](auto&& self, const BoundExpr& branch) -> bool {
+    if (branch.op == Op::Or) return self(self, *branch.left) && self(self, *branch.right);
+    if (branch.op != Op::And) return false;
+    auto term = branch.left.get();
+    while (term->op == Op::And) term = term->left.get();
+    if (term->op != Op::Equal) return false;
+    auto column = term->left;
+    auto literal = term->right;
+    if (column->op == Op::Literal) std::swap(column, literal);
+    if (column->op != Op::Column || column->type != Type::Utf8 || literal->op != Op::Literal ||
+        (key && key->column != column->column)) return false;
+    key = column;
+    list.strings.push_back(literal->text);
+    return true;
+  };
+  if (!visit(visit, disjunction)) return {};
+  std::ranges::sort(list.strings);
+  list.strings.erase(std::unique(list.strings.begin(), list.strings.end()), list.strings.end());
+  auto filter = std::make_shared<BoundExpr>(BoundExpr{Op::IsIn, Type::Boolean, key->nullable});
+  filter->left = std::move(key);
+  filter->membership = std::make_shared<InList>(std::move(list));
+  return filter;
+}
+}
+
 void SplitScanConjunctions(BoundPlan& plan) {
-  auto split = [](const auto& expr) { return expr->op == Op::And && IsNonThrowingScanExpr(*expr); };
+  auto split = [](const auto& expr) {
+    return (expr->op == Op::And || expr->op == Op::Or) && IsNonThrowingScanExpr(*expr);
+  };
   if (std::ranges::none_of(plan.predicates, split)) return;
   auto predicates = std::move(plan.predicates);
   plan.predicates.clear();
@@ -130,7 +164,12 @@ void SplitScanConjunctions(BoundPlan& plan) {
     if (expr->op == Op::And) {
       self(self, expr->left);
       self(self, expr->right);
-    } else plan.predicates.push_back(expr);
+    } else {
+      if (expr->op == Op::Or) {
+        if (auto keys = CommonStringKeys(*expr)) plan.predicates.push_back(std::move(keys));
+      }
+      plan.predicates.push_back(expr);
+    }
   };
   for (const auto& expr : predicates) {
     if (!split(expr)) {

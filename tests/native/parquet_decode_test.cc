@@ -7,6 +7,7 @@
 #include <vector>
 #include "check.h"
 #include "parquet/rle.h"
+#include "parquet/column.h"
 #include "parquet/delta.h"
 #include "quixote/error.h"
 
@@ -117,7 +118,41 @@ void DeltaInputs() {
   }
 }
 
+void PageReuseChecksTheSecondRead() {
+  using namespace quixote::detail;
+  using namespace quixote::detail::parquet_scan;
+  auto ledger = std::make_shared<MemoryLedger>();
+  {
+    auto budget = std::make_shared<QueryBudget>(ledger, 64 << 10);
+    DecodedPages pages(budget);
+    std::array<std::byte, 32> bytes{};
+    auto decoded = Buffer::Copy(budget, bytes);
+    Page page{.data = Buffer::Copy(budget, bytes), .uncompressed_size = 32};
+    pages.Save(120, page, decoded);
+    CHECK(!pages.Take(119, page).size());
+    CHECK(pages.Take(120, page).data() == decoded.data());
+    CHECK(!pages.Take(120, page).size());
+
+    auto changed = page;
+    bytes.back() = std::byte{1};
+    changed.data = Buffer::Copy(budget, bytes);
+    pages.Save(120, page, decoded);
+    CHECK(!pages.Take(120, changed).size());
+    changed = page;
+    changed.definition_bytes = 1;
+    pages.Save(120, page, decoded);
+    CHECK(!pages.Take(120, changed).size());
+
+    auto large = std::move(MutableBuffer::Allocate(budget, 16 << 10)).Freeze();
+    page.uncompressed_size = large.size();
+    pages.Save(120, page, large);
+    CHECK(!pages.Take(120, page).size());
+  }
+  CHECK(ledger->stats().working_live_bytes == 0);
+}
+
 int main() {
+  PageReuseChecksTheSecondRead();
   DeltaInputs();
   // Published Parquet example: 0..7 at width 3, then three repeated fives.
   const uint8_t wire[] = {3, 0x88, 0xc6, 0xfa, 6, 5};

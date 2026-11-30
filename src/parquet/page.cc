@@ -63,6 +63,7 @@ std::span<std::byte> PageInput::read_buffer() {
 
 void PageInput::CompleteRead() {
   if (pending()) {
+    backing_bytes_ = pending_.size();
     window_ = std::move(pending_).Freeze().Slice(0, read_bytes_);
     read_bytes_ = 0;
   }
@@ -151,7 +152,10 @@ bool PageInput::Prepare(uint64_t skip_rows) {
 }
 
 Page PageInput::Take() {
-  if (!page_.skipped) page_.data = window_.Slice(header_bytes_, page_bytes_ - header_bytes_);
+  if (!page_.skipped) {
+    page_.data = window_.Slice(header_bytes_, page_bytes_ - header_bytes_);
+    page_.backing_bytes = backing_bytes_;
+  }
   window_ = window_.size() > page_bytes_ ? window_.Slice(page_bytes_, window_.size() - page_bytes_) : Buffer{};
   offset_ += page_bytes_;
   remaining_ -= page_bytes_;

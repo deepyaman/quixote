@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "kernels.h"
-#include "range_selection.h"
+#include "decimal_reduce.h"
 #include "quixote/error.h"
 #include "grouping.h"
 #include <bit>
@@ -548,6 +548,8 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
   const bool filtered = selection.has_value();
   const auto rows = filtered ? selection->size() : count;
   if (!rows) return;
+  if (plan.values.size() == 2 && AccumulateConditionalTotal(
+      scratch, plan, input, begin, count, selection, state, decimals, Evaluate)) return;
   for (std::size_t c = 0; c < plan.values.size(); ++c) {
     const auto& expr = *plan.values[c];
     if (expr.op == Op::CountRows) { state[c].count += rows; continue; }

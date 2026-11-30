@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "decimal_reduce.h"
+#include "kernels_ext.h"
+#include "vendor/arrow/bit_util.h"
 #include "quixote/error.h"
 #include <bit>
 #include <cstring>
@@ -75,5 +77,64 @@ void DecimalProduct::Accumulate(const FilterRanges& ranges, const Column& a, con
   }
   if (valid > UINT64_MAX - state.count) throw EngineError(ErrorCode::Invalid, "decimal sum row count overflow");
   state.count += valid;
+}
+
+namespace {
+// Bind() can produce distinct nodes for the same operand of two aggregates.
+bool SameDecimalOperand(const BoundExpr& a, const BoundExpr& b) {
+  if (&a == &b) return true;
+  if (a.type != b.type || a.op != b.op || a.type.id() != TypeId::Decimal128) return false;
+  switch (a.op) {
+    case Op::Column: return a.column == b.column;
+    case Op::Literal: return a.decimal == b.decimal;
+    case Op::Add: case Op::Subtract: case Op::Multiply:
+      return SameDecimalOperand(*a.left, *b.left) && SameDecimalOperand(*a.right, *b.right);
+    default: return false;
+  }
+}
+}
+
+bool AccumulateConditionalTotal(KernelScratch& scratch, const BoundPlan& plan,
+    std::span<const Column> input, uint64_t begin, uint64_t count, Selection selection,
+    std::span<Accumulator> states, std::span<DecimalSum> sums, EvaluateOperand evaluate) {
+  const auto& values = plan.values;
+  if (values[0]->op != Op::Sum || values[1]->op != Op::Sum ||
+      values[0]->type.id() != TypeId::Decimal128 || values[0]->type != values[1]->type)
+    return false;
+  const size_t conditional = values[0]->left->op == Op::IfElse ? 0 : 1;
+  const size_t total = 1 - conditional;
+  const auto& branch = *values[conditional]->left;
+  const auto& operand = *values[total]->left;
+  if (branch.op != Op::IfElse || branch.type != operand.type ||
+      branch.otherwise->op != Op::Literal ||
+      (branch.otherwise->type.id() == TypeId::Decimal128 ? branch.otherwise->decimal != 0 :
+       branch.otherwise->value != 0) || !SameDecimalOperand(*branch.right, operand)) return false;
+
+  scratch.next = 0;
+  const auto test = evaluate(scratch, *branch.left, input, begin, count, selection, false);
+  const auto value = evaluate(scratch, operand, input, begin, count, selection, true);
+  uint64_t valid_total = 0, valid_conditional = 0;
+  const auto rows = selection ? selection->size() : count;
+  for (size_t i = 0; i < rows; ++i) {
+    const auto row = selection ? (*selection)[i] : i;
+    if ((value.errors && bits::GetBit(value.errors, row)) || (test.errors && bits::GetBit(test.errors, row)))
+      throw EngineError(ErrorCode::Invalid, "decimal arithmetic overflow");
+    const bool selected = (!test.validity || bits::GetBit(test.validity, test.offset + row)) && ReadLane(test, row);
+    if (value.validity && !bits::GetBit(value.validity, value.offset + row)) {
+      valid_conditional += !selected;  // ELSE 0 contributes even if the operand is null.
+      continue;
+    }
+    const auto amount = ReadLane(value, row);
+    sums[total].Add(amount);
+    if (selected) sums[conditional].Add(amount);
+    ++valid_total;
+    ++valid_conditional;
+  }
+  if (valid_total > UINT64_MAX - states[total].count ||
+      valid_conditional > UINT64_MAX - states[conditional].count)
+    throw EngineError(ErrorCode::Invalid, "decimal sum row count overflow");
+  states[total].count += valid_total;
+  states[conditional].count += valid_conditional;
+  return true;
 }
 }

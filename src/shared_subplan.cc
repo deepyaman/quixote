@@ -33,6 +33,25 @@ Batch OwnSharedBuffers(const std::shared_ptr<QueryBudget>& budget, BudgetResourc
 }
 
 namespace {
+// A grouped build has finished its probe scan before the outer join opens
+// its own probe. Keep both filters and projections intact: a payload needed
+// only after grouping may contain a bad page the outer scan would skip.
+std::shared_ptr<Input> ReuseGroupedProbePages(const std::shared_ptr<Input>& input) {
+  const auto& outer = input->join;
+  if (!outer || !outer->left.input->scan || outer->left.plan->upstream ||
+      !outer->right.plan->aggregate || outer->right.plan->keys.empty()) return input;
+  const auto& inner = outer->right.input->join;
+  if (!inner || !inner->left.input->scan) return input;
+  auto [writer, reader] = inner->left.input->scan->ReusePagesWith(*outer->left.input->scan);
+  if (!writer) return input;
+  auto build = std::make_shared<JoinPlan>(*inner);
+  build->left.input = std::make_shared<Input>(std::move(writer));
+  auto join = std::make_shared<JoinPlan>(*outer);
+  join->right.input = std::make_shared<Input>(build->schema, build);
+  join->left.input = std::make_shared<Input>(std::move(reader));
+  return std::make_shared<Input>(join->schema, join);
+}
+
 bool HasSharedWork(const QueryData& node) {
   if (node.input->join) return true;
   for (auto stage = node.plan.get(); stage; stage = stage->upstream.get()) {
@@ -157,10 +176,10 @@ PreparedPipeline PrepareQuery(const QueryData& data, std::shared_ptr<OutputState
     if (planner.has_repeated_node && !planner.streaming_limit) {
       auto root = planner.Build();
       if (!planner.producers.empty())
-        return MakePipeline(root.input, root.plan, std::move(output), collect, contexts, limit,
+        return MakePipeline(ReuseGroupedProbePages(root.input), root.plan, std::move(output), collect, contexts, limit,
                             planner.producers);
     }
   }
-  return MakePipeline(data.input, data.plan, std::move(output), collect, contexts, limit);
+  return MakePipeline(ReuseGroupedProbePages(data.input), data.plan, std::move(output), collect, contexts, limit);
 }
 }  // namespace quixote::detail

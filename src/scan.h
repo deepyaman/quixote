@@ -77,6 +77,10 @@ class ScanPlan {
  public:
   virtual ~ScanPlan() = default;
   virtual const Schema& schema() const = 0;
+  // Two execution-local views may reuse pages when the first scan feeds the
+  // build side of a join and the second scans the same open file afterwards.
+  virtual std::pair<std::shared_ptr<ScanPlan>, std::shared_ptr<ScanPlan>>
+  ReusePagesWith(const ScanPlan&) const { return {}; }
   // Distributed endpoints from ordered row groups, for estimating the cost of
   // a second membership check. A scan may decline to supply a sample.
   virtual size_t SampleKeyBounds(size_t, std::span<int64_t>) const { return 0; }
