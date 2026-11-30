@@ -69,8 +69,26 @@ def test_validation_empty_stream_budget_and_cancel(tmp_path):
             q.window(qe.col("v").lag(-1).alias("bad"))
         w = qe.count_rows().alias("n")
         assert q.limit(0).window(w).collect().num_rows == 0
-        with pytest.raises(qe.ResourceLimitError):
-            q.window(w, order_by=["v"]).collect(memory_limit="64 KiB")
+        starts = range(0, 32768, 256)
+
+        def streamed_input(offsets):
+            batches = (pa.record_batch({"v": range(i, i + 256)}) for i in offsets)
+            return session.from_arrow(pa.RecordBatchReader.from_batches(t.schema, batches))
+
+        options = {"memory_limit": "64 KiB", "max_contexts": 1}
+        with streamed_input(starts).stream(**options) as stream:
+            assert sum(batch.num_rows for batch in stream) == 32768
+
+        # Each batch fits. The unordered window runs out of space retaining
+        # its input before reaching EOF or producing its first output batch.
+        unread = iter(starts)
+        with streamed_input(unread).window(w).stream(**options) as stream:
+            with pytest.raises(qe.ResourceLimitError):
+                next(stream)
+        assert 256 < next(unread, 32768) < 32768
+        assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0
+        retry = streamed_input(starts).window(w).limit(1).collect(memory_limit="1 MiB", max_contexts=1)
+        assert pa.table(retry).to_pydict() == {"v": [0], "n": [32768]}
         with q.window(w).stream() as stream:
             first = next(stream)
             assert 0 < first.num_rows <= 4096

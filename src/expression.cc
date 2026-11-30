@@ -157,7 +157,7 @@ struct Binding { std::shared_ptr<const BoundExpr> expr; Field field; bool aggreg
 
 Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction) {
   if (node.op >= Op::RowNumber)
-    throw EngineError(ErrorCode::Invalid, "window functions require a window projection");
+    throw EngineError(ErrorCode::Invalid, "Pass window functions to Window()/window().");
   if (node.op == Op::Column) {
     for (std::size_t i = 0; i < input.schema.fields.size(); ++i) {
       if (input.schema.fields[i].name == node.name) return {input.values[i], input.schema.fields[i]};
