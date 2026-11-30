@@ -738,9 +738,10 @@ from either benchmark or surface syntax:
   nulls; filters retain true rows. Sum ignores nulls and returns null when no valid
   values exist; count of values returns zero. Row count is a distinct operation.
 - Date32 stores signed 32-bit days since 1970-01-01. Same-type comparisons,
-  grouping and counts preserve its four-byte Arrow representation. Date arithmetic,
-  date sums and implicit date/integer conversions are unsupported; see the
-  [Date32 slice](date32.md) for the native/Python and Parquet contracts.
+  grouping and checked day addition preserve its four-byte Arrow representation.
+  Date differences return Int64 days. Generic numeric operators, sums and
+  implicit date/integer conversions reject dates. See the
+  [Date32 contract](date32.md) for the native/Python and Parquet behavior.
 - Decimal precision/scale travel with the concrete type. Exact literals,
   comparisons, checked arithmetic and wide scalar/grouped sums follow
   [the decimal contract](decimals.md). Existing integer accumulator payloads stay

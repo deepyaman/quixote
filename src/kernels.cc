@@ -196,7 +196,8 @@ Vector Evaluate(KernelScratch& scratch, const BoundExpr& expr, std::span<const C
   const auto right = expr.right ? Evaluate(scratch, *expr.right, batch, begin, count, selection, narrow_decimals) : Vector{};
   if (expr.op >= Op::IfElse) {
     const auto other = expr.otherwise ? Evaluate(scratch, *expr.otherwise, batch, begin, count, selection, narrow_decimals) : Vector{};
-    scratch.next = slot + 1;
+    // Substrings, trims and conditional arms can borrow a descendant's bytes.
+    if (expr.type != Type::Utf8 || OwnsStringBytes(expr.op)) scratch.next = slot + 1;
     return EvaluateExprOp(expr, left, right, other, count, selection, scratch.slots[slot]);
   }
   // Recursion may move descriptors, but never the payloads in their PMR vectors.
@@ -313,7 +314,7 @@ void VisitExpression(KernelScratch& scratch, const BoundExpr& expr, std::span<co
   if (expr.op == Op::Column || expr.op == Op::Literal || IsBooleanOperator(expr.op) || expr.op >= Op::IfElse || ExtendedOp(expr)) {
     const auto vector = Evaluate(scratch, expr, batch, begin, count, selection);
     if (AnyErrors(vector, {}, count, selection, false))
-      throw EngineError(ErrorCode::Invalid, "decimal arithmetic overflow");
+      throw EngineError(ErrorCode::Invalid, "expression overflow");
     VisitTypedValues(expr.type, vector, [&](auto get) { VisitValidity(vector, [&](auto valid) { fn(get, valid); }); });
   } else {
     const auto left = Evaluate(scratch, *expr.left, batch, begin, count, selection);

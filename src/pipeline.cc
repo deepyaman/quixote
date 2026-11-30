@@ -30,6 +30,8 @@ void OutputState::Fail() noexcept {
 namespace {
 uint64_t ScratchSlots(const BoundExpr& expr, uint64_t cap) {
   if (expr.op == Op::Literal || expr.op == Op::Column || !cap) return 0;
+  // Transformed text can fill the budget even for a single row.
+  if (OwnsStringBytes(expr.op)) return cap;
   WorkingBound count(cap);
   count.Add(1);
   if (expr.left) count.Add(ScratchSlots(*expr.left, cap - count.bytes()));

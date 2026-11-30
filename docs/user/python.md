@@ -31,6 +31,12 @@ from limiting before the filter.
 - Pass names or expressions to `select()`. Use `qe.col("amount")` to refer to a
   column and `.alias("name")` to name an output. Use `datetime.date` and
   `decimal.Decimal` for date and exact decimal literals.
+- Use `qe.col("ordered").date_add_days(7)` to add a week and
+  `qe.col("shipped").date_diff_days(qe.col("ordered"))` to count elapsed days.
+  Extract calendar parts with `.month()` and `.day()`.
+- Use `qe.col("name").trim().lower()` to remove surrounding spaces and
+  lowercase ASCII letters. Chain `.concat(other)` to append another string.
+  See [Behavior and limits](semantics.md) for whitespace and length rules.
 - Combine parenthesized comparisons with `&`, `|` and `~`.
 - Read `query.schema` or call `query.explain()` to inspect a plan before
   execution. Call `collect()`, `stream()` or `sink_parquet()` to execute it.

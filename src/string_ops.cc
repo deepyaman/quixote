@@ -128,6 +128,28 @@ bool LikeString(std::string_view text, std::string_view pattern, ByteSearch sear
   return token == pattern.size();
 }
 
+// Unicode Space_Separator (Zs). ASCII controls such as tab are not separators.
+static bool IsSpaceSeparator(std::string_view character) {
+  return character == " " || character == "\u00a0" || character == "\u1680" ||
+         (character.size() == 3 && character >= "\u2000" && character <= "\u200a") ||
+         character == "\u202f" || character == "\u205f" || character == "\u3000";
+}
+
+std::string_view TrimSpaces(std::string_view text, bool left, bool right) {
+  while (left && !text.empty()) {
+    auto end = NextCharacter(text, 0);
+    if (!IsSpaceSeparator(text.substr(0, end))) break;
+    text.remove_prefix(end);
+  }
+  while (right && !text.empty()) {
+    size_t begin = text.size() - 1;
+    while (begin && (static_cast<unsigned char>(text[begin]) & 0xc0) == 0x80) --begin;
+    if (!IsSpaceSeparator(text.substr(begin))) break;
+    text.remove_suffix(text.size() - begin);
+  }
+  return text;
+}
+
 std::string_view Substring(std::string_view text, int64_t start, int64_t length) {
   // SQL intersects the requested one-based interval with the string.
   if (start <= 0) {

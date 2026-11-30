@@ -45,8 +45,9 @@ is valid for the query's lifetime.
   before combining different types. UTF-8 comparisons and extrema use byte order.
 - Date32 stores signed 32-bit days since 1970-01-01. Use
   `Lit(std::chrono::sys_days{std::chrono::year{1994}/1/1})` for a C++ date literal.
-  Dates support comparisons, grouping keys and counts; arithmetic and date sums
-  fail at binding. A literal outside the signed 32-bit day range raises `Invalid`.
+  Dates support comparisons, grouping keys, counts and Gregorian calendar parts.
+  Use `DateAddDays` to shift a date and `DateDiffDays` to count elapsed days.
+  A date literal or shifted date outside the signed 32-bit day range raises `Invalid`.
 - `Type::Decimal128(precision, scale)` carries precision 1–38 and scale 0–precision.
   `LitDecimal("0.05")` constructs an exact C++ literal. Decimal comparisons permit
   different scales; arithmetic derives precision/scale and raises `Invalid` on

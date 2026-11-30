@@ -14,7 +14,7 @@ zero on empty input.
 | Float64 | Arithmetic, comparisons and reductions. NaNs compare equal to each other and sort after numbers in ascending order. |
 | Utf8 | Bytewise comparisons, sorting, grouping and string operations. |
 | Boolean | Equality, null tests and three-valued logic. |
-| Date32 | Signed days since 1970-01-01. Supports comparisons and year extraction. |
+| Date32 | Signed days since 1970-01-01. Supports comparisons, calendar parts and day arithmetic. |
 | Decimal128 | Precision 1 to 38 and scale 0 to precision. Supports exact addition, subtraction and multiplication. |
 
 Division and average return Float64. Decimal sum uses precision 38 and keeps
@@ -31,7 +31,14 @@ argument can fail the query.
 `if_else(condition, yes, no)` selects `yes` for true and `no` for false or null.
 Decimal branches use a common scale and can include integer literals. A selected
 value that needs more than 38 digits at that scale raises an overflow error.
-`day.year()` returns the Gregorian year as Int64.
+
+For a Date32 column `d`, `d.year()` returns the Gregorian year as Int64.
+`d.month()` (1–12) and `d.day()` (1–31) return Int32.
+`d.date_add_days(n)` accepts signed Int32 or Int64 days and returns Date32.
+A result outside the signed 32-bit day range raises an overflow error.
+`end.date_diff_days(start)` returns the signed number of days from start to
+end as Int64. These date operations propagate nulls.
+
 For integer and string columns, `is_in(values)` returns null for null inputs.
 A missing value returns null if the list contains null, and false otherwise.
 
@@ -39,6 +46,15 @@ String expressions support `starts_with`, `ends_with`, and `contains`.
 `like(pattern)` matches the whole string. Use `%` for any sequence and `_` for one
 Unicode code point. `substr(start_1based, length)` counts code points starting
 at one. These operations preserve nulls and match case exactly.
+
+`s.length()` counts Unicode code points, including combining marks.
+`s.byte_length()` counts UTF-8 bytes. Both return Int64.
+`lower()` and `upper()` change ASCII letters only. For example, uppercasing
+`"café"` gives `"CAFé"`. `trim()`, `ltrim()` and `rtrim()` remove Unicode
+space separators (category Zs) from both ends, the start or the end,
+respectively. Tabs and line breaks are preserved. `s.concat(t)` joins two
+strings and returns null if either input is null. All unary string operations
+return null for a null input.
 
 Group keys may be integers, Float64, Utf8, Boolean or Date32. Null keys form their own groups.
 Use `group_by(*keys).agg()` or C++ `GroupBy(keys, {})` for one row per distinct tuple.

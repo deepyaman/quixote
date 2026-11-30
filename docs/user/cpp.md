@@ -33,6 +33,13 @@ Start with `Session::FromTable`, `Session::FromSource` or
 an integer literal, `LitUtf8("west")` for text and `LitDecimal("0.05")` for
 an exact decimal. Dates use `std::chrono::sys_days`.
 
+Use `Col("shipped").DateDiffDays(Col("ordered"))` for elapsed days or
+`Col("ordered").DateAddDays(Lit(int64_t{7}))` for a date one week later.
+`Month()` and `Day()` extract calendar parts. For text, use `Trim()`,
+`LTrim()`, `RTrim()`, `Lower()`, `Upper()` and `Concat(other)`.
+`Length()` counts code points and `ByteLength()` counts bytes.
+See [Behavior and limits](semantics.md) for case and whitespace rules.
+
 `Query::Join` takes the right query, two lists of key names, a `JoinType`, an
 optional filter and a suffix for duplicate names. Use `JoinType::Right` to
 keep unmatched right rows or `JoinType::Full` to keep unmatched rows from

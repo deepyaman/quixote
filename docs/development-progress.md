@@ -4,6 +4,16 @@ Updated 2026-11-30. Development uses feature branches and PRs against `main`.
 Frozen source/binary manifests identify tested revisions. The
 [development goal](development-goal.md) remains active as `quixote#hmn6`.
 
+**Date and string expressions.** C++ and Python can extract Gregorian month
+and day, shift a Date32 by a checked integer offset, and compute signed Int64
+day differences. String expressions count code points or bytes, trim Unicode
+space separators, change ASCII letter case and concatenate nullable operands.
+
+On Linux x86-64, the staged `-O2` engine passed 44 CTests, 1,060 pytest cases,
+10 fresh-process string-group release checks and all 22 SF 0.1 goldens from
+DuckDB 2.0.1. The SIMD audit reported zero baseline leaks and zero NEON
+symmetry gaps. The installed SDK consumer and strict user guide build passed.
+
 **Nested join filters and joined payloads.** On Linux x86-64 at TPC-H SF 1.0
 with eight workers, the 22-query sum fell from 710.95 ms on `47df4b9` to
 695.89 ms. Q09 fell from 73.16 to 69.42 ms and Q21 from 65.21 to 60.24 ms.

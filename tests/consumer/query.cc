@@ -20,7 +20,8 @@ void DateQuery() {
     Session session(runtime, 32768);
     auto result = session.FromTable(Table::FromBatches(input.schema(), {input}))
         .Filter(Lit(sys_days{year{1994}/1/1}).LessEqual(Col("day")))
-        .Filter(Col("day").Less(Lit(sys_days{year{1995}/1/1}))).Collect();
+        .Filter(Col("day").Less(Lit(sys_days{year{1995}/1/1})))
+        .Select({Col("day"), Col("day").DateAddDays(Lit(int64_t{31})).Month()}).Collect();
     CHECK(result.num_rows() == 1);
     ExportArray(result.batches()[0], &out_schema, &out);
     session.Close(); runtime->Close();
@@ -29,6 +30,10 @@ void DateQuery() {
   int32_t day;
   std::memcpy(&day, static_cast<const char*>(out.children[0]->buffers[1]) + out.children[0]->offset * 4, 4);
   CHECK(day == 8766);
+  CHECK(std::strcmp(out_schema.children[1]->format, "i") == 0);
+  int32_t month;
+  std::memcpy(&month, out.children[1]->buffers[1], sizeof(month));
+  CHECK(month == 2);
   out.release(&out); out_schema.release(&out_schema);
 }
 

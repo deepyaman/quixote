@@ -48,13 +48,18 @@ struct ShortStringSet {
 
 // March-based Gregorian eras have 146097 days. Use wide day arithmetic
 // because Date32 extends beyond std::chrono::year's representable range.
-int64_t CivilYear(int64_t days) {
+struct CivilDate { int64_t year, month, day; };
+
+CivilDate GregorianDate(int64_t days) {
   const auto z = days + 719468;
   const auto era = (z >= 0 ? z : z - 146096) / 146097;
   const auto day = z - era * 146097;
   const auto year = (day - day / 1460 + day / 36524 - day / 146096) / 365;
   const auto ordinal = day - (365 * year + year / 4 - year / 100);
-  return era * 400 + year + (ordinal >= 306);
+  const auto march_month = (5 * ordinal + 2) / 153;
+  return {era * 400 + year + (ordinal >= 306),
+          march_month + (march_month < 10 ? 3 : -9),
+          ordinal - (153 * march_month + 2) / 5 + 1};
 }
 }
 
@@ -67,6 +72,10 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
     // Skipped lanes must not retain views into a previous batch.
     out.strings.assign(count, std::string_view{});
     result.strings = out.strings.data();
+    if (OwnsStringBytes(expr.op)) {
+      out.owned_strings.clear();
+      out.owned_strings.resize(selection ? selection->size() : count);
+    }
   } else if (decimal) {
     out.decimals.resize(count);
     result.kind = Vector::Decimal128;
@@ -80,7 +89,8 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
     out.validity.assign((count + 7) / 8, 0);
     result.validity = out.validity.data();
   }
-  if (decimal || left.errors || right.errors || other.errors) out.errors.assign((count + 7) / 8, 0);
+  if (decimal || expr.op == Op::DateAddDays || left.errors || right.errors || other.errors)
+    out.errors.assign((count + 7) / 8, 0);
   // Borrow physical string buffers once. Arrow inputs can have unaligned
   // offsets and sliced validity. Call this only after checking the lane.
   const auto* offsets = left.string_column ? left.string_column->offsets.data() : nullptr;
@@ -100,6 +110,10 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
     const auto row = selection ? (*selection)[j] : j;
     bool valid = Valid(left, row);
     bool failed = Failed(left, row);
+    if (expr.right && expr.op != Op::IfElse) {
+      valid = valid && Valid(right, row);
+      failed = valid && (failed || Failed(right, row));
+    }
     if (expr.op == Op::IfElse) {
       const bool then_arm = !failed && valid && ReadLane(left, row);
       const auto& arm = then_arm ? right : other;
@@ -116,7 +130,49 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
       }
     } else if (valid && !failed) {
       switch (expr.op) {
-        case Op::Year: out.values[row] = CivilYear(static_cast<int64_t>(ReadLane(left, row))); break;
+        case Op::Year: out.values[row] = GregorianDate(ReadLane(left, row)).year; break;
+        case Op::Month: out.values[row] = GregorianDate(ReadLane(left, row)).month; break;
+        case Op::Day: out.values[row] = GregorianDate(ReadLane(left, row)).day; break;
+        case Op::DateAddDays: {
+          // ReadLane widens both inputs to Int128 before addition.
+          const auto days = ReadLane(left, row) + ReadLane(right, row);
+          failed = days < INT32_MIN || days > INT32_MAX;
+          if (!failed) out.values[row] = static_cast<int64_t>(days);
+          break;
+        }
+        case Op::DateDiffDays: out.values[row] = ReadLane(left, row) - ReadLane(right, row); break;
+        case Op::Length:
+          out.values[row] = std::ranges::count_if(text_at(row), [](unsigned char c) {
+            return (c & 0xc0) != 0x80;
+          });
+          break;
+        case Op::ByteLength: out.values[row] = text_at(row).size(); break;
+        case Op::Trim: case Op::LTrim: case Op::RTrim:
+          out.strings[row] = TrimSpaces(text_at(row), expr.op != Op::RTrim, expr.op != Op::LTrim);
+          break;
+        case Op::Concat: {
+          const auto prefix = text_at(row);
+          const auto suffix = *ReadString(right, row);
+          if (prefix.size() > INT32_MAX || suffix.size() > INT32_MAX - prefix.size())
+            throw EngineError(ErrorCode::ResourceLimit, "UTF-8 data exceeds 32-bit offsets");
+          auto& value = out.owned_strings[j];
+          value.reserve(prefix.size() + suffix.size());
+          value.assign(prefix);
+          value.append(suffix);
+          out.strings[row] = value;
+          break;
+        }
+        case Op::Lower: case Op::Upper: {
+          auto& value = out.owned_strings[j];
+          value.assign(text_at(row));
+          if (expr.op == Op::Lower) {
+            for (auto& c : value) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+          } else {
+            for (auto& c : value) if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
+          }
+          out.strings[row] = value;
+          break;
+        }
         case Op::IsIn: {
           const auto& list = *expr.membership;
           bool match;

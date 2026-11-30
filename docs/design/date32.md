@@ -12,8 +12,11 @@ different, unsupported type. Python adds `<=`, `>=` and `>`, reversing operands
 for the greater comparisons. Existing int64/bool semantics remain unchanged.
 
 Dates support projection, same-type equality/order comparisons, grouping keys
-and counts. Nulls propagate and filters retain valid true rows. Arithmetic and
-sum over dates fail at binding; there is no implicit date/integer conversion.
+and counts. Nulls propagate and filters retain valid true rows.
+Gregorian year extraction returns Int64, and month and day return Int32.
+Day addition checks the Date32 range after adding a signed Int32 or Int64 offset.
+Subtracting the start date from the end date with `DateDiffDays` returns Int64.
+Generic numeric operators and sum over dates fail at binding.
 The full signed day range survives Arrow interchange even when a Python date
 consumer cannot represent a value outside years 1 through 9999.
 Column and interchange storage stay 32-bit. The existing generic grouping table

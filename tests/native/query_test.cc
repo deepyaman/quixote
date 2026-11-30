@@ -1241,10 +1241,32 @@ void ConditionalProjection() {
   CHECK(Values(result, 3) == (std::vector<Cell>{0, 1, 1}));
 }
 
+void DateAndStringExpressions() {
+  const Schema schema{{{"d", Type::Date32, true}, {"n", Type::Int64, true}}};
+  auto runtime = MakeTestRuntime({1, 1, 4 << 20});
+  Session session(runtime, 2 << 20);
+  auto q = session.FromTable(Table::FromBatches(schema, {
+      FixtureBatch(schema, {{-1, 0, 11016, {}}, {1, -1, {}, 2}})}));
+  auto d = Col("d");
+  auto s = LitUtf8("  a雪B ").Trim();
+  auto out = q.Select({d.Month().Cast(Type::Int64), d.Day().Cast(Type::Int64),
+      d.DateAddDays(Col("n")), d.DateDiffDays(Lit(std::chrono::sys_days{})),
+      s.Lower().Concat(s.Upper()).Equal(LitUtf8("a雪bA雪B")),
+      s.Length(), s.ByteLength()}).Collect();
+  CHECK(Values(out, 0) == (std::vector<Cell>{12, 1, 2, {}}));
+  CHECK(Values(out, 1) == (std::vector<Cell>{31, 1, 29, {}}));
+  CHECK(Values(out, 2) == (std::vector<Cell>{0, -1, {}, {}}));
+  CHECK(Values(out, 3) == (std::vector<Cell>{-1, 0, 11016, {}}));
+  CHECK(Values(out, 4) == (std::vector<Cell>{1, 1, 1, 1}));
+  CHECK(Values(out, 5) == (std::vector<Cell>{3, 3, 3, 3}));
+  CHECK(Values(out, 6) == (std::vector<Cell>{5, 5, 5, 5}));
+}
+
 int main() {
   try {
     ConditionalStringScratchAcrossBatches();
     ConditionalProjection();
+    DateAndStringExpressions();
     StringSearchParity();
     CompletedCollectionDoesNotNeedAnotherWorker();
     FiniteScalarReductionFitsWideBudget();

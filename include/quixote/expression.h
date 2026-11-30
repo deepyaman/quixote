@@ -35,6 +35,18 @@ class QUIXOTE_EXPORT Expr {
   Expr IsNull() const;
   Expr IsNotNull() const;
   Expr Year() const;
+  Expr Month() const;
+  Expr Day() const;
+  Expr DateAddDays(Expr days) const;
+  Expr DateDiffDays(Expr start) const;
+  Expr Length() const;
+  Expr ByteLength() const;
+  Expr Lower() const;
+  Expr Upper() const;
+  Expr Trim() const;
+  Expr LTrim() const;
+  Expr RTrim() const;
+  Expr Concat(Expr other) const;
   Expr IsIn(std::vector<InValue> values) const;
   Expr StartsWith(std::string prefix) const;
   Expr EndsWith(std::string suffix) const;

@@ -75,6 +75,42 @@ Expr IfElse(Expr condition, Expr then_expr, Expr else_expr) {
   return detail::ExprAccess::Make(std::move(node));
 }
 Expr Expr::Year() const { return detail::ExprAccess::Make({detail::Op::Year, {}, 0, Type::Int64, node_}); }
+Expr Expr::Month() const {
+  return detail::ExprAccess::Make({detail::Op::Month, {}, 0, Type::Int32, node_});
+}
+Expr Expr::Day() const {
+  return detail::ExprAccess::Make({detail::Op::Day, {}, 0, Type::Int32, node_});
+}
+Expr Expr::DateAddDays(Expr days) const {
+  return detail::ExprAccess::Make({detail::Op::DateAddDays, {}, 0, Type::Date32, node_, days.node_});
+}
+Expr Expr::DateDiffDays(Expr start) const {
+  return detail::ExprAccess::Make({detail::Op::DateDiffDays, {}, 0, Type::Int64, node_, start.node_});
+}
+Expr Expr::Length() const {
+  return detail::ExprAccess::Make({detail::Op::Length, {}, 0, Type::Int64, node_});
+}
+Expr Expr::ByteLength() const {
+  return detail::ExprAccess::Make({detail::Op::ByteLength, {}, 0, Type::Int64, node_});
+}
+Expr Expr::Lower() const {
+  return detail::ExprAccess::Make({detail::Op::Lower, {}, 0, Type::Utf8, node_});
+}
+Expr Expr::Upper() const {
+  return detail::ExprAccess::Make({detail::Op::Upper, {}, 0, Type::Utf8, node_});
+}
+Expr Expr::Trim() const {
+  return detail::ExprAccess::Make({detail::Op::Trim, {}, 0, Type::Utf8, node_});
+}
+Expr Expr::LTrim() const {
+  return detail::ExprAccess::Make({detail::Op::LTrim, {}, 0, Type::Utf8, node_});
+}
+Expr Expr::RTrim() const {
+  return detail::ExprAccess::Make({detail::Op::RTrim, {}, 0, Type::Utf8, node_});
+}
+Expr Expr::Concat(Expr other) const {
+  return detail::ExprAccess::Make({detail::Op::Concat, {}, 0, Type::Utf8, node_, other.node_});
+}
 Expr Expr::IsIn(std::vector<InValue> values) const {
   auto list = std::make_shared<detail::InList>();
   for (auto& value : values) {
@@ -194,7 +230,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction) {
     result->nullable = yes.field.nullable || no.field.nullable;
     return {result, {"if_else(" + left.field.name + ", " + yes.field.name + ", " + no.field.name + ")", type, result->nullable}};
   }
-  if (node.op >= Op::Year && node.op <= Op::Substr) {
+  if (node.op >= Op::Year) {
     result->left = left.expr;
     result->nullable = left.field.nullable;
     result->type = node.type;
@@ -204,9 +240,19 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction) {
     const auto type = left.field.type;
     std::string name;
     switch (node.op) {
-      case Op::Year:
-        if (type != Type::Date32) throw EngineError(ErrorCode::Type, "year requires Date32");
-        name = "year"; break;
+      case Op::Year: name = "year"; break;
+      case Op::Month: name = "month"; break;
+      case Op::Day: name = "day"; break;
+      case Op::DateAddDays: name = "date_add_days"; break;
+      case Op::DateDiffDays: name = "date_diff_days"; break;
+      case Op::Length: name = "length"; break;
+      case Op::ByteLength: name = "byte_length"; break;
+      case Op::Lower: name = "lower"; break;
+      case Op::Upper: name = "upper"; break;
+      case Op::Trim: name = "trim"; break;
+      case Op::LTrim: name = "ltrim"; break;
+      case Op::RTrim: name = "rtrim"; break;
+      case Op::Concat: name = "concat"; break;
       case Op::IsIn: {
         const auto& list = *node.membership;
         if ((type != Type::Int64 && type != Type::Int32 && type != Type::Utf8) ||
@@ -224,11 +270,26 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction) {
       default: throw EngineError(ErrorCode::Internal, "unknown scalar operation");
     }
     std::string arguments = left.field.name;
-    if (node.op >= Op::StartsWith) {
-      if (type != Type::Utf8) throw EngineError(ErrorCode::Type, "string operation requires UTF-8");
-      arguments += node.op == Op::Substr
-          ? ", " + std::to_string(node.value) + ", " + std::to_string(node.length)
-          : ", '" + node.name + "'";
+    if (node.op <= Op::DateDiffDays && type != Type::Date32)
+      throw EngineError(ErrorCode::Type, name + " requires Date32");
+    if (node.op >= Op::StartsWith && type != Type::Utf8)
+      throw EngineError(ErrorCode::Type, name + " requires UTF-8");
+    if (node.right) {
+      auto right = Bind(*node.right, input, false);
+      const auto rhs = right.field.type;
+      if (node.op == Op::DateAddDays && rhs != Type::Int32 && rhs != Type::Int64)
+        throw EngineError(ErrorCode::Type, "date_add_days requires Int32 or Int64 days");
+      if (node.op == Op::DateDiffDays && rhs != Type::Date32)
+        throw EngineError(ErrorCode::Type, "date_diff_days requires a Date32 start date");
+      if (node.op == Op::Concat && rhs != Type::Utf8)
+        throw EngineError(ErrorCode::Type, "concat requires UTF-8");
+      result->right = right.expr;
+      result->nullable |= right.field.nullable;
+      arguments += ", " + right.field.name;
+    } else if (node.op == Op::Substr) {
+      arguments += ", " + std::to_string(node.value) + ", " + std::to_string(node.length);
+    } else if (node.op >= Op::StartsWith && node.op <= Op::Like) {
+      arguments += ", '" + node.name + "'";
     }
     return {result, {name + "(" + arguments + ")", result->type, result->nullable}};
   }
