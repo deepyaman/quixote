@@ -7,6 +7,7 @@
 #include <utility>
 #include "array_fixture.h"
 #include "join.h"
+#include "query.h"
 #include "quixote/error.h"
 #include "runtime_factory.h"
 #include "quixote/query.h"
@@ -67,6 +68,82 @@ void CancelDuringBuild() {
   catch (const EngineError& e) { cancelled = e.code() == ErrorCode::Cancelled; }
   CHECK(cancelled && source->stopped);
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
+// A one-shot source makes a second execution observable even if both
+// branches would otherwise return the same values.
+void SharedInput(size_t threads) {
+  const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
+  struct Source final : BatchSource {
+    explicit Source(Batch data) : batch(std::move(data)) {}
+    const Schema& schema() const override { return batch.schema(); }
+    std::optional<Batch> Next() override {
+      if (++reads <= 64) return batch;
+      if (fail) throw EngineError(ErrorCode::IO, "shared input failed");
+      return {};
+    }
+    void RequestCancel() noexcept override {}
+    Batch batch;
+    size_t reads = 0;
+    bool fail = false;
+  };
+  auto runtime = MakeTestRuntime({threads, 1, 64 << 20});
+  Session session(runtime, 32 << 20);
+  const auto batch = FixtureBatch(schema, {std::vector<Cell>(512, 2)});
+  auto make_query = [&](const auto& source) {
+    auto shared = session.FromSource(source).Filter(Col("k").Greater(Lit(int64_t{0})));
+    auto sum = shared.Select({Col("k").Sum().Alias("s")});
+    return shared.Join(sum, {}, {}, JoinType::Cross);
+  };
+  auto source = std::make_shared<Source>(batch);
+  {
+    auto result = make_query(source).Collect();
+    CHECK(result.num_rows() == 32768 && source->reads == 65);
+    for (auto value : Values(result, 1)) CHECK(value == 65536);
+  }
+  for (bool fail : {false, true}) {
+    auto failing = std::make_shared<Source>(batch);
+    failing->fail = fail;
+    bool caught = false;
+    try { make_query(failing).Collect({.memory_limit = fail ? 32U << 20 : 64U << 10}); }
+    catch (const EngineError& e) {
+      caught = fail ? e.code() == ErrorCode::IO && std::string(e.what()) == "shared input failed"
+                    : e.code() == ErrorCode::ResourceLimit;
+    }
+    CHECK(caught && failing->reads >= 2 && runtime->stats().working_live_bytes == 0 &&
+          runtime->stats().active_reserved_bytes == 0);
+  }
+  auto blocked = std::make_shared<BlockingBuild>();
+  auto shared = session.FromSource(blocked).Filter(Col("k").Greater(Lit(int64_t{0})));
+  auto stream = shared.Join(shared, {"k"}, {"k"}).Stream();
+  CHECK(blocked->entered.get_future().wait_for(2s) == std::future_status::ready);
+  session.Cancel();
+  bool cancelled = false;
+  try { (void)stream.Next(); }
+  catch (const EngineError& e) { cancelled = e.code() == ErrorCode::Cancelled; }
+  CHECK(cancelled && blocked->stopped && runtime->stats().active_reserved_bytes == 0 &&
+        runtime->stats().working_live_bytes == 0);
+}
+
+// As in Q21, two probe branches refer to the same raw scan. Each empty
+// build must suppress its own file reads, even with a filter on one probe.
+void SharedLeafKeepsProbeFilters() {
+  struct UnopenedScan final : ScanPlan {
+    const Schema fields{{{"k", Type::Int64, false, {}}}, {}};
+    const Schema& schema() const override { return fields; }
+    std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget>, const ScanProjection&,
+                                    size_t) const override {
+      throw std::logic_error("opened a probe with an empty build");
+    }
+  };
+  auto runtime = MakeTestRuntime({8, 2, 16 << 20});
+  Session session(runtime, 8 << 20);
+  auto scan = std::make_shared<UnopenedScan>();
+  auto lines = QueryAccess::Make(session, std::make_shared<Input>(scan));
+  auto empty = session.FromTable(Table::FromBatches(scan->schema(), {}));
+  auto candidates = lines.Filter(Col("k").Less(Lit(int64_t{7})))
+      .Join(empty, {"k"}, {"k"}, JoinType::LeftSemi);
+  CHECK(lines.Join(candidates, {"k"}, {"k"}).Collect().num_rows() == 0);
 }
 
 // Context zero builds from one row. Context one has already submitted the
@@ -258,6 +335,9 @@ void DuplicateChainAcrossBatches() {
 int main() {
   RepeatedStringOffsets();
   CancelDuringBuild();
+  SharedLeafKeepsProbeFilters();
+  SharedInput(1);
+  SharedInput(8);
   LimitedBuildWithOutstandingIO();
   DuplicateChainBeforeLeftEOF(1, 1, 2, 12000);
   // Two contexts take turns on the worker. The later range must wait while

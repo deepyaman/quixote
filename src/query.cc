@@ -1,17 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "query.h"
-#include "join.h"
+#include "shared_subplan.h"
 #include "task_trace.h"
 #include "quixote/error.h"
 #include <algorithm>
 #include <limits>
 
 namespace quixote::detail {
-struct QueryData {
-  SessionBinding binding;
-  std::shared_ptr<Input> input;
-  std::shared_ptr<const BoundPlan> plan;
-};
 Query QueryAccess::Make(const Session& session, std::shared_ptr<Input> input) {
   auto plan = std::make_shared<BoundPlan>(BindInput(input->schema));
   return Query(std::make_shared<QueryData>(RuntimeAccess::Bind(session), std::move(input), std::move(plan)));
@@ -51,7 +46,7 @@ std::unique_ptr<StreamData> StartExecution(const QueryData& data, ExecutionOptio
   execution->output = std::make_shared<OutputState>();
   if (!collect) execution->schema = data.plan->schema;
   auto output = execution->output;
-  auto pipeline = MakePipeline(data.input, data.plan, output, collect, contexts,
+  auto pipeline = PrepareQuery(data, output, collect, contexts,
                               RuntimeAccess::MemoryLimit(data.binding, options.memory_limit));
   auto cancel = [output, sources = std::move(pipeline.cancel_sources)] {
     output->Fail();
@@ -74,19 +69,19 @@ Query Session::FromSource(std::shared_ptr<BatchSource> source) const {
 Query::Query(std::shared_ptr<const detail::QueryData> data) : data_(std::move(data)) {}
 
 Query Query::Filter(Expr predicate) const {
-  auto data = std::make_shared<detail::QueryData>(*data_);
-  data->plan = std::make_shared<detail::BoundPlan>(detail::BindFilter(*data_->plan, predicate));
-  return Query(std::move(data));
+  return Query(detail::QueryData::Derive(data_, [predicate = std::move(predicate)](const auto& plan) {
+    return detail::BindFilter(plan, predicate);
+  }));
 }
 Query Query::Select(std::vector<Expr> expressions) const {
-  auto data = std::make_shared<detail::QueryData>(*data_);
-  data->plan = std::make_shared<detail::BoundPlan>(detail::BindSelect(*data_->plan, expressions));
-  return Query(std::move(data));
+  return Query(detail::QueryData::Derive(data_, [expressions = std::move(expressions)](const auto& plan) {
+    return detail::BindSelect(plan, expressions);
+  }));
 }
 Query Query::GroupBy(std::vector<Expr> keys, std::vector<Expr> aggregates) const {
-  auto data = std::make_shared<detail::QueryData>(*data_);
-  data->plan = std::make_shared<detail::BoundPlan>(detail::BindGroupBy(*data_->plan, keys, aggregates));
-  return Query(std::move(data));
+  return Query(detail::QueryData::Derive(data_, [keys = std::move(keys), aggregates = std::move(aggregates)](const auto& plan) {
+    return detail::BindGroupBy(plan, keys, aggregates);
+  }));
 }
 Query Query::Join(Query right, std::vector<std::string> left_keys, std::vector<std::string> right_keys,
                   JoinType type, std::optional<Expr> residual_filter, std::string right_suffix) const {
@@ -96,17 +91,17 @@ Query Query::Join(Query right, std::vector<std::string> left_keys, std::vector<s
                                left_keys, right_keys, type, residual_filter, right_suffix);
   auto input = std::make_shared<detail::Input>(join->schema, join);
   auto plan = std::make_shared<detail::BoundPlan>(detail::BindInput(join->schema));
-  return Query(std::make_shared<detail::QueryData>(data_->binding, std::move(input), std::move(plan)));
+  return Query(std::make_shared<detail::QueryData>(data_->binding, std::move(input), std::move(plan), data_, right.data_));
 }
 Query Query::Limit(uint64_t rows) const {
-  auto data = std::make_shared<detail::QueryData>(*data_);
-  data->plan = std::make_shared<detail::BoundPlan>(detail::BindLimit(*data_->plan, rows));
-  return Query(std::move(data));
+  return Query(detail::QueryData::Derive(data_, [rows](const auto& plan) {
+    return detail::BindLimit(plan, rows);
+  }));
 }
 Query Query::Sort(std::vector<SortKey> keys) const {
-  auto data = std::make_shared<detail::QueryData>(*data_);
-  data->plan = std::make_shared<detail::BoundPlan>(detail::BindSort(*data_->plan, keys));
-  return Query(std::move(data));
+  return Query(detail::QueryData::Derive(data_, [keys = std::move(keys)](const auto& plan) {
+    return detail::BindSort(plan, keys);
+  }));
 }
 const Schema& Query::schema() const noexcept { return data_->plan->schema; }
 
@@ -242,7 +237,7 @@ SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, st
     bool cancelled = false;
   };
   auto lazy = std::make_shared<LazySink>();
-  auto pipeline = MakePipeline(data.input, data.plan, output, false, producers,
+  auto pipeline = PrepareQuery(data, output, false, producers,
                               RuntimeAccess::MemoryLimit(data.binding, options.memory_limit));
   auto cancel = [output, lazy, sources = std::move(pipeline.cancel_sources)] {
     output->Fail();

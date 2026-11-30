@@ -191,7 +191,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
       std::shared_ptr<OutputState> output, bool collect, std::size_t contexts,
       ScanProjection& projection, const JoinFilters* filters, std::optional<SumFilter> sum_filter,
-      std::shared_ptr<const BoundPlan> prefix)
+      std::shared_ptr<const BoundPlan> prefix, std::optional<Table> replay)
       : resource_(std::move(resource)), budget_(std::move(budget)), input_(std::move(input)),
         plan_(std::move(plan)), output_(std::move(output)), collect_(collect), sum_filter_(sum_filter), prefix_(std::move(prefix)),
         locals_(resource_.get()), groups_(plan_->keys.empty() ? 0 : contexts, resource_.get()),
@@ -200,7 +200,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
                     !plan_->aggregate && !plan_->row_limit),
         ordered_(scan_ahead_ ? CheckedSize(contexts, 2) : contexts, resource_.get()),
         collected_resource_(std::make_shared<BudgetResource>(budget_)),
-        collected_(collected_resource_.get()) {
+        collected_(collected_resource_.get()), replay_(std::move(replay)) {
     locals_.reserve(contexts);
     has_decimal_sums_ = plan_->aggregate && std::any_of(plan_->values.begin(), plan_->values.end(),
         [](const auto& value) { return WideAggregate(*value); });
@@ -257,6 +257,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   InvokeResult InvokeBatch(QueryState& query, std::size_t index, uint64_t& remaining,
                            ScanWork& scan_work) {
     std::optional<Work> work;
+    std::optional<Table> replay;
     size_t slot = index;
     std::span<const Column> columns;
     Selection selection;
@@ -300,12 +301,37 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       }
       if (scan_) {
         if (locals_[index].finished) return InvokeResult::Waiting;
+      } else if (replay_) {
+        replay = replay_;
       } else {
         work = Acquire(query, index);
         if (!work) return eof_ && active_ == 0 ? InvokeResult::Ready : InvokeResult::Waiting;
         if (!plan_->aggregate) ordered_.Reserve(slot, next_ordinal_++, 1);
       }
       ++active_;
+    }
+
+    if (replay) {
+      // Each consumer has its own cursor. Workers claim sealed batches
+      // independently and publish projections in original batch order.
+      const auto ordinal = replay_index_.fetch_add(1, std::memory_order_relaxed);
+      const auto batches = replay->batches();
+      if (ordinal >= batches.size()) {
+        {
+          std::lock_guard lock(mutex_);
+          eof_ = true;
+          replay_.reset();
+          --active_;
+        }
+        query.Wake();
+        return InvokeResult::Ready;
+      }
+      const auto& batch = batches[ordinal];
+      work.emplace(Work{batch, 0, batch.num_rows()});
+      if (!plan_->aggregate) {
+        std::lock_guard lock(mutex_);
+        ordered_.Reserve(slot, ordinal, 1);
+      }
     }
 
     auto& local = locals_[index];
@@ -404,6 +430,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       } else if (count && (!selection || !selection->empty())) {
         result = Project(budget_, resource_.get(), local.scratch, *plan_, columns,
                          begin, count, selection, output_->internal_sink);
+        if (collect_ && output_->internal_sink)
+          result = OwnSharedBuffers(budget_, resource_.get(), std::move(*result));
       }
     }
     {
@@ -833,6 +861,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   std::shared_ptr<BudgetResource> collected_resource_;
   std::pmr::vector<Batch> collected_;
   std::mutex mutex_;
+  std::optional<Table> replay_;
+  std::atomic<size_t> replay_index_{0};
   std::optional<Batch> current_, received_;
   std::size_t table_index_ = 0, active_ = 0;
   std::size_t finished_inputs_ = 0;
@@ -855,7 +885,8 @@ static PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::sha
     std::shared_ptr<const BoundPlan> prefix = {}) {
   if (!plan->order.empty())
     return {MakeSortPipeline(std::move(input), std::move(plan), std::move(output), collect), limit};
-  if (collect && input->table && !plan->predicates.empty() && !plan->aggregate && plan->keys.empty())
+  if (collect && !output->internal_sink && input->table && !plan->predicates.empty() &&
+      !plan->aggregate && plan->keys.empty())
     return {MakeFilteredCollect(std::move(input), std::move(plan), std::move(output), contexts), limit, true};
   auto lazy = std::make_shared<LazyPipeline>();
   if (input->scan) {
@@ -877,16 +908,30 @@ static PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::sha
       std::lock_guard lock(lazy->mutex);
       if (!lazy->value) {
         QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::initialization_owner);)
+        std::optional<Table> replay;
+        if (auto shared = input->shared) {
+          std::lock_guard ready(shared->output->mutex);
+          if (!shared->output->finished) {
+            shared->requested = true;
+            return InvokeResult::Waiting;
+          }
+          replay = shared->output->table;
+        }
         auto budget = query.budget();
         auto resource = std::make_shared<BudgetResource>(budget);
         auto created = std::allocate_shared<Pipeline>(
             ResourceAllocator<Pipeline, Pipeline::AllocationBytes()>(resource),
-            resource, std::move(budget), input, plan, output, collect, contexts, lazy->projection, filters.get(), sum_filter, prefix);
+            resource, std::move(budget), input, plan, output, collect, contexts, lazy->projection,
+            filters.get(), sum_filter, prefix, std::move(replay));
         QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::initialization_constructed);)
         if (restrict_memory && input->scan) query.RestrictWorkingMemory(created->ReductionWorkingBytes());
         if (input->source) {
           if (!input->ClaimSource()) throw EngineError(ErrorCode::Invalid, "stream input has already been executed");
           output->source_claimed = true;
+        }
+        if (auto shared = input->shared) {
+          std::lock_guard ready(shared->output->mutex);
+          if (--shared->readers == 0) shared->output->table.reset();
         }
         lazy->value = std::move(created);
         QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::initialization_built);
@@ -910,6 +955,7 @@ struct Stage {
   std::size_t begin;
   std::shared_ptr<BatchSource> source;
   std::shared_ptr<std::atomic<bool>> build_gate;
+  std::shared_ptr<SharedResult> producer;
 };
 std::shared_ptr<OutputState> Channel() {
   auto channel = std::make_shared<OutputState>();
@@ -945,7 +991,9 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     auto built = std::make_shared<std::atomic<bool>>(false);
     auto probe_filters = BindRuntimeFilters(*join);
     AppendStages(stages, join->left.input, join->left.plan, left, false, contexts, limit, probe_filters);
-    stages.back().build_gate = built;
+    // A replay can feed its branch while the other reader builds the join.
+    // File probes still wait for the build-side filter before opening.
+    if (!join->left.input->shared) stages.back().build_gate = built;
     AppendStages(stages, join->right.input, join->right.plan, right, false, contexts, limit);
     stages.push_back({MakeJoinPipeline(join, left, right, joined, built, contexts, std::move(probe_filters)), joined, begin});
     input = std::make_shared<Input>(join->schema, joined);
@@ -972,6 +1020,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     auto destination = last ? output : Channel();
     if ((*it)->row_limit == 0)
       for (auto j = begin; j < stages.size(); ++j) stages[j].output->stopped = true;
+    if (input->shared) ++input->shared->readers;
     auto prepared = MakeStagePipeline(input, stage, destination, last && collect,
                                       contexts, limit, false, filters,
                                       SumFilter::Bind(*stage, next == plans.rend() ? nullptr : next->get()), prefix);
@@ -982,8 +1031,9 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
 }  // namespace
 
 PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
-    std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit) {
-  if (!plan->upstream && !input->join) {
+    std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,
+    std::span<const SharedProducer> producers) {
+  if (producers.empty() && !plan->upstream && !input->join) {
     auto pipeline = MakeStagePipeline(input, std::move(plan), output, collect, contexts, limit, true);
     if (input->source) pipeline.cancel_sources = [source = input->source, output] {
       if (output->source_claimed) source->RequestCancel();
@@ -991,6 +1041,10 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
     return pipeline;
   }
   auto stages = std::make_shared<std::vector<Stage>>();
+  for (const auto& producer : producers) {
+    AppendStages(*stages, producer.input, producer.plan, producer.result->output, true, contexts, limit);
+    stages->back().producer = producer.result;
+  }
   AppendStages(*stages, input, plan, output, collect, contexts, limit);
   auto cancel = [graph = std::weak_ptr(stages)] {
     const auto stages = graph.lock();
@@ -1003,16 +1057,25 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
     for (auto i = stages->size(); i-- > 0;) {
       const auto& stage = (*stages)[i];
       const bool last = i + 1 == stages->size();
+      if (stage.producer && !stage.producer->requested) { i = stage.begin; continue; }
       if (stage.build_gate && !*stage.build_gate) { i = stage.begin; continue; }
       if (stage.output->stopped) continue;
       {
         std::lock_guard lock(stage.output->mutex);
         if (stage.output->finished) {
           if (last) return InvokeResult::Finished;
+          if (stage.producer) i = stage.begin;
           continue;
         }
       }
       const auto result = stage.invoke(query, index);
+      if (stage.producer) {
+        std::lock_guard lock(stage.output->mutex);
+        if (stage.output->table && !stage.output->finished) {
+          stage.output->finished = true;
+          stage.output->Notify();
+        }
+      }
       if (stage.output->limit_reached.exchange(false)) {
         for (auto j = stage.begin; j < i; ++j) {
           auto& previous = (*stages)[j];

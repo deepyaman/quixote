@@ -12,6 +12,7 @@
 namespace quixote::detail {
 struct JoinPlan;
 struct OutputState;
+struct SharedResult;
 struct Input {
   explicit Input(Table value) : schema(value.schema()), table(std::move(value)) {}
   explicit Input(std::shared_ptr<BatchSource> value) : schema(value->schema()), source(std::move(value)) {}
@@ -20,6 +21,9 @@ struct Input {
       : schema(std::move(value)), channel(std::move(previous)) {}
   Input(Schema value, std::shared_ptr<const JoinPlan> plan)
       : schema(std::move(value)), join(std::move(plan)) {}
+  Input(Schema value, std::shared_ptr<SharedResult> replay)
+      : schema(std::move(value)), shared(std::move(replay)) {}
+  std::shared_ptr<SharedResult> shared;
   std::shared_ptr<const JoinPlan> join;
   bool ClaimSource() { return !source->used_.exchange(true); }
   Schema schema;
@@ -41,6 +45,20 @@ struct OutputState {
   std::atomic<bool> source_claimed{false};
   std::atomic<bool> sink_wake{false};
   std::atomic<bool> stopped{false}, limit_reached{false};
+};
+
+// Per execution. The output mutex guards publication and the number of
+// readers that have yet to acquire their own reference to the sealed table.
+struct SharedResult {
+  std::shared_ptr<OutputState> output = std::make_shared<OutputState>();
+  std::atomic<bool> requested{false};
+  size_t readers = 0;
+};
+Batch OwnSharedBuffers(const std::shared_ptr<QueryBudget>&, BudgetResource*, Batch);
+struct SharedProducer {
+  std::shared_ptr<Input> input;
+  std::shared_ptr<const BoundPlan> plan;
+  std::shared_ptr<SharedResult> result;
 };
 
 // One slot per context prevents later row groups from blocking the context
@@ -102,7 +120,8 @@ struct PreparedPipeline {
   std::function<void()> cancel_sources;
 };
 PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
-    std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit);
+    std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,
+    std::span<const SharedProducer> producers = {});
 Invocation MakeSortPipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect);
 }  // namespace quixote::detail

@@ -4,6 +4,36 @@ Updated 2026-11-30. Development uses feature branches and PRs against `main`.
 Frozen source/binary manifests identify tested revisions. The
 [development goal](development-goal.md) remains active as `quixote#hmn6`.
 
+**Shared query subplans.** At SF 1.0 the sum of the 22 query medians fell
+from 1,060.72 / 1,061.20 ms on `b639e6c` to 1,003.77 / 1,015.44 ms
+with reuse. The Linux x86-64 ABBA run used GCC 15.2, `-O2 -g0 -DNDEBUG`,
+eight CPU workers, two I/O workers and five measured collections per query
+after warm-up. Q07 took 2.4% longer across the two pairs.
+
+A repeated logical query can now supply multiple readers from one budgeted
+collection. Raw scans and scan prefixes that can receive a join filter keep
+their separate probe pipelines. Queries with streaming limits retain their
+existing evaluation order. The planner also checks that sharing a projection
+preserves the evaluation of expressions that can throw.
+
+The control's logical plans repeat the following subqueries. The standalone
+costs below are medians of four warm collections and include publishing the
+subquery's result. The file byte counts come from successful positioned reads
+during a separate whole-query trace, including footer reads.
+
+| Query | Shared work | Standalone wall / CPU ms | Traced file | Bytes before / after | Whole-query wall change |
+| --- | --- | ---: | --- | ---: | ---: |
+| Q02 | Supplier offers | 9.96 / 39.33 | partsupp | 8,046,930 / 4,029,868 | -39.2% |
+| Q11 | German supplier stock | 5.36 / 29.32 | partsupp | 11,439,054 / 5,725,930 | -28.1% |
+| Q15 | Revenue by supplier | 18.06 / 119.15 | lineitem | 91,455,833 / 45,802,145 | -41.4% |
+| Q20 | Forest part keys | 10.83 / 23.06 | part | 4,288,676 / 2,146,611 | -21.5% |
+| Q22 | Customers by phone prefix | 14.72 / 27.22 | customer | 3,480,064 / 1,835,411 | -27.0% |
+
+Q21 issued 1,655 lineitem reads totaling 67,545,861 bytes in both traces.
+All 22 queries matched the DuckDB goldens at SF 0.01, 0.1 and 1.0 with one
+and eight workers. The x86 SIMD audit found zero baseline AVX leaks and zero
+NEON symmetry gaps. Native Apple Silicon timings remain open.
+
 **Clustered grouping and compound distinct counts.** At TPC-H SF 1.0,
 Q18 fell from 136.55 to 55.93 ms and Q16 from 59.21 to 29.67 ms. Q22 fell
 from 38.83 to 32.39 ms. The sum across 22 queries fell from 1,085.72 to
