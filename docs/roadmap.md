@@ -469,8 +469,8 @@ deliver these as focused PRs:
    including float64 contracts where used. Add an executable Q1 plan with
    independently checked fixture and generated-data results.
 
-The sorting contract lives in `docs/design/engine.md`. It is an in-memory,
-single-context first implementation, with no top-k/spilling or speed claim.
+The sorting contract lives in `docs/design/engine.md`. Sorting uses one context
+and bounds retained row indexes for an immediately following limit.
 Qualify changed operators through native/installed APIs on both supported hosts;
 the earlier numeric wheel cohort does not qualify new source.
 

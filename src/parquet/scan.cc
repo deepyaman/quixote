@@ -163,6 +163,8 @@ class State final : public ScanState {
   std::pmr::vector<std::size_t> selected_, output_columns_;
   std::size_t eager_columns_;
   std::pmr::vector<StringPredicate> dictionary_filters_;
+  std::optional<RuntimeFilter> integer_membership_;
+  size_t membership_column_ = 0;
   std::pmr::vector<std::span<const StringPredicate>> column_terms_;
   bool EncodedFilter(const Context& ctx, size_t c) const {
     return !column_terms_[c].empty() && ctx.columns[c].reader.HasDictionaryIds();
@@ -355,6 +357,21 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
     auto filter = StringPredicate::Bind(*expr);
     if (!filter) break;
     dictionary_filters_.push_back(*filter);
+  }
+  // The next predicate can share the scan's exact integer bitmap kernel.
+  // Consume it only on pages where all preceding predicates were applied.
+  const auto prefix = dictionary_filters_.size();
+  if (prefix < predicates_.size()) {
+    const auto& expr = *predicates_[prefix];
+    if (expr.op == Op::IsIn && expr.left->op == Op::Column &&
+        (expr.left->type == Type::Int32 || expr.left->type == Type::Int64)) {
+      const auto& values = expr.membership->integers;
+      if (!values.empty() && uint64_t(values.back()) - uint64_t(values.front()) < 64) {
+        membership_column_ = expr.left->column;
+        integer_membership_.emplace(values.front(), values.back(), values.size(), sizeof(uint64_t), &resource_);
+        for (const auto value : values) integer_membership_->Insert(value);
+      }
+    }
   }
   if (!dictionary_filters_.empty()) {
     std::ranges::sort(dictionary_filters_, {}, &StringPredicate::column);
@@ -647,7 +664,8 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
         context.filters.push_back(reader.FilterDictionary(count, column_terms_[i], context.levels, context.mask));
       else context.filters.push_back(reader.Read(count, context.levels));
     }
-    if (context.dictionary_filter || !work.runtime_filters.empty())
+    if (context.dictionary_filter || !work.runtime_filters.empty() ||
+        (deferred && integer_membership_ && dictionary_filters_.empty()))
       prefix = SelectScanRows(context, count, work);
     if (!deferred) {
       context.row += count;
@@ -738,27 +756,53 @@ SelectedPrefix State::SelectScanRows(Context& context, uint32_t count, ScanWork&
       }
     }
   }
-  auto ranges = BindScanRanges(predicates_.subspan(strings.size()), context.filters, 0);
+  const bool membership = integer_membership_ && strings.size() == dictionary_filters_.size();
+  const size_t consumed = strings.size() + membership;
+  auto ranges = BindScanRanges(predicates_.subspan(consumed), context.filters, 0);
   size_t matches = 0;
   for (uint32_t start = 0; start < count; start += 64) {
     const auto lanes = std::min(64u, count - start);
     auto word = context.dictionary_filter ? context.mask[start / 64] : UINT64_MAX >> (64 - lanes);
     for (const auto& range : ranges.view()) word &= RangeMask(range, start, lanes);
-    for (const auto& binding : work.runtime_filters) {
-      if (!word) break;
-      const auto& column = context.filters[binding.column];
-      const auto bytes = plan_.metadata.encodings[selected_[binding.column]].bytes;
+    auto intersect = [&](size_t c, const RuntimeFilter& filter) {
+      const auto& column = context.filters[c];
+      const auto bytes = plan_.metadata.encodings[selected_[c]].bytes;
       const auto offset = column.offset + start;
-      word &= binding.filter->Mask(column.values.data() + bytes * offset, bytes, lanes);
+      const auto* values = column.values.data() + bytes * offset;
+      if (std::popcount(word) <= 8) {
+        // Earlier predicates already rejected most lanes. Probe only the
+        // surviving keys instead of gathering a bitmap word for every lane.
+        auto remaining = word;
+        while (remaining) {
+          const auto lane = std::countr_zero(remaining);
+          int64_t value;
+          if (bytes == 8) {
+            std::memcpy(&value, values + bytes * lane, sizeof(value));
+          } else {
+            int32_t narrow;
+            std::memcpy(&narrow, values + bytes * lane, sizeof(narrow));
+            value = narrow;
+          }
+          if (!filter.Contains(value)) word &= ~(uint64_t{1} << lane);
+          remaining &= remaining - 1;
+        }
+      } else {
+        word &= filter.Mask(values, bytes, lanes);
+      }
       if (column.validity.size())
         word &= ValidityMask(reinterpret_cast<const uint8_t*>(column.validity.data()), offset, lanes);
+    };
+    if (word && membership) intersect(membership_column_, *integer_membership_);
+    for (const auto& binding : work.runtime_filters) {
+      if (!word) break;
+      intersect(binding.column, *binding.filter);
     }
     while (word) {
       selection[matches++] = start + std::countr_zero(word);
       word &= word - 1;
     }
   }
-  return {strings.size() + ranges.predicates, matches};
+  return {consumed + ranges.predicates, matches};
 }
 
 ScanStatus State::Prepare(QueryState& query, Context& context, std::size_t index,

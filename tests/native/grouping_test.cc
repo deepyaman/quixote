@@ -280,8 +280,8 @@ void MergeYieldsAndCancels(bool cancel) {
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
-// Park both destination owners after they partition their input. With no other
-// work in flight, the third context must sleep until the caller resumes them.
+// Park the destination owners after they partition their input. Use more
+// contexts than the eight possible destinations to exercise an idle context.
 void IdleMergeContextSleeps() {
   using namespace quixote::detail;
   static Executor* cpu;
@@ -297,21 +297,22 @@ void IdleMergeContextSleeps() {
   auto input = std::make_shared<MergeInput>(FixtureBatch(schema, {keys}));
   auto plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()}));
   auto output = std::make_shared<OutputState>();
-  auto invoke = MakePipeline(std::make_shared<Input>(input), plan, output, true, 3, 24 << 20).invoke;
-  std::array<bool, 3> partitioned{};
+  constexpr size_t contexts = 9;
+  auto invoke = MakePipeline(std::make_shared<Input>(input), plan, output, true, contexts, 24 << 20).invoke;
+  std::array<bool, contexts> partitioned{};
   bool paused = true;
   int idle_visits = 0;
   auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
     if (paused && partitioned[index]) {
-      if (index < 2) return InvokeResult::Waiting;
+      if (index + 1 < contexts) return InvokeResult::Waiting;
       // Count a spurious dispatch, then let the executor drain in that case too.
       if (++idle_visits > 1) return InvokeResult::Waiting;
     }
-    const bool finalizing = input->finished == 3;
+    const bool finalizing = input->finished == contexts;
     const auto result = invoke(state, index);
     if (finalizing && result == InvokeResult::Ready) partitioned[index] = true;
     return output->table ? InvokeResult::Finished : result;
-  }, {}, {}, 3);
+  }, {}, {}, contexts);
   cpu->Drain();
   CHECK(idle_visits == 1);
   paused = false;

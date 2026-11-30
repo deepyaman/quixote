@@ -328,8 +328,13 @@ batches of at most 32K rows. Both indexes, descriptors and engine-owned buffers
 share Q with the
 upstream and downstream stages; foreign buffers keep their usual borrowed-input
 accounting. Sorting needs all input before output and raises ResourceLimit on
-working-budget exhaustion; it does not spill. A downstream limit does not turn
-it into top-k. Output uses the
+working-budget exhaustion. With an immediately following positive limit k, a
+heap retains the best k row references and their backing batches. For k above
+2048 the sort buffers up to 2k indexed rows. If the entire input fits, it sorts
+that input and emits at most k rows. Otherwise it replays the buffered batches
+into the heap in arrival order. Input ordinals break ties. Each invocation
+removes at most 2048 rows from the final heap. A zero limit validates the plan
+and skips the input. Output uses the
 ordinary channel, handoff, first-error and drain contracts. The output mutex
 protects publication. Materialization and retained-input cleanup happen outside
 it: foreign array release callbacks and exported-buffer accounting can re-enter

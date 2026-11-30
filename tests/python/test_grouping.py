@@ -315,3 +315,66 @@ def test_distinct_prefix_count_with_late_integer_and_nullable_suffix(outlier):
             distinct = session.from_arrow(data).group_by("a", "b", "n", "v").agg()
             result = pa.table(distinct.group_by(*prefix).agg(qe.count_rows()).collect(max_contexts=8))
             assert rows(result) == Counter((*key, count) for key, count in expected.items())
+
+
+def test_partitioned_distinct_prefix_after_cardinality_changes():
+    # Change from distinct keys to one repeated key, then revisit the first keys.
+    n = 90001
+    keys = [(None if i % 13 == 0 else str(i % 541), i % 113, i % 7, i)
+            for i in range(n)]
+    keys += [keys[17]] * n + keys[::-1]
+    batch = pa.record_batch(dict(zip(("a", "b", "c", "d"), zip(*keys))))
+    table = pa.Table.from_batches([batch.slice(i, 4093) for i in range(0, len(keys), 4093)])
+    expected = Counter(key[:3] for key in set(keys))
+    with make_runtime(cpu_threads=8) as rt, qe.Session(rt) as session:
+        def query():
+            distinct = session.from_arrow(table).group_by("a", "b", "c", "d").agg()
+            return distinct.group_by("a", "b", "c").agg(qe.count_rows())
+        with pytest.raises(qe.ResourceLimitError):
+            query().collect(memory_limit="1 MiB")
+        with query().stream() as stream:
+            next(iter(stream))
+        assert rt.stats()["working_live_bytes"] == rt.stats()["active_reserved_bytes"] == 0
+        assert rows(pa.table(query().collect())) == Counter((*k, n) for k, n in expected.items())
+
+
+@pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
+def test_ordered_sum_filter_across_batch_boundaries(tmp_path):
+    from decimal import Decimal
+
+    n = 330007
+    keys = pa.array([i // 3 for i in range(n)], type=pa.int32())
+    values = [100 if i // 3 % 4001 == 0 else -1 for i in range(n)]
+    data = pa.table({"k": keys, "v": pa.array(values, pa.decimal128(9, 0))})
+    path = tmp_path / "ordered.parquet"
+    pq.write_table(data, path, compression="zstd", row_group_size=16384, store_decimal_as_integer=True)
+    with make_runtime(cpu_threads=8) as rt, qe.Session(rt) as session:
+        groups = session.scan_parquet(path).group_by("k").agg(qe.col("v").sum().alias("s"))
+        query = groups.filter(qe.col("s") > Decimal(0))
+        expected = Counter((k, min(3, n - 3 * k) * 100) for k in range(0, (n + 2) // 3, 4001))
+        assert rows(pa.table(query.collect())) == expected
+
+
+def test_distinct_prefix_repeated_tail_fits_working_budget():
+    n = 32768
+    batch = pa.record_batch({"a": [1] * n, "b": [2] * n, "c": list(range(64)) + [64] * (n - 64)})
+    last = pa.record_batch({"a": [1], "b": [2], "c": [65]})
+    table = pa.Table.from_batches([batch] * 4 + [last] * 4)
+    with make_runtime(cpu_threads=2) as rt, qe.Session(rt) as session:
+        distinct = session.from_arrow(table).group_by("a", "b", "c").agg()
+        query = distinct.group_by("a", "b").agg(qe.count_rows().alias("n"))
+        assert pa.table(query.collect(max_contexts=2, memory_limit="1 MiB")).to_pylist() == [
+            {"a": 1, "b": 2, "n": 66}]
+
+
+def test_parallel_numeric_merge_combines_partial_sums():
+    from decimal import Decimal
+
+    n = 48907
+    keys = [None if i == 0 else (i * 17) % n for i in range(n)]
+    batches = [pa.record_batch({"k": keys, "v": pa.array([amount] * n, type=pa.decimal128(15, 0))})
+               for amount in (7, -2, None, 11)]
+    table = pa.Table.from_batches(batches)
+    with make_runtime(cpu_threads=8) as rt, qe.Session(rt) as session:
+        query = session.from_arrow(table).group_by("k").agg(qe.col("v").sum().alias("total"))
+        assert rows(pa.table(query.collect(max_contexts=8))) == Counter((k, Decimal(16)) for k in keys)

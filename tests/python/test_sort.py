@@ -172,3 +172,31 @@ def test_compound_string_order_with_ties_and_late_keys(cardinality):
         result = pa.table(query.sort("x", "s", "z", descending=[True, False, True],
                                      nulls_first=True).collect())
         assert result["ordinal"].to_pylist() == expected
+
+
+@pytest.mark.parametrize("descending", [False, True])
+@pytest.mark.parametrize("first", [False, True])
+def test_topk_stable_cutoff_and_budget(descending, first):
+    keys = [None if i % 11 == 0 else (i % 13) - 6 for i in range(8193)]
+    data = pa.table({"k": keys, "row": range(len(keys))})
+    data = pa.Table.from_batches(data.slice(1).to_batches(max_chunksize=251))
+    expected = sorted(range(1, len(keys)), key=lambda i: (
+        (keys[i] is not None) if first else (keys[i] is None),
+        -(keys[i] or 0) if descending else (keys[i] or 0)))
+    with make_runtime(cpu_threads=4) as rt, qe.Session(rt) as session:
+        def query():
+            return session.from_arrow(data).sort("k", descending=descending, nulls_first=first)
+        for k in (0, 23, 2048, 2049, len(keys)):
+            assert pa.table(query().limit(k).collect())["row"].to_pylist() == expected[:k]
+        with pytest.raises(qe.ResourceLimitError):
+            query().limit(2048).collect(memory_limit="32 KiB")
+        assert rt.stats()["working_live_bytes"] == rt.stats()["active_reserved_bytes"] == 0
+
+
+def test_topk_above_one_run_fits_working_budget():
+    # The full row index alone would need 2 MiB.
+    data = pa.record_batch({"k": range(131072)})
+    with make_runtime(cpu_threads=1) as rt, qe.Session(rt) as session:
+        q = session.from_arrow(data).sort("k", descending=True)
+        result = pa.table(q.limit(2049).collect(memory_limit="1 MiB", max_contexts=1))
+        assert result["k"].to_pylist() == list(range(131071, 129022, -1))

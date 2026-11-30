@@ -49,9 +49,10 @@ the plain pool remains the default. Python selects it with
 Queries run bounded parallel contexts with one shared working budget. Filter/project
 output retains source order; grouped output is unordered until explicitly sorted.
 `query.sort("key", descending=True)` orders named columns with stable ties and
-nulls last. The sort index and engine-owned buffers must fit the query budget;
-there is no spilling or top-k optimization. Use `collect(max_contexts=1)` for a sequential control; the default
-context limit follows the runtime's CPU capacity.
+nulls last. An adjacent limit bounds the sort index. Retained rows keep their
+backing batches alive. The index and engine-owned buffers must fit the query's
+working-memory budget. Use `collect(max_contexts=1)` for a sequential control.
+The default context limit follows the runtime's CPU capacity.
 
 The optional Parquet reader supports flat signed integers, Float64, Utf8, Date32 and decimal PLAIN/dictionary data,
 delta-encoded integer and string values, V1/V2

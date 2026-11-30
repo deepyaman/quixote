@@ -1004,3 +1004,40 @@ def test_filtered_probe_waits_for_build_with_holes(tmp_path, middle, expected):
         build = session.scan_parquet(build_path)
         probe = session.scan_parquet(path).filter(qe.col("flag") == 1)
         assert pa.table(probe.join(build, "k").collect())["v"].to_pylist() == expected
+
+
+@pytest.mark.parametrize("dictionary", [True, False])
+@pytest.mark.parametrize("integer_type", [pa.int32(), pa.int64()])
+def test_integer_membership_after_string_filter(tmp_path, dictionary, integer_type):
+    # Include both signed limits, a null, a partial mask word and duplicate literals.
+    low = -(1 << (integer_type.bit_width - 1))
+    values = [low, low + 1, low + 63, low + 64, -1 - low, None] * 2049
+    text = ["yes" if i % 7 else None if i % 5 else "no" for i in range(len(values))]
+    table = pa.table({"k": pa.array(values, integer_type), "s": text, "i": range(len(values))})
+    path = tmp_path / "membership.parquet"
+    pq.write_table(table, path, compression="zstd", use_dictionary=dictionary, row_group_size=4093)
+    members = [low, low + 63, low, None]
+    with make_runtime(cpu_threads=4) as rt, qe.Session(rt) as session:
+        scan = session.scan_parquet(path)
+        for with_text in (False, True):
+            query = scan.filter(qe.col("s") == "yes") if with_text else scan
+            result = query.filter(qe.col("k").is_in(members)).select("i").collect()
+            assert pa.table(result)["i"].to_pylist() == [
+                i for i, value in enumerate(values)
+                if value is not None and value in members and (not with_text or text[i] == "yes")]
+
+
+@pytest.mark.parametrize("key_type", [pa.int32(), pa.int64()])
+def test_sparse_membership_intersects_only_selected_rows(tmp_path, key_type):
+    n = 4099
+    keys = [None if i % 19 == 0 else i % 17 - 8 for i in range(n)]
+    # Vary the density in neighboring bitmap words, including the short tail.
+    flags = ["keep" if i % 64 < (i // 64 % 17) else "drop" for i in range(n)]
+    table = pa.table({"i": range(n), "flag": flags, "k": pa.array(keys, type=key_type)})
+    path = tmp_path / "sparse.parquet"
+    pq.write_table(table, path, compression="zstd", use_dictionary=["flag"], row_group_size=2077)
+    with make_runtime(cpu_threads=4) as rt, qe.Session(rt) as session:
+        query = (session.scan_parquet(path).filter(qe.col("flag") == "keep")
+                 .filter(qe.col("k").is_in([-7, 0, 5, None])).select("i"))
+        assert pa.table(query.collect())["i"].to_pylist() == [
+            i for i in range(n) if flags[i] == "keep" and keys[i] in (-7, 0, 5)]

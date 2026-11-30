@@ -173,7 +173,7 @@ struct IntegerKeyLanes {
 
 // Work on a small tile of physical columns. A join often repeats a string
 // for several adjacent matches; its interned ID is reusable within the tile.
-template <size_t N>
+template <size_t N, bool DeferDistinct = false>
 bool MapColumnTuple(GroupState& group, std::span<const Column> input, uint64_t begin,
                     uint64_t count, Selection selection) {
   const auto& exprs = group.plan.keys;
@@ -220,12 +220,47 @@ bool MapColumnTuple(GroupState& group, std::span<const Column> input, uint64_t b
         hashes[i] = HashGroupKey(hashes[i], value, present);
       }
     }
-    for (size_t i = 0; i < n; ++i)
-      group.scratch.ids[first + i] = group.FindOrInsert(keys[i], valid[i], hashes[i]);
+    size_t i = 0;
+    if constexpr (DeferDistinct) {
+      // Probe a sample in every tile so a duplicate-heavy tail returns to
+      // local deduplication even when the batch starts with unique keys.
+      if (n > 8 && group.size() + n <= 32768) {
+        const auto before = group.size();
+        for (; i < 8; ++i) group.FindOrInsert(keys[i], valid[i], hashes[i]);
+        if (group.size() - before >= 6) {
+          group.AppendDistinct(keys + i, valid + i, {hashes + i, n - i});
+          continue;
+        }
+      }
+    }
+    for (; i < n; ++i) {
+      const auto id = group.FindOrInsert(keys[i], valid[i], hashes[i]);
+      if constexpr (!DeferDistinct) group.scratch.ids[first + i] = id;
+    }
   }
   return true;
 }
 }  // namespace
+
+// A fused prefix count eliminates duplicate full tuples in the destination
+// partition. Where most sampled tuples are new, retain the rest of the tile
+// directly, up to one work quantum per source.
+bool GroupState::BufferDistinct(std::span<const Column> input, uint64_t begin, uint64_t count,
+                                Selection selection) {
+  if (key_count_ == 3) return MapColumnTuple<3, true>(*this, input, begin, count, selection);
+  if (key_count_ == 4) return MapColumnTuple<4, true>(*this, input, begin, count, selection);
+  return false;
+}
+
+void GroupState::AppendDistinct(const void* keys, const void* validity, std::span<const uint64_t> hashes) {
+  const size_t base = keys_.size();
+  const size_t lanes = key_count_ * hashes.size();
+  keys_.resize(base + lanes);
+  valid_.resize(base + lanes);
+  std::memcpy(keys_.data() + base, keys, lanes * sizeof(int64_t));
+  std::memcpy(valid_.data() + base, validity, lanes);
+  hashes_.insert(hashes_.end(), hashes.begin(), hashes.end());
+}
 
 bool GroupState::MapFixedKeys(std::span<const Column> input, uint64_t begin, uint64_t count,
                               Selection selection) {
@@ -519,10 +554,18 @@ void GroupState::Grow() {
   auto capacity = slots_.empty() ? 32 : CheckedSize(slots_.size(), 2);
   while (size() + 1 > capacity / 2) capacity = CheckedSize(capacity, 2);
   std::pmr::vector<uint32_t> slots(capacity, resource_);
-  for (std::size_t id = 0; id < size(); ++id) {
+  auto reindex = [&](size_t id) {
     auto slot = hashes_[id] & (capacity - 1);
     while (slots[slot]) slot = (slot + 1) & (capacity - 1);
     slots[slot] = static_cast<uint32_t>(id + 1);
+  };
+  if (!slots_.empty() && key_count_ >= 3 && plan.values.empty()) {
+    // Tuples buffered for partition deduplication have no local slot. Adding
+    // repeated copies here would create long runs of identical hashes.
+    for (auto entry : slots_)
+      if (entry) reindex(entry - 1);
+  } else {
+    for (size_t id = 0; id < size(); ++id) reindex(id);
   }
   slots_.swap(slots);
 }

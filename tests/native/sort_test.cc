@@ -37,6 +37,23 @@ void SortBatchesAndCompose(std::size_t workers) {
   CHECK(runtime->stats().working_live_bytes == 0);
 }
 
+void TopKSpansOutputBatches() {
+  const Schema schema{{{"key", Type::Int64, true, {}}, {"ordinal", Type::Int64, false, {}}}, {}};
+  std::vector<Cell> keys, ordinals, expected;
+  for (int i = 0; i < 90000; ++i) {
+    keys.push_back(i % 3 == 0 ? Cell{} : Cell{i % 3});
+    ordinals.push_back(i);
+  }
+  for (auto key : {Cell{2}, Cell{1}, Cell{}})
+    for (size_t i = 0; i < keys.size() && expected.size() < 65537; ++i)
+      if (keys[i] == key) expected.push_back(ordinals[i]);
+  auto runtime = MakeTestRuntime({4, 1, 32 << 20});
+  Session session(runtime, 16 << 20);
+  auto query = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {keys, ordinals})}));
+  const auto result = query.Sort({{"key", true}}).Limit(expected.size()).Collect();
+  CHECK(Values(result, 1) == expected);
+}
+
 void CloseSortedStream() {
   const Schema schema{{{"x", Type::Int64, true, {}}}, {}};
   std::vector<Cell> input;
@@ -295,6 +312,7 @@ void MergeWorkspaceUsesQueryBudget() {
 int main() {
   SortBatchesAndCompose(1);
   SortBatchesAndCompose(4);
+  TopKSpansOutputBatches();
   CloseSortedStream();
   CancelAcceptedRead();
   CollectionHandoffIsFinal();

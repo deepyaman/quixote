@@ -2,7 +2,6 @@
 #include "join.h"
 #include "runtime_filter.h"
 #include "scan_predicate.h"
-#include "sort.h"
 #include "kernels_ext.h"
 #include "task_trace.h"
 #include "grouping.h"
@@ -78,6 +77,8 @@ uint64_t ReductionWorkingBytes(const BoundPlan& plan, uint64_t scan_bytes,
 struct GroupContext {
   std::optional<std::pmr::monotonic_buffer_resource> key_storage;
   std::optional<GroupState> state;
+  size_t readers = 0;
+  bool last_slice_claimed = false;
 
   void Init(std::pmr::memory_resource* resource, const BoundPlan& plan) {
     state.emplace(resource, plan, &key_storage.emplace(resource));
@@ -306,9 +307,16 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         if (output_->failed) return InvokeResult::Cancelled;
       }
       DrainOrdered();
+      if (!finished_ && eof_ && !active_ && !groups_.empty() && !merge_target_) {
+        PrepareMerge();
+        if (parallel_output_) query.Wake();
+      }
+      if (parallel_output_ && !finished_) {
+        remaining = 0;
+        return PublishGroupSlice(query, index, lock);
+      }
       if (!finished_ && eof_ && active_ == 0 && ordered_.empty()) {
         if (!groups_.empty()) {
-          if (!merge_target_) PrepareMerge();
           if (!parallel_merge_ && index != 0) return InvokeResult::Waiting;
           const auto result = parallel_merge_ ? MergePartition(query, index, lock) : FinishGroups();
           // Only progress consumes the invocation and wakes the scan contexts.
@@ -455,7 +463,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       if (!groups_.empty()) {
         auto& group = *groups_[index].state;
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-        if (selection || !group.AccumulateNarrowSum(columns, begin, count))
+        if (!(prefix_ && group.BufferDistinct(columns, begin, count, selection)) &&
+            (selection || !group.AccumulateNarrowSum(columns, begin, count)))
 #endif
           AccumulateGroups(local.scratch, *plan_, columns, begin, count, selection, group);
       } else if (plan_->aggregate) {
@@ -685,8 +694,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     }
     std::reverse(slices.begin(), slices.end());
     group_slices_.swap(slices);
-    merge_target_ = group_slices_.back().source;
-    group_output_ = group_slices_.back().begin;
+    parallel_output_ = true;
     merged_ = true;
     return true;
   }
@@ -718,7 +726,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       if (std::ranges::all_of(groups_, [&](const auto& g) { return target.CoversDistinct(*g.state); }) ||
           PrepareOrderedGroups(to_merge)) return;
 #endif
-      const auto partitions = std::min<size_t>({8, groups_.size(), 1 + to_merge / 32768});
+      // Size destinations independently of the 32K scheduling quantum. A
+      // moderate merge can already keep several destination workers busy.
+      const auto partitions = std::min<size_t>({8, groups_.size(), 1 + to_merge / 8192});
       parallel_merge_.emplace(resource_.get(), *plan_, groups_.size(), partitions, nullptr);
     }
   }
@@ -749,10 +759,52 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       groups_.swap(merge.targets);
       parallel_merge_.reset();
       merge_target_ = 0;
-      publish_partitions_ = true;
+      for (size_t i = groups_.size(); i-- > 0;)
+        group_slices_.push_back({i, 0, groups_[i].state->size(), true});
+      parallel_output_ = true;
       merged_ = true;
       query.Wake();
     }
+    return InvokeResult::Ready;
+  }
+
+  // Claim disjoint ranges of the finalized groups. OrderedBatches bounds
+  // speculative output to one batch per context and retains slice order.
+  InvokeResult PublishGroupSlice(QueryState& query, size_t index, std::unique_lock<std::mutex>& lock) {
+    if (group_slices_.empty() || !ordered_.available(index)) {
+      std::lock_guard output_lock(output_->mutex);
+      if (output_->batch) return InvokeResult::OutputBlocked;
+      if (!ordered_.empty()) return InvokeResult::Waiting;
+      if (collect_)
+        output_->table.emplace(MakeTable(prefix_ ? prefix_->schema : plan_->schema, collected_resource_, std::move(collected_)));
+      finished_ = true;
+      output_->Notify();
+      query.Wake();
+      return InvokeResult::Ready;
+    }
+    auto& slice = group_slices_.back();
+    auto& source = groups_[slice.source];
+    const auto begin = slice.begin;
+    const auto count = std::min<size_t>(32768, slice.end - begin);
+    slice.begin += count;
+    if (slice.begin == slice.end) {
+      source.last_slice_claimed = slice.last;
+      group_slices_.pop_back();
+    }
+    ++source.readers;
+    ordered_.Reserve(index, next_ordinal_++, 1);
+    lock.unlock();
+    auto& target = *source.state;
+    std::optional<Batch> batch;
+    if (count) batch = sum_filter_ ? sum_filter_->Reduce(budget_, resource_.get(), target, begin, count) :
+        std::optional(ReduceGroups(budget_, resource_.get(), target.plan, target, begin, count));
+    lock.lock();
+    ordered_.Publish(index, std::move(batch));
+    if (!--source.readers && source.last_slice_claimed) {
+      lock.unlock();
+      source.Reset();
+    }
+    query.Wake();
     return InvokeResult::Ready;
   }
 
@@ -793,7 +845,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     std::lock_guard output_lock(output_->mutex);
     if (output_->failed) return InvokeResult::Cancelled;
     if (output_->batch) return InvokeResult::OutputBlocked;
-    const size_t end = group_slices_.empty() ? target.size() : group_slices_.back().end;
+    const size_t end = target.size();
     const auto count = std::min<std::size_t>(32768, end - group_output_);
     if (count) {
       auto batch = sum_filter_ ? sum_filter_->Reduce(budget_, resource_.get(), target, group_output_, count) :
@@ -805,22 +857,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       }
     }
     if (group_output_ == end) {
-      if (group_slices_.empty() || group_slices_.back().last) groups_[*merge_target_].Reset();
-      if (!group_slices_.empty()) {
-        group_slices_.pop_back();
-        if (!group_slices_.empty()) {
-          merge_target_ = group_slices_.back().source;
-          group_output_ = group_slices_.back().begin;
-          output_->Notify();
-          return InvokeResult::Ready;
-        }
-      }
-      if (publish_partitions_ && *merge_target_ + 1 < groups_.size()) {
-        ++*merge_target_;
-        group_output_ = 0;
-        output_->Notify();
-        return InvokeResult::Ready;
-      }
+      groups_[*merge_target_].Reset();
       if (collect_) {
         output_->table.emplace(MakeTable(prefix_ ? prefix_->schema : plan_->schema, collected_resource_, std::move(collected_)));
         QUIXOTE_TRACE(task_trace::MarkQuery(task_trace::Kind::output_publish);)
@@ -889,7 +926,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   std::optional<std::size_t> merge_target_;
   std::size_t merge_source_ = 0, merge_offset_ = 0, group_output_ = 0;
   std::optional<ParallelGroupMerge> parallel_merge_;
-  bool merged_ = false, publish_partitions_ = false;
+  bool merged_ = false, parallel_output_ = false;
   std::unique_ptr<ScanState> scan_;
   std::pmr::vector<ScanKeyFilter> runtime_filters_;
   const bool scan_ahead_;
@@ -1091,9 +1128,8 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
   for (auto it = plans.rbegin(); it != plans.rend(); ++it) {
     auto stage = *it;
     const auto next = std::next(it);
-    // Keep larger sorts on the resumable merge path. Small limits fit in one sort run.
     const auto k = next == plans.rend() ? 0 : (*next)->row_limit.value_or(0);
-    if (!stage->order.empty() && k && k <= RowOrder::run_rows) {
+    if (!stage->order.empty() && k) {
       auto top = std::make_shared<BoundPlan>(*stage);
       top->row_limit = k;
       stage = std::move(top);

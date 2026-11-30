@@ -4,6 +4,42 @@ Updated 2026-11-30. Development uses feature branches and PRs against `main`.
 Frozen source/binary manifests identify tested revisions. The
 [development goal](development-goal.md) remains active as `quixote#hmn6`.
 
+**Parallel group output and stable top-k.** At TPC-H SF 1.0 with eight CPU
+workers, the Linux x86-64 sum fell from 729.41 ms on `49c0a2c` to 693.54 ms
+(-4.9%). The candidate beat 22 of 22 saved DuckDB 1.5.6 medians (961.19 ms total).
+Q16 moved from 20.31 to 16.97 ms. Q18 moved from 51.61 to 34.94 ms. Q10 moved from
+55.39 to 53.60 ms.
+
+On Q18, reducing and publishing group slices held the pipeline lock for 21.25 ms
+of active wall time. Preparing the ordered merge took 0.08 ms. Workers now claim
+disjoint slices and publish through the existing ordered queue. On Q16, the
+partition merge already used eight workers and took 1.32 ms. Sampling tuples
+before local deduplication and applying dense integer membership in the Parquet
+scan reduce the work upstream. Q10 groups revenue by customer key before joining
+the customer strings. Zstd sequence decoding accounted for 62% of its sampled CPU.
+The 1.34 ms merge used two destinations. For merges above the existing 32K
+threshold, the engine now sizes destinations at 8K groups apiece. In the Parquet
+scan, a word with at most eight survivors probes just those keys. Q20 hit that
+branch on 41,626 of 104,626 words in a diagnostic collect.
+
+Positive adjacent limits now fuse with a stable sort at every k. For a small
+result, a heap of row indexes keeps the winners and their original ordinals. When
+a large limit covers at least half the input, the ordinary sort can finish from
+the buffered index. Both paths charge their allocations to the query budget and
+preserve null placement and input order among ties.
+
+Q03, Q05 and Q07 increased by 0.52, 0.45 and 0.60 ms in the full run. In a
+19-observation-per-block repeat, Q03 and Q05 remained 0.74 and 0.57 ms slower,
+while Q07 improved by 0.57 ms. A same-image control moved by 1.08 ms on Q03 and
+0.40 ms on Q05. Both queries used the serial group merge in a separate trace. The
+strict per-query no-regression gate remains open on Q03 and Q05.
+
+All 44 CTests, 962 staged pytest cases and 132 DuckDB golden comparisons passed.
+The string-group release test also passed in 12 fresh processes. The x86 SIMD
+audit reported zero baseline leaks and zero NEON symmetry gaps. Native Apple
+Silicon timing remains open. Verified evidence SHA-256
+`85782f06b512bdd020b47032ddcbee6cb21d3cf9f90f878bf8d58e01edf8aeea`.
+
 **Parquet probes in grouped and covering joins.** On Linux x86-64 at SF 1.0,
 the 22-query sum fell from 779.04 ms on `387bb2a` to 752.21 ms. All 22
 candidate means beat the saved DuckDB 1.5.6 medians (961.19 ms total).
