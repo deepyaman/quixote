@@ -227,13 +227,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       if (!finished_ && eof_ && active_ == 0 && ordered_.empty()) {
         if (!groups_.empty()) {
           if (!merge_target_) PrepareMerge();
-          if (parallel_merge_) {
-            remaining = 0;
-            return MergePartition(query, index, lock);
-          }
-          if (index != 0) return InvokeResult::Waiting;
-          const auto result = FinishGroups();
-          // Progress consumes this invocation; a full output queue must sleep.
+          if (!parallel_merge_ && index != 0) return InvokeResult::Waiting;
+          const auto result = parallel_merge_ ? MergePartition(query, index, lock) : FinishGroups();
+          // Only progress consumes the invocation and wakes the scan contexts.
           if (result == InvokeResult::Ready) remaining = 0;
           if (finished_) query.Wake();
           return result;

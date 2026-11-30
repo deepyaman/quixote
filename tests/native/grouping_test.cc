@@ -195,8 +195,7 @@ void FailureAndCancellation() {
   }
 }
 
-// Two contexts each see three morsels of distinct keys. The merge must yield
-// between bounded pieces, so another query can run and cancel it before output.
+// Two contexts scan the same keys. Additional contexts have no input rows.
 struct MergeInput : quixote::detail::ScanPlan {
   Batch batch;
   mutable std::atomic<int> finished{0};
@@ -212,6 +211,7 @@ struct MergeInput : quixote::detail::ScanPlan {
     }
     quixote::detail::ScanResult Next(quixote::detail::QueryState&, std::size_t index, uint64_t max_rows, quixote::detail::ScanWork&) override {
       using namespace quixote::detail;
+      if (index >= positions.size()) { ++input.finished; return {ScanStatus::Finished, {}, 0, 0}; }
       auto& position = positions[index];
       if (position == input.batch.num_rows()) { ++input.finished; return {ScanStatus::Finished, {}, 0, 0}; }
       const auto rows = std::min(max_rows, input.batch.num_rows() - position);
@@ -227,7 +227,7 @@ struct MergeInput : quixote::detail::ScanPlan {
   };
   std::unique_ptr<quixote::detail::ScanState> Open(std::shared_ptr<quixote::detail::QueryBudget>,
       const quixote::detail::ScanProjection&, std::size_t contexts) const override {
-    CHECK(contexts == 2);
+    CHECK(contexts >= 2);
     return std::make_unique<State>(*this);
   }
 };
@@ -279,6 +279,48 @@ void MergeYieldsAndCancels(bool cancel) {
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
+// Park both destination owners after they partition their input. With no other
+// work in flight, the third context must sleep until the caller resumes them.
+void IdleMergeContextSleeps() {
+  using namespace quixote::detail;
+  static Executor* cpu;
+  auto runtime = RuntimeAccess::Make({1, 1, 32 << 20}, [](size_t workers) {
+    auto pool = MakeTestExecutor(workers);
+    cpu = pool.get();
+    return pool;
+  });
+  Session session(runtime, 24 << 20);
+  const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
+  std::vector<Cell> keys;
+  for (int64_t i = 0; i < 32768; ++i) keys.push_back(i);
+  auto input = std::make_shared<MergeInput>(FixtureBatch(schema, {keys}));
+  auto plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()}));
+  auto output = std::make_shared<OutputState>();
+  auto invoke = MakePipeline(std::make_shared<Input>(input), plan, output, true, 3, 24 << 20).invoke;
+  std::array<bool, 3> partitioned{};
+  bool paused = true;
+  int idle_visits = 0;
+  auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
+    if (paused && partitioned[index]) {
+      if (index < 2) return InvokeResult::Waiting;
+      // Count a spurious dispatch, then let the executor drain in that case too.
+      if (++idle_visits > 1) return InvokeResult::Waiting;
+    }
+    const bool finalizing = input->finished == 3;
+    const auto result = invoke(state, index);
+    if (finalizing && result == InvokeResult::Ready) partitioned[index] = true;
+    return output->table ? InvokeResult::Finished : result;
+  }, {}, {}, 3);
+  cpu->Drain();
+  CHECK(idle_visits == 1);
+  paused = false;
+  query->Wake();
+  query->Wait();
+  CHECK(output->table && output->table->num_rows() == keys.size());
+  const auto counts = Values(*output->table, 1);
+  CHECK(std::ranges::all_of(counts, [](Cell count) { return count == 2; }));
+}
+
 // A physical int64 input starts one byte past alignment and one row into its buffer.
 void NarrowDecimalBoundaries() {
   using namespace quixote::detail;
@@ -321,5 +363,6 @@ int main() {
     FilteredMinibatchTail(); SingleKeyGroupingFitsSmallBudget();
     GrowthStreamingAndBudget(); FailureAndCancellation();
     MergeYieldsAndCancels(false); MergeYieldsAndCancels(true);
+    IdleMergeContextSleeps();
   } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }
