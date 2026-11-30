@@ -33,6 +33,16 @@ Batch OwnSharedBuffers(const std::shared_ptr<QueryBudget>& budget, BudgetResourc
 }
 
 namespace {
+bool HasSharedWork(const QueryData& node) {
+  if (node.input->join) return true;
+  for (auto stage = node.plan.get(); stage; stage = stage->upstream.get()) {
+    if (stage->aggregate || !stage->predicates.empty() || !stage->order.empty() ||
+        std::ranges::any_of(stage->values, [](const auto& e) { return e->op != Op::Column; }))
+      return true;
+  }
+  return false;
+}
+
 // An unfused consumer needs every value. A fused aggregate may require
 // computed values too, e.g. SUM(price * quantity). Do not evaluate a
 // throwing expression that both branches pruned or guarded by a filter.
@@ -100,8 +110,7 @@ class SharedPlanner {
           result.plan = std::make_shared<BoundPlan>(node->bind(*parent.plan));
       }
       const auto& plan = *node->plan;
-      if (use.share && !use.probe && (node->input->join || plan.aggregate || !plan.predicates.empty() ||
-          !plan.order.empty() || std::ranges::any_of(plan.values, [](const auto& e) { return e->op != Op::Column; }))) {
+      if (use.share && !use.probe && HasSharedWork(*node)) {
         auto shared = std::make_shared<SharedResult>();
         shared->output->internal_sink = true;
         producers.push_back({result.input, result.plan, shared});

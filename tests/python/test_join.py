@@ -341,6 +341,21 @@ def test_nested_shared_stream_retains_arrow_results(workers):
     assert result.to_pydict() == {"k": list(range(64)), "v": [f"row-{i}" for i in range(64)]}
 
 
+@pytest.mark.parametrize("stage", ["group", "sort"])
+def test_self_join_after_projecting_a_one_shot_stage(stage):
+    batches = [pa.record_batch({"k": keys}) for keys in ([3, 1], [2, 3])]
+    reader = pa.RecordBatchReader.from_batches(batches[0].schema, batches)
+    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        source = session.from_arrow(reader)
+        staged = source.group_by("k").agg() if stage == "group" else source.sort("k")
+        projected = staged.select("k")
+        result = pa.table(projected.join(projected, "k", how="semi").collect())["k"].to_pylist()
+    if stage == "group":
+        assert sorted(result) == [1, 2, 3]
+    else:
+        assert result == [1, 2, 3, 3]
+
+
 def test_shared_projection_charges_retained_arrow_buffers():
     batch = pa.record_batch({"v": ["x" * 8192] * 4})
     source = pa.RecordBatchReader.from_batches(batch.schema, [batch] * 128)
