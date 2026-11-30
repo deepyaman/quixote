@@ -16,6 +16,7 @@ inline bool OwnsStringBytes(Op op) {
   return op == Op::Lower || op == Op::Upper || op == Op::Concat;
 }
 struct InList {
+  std::optional<Type> element_type;
   std::vector<int64_t> integers;
   std::vector<std::string> strings;
   bool has_null = false;

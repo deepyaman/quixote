@@ -50,6 +50,14 @@ Field ReadField(const ArrowSchema* schema, bool primitive) {
   switch (view.type) {
     case NANOARROW_TYPE_INT32: type = Type::Int32; break;
     case NANOARROW_TYPE_DOUBLE: type = Type::Float64; break;
+    case NANOARROW_TYPE_BINARY: type = Type::Binary(); break;
+    case NANOARROW_TYPE_TIMESTAMP: {
+      const std::string_view zone(view.timezone ? view.timezone : "");
+      if (view.time_unit != NANOARROW_TIME_UNIT_MICRO || (!zone.empty() && zone != "UTC"))
+        throw EngineError(ErrorCode::NotImplemented, "expected microsecond timestamp with naive or UTC timezone");
+      type = zone.empty() ? Type::TimestampUs() : Type::TimestampUtc();
+      break;
+    }
     case NANOARROW_TYPE_STRING: type = Type::Utf8; break;
     case NANOARROW_TYPE_INT64: type = Type::Int64; break;
     case NANOARROW_TYPE_BOOL: type = Type::Boolean; break;
@@ -117,6 +125,11 @@ void WriteSchema(const Schema& schema, ArrowSchema* out) {
     switch (field.type.id()) {
       case TypeId::Int32: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_INT32), error); break;
       case TypeId::Float64: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_DOUBLE), error); break;
+      case TypeId::Binary: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_BINARY), error); break;
+      case TypeId::Timestamp:
+        Check(ArrowSchemaSetTypeDateTime(child, NANOARROW_TYPE_TIMESTAMP, NANOARROW_TIME_UNIT_MICRO,
+                                         field.type == Type::TimestampUtc() ? "UTC" : ""), error);
+        break;
       case TypeId::Utf8: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_STRING), error); break;
       case TypeId::Int64: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_INT64), error); break;
       case TypeId::Boolean: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_BOOL), error); break;

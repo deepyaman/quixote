@@ -83,7 +83,22 @@ uint32_t WriterRows(nb::handle input) {
   }
   return static_cast<uint32_t>(value);
 }
+TimestampValue TimestampLiteral(nb::handle value) {
+  nb::object zone = value.attr("tzinfo");
+  const bool utc = !zone.is_none();
+  if (utc && (nb::cast<std::string>(nb::str(zone)) != "UTC" ||
+              nb::cast<double>(value.attr("utcoffset")().attr("total_seconds")()) != 0))
+    throw nb::type_error("timestamp literals require a naive or UTC datetime");
+  const auto days = nb::cast<int64_t>(value.attr("toordinal")()) - 719163;
+  const auto seconds = days * 86400 + nb::cast<int>(value.attr("hour")) * 3600 +
+                       nb::cast<int>(value.attr("minute")) * 60 + nb::cast<int>(value.attr("second"));
+  return {seconds * 1000000 + nb::cast<int>(value.attr("microsecond")), utc};
+}
+std::string_view BytesView(nb::handle value) {
+  return {PyBytes_AS_STRING(value.ptr()), static_cast<size_t>(PyBytes_GET_SIZE(value.ptr()))};
+}
 Expr Literal(nb::handle input) {
+  if (PyBytes_Check(input.ptr())) return LitBinary(BytesView(input));
   if (PyFloat_Check(input.ptr())) return Lit(PyFloat_AsDouble(input.ptr()));
   if (PyUnicode_Check(input.ptr())) return LitUtf8(nb::cast<std::string>(input));
   if (PyBool_Check(input.ptr())) return Lit(input.ptr() == Py_True);
@@ -94,7 +109,8 @@ Expr Literal(nb::handle input) {
   }
   auto datetime = nb::module_::import_("datetime");
   auto date = datetime.attr("date");
-  if (nb::isinstance(input, date) && !nb::isinstance(input, datetime.attr("datetime"))) {
+  if (nb::isinstance(input, datetime.attr("datetime"))) return LitTimestamp(TimestampLiteral(input));
+  if (nb::isinstance(input, date)) {
     // Python ordinals start at 0001-01-01; Date32 starts at 1970-01-01.
     const auto days = nb::cast<int64_t>(date.attr("toordinal")(input)) - 719163;
     return Lit(std::chrono::sys_days{std::chrono::days{days}});
@@ -116,7 +132,7 @@ Expr Literal(nb::handle input) {
       throw EngineError(ErrorCode::Invalid, "decimal literal exceeds supported precision or scale");
     return LitDecimal(nb::cast<std::string>(decimal.attr("__format__")(input, "f")));
   }
-  throw nb::type_error("literal must be int, float, str, bool, datetime.date or decimal.Decimal");
+  throw nb::type_error("literal must be int, float, str, bytes, bool, date, datetime or Decimal");
 }
 Expr Expression(nb::handle input) {
   return nb::isinstance<Expr>(input) ? nb::cast<Expr>(input) : Literal(input);
@@ -278,12 +294,15 @@ void Bind(nb::module_& module) {
       values.reserve(nb::len(items));
       for (auto item : items) {
         if (item.is_none()) values.emplace_back(std::monostate{});
+        else if (PyBytes_Check(item.ptr())) values.emplace_back(BinaryValue{std::string(BytesView(item))});
         else if (PyUnicode_Check(item.ptr())) values.emplace_back(nb::cast<std::string>(item));
         else if (PyLong_Check(item.ptr()) && !PyBool_Check(item.ptr())) {
           auto n = PyLong_AsLongLong(item.ptr());
           if (PyErr_Occurred()) throw nb::python_error();
           values.emplace_back(static_cast<int64_t>(n));
-        } else throw nb::type_error("is_in values must be integers, strings or None");
+        } else if (nb::isinstance(item, nb::module_::import_("datetime").attr("datetime")))
+          values.emplace_back(TimestampLiteral(item));
+        else throw nb::type_error("is_in expects integers, strings, bytes, datetimes or None");
       }
       return self.IsIn(std::move(values));
     }, "values"_a)
@@ -319,7 +338,7 @@ void Bind(nb::module_& module) {
     return IfElse(Expression(cond), Expression(then_expr), Expression(else_expr));
   }, "cond"_a, "then_expr"_a, "else_expr"_a);
   module.def("col", Col, "name"_a, "Reference an input column by its exact name; binding validates it.");
-  module.def("lit", Literal, "value"_a, "Create a numeric, UTF-8, boolean or datetime.date literal. Decimal literals must be finite.");
+  module.def("lit", Literal, "value"_a, "Create a scalar literal. Use bytes for binary and a naive or UTC datetime for timestamps.");
   module.def("row_number", RowNumber);
   module.def("rank", Rank);
   module.def("dense_rank", DenseRank);

@@ -38,13 +38,13 @@ void ImportAndExport() {
   CHECK(counts->arrays == 1 && counts->schemas == 1);
 }
 
-void StringSlices() {
+void StringSlices(bool binary) {
   const uint8_t validity[] = {0b1011};
   int32_t offsets[] = {0, 4, 4, 4, 6};
   const char bytes[] = "skipxy";
   alignas(int32_t) std::byte storage[sizeof(offsets) + 1];
   const void* buffers[] = {validity, storage + 1, bytes};
-  ArrowSchema schema{"u", "s", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr,
+  ArrowSchema schema{binary ? "z" : "u", "s", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr,
     [](ArrowSchema* s) { s->release = nullptr; }, nullptr};
   ArrowArray array{3, 1, 1, 3, 0, buffers, nullptr, nullptr,
     [](ArrowArray* a) { a->release = nullptr; }, nullptr};
@@ -57,7 +57,7 @@ void StringSlices() {
   offsets[2] = 4;
   std::memcpy(storage + 1, offsets, sizeof(offsets));
   auto batch = ImportArray(&schema,&array);
-  CHECK(batch.schema().fields[0].type == Type::Utf8);
+  CHECK(batch.schema().fields[0].type == (binary ? Type::Binary() : Type::Utf8));
   ArrowSchema out_schema{}; ArrowArray out{};
   ExportArray(batch,&out_schema,&out);
   CHECK(out.children[0]->offset == 1 && out.children[0]->n_buffers == 3);
@@ -67,7 +67,7 @@ void StringSlices() {
   auto input = session.FromTable(Table::FromBatches(batch.schema(), {batch}));
   auto grouped = input.GroupBy({Col("s")}, {CountRows().Alias("n")}).Sort({{"s"}}).Collect();
   CHECK(Values(grouped, 1) == (std::vector<Cell>{1, 1, 1}));
-  auto filtered = input.Filter(Col("s").Greater(LitUtf8(""))).Select({
+  auto filtered = input.Filter(Col("s").Greater(binary ? LitBinary("") : LitUtf8(""))).Select({
       Lit(int64_t{7}).Cast(Type::Int32).Negate().Cast(Type::Float64).Divide(Lit(2.)).Avg().Alias("a")}).Collect();
   ArrowSchema numeric_schema{}; ArrowArray numeric{};
   ExportArray(filtered.batches().front(), &numeric_schema, &numeric);
@@ -79,6 +79,26 @@ void StringSlices() {
   numeric.release(&numeric);
   out_schema.release(&out_schema);
   out.release(&out);
+}
+
+void TimestampArrays() {
+  const int64_t micros[] = {123, -1, 0};
+  const void* buffers[] = {nullptr, micros};
+  for (const bool utc : {false, true}) {
+    const char* format = utc ? "tsu:UTC" : "tsu:";
+    ArrowSchema schema{format, "t", nullptr, 0, 0, nullptr, nullptr,
+      [](ArrowSchema* s) { s->release = nullptr; }, nullptr};
+    ArrowArray array{2, 0, 1, 2, 0, buffers, nullptr, nullptr,
+      [](ArrowArray* a) { a->release = nullptr; }, nullptr};
+    auto batch = ImportArray(&schema, &array);
+    CHECK(batch.schema().fields[0].type == (utc ? Type::TimestampUtc() : Type::TimestampUs()));
+    ArrowSchema out_schema{}; ArrowArray out{};
+    ExportArray(batch, &out_schema, &out);
+    CHECK(std::strcmp(out_schema.children[0]->format, format) == 0);
+    CHECK(out.children[0]->offset == 1 && out.children[0]->buffers[1] == micros);
+    out_schema.release(&out_schema);
+    out.release(&out);
+  }
 }
 
 void DateArrays() {
@@ -238,7 +258,7 @@ void FailedStreamImportAndClose() {
   ArrowArrayStream stream{}; ProduceStream(&stream, counts);
   const auto original = stream.get_schema;
   stream.get_schema = [](ArrowArrayStream*, ArrowSchema* out) {
-    static const char* unsupported = "z";
+    static const char* unsupported = "Z";
     *out = {unsupported, "s", nullptr, 0, 0, nullptr, nullptr,
             [](ArrowSchema* p) { p->release = nullptr; }, nullptr};
     return 0;
@@ -465,7 +485,7 @@ void SortReleasesForeignInputOutsidePublication() {
 }
 
 int main() {
-  try { ImportAndExport(); DateArrays(); StringSlices(); RejectedOwnership(); Streams(); PrimitiveAndEmpty();
+  try { ImportAndExport(); TimestampArrays(); DateArrays(); StringSlices(false); StringSlices(true); RejectedOwnership(); Streams(); PrimitiveAndEmpty();
         AliasesAndChildMove(); MetadataAndNames(); FailedStreamImportAndClose(); AllocationRollback(); ErrorMapping();
         CancelDuringForeignCall(); ThrowingReleaseIsContained(); PrivateSinkStorageDoesNotExport();
         SortReleasesForeignInputOutsidePublication(); }

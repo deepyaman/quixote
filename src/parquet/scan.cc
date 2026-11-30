@@ -317,7 +317,7 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
     } else if (plan.save_pages) {
       if (candidate && std::ranges::find(projection.outputs, projection.filters.front()) != projection.outputs.end() &&
           std::ranges::all_of(projection.outputs, [&](size_t c) {
-            return plan.cached_columns[c] && plan.schema().fields[c].type != Type::Utf8;
+            return plan.cached_columns[c] && !plan.schema().fields[c].type.has_byte_offsets();
           })) {
         try {
           reuse.rows.emplace(budget_, plan.metadata.groups.size(), *keys.front().filter,
@@ -406,7 +406,7 @@ uint64_t State::ReductionWorkingBytes(uint64_t cap) const {
 uint64_t ReductionWorkingBytes(const FileMetadata& metadata,
     std::span<const std::size_t> selected, std::size_t eager_columns,
     std::size_t output_columns, std::size_t contexts, uint64_t cap) {
-  for (auto c : selected) if (metadata.schema.fields[c].type == Type::Utf8) return cap;
+  for (auto c : selected) if (metadata.schema.fields[c].type.has_byte_offsets()) return cap;
   uint64_t largest_group = 0;
   for (const auto& group : metadata.groups) {
     if (!group.rows) continue;

@@ -204,6 +204,9 @@ class ColumnEncoder {
   void Start(std::size_t index) {
     dictionary_.clear();
     dictionary_bytes = 0;
+    minimum.reset();
+    maximum.reset();
+    null_count = 0;
     column_index = index; ready = false; uncompressed = 0; encodings = 0;
     column_rows_ = slice_index_ = slice_offset_ = 0;
   }
@@ -211,7 +214,7 @@ class ColumnEncoder {
     const auto type = schema.fields[*column_index].type;
     if (type == Type::Boolean)
       return EncodeBooleans(slices, rows, schema.fields[*column_index].nullable, options);
-    if (type == Type::Int32 || type == Type::Float64 || type == Type::Utf8)
+    if (type == Type::Int32 || type == Type::Float64 || type.has_byte_offsets() || type.id() == TypeId::Timestamp)
       return EncodeDictionaryOrDelta(slices, rows, schema.fields[*column_index], options);
     if (type.id() == TypeId::Decimal128) {
       if (type.precision() <= 9) return EncodeValues<uint32_t, true>(slices, rows, schema, options);
@@ -333,6 +336,9 @@ class ColumnEncoder {
   int64_t uncompressed = 0, dictionary_bytes = 0;
   uint8_t encodings = 0;
   ByteBuffer chunk;
+  // Views borrow row-group slices until Write copies both bounds into the footer summary.
+  std::optional<std::string_view> minimum, maximum;
+  int64_t null_count = 0;
 
  private:
   size_t StartLevels(size_t count, bool nullable) {
@@ -385,7 +391,7 @@ class ColumnEncoder {
       const auto& column = Columns(slice.batch)[*column_index];
       auto index = column.offset + slice.begin + slice_offset_;
       StringValue value;
-      if (field.type == Type::Utf8)
+      if (field.type.has_byte_offsets())
         value = StringAt(column, slice.begin + slice_offset_);
       else if (!column.validity.size() ||
                bits::GetBit(reinterpret_cast<const uint8_t*>(column.validity.data()), index)) {
@@ -402,6 +408,20 @@ class ColumnEncoder {
       if (++slice_offset_ == slice.count) {
         ++slice_index_;
         slice_offset_ = 0;
+      }
+    }
+    if (field.type == Type::Binary() || field.type.id() == TypeId::Timestamp) {
+      null_count += count - valid_rows;
+      auto less = [type = field.type](std::string_view a, std::string_view b) {
+        if (type == Type::Binary()) return a < b;
+        int64_t x, y;
+        std::memcpy(&x, a.data(), sizeof(x));
+        std::memcpy(&y, b.data(), sizeof(y));
+        return x < y;
+      };
+      for (auto value : values) {
+        if (!minimum || less(value, *minimum)) minimum = value;
+        if (!maximum || less(*maximum, value)) maximum = value;
       }
     }
     Bytes dictionary(raw_.get_allocator().resource());
@@ -512,10 +532,21 @@ class Writer final : public QuerySink {
           return encoder.ready && encoder.column_index == next_write_;
         });
         if (found == encoders_.end()) return InvokeResult::Waiting;
-        const ColumnSummary summary{offset_, static_cast<int64_t>(found->chunk.size()),
-                                    found->uncompressed, found->encodings, found->dictionary_bytes};
+        ColumnSummary summary{offset_, static_cast<int64_t>(found->chunk.size()),
+                                    found->uncompressed, found->encodings, found->dictionary_bytes, found->null_count,
+                                    std::pmr::string(resource_.get()), std::pmr::string(resource_.get())};
+        if (found->minimum) {
+          summary.lower.assign(*found->minimum);
+          summary.upper.assign(*found->maximum);
+          if constexpr (std::endian::native == std::endian::big) {
+            if (schema_.fields[next_write_].type.id() == TypeId::Timestamp) {
+              std::ranges::reverse(summary.lower);
+              std::ranges::reverse(summary.upper);
+            }
+          }
+        }
         chunk = TakeChunk(found->chunk, false);
-        summaries_.push_back(summary); found->column_index.reset(); found->ready = false;
+        summaries_.push_back(std::move(summary)); found->column_index.reset(); found->ready = false;
         if (++next_write_ == schema_.fields.size()) {
           group_rows_.push_back(rows_); slices_.clear(); rows_ = 0; phase_ = Phase::Collect;
         }

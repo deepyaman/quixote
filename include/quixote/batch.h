@@ -11,21 +11,26 @@
 
 namespace quixote {
 using Metadata = std::vector<std::pair<std::string, std::string>>;
-enum class TypeId : uint8_t { Int64, Boolean, Date32, Decimal128, Int32, Float64, Utf8 };
+enum class TypeId : uint8_t { Int64, Boolean, Date32, Decimal128, Int32, Float64, Utf8, Timestamp, Binary };
 class QUIXOTE_EXPORT Type {
  public:
   constexpr Type() = default;
   static const Type Int64, Boolean, Date32, Int32, Float64, Utf8;
+  static constexpr Type Binary() { return Type(TypeId::Binary); }
+  static constexpr Type TimestampUs() { return Type(TypeId::Timestamp); }
+  static constexpr Type TimestampUtc() { return Type(TypeId::Timestamp, 0, 0, true); }
+  constexpr bool has_byte_offsets() const { return id_ == TypeId::Utf8 || id_ == TypeId::Binary; }
   static Type Decimal128(int precision, int scale);
   constexpr TypeId id() const noexcept { return id_; }
   constexpr int precision() const noexcept { return precision_; }
   constexpr int scale() const noexcept { return scale_; }
   constexpr bool operator==(const Type&) const = default;
  private:
-  constexpr Type(TypeId id, uint8_t precision = 0, uint8_t scale = 0)
-      : id_(id), precision_(precision), scale_(scale) {}
+  constexpr Type(TypeId id, uint8_t precision = 0, uint8_t scale = 0, bool utc = false)
+      : id_(id), precision_(precision), scale_(scale), utc_(utc) {}
   TypeId id_ = TypeId::Int64;
   uint8_t precision_ = 0, scale_ = 0;
+  bool utc_ = false;
 };
 inline constexpr Type Type::Int64{TypeId::Int64};
 inline constexpr Type Type::Boolean{TypeId::Boolean};

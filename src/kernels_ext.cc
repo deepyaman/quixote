@@ -127,7 +127,7 @@ Int128 ReadLane(const Vector& v, uint64_t i) {
 bool ExtendedOp(const BoundExpr& e) {
   return e.op == Op::Cast || e.op == Op::Divide || e.op == Op::Negate ||
          (e.right &&
-          (e.left->type == Type::Utf8 || e.left->type == Type::Float64 || e.left->type == Type::Int32));
+          (e.left->type.has_byte_offsets() || e.left->type == Type::Float64 || e.left->type == Type::Int32));
 }
 void EvaluateExtended(const BoundExpr& e, const Vector& left, const Vector& right, uint64_t count,
                       Selection selected, KernelScratch::Slot& out, uint8_t* validity, uint8_t* errors,
@@ -148,7 +148,7 @@ void EvaluateExtended(const BoundExpr& e, const Vector& left, const Vector& righ
       ok = ConvertNumeric(a, type, e.type, v);
     } else if (e.op == Op::Divide) {
       v = std::bit_cast<int64_t>(Number(a, type) / Number(b, e.right->type));
-    } else if (type == Type::Utf8) {
+    } else if (type.has_byte_offsets()) {
       v = CompareResult(e.op, ReadString(left, i)->compare(*ReadString(right, i)));
     } else if (type == Type::Float64) {
       double x = Number(a, type), y = Number(b, type);
@@ -184,7 +184,7 @@ void EvaluateExtended(const BoundExpr& e, const Vector& left, const Vector& righ
 void AccumulateExtended(const BoundExpr& e, const Vector& v, uint64_t row, Accumulator& a,
                         DecimalSum* wide, StringExtrema& extrema) {
   if (v.validity && !bits::GetBit(v.validity, v.offset + row)) return;
-  if (e.type == Type::Utf8) {
+  if (e.type.has_byte_offsets()) {
     UpdateStringExtremum(e.op, *ReadString(v, row), a, extrema);
   } else {
     auto value = ReadLane(v, row);
@@ -200,7 +200,7 @@ void AccumulateExtended(const BoundExpr& e, const Vector& v, uint64_t row, Accum
 void MergeExtended(const BoundExpr& e, Accumulator& a, DecimalSum* wide, StringExtrema& extrema,
                    const Accumulator& b, const DecimalSum* other, const StringExtrema& source) {
   if (!b.count) return;
-  if (e.type == Type::Utf8) {
+  if (e.type.has_byte_offsets()) {
     UpdateStringExtremum(e.op, source[b.sum], a, extrema);
   } else if (e.op == Op::Min || e.op == Op::Max) {
     auto value = Stored(e, b, other);

@@ -337,7 +337,7 @@ def test_errors_and_budget(tmp_path):
             bad.write_bytes(b"PAR1brokenPAR1")
             with pytest.raises(ValueError):
                 session.scan_parquet(str(bad))
-            pq.write_table(pa.table({"x": [b"binary"]}), bad, compression="zstd")
+            pq.write_table(pa.table({"x": pa.array([0], type=pa.timestamp("ns"))}), bad, compression="zstd")
             with pytest.raises(NotImplementedError):
                 session.scan_parquet(str(bad))
             pq.write_table(pa.table({"x": pa.array([8766], type=pa.uint32())}), bad)
@@ -500,6 +500,10 @@ def corrupt_data_page(path, group, column):
     ([False, None, True, True, None, None], lambda x: x.is_null(), [1, 4, 5]),
     ([-2**63, -1, 0, 1, 2**63-2, 2**63-1], lambda x: x >= 0, [2, 3, 4, 5]),
     ([0, 1, -2, -1, 1, 2], lambda x: (x >= 1) & (x <= 1), [1, 4]),
+    ([b"\x00", b"a", b"\x80", b"\xff", None, None], lambda x: x >= b"\x80", [2, 3]),
+    ([b"", b"a", None, b"a", None, None], lambda x: x.is_null(), [2, 4, 5]),
+    ([dt.datetime(1969, 12, 31), dt.datetime(1969, 12, 31, 23, 59, 59, 999999),
+      dt.datetime(1970, 1, 1), None, None, None], lambda x: x >= dt.datetime(1970, 1, 1), [2]),
     (["é", "ÿ", "", "abc", "è", "é"], lambda x: x.is_in(["é", "ÿ"]), [0, 1, 5]),
     ([None, None, 1, 2, 1, None], lambda x: x.is_not_null(), [2, 3, 4]),
     ([1, 2, None, 1, None, None], lambda x: x.is_null(), [2, 4, 5]),

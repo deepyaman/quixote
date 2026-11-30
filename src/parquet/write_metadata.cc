@@ -22,7 +22,15 @@ class Output : public thrift::transport::TVirtualTransport<Output> {
  private:
   ByteBuffer& bytes_;
 };
-using Compact = TCompactProtocolT<Output>;
+class Compact : public TCompactProtocolT<Output> {
+ public:
+  using TCompactProtocolT<Output>::TCompactProtocolT;
+  void Bound(int16_t field, std::string_view value) {
+    writeFieldBegin("", T_STRING, field);
+    writeVarint32(static_cast<uint32_t>(value.size()));
+    trans_->write(reinterpret_cast<const uint8_t*>(value.data()), value.size());
+  }
+};
 void I32(Compact& p, int16_t id, int32_t value) { p.writeFieldBegin("", T_I32, id); p.writeI32(value); }
 void I64(Compact& p, int16_t id, int64_t value) { p.writeFieldBegin("", T_I64, id); p.writeI64(value); }
 void String(Compact& p, int16_t id, const std::string& value) { p.writeFieldBegin("", T_STRING, id); p.writeString(value); }
@@ -53,7 +61,7 @@ format::Encoding::type WireEncoding(ValueEncoding encoding) {
 }
 format::Type::type PhysicalType(Type type) {
   if (type == Type::Boolean) return format::Type::BOOLEAN;
-  if (type == Type::Utf8) return format::Type::BYTE_ARRAY;
+  if (type.has_byte_offsets()) return format::Type::BYTE_ARRAY;
   if (type == Type::Float64) return format::Type::DOUBLE;
   if (type == Type::Int32 || type == Type::Date32) return format::Type::INT32;
   if (type.id() == TypeId::Decimal128) {
@@ -118,6 +126,19 @@ void AppendFooter(ByteBuffer& bytes, const Schema& schema, ParquetCompression co
       logical.__set_STRING(format::StringType{});
       logical.write(&p);
     }
+    if (field.type.id() == TypeId::Timestamp) {
+      const bool utc = field.type == Type::TimestampUtc();
+      if (utc) I32(p, 6, format::ConvertedType::TIMESTAMP_MICROS);
+      format::TimeUnit unit;
+      unit.__set_MICROS(format::MicroSeconds{});
+      format::TimestampType stamp;
+      stamp.__set_isAdjustedToUTC(utc);
+      stamp.__set_unit(unit);
+      format::LogicalType logical;
+      logical.__set_TIMESTAMP(stamp);
+      p.writeFieldBegin("logicalType", T_STRUCT, 10);
+      logical.write(&p);
+    }
     if (field.type == Type::Date32 || field.type.id() == TypeId::Decimal128) {
       const bool decimal = field.type.id() == TypeId::Decimal128;
       I32(p, 6, decimal ? format::ConvertedType::DECIMAL : format::ConvertedType::DATE);
@@ -163,13 +184,35 @@ void AppendFooter(ByteBuffer& bytes, const Schema& schema, ParquetCompression co
       I64(p, 5, rows[r]); I64(p, 6, column.uncompressed); I64(p, 7, column.compressed);
       I64(p, 9, column.offset + column.dictionary_bytes);
       if (column.dictionary_bytes) I64(p, 11, column.offset);
+      const auto type = schema.fields[c].type;
+      if (type == Type::Binary() || type.id() == TypeId::Timestamp) {
+        p.writeFieldBegin("statistics", T_STRUCT, 12);
+        p.writeStructBegin("Statistics");
+        I64(p, 3, column.null_count);
+        if (rows[r] > column.null_count) {
+          p.Bound(5, column.upper);
+          p.Bound(6, column.lower);
+        }
+        End(p);
+      }
       End(p);
       End(p);
     }
     p.writeListEnd(); I64(p, 2, uncompressed); I64(p, 3, rows[r]);
     I64(p, 5, columns[r * fields].offset); I64(p, 6, compressed); End(p);
   }
-  p.writeListEnd(); String(p, 6, "Quixote"); End(p);
+  p.writeListEnd(); String(p, 6, "Quixote");
+  if (std::ranges::any_of(schema.fields, [](const Field& field) {
+        return field.type == Type::Binary() || field.type.id() == TypeId::Timestamp;
+      })) {
+    p.writeFieldBegin("column_orders", T_LIST, 7);
+    p.writeListBegin(T_STRUCT, fields);
+    format::ColumnOrder order;
+    order.__set_TYPE_ORDER(format::TypeDefinedOrder{});
+    for (size_t i = 0; i < fields; ++i) order.write(&p);
+    p.writeListEnd();
+  }
+  End(p);
   const auto size = bytes.size() - begin;
   if (size > UINT32_MAX) throw EngineError(ErrorCode::ResourceLimit, "Parquet footer exceeds format size limit");
   for (int shift = 0; shift < 32; shift += 8) bytes.Push(std::byte((size >> shift) & 255));

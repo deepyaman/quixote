@@ -213,7 +213,7 @@ def test_date32_ranges_grouping_and_literals():
             with pytest.raises(TypeError):
                 query.select(expr)
         with pytest.raises(TypeError):
-            qe.lit(dt.datetime(1994, 1, 1))
+            query.select(qe.col("day") == dt.datetime(1994, 1, 1))
     assert pa.table(result).column("day").to_pylist() == [dates[1], dates[3], dates[5]]
 
 

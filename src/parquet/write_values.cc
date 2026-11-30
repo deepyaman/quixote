@@ -8,14 +8,14 @@ namespace {
 void AppendValue(Type type, std::string_view value, Bytes& out) {
   if (value.size() + 4 > size_t(INT32_MAX) - out.size())
     throw EngineError(ErrorCode::ResourceLimit, "Parquet page exceeds format limit");
-  if (type == Type::Utf8) {
+  if (type.has_byte_offsets()) {
     uint32_t size = value.size();
     for (unsigned shift = 0; shift < 32; shift += 8) out.push_back(std::byte(size >> shift));
   }
   auto bytes = std::as_bytes(std::span(value));
   out.insert(out.end(), bytes.begin(), bytes.end());
   if constexpr (std::endian::native == std::endian::big)
-    if (type != Type::Utf8) std::reverse(out.end() - bytes.size(), out.end());
+    if (!type.has_byte_offsets()) std::reverse(out.end() - bytes.size(), out.end());
 }
 
 // One bit-packed hybrid run, padded to eight ids as required by Parquet.
@@ -56,7 +56,7 @@ ValueEncoding EncodePageValues(Type type, std::span<const std::string_view> valu
         best = Delta;
       }
     }
-  } else if (type == Type::Utf8) {
+  } else if (type.has_byte_offsets()) {
     std::pmr::vector<int32_t> lengths(resource), prefixes(resource);
     std::string_view previous;
     for (auto v : values) {

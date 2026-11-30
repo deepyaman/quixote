@@ -30,13 +30,13 @@ struct Cell {
 Cell Read(Type type, const Column& col, size_t row) {
   const auto v = ColumnVector(type, col);
   if (v.validity && !bits::GetBit(v.validity, v.offset + row)) return {.valid = false};
-  if (type == Type::Utf8) return {.text = *StringAt(col, row)};
+  if (type.has_byte_offsets()) return {.text = *StringAt(col, row)};
   return {ReadLane(v, row)};
 }
 
 int Compare(Type type, Cell a, Cell b) {
   if (!a.valid || !b.valid) return int(a.valid) - int(b.valid);
-  if (type == Type::Utf8) return a.text.compare(b.text);
+  if (type.has_byte_offsets()) return a.text.compare(b.text);
   if (type == Type::Float64)
     return FloatCompare(std::bit_cast<double>(static_cast<int64_t>(a.value)),
                         std::bit_cast<double>(static_cast<int64_t>(b.value)));
@@ -44,7 +44,7 @@ int Compare(Type type, Cell a, Cell b) {
 }
 
 Column Pack(const std::shared_ptr<QueryBudget>& budget, Type type, std::span<const Cell> cells) {
-  if (type == Type::Utf8)
+  if (type.has_byte_offsets())
     return MakeStrings(budget, cells.size(), [&](size_t i) -> StringValue {
       return cells[i].valid ? StringValue(cells[i].text) : std::nullopt;
     });

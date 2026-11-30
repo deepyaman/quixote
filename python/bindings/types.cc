@@ -34,6 +34,8 @@ nb::tuple MetadataTuple(const Metadata& metadata) {
 
 std::string TypeName(Type type) {
   switch (type.id()) {
+    case TypeId::Timestamp: return type == Type::TimestampUtc() ? "timestamp(us, UTC)" : "timestamp(us)";
+    case TypeId::Binary: return "binary";
     case TypeId::Int32: return "int32";
     case TypeId::Float64: return "float64";
     case TypeId::Utf8: return "utf8";
@@ -58,12 +60,23 @@ void BindTypes(nb::module_& module) {
   nb::enum_<TypeId>(module, "TypeId", "Supported scalar type kinds; decimal parameters belong to Type.")
     .value("Int32", TypeId::Int32)
     .value("Float64", TypeId::Float64)
+    .value("Timestamp", TypeId::Timestamp)
+    .value("Binary", TypeId::Binary)
     .value("Utf8", TypeId::Utf8)
     .value("Int64", TypeId::Int64)
     .value("Boolean", TypeId::Boolean)
     .value("Date32", TypeId::Date32)
     .value("Decimal128", TypeId::Decimal128);
-  nb::class_<Type>(module, "Type", "Read-only type descriptor. Compare by value; descriptors are unhashable.\nUse int32, int64, float64, utf8, boolean, date32 or decimal128(precision, scale).")
+  nb::class_<Type>(module, "Type", "Read-only type descriptor. Compare by value; descriptors are unhashable.\nUse int32, int64, float64, utf8, boolean, date32 or decimal128(precision, scale). Use binary() for bytes and timestamp('us', tz=None) for microseconds.")
+    .def_static("binary", &Type::Binary)
+    .def_static("timestamp", [](const std::string& unit, nb::object tz) {
+      if (unit != "us") throw nb::value_error("timestamp requires microseconds (us)");
+      if (tz.is_none()) return Type::TimestampUs();
+      auto zone = nb::cast<std::string>(tz);
+      if (zone.empty()) return Type::TimestampUs();
+      if (zone != "UTC") throw nb::value_error("timestamp timezone must be UTC or naive");
+      return Type::TimestampUtc();
+    }, "unit"_a, "tz"_a = nb::none())
     .def_prop_ro_static("int32", [](nb::handle) { return Type::Int32; })
     .def_prop_ro_static("float64", [](nb::handle) { return Type::Float64; })
     .def_prop_ro_static("utf8", [](nb::handle) { return Type::Utf8; })

@@ -33,7 +33,7 @@ Column NullColumn(const std::shared_ptr<QueryBudget>& budget, Type type, size_t 
     std::memset(buffer.data(), 0, bytes);
     return std::move(buffer).Freeze();
   };
-  if (type == Type::Utf8) return {{}, zeros(bitmap), 0, 0, zeros((count + 1) * sizeof(int32_t))};
+  if (type.has_byte_offsets()) return {{}, zeros(bitmap), 0, 0, zeros((count + 1) * sizeof(int32_t))};
   const auto width = ValueBitWidth(type) / 8;
   return {zeros(width ? width * count : bitmap), zeros(bitmap)};
 }
@@ -63,10 +63,12 @@ Int128 KeyValue(Type type, const Column& col, uint32_t row) {
   switch (type.id()) {
     case TypeId::Boolean: return bits::GetBit(
         reinterpret_cast<const uint8_t*>(col.values.data()), col.offset + row);
+    case TypeId::Binary:
     case TypeId::Utf8: break;  // Compared directly in the retained batch.
     case TypeId::Float64: return FloatKey(Read<double>(col, row));
     case TypeId::Int32:
     case TypeId::Date32: return Read<int32_t>(col, row);
+    case TypeId::Timestamp:
     case TypeId::Int64: return Read<int64_t>(col, row);
     case TypeId::Decimal128:
       if (col.value_width == 4) return Read<int32_t>(col, row);
@@ -519,7 +521,7 @@ class BuildStore {
     std::pmr::vector<Column> owned(batches_.get_allocator().resource());
     const auto budget = query.budget();
     for (auto key : plan_.right_keys) {
-      if (batch.schema().fields[key].type != Type::Utf8) continue;
+      if (!batch.schema().fields[key].type.has_byte_offsets()) continue;
       const auto& col = owned.empty() ? Columns(batch)[key] : owned[key];
       if (col.values.ChargedTo(*budget) && col.offsets.ChargedTo(*budget) &&
           col.validity.ChargedTo(*budget)) continue;
@@ -708,7 +710,7 @@ class BuildStore {
     auto gather = [&](const Field& field, const Column& col, bool contiguous) {
       // Join output stays private until the consumer projects its public result.
       if (contiguous && !col.validity.size() &&
-          field.type != Type::Boolean && field.type != Type::Utf8) {
+          field.type != Type::Boolean && !field.type.has_byte_offsets()) {
         const auto width = col.value_width ? col.value_width : ValueBitWidth(field.type) / 8;
         const auto* data = col.values.data() + (col.offset + offsets.front()) * width;
         return Column{Buffer::Copy(budget, {data, offsets.size() * width}), {}, 0, col.value_width};
@@ -751,7 +753,7 @@ class BuildStore {
         get_value(col, row);
         return true;
       };
-      if (field.type == Type::Utf8) {
+      if (field.type.has_byte_offsets()) {
         columns.push_back(MakeStrings(budget, pairs.size(), [&](size_t i) -> StringValue {
           StringValue value;
           visit(i, [&](const PayloadView& col, uint64_t row) {
@@ -830,7 +832,7 @@ class BuildStore {
             store.key_columns_[size_t(ref.batch) * keys.keys.size() + k];
         const auto type = keys.input.schema().fields[c].type;
         if (!Valid(a, keys.start + lane) ||
-            (type == Type::Utf8 ? StringAt(a, keys.start + lane) != StringAt(b, ref.offset) :
+            (type.has_byte_offsets() ? StringAt(a, keys.start + lane) != StringAt(b, ref.offset) :
              KeyValue(type, a, keys.start + lane) != KeyValue(type, b, ref.offset))) {
           out[(*mismatches)++] = lane;
           break;
@@ -848,7 +850,7 @@ class BuildStore {
         const auto& col = Columns(batch)[key];
         if (!Valid(col, start + i)) { s.valid[i] = false; break; }
         const auto type = batch.schema().fields[key].type;
-        const UInt128 value = type == Type::Utf8
+        const UInt128 value = type.has_byte_offsets()
             ? std::hash<std::string_view>{}(*StringAt(col, start + i))
             : static_cast<UInt128>(KeyValue(type, col, start + i));
         hash = Mix(hash + UINT64_C(0x9e3779b97f4a7c15) + static_cast<uint64_t>(value));

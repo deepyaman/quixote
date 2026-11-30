@@ -14,11 +14,11 @@ namespace quixote::detail {
 // because foreign Arrow buffers need not be aligned. Booleans in scratch use
 // int64 lanes; packing is confined to materialized Arrow output.
 Vector ColumnVector(Type type, const Column& column, uint64_t begin) {
-  auto kind = type == Type::Utf8 ? Vector::Scalar : type == Type::Boolean ? Vector::Bitmap : (type == Type::Date32 || type == Type::Int32) ? Vector::Integers32 : Vector::Integers;
+  auto kind = type.has_byte_offsets() ? Vector::Scalar : type == Type::Boolean ? Vector::Bitmap : (type == Type::Date32 || type == Type::Int32) ? Vector::Integers32 : Vector::Integers;
   if (type.id() == TypeId::Decimal128)
     kind = column.value_width == 4 ? Vector::Decimal32 : column.value_width == 8 ? Vector::Decimal64 : Vector::Decimal128;
   return {kind, column.values.data(), column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr,
-          column.offset + begin, 0, nullptr, 0, type == Type::Utf8 ? &column : nullptr};
+          column.offset + begin, 0, nullptr, 0, type.has_byte_offsets() ? &column : nullptr};
 }
 
 namespace {
@@ -197,7 +197,7 @@ Vector Evaluate(KernelScratch& scratch, const BoundExpr& expr, std::span<const C
   if (expr.op >= Op::IfElse) {
     const auto other = expr.otherwise ? Evaluate(scratch, *expr.otherwise, batch, begin, count, selection, narrow_decimals) : Vector{};
     // Substrings, trims and conditional arms can borrow a descendant's bytes.
-    if (expr.type != Type::Utf8 || OwnsStringBytes(expr.op)) scratch.next = slot + 1;
+    if (!expr.type.has_byte_offsets() || OwnsStringBytes(expr.op)) scratch.next = slot + 1;
     return EvaluateExprOp(expr, left, right, other, count, selection, scratch.slots[slot]);
   }
   // Recursion may move descriptors, but never the payloads in their PMR vectors.
@@ -336,7 +336,7 @@ template <class Fn>
 void VisitGroupKey(GroupState& groups, KernelScratch& scratch, const BoundExpr& expr,
                    std::span<const Column> batch, uint64_t begin, uint64_t count,
                    Selection selection, Fn fn) {
-  if (expr.type != Type::Utf8 && expr.type != Type::Float64) {
+  if (!expr.type.has_byte_offsets() && expr.type != Type::Float64) {
     VisitExpression(scratch, expr, batch, begin, count, selection, fn);
     return;
   }
@@ -345,7 +345,7 @@ void VisitGroupKey(GroupState& groups, KernelScratch& scratch, const BoundExpr& 
   if (AnyErrors(v, {}, count, selection, false))
     throw EngineError(ErrorCode::Invalid, "group key overflow");
   fn([&](uint64_t row) -> int64_t {
-    if (expr.type == Type::Utf8) return groups.strings.Intern(*ReadString(v, row));
+    if (expr.type.has_byte_offsets()) return groups.strings.Intern(*ReadString(v, row));
     const auto value = std::bit_cast<double>(static_cast<int64_t>(ReadLane(v, row)));
     return FloatKey(value);
   }, [&](uint64_t row) { return IsValid(v, row); });
@@ -473,7 +473,7 @@ std::span<const uint32_t> SelectRows(KernelScratch& scratch, const BoundPlan& pl
 
 Column GatherColumn(const std::shared_ptr<QueryBudget>& budget, const Field& field,
                     const Column& column, std::span<const uint32_t> selection, bool preserve_storage) {
-  if (field.type == Type::Utf8)
+  if (field.type.has_byte_offsets())
     return GatherStrings(budget, column, selection);
   if (selection.empty()) return {};
   if (preserve_storage && column.value_width && field.type.precision() <= 18) {
@@ -511,7 +511,7 @@ Batch Project(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resour
   columns.reserve(plan.values.size());
   for (std::size_t c = 0; c < plan.values.size(); ++c) {
     const auto& expr = *plan.values[c];
-    if (expr.type == Type::Utf8 && expr.op != Op::Column) {
+    if (expr.type.has_byte_offsets() && expr.op != Op::Column) {
       scratch.next = 0;
       auto value = Evaluate(scratch, expr, input, begin, count, selection);
       if (AnyErrors(value, {}, count, selection, false))
@@ -757,7 +757,7 @@ Batch ReduceGroups(const std::shared_ptr<QueryBudget>& budget, BudgetResource* r
   std::pmr::vector<Column> columns(resource);
   columns.reserve(plan.schema.fields.size());
   for (std::size_t c = 0; c < plan.keys.size(); ++c) {
-    if (plan.keys[c]->type == Type::Utf8) {
+    if (plan.keys[c]->type.has_byte_offsets()) {
       columns.push_back(MakeStrings(budget,count,[&](size_t r) -> StringValue {
         if (!groups.Valid(begin+r)[c]) return {};
         return groups.strings.Get(groups.Key(begin+r)[c]);
@@ -776,7 +776,7 @@ Batch ReduceGroups(const std::shared_ptr<QueryBudget>& budget, BudgetResource* r
     const bool sum = plan.values[c]->op == Op::Sum;
     const auto* state = groups.accumulators().data() + begin * aggregates + c;
     const auto& expr = *plan.values[c];
-    if (field.type == Type::Utf8) {
+    if (field.type.has_byte_offsets()) {
       columns.push_back(MakeStrings(budget,count,[&](size_t r) -> StringValue {
         auto& a = state[r*aggregates];
         return a.count ? StringValue(groups.extrema[a.sum]) : std::nullopt;
@@ -816,7 +816,7 @@ Batch Reduce(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resourc
     const bool valid = !sum || state[c].count != 0;
     const auto value = std::bit_cast<int64_t>(sum ? state[c].sum : state[c].count);
     const auto& expr = *plan.values[c];
-    if (expr.type == Type::Utf8) {
+    if (expr.type.has_byte_offsets()) {
       columns.push_back(MakeStrings(budget,1,[&](size_t) -> StringValue {
         return state[c].count ? StringValue(extrema[state[c].sum]) : std::nullopt;
       }));

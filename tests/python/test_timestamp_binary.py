@@ -1,0 +1,155 @@
+"""Microsecond timestamps and opaque bytes across Arrow, query operators and Parquet."""
+import os
+from collections import Counter
+from datetime import UTC, datetime
+from zoneinfo import ZoneInfo
+
+import duckdb
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+import quixote as qe
+
+
+def data(tz=None):
+    return pa.table({"t": pa.array([None, -1, 0, -1, 2**34], pa.timestamp("us", tz)),
+                     "b": [b"", b"a\x00\xff", None, b"\x80", b"\x80"]})
+
+
+@pytest.mark.parametrize("tz", [None, "UTC"])
+def test_query(tz):
+    table = data(tz)
+    before = datetime(1969, 12, 31, 23, 59, 59, 999999, tzinfo=UTC if tz else None)
+    with qe.Runtime(cpu_threads=2) as rt, qe.Session(rt) as s, duckdb.connect(config={"threads": 1, "TimeZone": "UTC"}) as db:
+        q = s.from_arrow(table.to_batches()[0])
+        t, b = qe.col("t"), qe.col("b")
+        assert pa.table(q.collect()).equals(table)
+        assert q.schema.fields[0].type == qe.Type.timestamp("us", tz=tz)
+        assert q.schema.fields[1].type == qe.Type.binary()
+        assert pa.table(s.from_arrow(table).stream()).equals(table)
+        raw = q.select(t.cast(qe.Type.int64).alias("micros"))
+        assert pa.table(raw.collect())[0].to_pylist() == [None, -1, 0, -1, 2**34]
+        scalar = q.filter(t.is_in([before])).select(
+            t.year().alias("y"), t.month().alias("m"), t.day().alias("d"),
+            b.byte_length().alias("n"), b.is_in([b"a\x00\xff"]).alias("i"),
+            qe.if_else(b < b"\x80", b, b"\x00").alias("v"))
+        assert pa.table(scalar.collect()).to_pydict() == {
+            "y": [1969]*2, "m": [12]*2, "d": [31]*2, "n": [3, 1],
+            "i": [True, False], "v": [b"a\x00\xff", b"\x00"]}
+        for key, value in [("t", "b"), ("b", "t")]:
+            v = qe.col(value)
+            groups = q.group_by(key).agg(v.min().alias("lo"), v.max().alias("hi"), v.count().alias("n")).sort(key)
+            sql = f"select {key}, min({value}) lo, max({value}) hi, count({value}) n from tbl group by 1 order by 1"
+            db.register("tbl", table)
+            assert pa.table(groups.collect()).to_pylist() == db.sql(sql).to_arrow_table().to_pylist()
+            win = q.window(v.lag().alias("prev"), v.lead().alias("nxt"), v.min().alias("lo"),
+                           v.max().alias("hi"), v.count().alias("n"), partition_by=key, order_by=value)
+            sql = f"""select *, lag({value}) over w prev, lead({value}) over w nxt, min({value}) over w lo,
+                max({value}) over w hi, count({value}) over w n from tbl
+                window w as (partition by {key} order by {value}) order by {key}, {value}"""
+            assert pa.table(win.sort(key, value).collect()).to_pylist() == db.sql(sql).to_arrow_table().to_pylist()
+            for how in ["inner", "left", "right", "full", "semi", "anti"]:
+                rhs = table.select([key]).slice(1, 2)
+                db.register("rhs", rhs)
+                joined = q.join(s.from_arrow(rhs), on=key, how=how)
+                actual = pa.table(joined.collect())
+                columns = "tbl.*" if how in ("semi", "anti") else f"tbl.*, rhs.{key} as {key}_right"
+                expected = db.sql(f"select {columns} from tbl {how} join rhs on tbl.{key} = rhs.{key}")
+                assert Counter(zip(*(c.to_pylist() for c in actual.columns), strict=True)) == Counter(expected.fetchall())
+            for descending, first in [(True, True), (True, False), (False, True), (False, False)]:
+                ordered = q.sort(key, descending=descending, nulls_first=first).select(key)
+                direction = "desc" if descending else "asc"
+                nulls = "first" if first else "last"
+                expected = db.sql(f"select {key} from tbl order by {key} {direction} nulls {nulls}")
+                assert pa.table(ordered.collect())[0].to_pylist() == expected.to_arrow_table()[0].to_pylist()
+
+
+@pytest.mark.skipif(not os.getenv("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
+@pytest.mark.parametrize("version", ["1.0", "2.0"])
+@pytest.mark.parametrize("encoding", ["PLAIN", "dictionary", "DELTA_LENGTH_BYTE_ARRAY", "DELTA_BYTE_ARRAY"])
+@pytest.mark.parametrize("codec", ["uncompressed", "snappy", "gzip", "lz4", "zstd"])
+def test_parquet(tmp_path, version, encoding, codec):
+    table = data().append_column("utc", data("UTC")["t"])
+    path, out = tmp_path / "in.parquet", tmp_path / "out.parquet"
+    pq.write_table(table, path, data_page_version=version, row_group_size=2,
+                   use_dictionary=encoding == "dictionary", compression="none" if codec == "uncompressed" else codec,
+                   column_encoding=None if encoding == "dictionary" else {"b": encoding})
+    with qe.Runtime(cpu_threads=1) as rt, qe.Session(rt) as s, duckdb.connect(config={"threads": 1, "TimeZone": "UTC"}) as db:
+        q = s.scan_parquet(path)
+        assert pa.table(q.collect()).equals(table)
+        q.sink_parquet(out, compression=codec, row_group_rows=3, page_rows=1)
+        assert pa.table(s.scan_parquet(out).collect()).equals(table)
+        assert pq.read_table(out).equals(table)
+        assert db.read_parquet(str(out)).to_arrow_table().to_pylist() == table.to_pylist()
+        metadata = pq.read_metadata(out)
+        start = 0
+        for group in range(metadata.num_row_groups):
+            rg = metadata.row_group(group)
+            for i, name in enumerate(table.column_names):
+                chunk = table[name].slice(start, rg.num_rows)
+                values = [v for v in chunk.to_pylist() if v is not None]
+                stats = rg.column(i).statistics
+                assert stats.null_count == chunk.null_count
+                assert stats.min == min(values)
+                assert stats.max == max(values)
+            start += rg.num_rows
+
+
+def test_type_errors():
+    with qe.Runtime() as rt, qe.Session(rt) as s:
+        q = s.from_arrow(data())
+        for expr in [qe.col("b") == "", qe.col("t") == datetime.now(UTC),
+                     qe.col("b").is_in([""]), qe.col("t").is_in([0]), qe.col("b").upper()]:
+            with pytest.raises((TypeError, ValueError)):
+                q.select(expr).collect()
+        for target in [qe.col("t") == qe.col("b"), qe.if_else(True, qe.col("b"), "")]:
+            with pytest.raises(TypeError):
+                q.select(target)
+        for unit, zone in [("ns", None), ("ms", "UTC"), ("us", "Europe/Paris")]:
+            with pytest.raises(ValueError):
+                qe.Type.timestamp(unit, tz=zone)
+        for typ in [pa.timestamp("ms"), pa.timestamp("us", "Europe/Paris")]:
+            with pytest.raises((ValueError, NotImplementedError)):
+                s.from_arrow(pa.table({"x": pa.array([0], typ)}))
+        with pytest.raises((TypeError, ValueError)):
+            qe.lit(datetime(2020, 1, 1, tzinfo=ZoneInfo("Europe/Paris")))
+
+
+@pytest.mark.skipif(not os.getenv("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
+def test_required_fields_and_budget(tmp_path):
+    schema = pa.schema([pa.field("t", pa.timestamp("us", tz="UTC"), nullable=False),
+                        pa.field("b", pa.binary(), nullable=False)])
+    table = pa.Table.from_arrays([pa.array([-1, 0]), pa.array([b"\xff" * 262144, b""])], schema=schema)
+    path = tmp_path / "required.parquet"
+    pq.write_table(table, path, compression="none", use_dictionary=False)
+    with qe.Runtime(cpu_threads=1) as rt, qe.Session(rt) as s:
+        scan = s.scan_parquet(path)
+        with pytest.raises(qe.ResourceLimitError):
+            scan.collect(memory_limit="64 KiB")
+        assert pa.table(scan.collect()).equals(table)
+        dest = tmp_path / "written.parquet"
+        scan.sink_parquet(dest)
+        assert pq.read_table(dest).equals(table)
+        assert rt.stats()["working_live_bytes"] == 0
+
+
+@pytest.mark.skipif(not os.getenv("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
+@pytest.mark.parametrize("typ,values,bound", [
+    (pa.binary(), [b"", b"\x00", b"\x80", b"\xff"], b"\x80"),
+    (pa.timestamp("us", "UTC"), [-2, -1, 0, 1], datetime(1970, 1, 1, tzinfo=UTC)),
+])
+def test_written_bounds_skip_damaged_pages(tmp_path, typ, values, bound):
+    path = tmp_path / "bounds.parquet"
+    batch = pa.record_batch({"k": pa.array([*values, None, None], typ)})
+    with qe.Runtime(cpu_threads=1) as rt, qe.Session(rt) as s:
+        s.from_arrow(batch).sink_parquet(path, row_group_rows=2, page_rows=2)
+        metadata = pq.read_metadata(path)
+        with path.open("r+b") as f:
+            for index in [0, 2]:
+                f.seek(metadata.row_group(index).column(0).data_page_offset)
+                f.write(b"\xff" * 8)
+        scan = s.scan_parquet(path)
+        selected = scan.filter(qe.col("k") >= bound)
+        assert pa.table(selected.collect())[0].to_pylist() == batch[0].slice(2, 2).to_pylist()
+        with pytest.raises(ValueError):
+            scan.collect()

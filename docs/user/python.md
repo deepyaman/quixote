@@ -30,7 +30,10 @@ from limiting before the filter.
   separate execution because it supplies a single-use stream.
 - Pass names or expressions to `select()`. Use `qe.col("amount")` to refer to a
   column and `.alias("name")` to name an output. Use `datetime.date` and
-  `decimal.Decimal` for date and exact decimal literals.
+  `decimal.Decimal` for date and exact decimal literals. Pass `bytes` to
+  `qe.lit()` for Binary. A naive or UTC `datetime.datetime` creates a microsecond
+  timestamp. Use `qe.Type.binary()`, `qe.Type.timestamp("us")` or
+  `qe.Type.timestamp("us", tz="UTC")` to compare schema descriptors.
 - Use `qe.col("ordered").date_add_days(7)` to add a week and
   `qe.col("shipped").date_diff_days(qe.col("ordered"))` to count elapsed days.
   Extract calendar parts with `.month()` and `.day()`.

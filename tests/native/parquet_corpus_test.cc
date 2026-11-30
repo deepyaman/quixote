@@ -176,6 +176,17 @@ void CheckStatisticsOrdering(const std::filesystem::path& path) {
   original.read(&decoder);
   auto runtime = MakeTestRuntime({1, 1, 16 << 20});
   Session session(runtime, 8 << 20);
+  auto replace_footer = [&](const parquet_format::FileMetaData& footer) {
+    auto encoded = std::make_shared<Transport>();
+    Protocol encoder(encoded);
+    footer.write(&encoder);
+    uint8_t* data;
+    encoded->getBuffer(&data, &length);
+    file->bytes.resize(start + length + 8);
+    std::memcpy(file->bytes.data() + start, data, length);
+    for (int i = 0; i < 4; ++i) file->bytes[start + length + i] = std::byte(length >> (8*i));
+    std::memcpy(file->bytes.data() + start + length + 4, "PAR1", 4);
+  };
   for (int scenario = 0; scenario < 5; ++scenario) {
     auto footer = original;
     const bool numeric = scenario == 0;
@@ -203,15 +214,7 @@ void CheckStatisticsOrdering(const std::filesystem::path& path) {
       }
       meta.__set_statistics(stats);
     }
-    auto encoded = std::make_shared<Transport>();
-    Protocol encoder(encoded);
-    footer.write(&encoder);
-    uint8_t* data;
-    encoded->getBuffer(&data, &length);
-    file->bytes.resize(start + length + 8);
-    std::memcpy(file->bytes.data() + start, data, length);
-    for (int i = 0; i < 4; ++i) file->bytes[start + length + i] = std::byte(length >> (8*i));
-    std::memcpy(file->bytes.data() + start + length + 4, "PAR1", 4);
+    replace_footer(footer);
     auto plan = parquet_scan::MakeScan(file, RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), {{name}});
     auto query = QueryAccess::Make(session, std::make_shared<Input>(plan));
     file->reads = 0;
@@ -222,6 +225,18 @@ void CheckStatisticsOrdering(const std::filesystem::path& path) {
     CHECK(Values(result) == std::vector<Cell>{empty ? 0 : 11});
     CHECK((file->reads == 0) == empty);
   }
+  auto legacy = original;
+  for (auto& field : legacy.schema) {
+    if (field.name != "l_orderkey") continue;
+    field.__isset.logicalType = false;
+    field.__set_converted_type(parquet_format::ConvertedType::TIMESTAMP_MICROS);
+  }
+  replace_footer(legacy);
+  auto plan = parquet_scan::MakeScan(file, RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), {{"l_orderkey"}});
+  auto timestamps = QueryAccess::Make(session, std::make_shared<Input>(plan));
+  auto micros = timestamps.Select({Col("l_orderkey").Cast(Type::Int64)}).Collect();
+  CHECK(timestamps.schema().fields[0].type == Type::TimestampUtc());
+  CHECK(Values(micros) == Values(ScanParquet(session, path.string(), {{"l_orderkey"}}).Collect()));
 }
 }  // namespace
 
