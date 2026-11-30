@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "write.h"
 #include "block_codec.h"
+#include "gzip_codec.h"
 #include "write_values.h"
 #include "utf8.h"
 #include "write_metadata.h"
@@ -57,6 +58,10 @@ class Compressor {
   Compressor& operator=(const Compressor&) = delete;
   ~Compressor() { ZSTD_freeCCtx(context_); }
   std::span<const std::byte> Encode(ParquetCompression codec, std::span<const std::byte> input, Bytes& output) {
+    if (codec == ParquetCompression::Gzip) {
+      parquet_gzip::Encode(input, table_, output);
+      return output;
+    }
     if (codec != ParquetCompression::Zstd) {
       parquet_block::Encode(codec, input, table_, output);
       return output;
@@ -560,7 +565,8 @@ SinkExecution StartWrite(const Query& query, std::shared_ptr<WriteFile> file,
       options.row_group_rows > INT32_MAX || !options.page_rows || options.page_rows > options.row_group_rows ||
       options.page_rows > INT32_MAX / 17 ||
       (options.compression != ParquetCompression::Zstd && options.compression != ParquetCompression::Snappy &&
-       options.compression != ParquetCompression::Lz4Raw && options.compression != ParquetCompression::Uncompressed))
+       options.compression != ParquetCompression::Lz4Raw && options.compression != ParquetCompression::Gzip &&
+       options.compression != ParquetCompression::Uncompressed))
     throw EngineError(ErrorCode::Invalid, "invalid Parquet writer options or schema");
   return QueryAccess::StartSink(query, [file = std::move(file), options](const Schema& schema, std::shared_ptr<QueryBudget> budget, std::size_t preparations) {
     auto resource = std::make_shared<BudgetResource>(budget);

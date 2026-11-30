@@ -11,6 +11,7 @@
 #include "vendor/thrift/transport/TBufferTransports.h"
 #include "parquet/rle.h"
 #include "parquet/block_codec.h"
+#include "parquet/gzip_codec.h"
 #include "parquet/column.h"
 #include "parquet/delta.h"
 #include "quixote/error.h"
@@ -233,6 +234,90 @@ void BlockCodecs() {
   }
 }
 
+void GzipPages() {
+  using namespace quixote::detail;
+  auto decode = [](std::span<const uint8_t> wire, size_t size) {
+    std::string output(size, '?');
+    parquet_gzip::Decoder decoder;
+    decoder.Begin(std::as_bytes(wire), std::as_writable_bytes(std::span(output)));
+    size_t quantum = 0;
+    while (!decoder.Advance(quantum)) quantum = 1;
+    return output;
+  };
+  // All optional headers, their CRC16, a stored block "abc" and its CRC32/ISIZE.
+  std::vector<uint8_t> member{31,139,8,30,0,0,0,0,0,255,2,0,202,254,'n',0,'c',0,0x36,0x90,
+                              1,3,0,252,255,'a','b','c',0xc2,0x41,0x24,0x35,3,0,0,0};
+  CHECK(decode(member, 3) == "abc");
+  auto joined = member;
+  joined.insert(joined.end(), member.begin(), member.end());
+  CHECK(decode(joined, 6) == "abcabc");
+  auto reject = [&](std::span<const uint8_t> wire, size_t size) {
+    try { decode(wire, size); }
+    catch (const EngineError& e) { CHECK(e.code() == ErrorCode::Invalid); return; }
+    CHECK(false);
+  };
+  reject(member, 2);
+  reject(member, 4);
+  for (size_t n = 0; n < member.size(); ++n) reject(std::span(member).first(n), 3);
+  for (size_t index : {0, 1, 2, 3, 10, 15, 17, 18, 23, 28, 32}) {
+    auto corrupt = member;
+    corrupt[index] ^= 0x80;
+    reject(corrupt, 3);
+  }
+  // A literal tree consisting only of EOB and an empty distance alphabet.
+  const std::vector<uint8_t> empty{31,139,8,0,0,0,0,0,0,255,
+      0x05,0xc0,0x81,0x08,0,0,0,0,0x20,0x7f,0xeb,0x03, 0,0,0,0,0,0,0,0};
+  CHECK(decode(empty, 0).empty());
+  for (std::vector<uint8_t> block : {
+      std::vector<uint8_t>{7},    // Reserved block type.
+      {5,0,0x92,4},               // Oversubscribed code-length alphabet.
+      {5,0,4,0}}) {               // Incomplete code-length alphabet.
+    auto wire = empty;
+    wire.erase(wire.begin() + 10, wire.end() - 8);
+    wire.insert(wire.begin() + 10, block.begin(), block.end());
+    reject(wire, 0);
+  }
+  // A fixed length-3, distance-3 copy could produce "abc" and pass both
+  // trailer checks if the second member inherited the first one's history.
+  auto cross_member = member;
+  cross_member.insert(cross_member.end(), member.begin(), member.begin() + 20);
+  cross_member.insert(cross_member.end(), {3, 0x22, 0});
+  cross_member.insert(cross_member.end(), member.end() - 8, member.end());
+  reject(cross_member, 6);
+  std::pmr::vector<uint32_t> table;
+  std::pmr::vector<std::byte> encoded;
+  std::string payload(70000, 'x');
+  auto roundtrip = [&] {
+    parquet_gzip::Encode(std::as_bytes(std::span(payload)), table, encoded);
+    CHECK(decode({reinterpret_cast<const uint8_t*>(encoded.data()), encoded.size()}, payload.size()) == payload);
+  };
+  roundtrip();
+  CHECK(encoded.size() < payload.size() / 10);
+  uint32_t noise = 1;
+  for (auto& c : payload) {
+    noise ^= noise << 13;
+    noise ^= noise >> 17;
+    noise ^= noise << 5;
+    c = static_cast<char>(noise);
+  }
+  roundtrip();
+  CHECK((uint8_t(encoded[10]) & 6) == 0);  // Stored, crossing the 65535-byte block limit.
+  payload.clear();
+  roundtrip();
+
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 512);
+  BudgetResource resource(budget);
+  std::array<std::byte, 4096> input{};
+  bool exhausted = false;
+  try {
+    std::pmr::vector<uint32_t> scratch(&resource);
+    std::pmr::vector<std::byte> out(&resource);
+    parquet_gzip::Encode(input, scratch, out);
+  } catch (const EngineError& e) { exhausted = e.code() == ErrorCode::ResourceLimit; }
+  CHECK(exhausted && ledger->stats().working_live_bytes == 0);
+}
+
 // Split a page after five rows. Gathering its endpoints must also consume
 // the intervening values and validate the end of the stream.
 void BooleanPages() {
@@ -331,6 +416,7 @@ void BooleanPages() {
 int main() {
   BooleanPages();
   BlockCodecs();
+  GzipPages();
   PageReuseChecksTheSecondRead();
   DeltaInputs();
   // Published Parquet example: 0..7 at width 3, then three repeated fives.

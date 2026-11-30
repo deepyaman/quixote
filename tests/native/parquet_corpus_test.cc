@@ -100,7 +100,7 @@ void BlockCodecRoundtrip() {
   std::vector<Cell> flags;
   for (auto value : values) flags.push_back(value ? Cell(*value < 0) : Cell{});
   for (auto codec : {ParquetCompression::Uncompressed, ParquetCompression::Zstd,
-                     ParquetCompression::Snappy, ParquetCompression::Lz4Raw}) {
+                     ParquetCompression::Snappy, ParquetCompression::Lz4Raw, ParquetCompression::Gzip}) {
     WriteParquet(mixed, path, {.compression=codec, .row_group_rows=1024, .page_rows=257, .overwrite=true});
     auto result = ScanParquet(session, path).Collect();
     CHECK(Values(result, 6) == flags);

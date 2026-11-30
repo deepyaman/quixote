@@ -251,7 +251,7 @@ def test_writer_budget_and_validation(tmp_path):
     with make_runtime() as runtime, qe.Session(runtime) as session:
         query = session.from_arrow(pa.table({"x": range(10000)}))
         for options in ({"page_rows": 0}, {"row_group_rows": 0},
-                        {"page_rows": 2, "row_group_rows": 1}, {"compression": "gzip"}):
+                        {"page_rows": 2, "row_group_rows": 1}, {"compression": "unknown"}):
             with pytest.raises(ValueError):
                 query.sink_parquet(str(path), **options)
         with pytest.raises(qe.ResourceLimitError):
@@ -290,17 +290,27 @@ def test_source_failure_preserves_destination(tmp_path):
         assert runtime.stats()["working_live_bytes"] == 0
 
 
-@pytest.mark.parametrize("compression", ["snappy", "lz4"])
-@pytest.mark.parametrize("version", ["1.0", "2.0"])
-def test_block_codec_pyarrow(tmp_path, compression, version):
-    source = pa.table({
+def codec_table():
+    return pa.table({
         "key": pa.array([None, 1, 4, -2] * 512, pa.int32()),
         "sequence": range(2048),
+        "flag": [True, False, None, True] * 512,
         "value": [None, 1.5, -0.25, 10.0] * 512,
         "label": ["repeated" * 50, "ä", "", None] * 512,
         "day": pa.array([1, -2, None, 45] * 512, pa.date32()),
         "price": pa.array([Decimal("1.23"), None] * 1024, pa.decimal128(24, 2)),
     })
+
+
+@pytest.mark.parametrize("compression", ["snappy", "lz4", "gzip"])
+@pytest.mark.parametrize("version", ["1.0", "2.0"])
+def test_block_codec_pyarrow(tmp_path, compression, version):
+    source = codec_table()
+    # Exercise each physical type with and without definition levels.
+    required = [col.fill_null(col[0] if col[0].is_valid else col[1]) for col in source.columns]
+    schema = pa.schema(list(source.schema) + [
+        pa.field(f"{field.name}_required", field.type, nullable=False) for field in source.schema])
+    source = pa.Table.from_arrays(source.columns + required, schema=schema)
     original, output = tmp_path / "original.parquet", tmp_path / "output.parquet"
     pq.write_table(source, original, compression=compression, data_page_version=version,
                    use_dictionary=["label", "key"], column_encoding={"sequence": "DELTA_BINARY_PACKED"})
@@ -314,16 +324,17 @@ def test_block_codec_pyarrow(tmp_path, compression, version):
     assert pq.read_table(output).equals(source)
 
 
-@pytest.mark.parametrize("compression", ["snappy", "lz4"])
+@pytest.mark.parametrize("compression", ["snappy", "lz4", "gzip"])
 def test_block_codec_duckdb(tmp_path, compression):
     import duckdb
 
     original, output = tmp_path / "duckdb.parquet", tmp_path / "quixote.parquet"
-    source = pa.table({"id": range(2048), "text": ["a" * 256, "", None, "b"] * 512})
+    source = codec_table()
     with duckdb.connect(config={"threads": 1}) as db:
         db.register("source", source)
         # Exercise DuckDB's default Snappy writer.
-        options = "FORMAT PARQUET" if compression == "snappy" else "FORMAT PARQUET, COMPRESSION LZ4_RAW"
+        options = {"snappy": "FORMAT PARQUET", "lz4": "FORMAT PARQUET, COMPRESSION LZ4_RAW",
+                   "gzip": "FORMAT PARQUET, COMPRESSION GZIP"}[compression]
         db.execute(f"COPY source TO ? ({options})", [str(original)])
         assert pq.read_metadata(original).row_group(0).column(0).compression == compression.upper()
         with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
@@ -333,7 +344,7 @@ def test_block_codec_duckdb(tmp_path, compression):
         assert db.read_parquet(str(output)).to_arrow_table().equals(source)
 
 
-@pytest.mark.parametrize("codec", ["uncompressed", "zstd", "snappy", "lz4"])
+@pytest.mark.parametrize("codec", ["uncompressed", "zstd", "snappy", "lz4", "gzip"])
 def test_boolean_sink_interop(tmp_path, codec):
     import duckdb
 
@@ -355,3 +366,29 @@ def test_boolean_sink_interop(tmp_path, codec):
     assert pq.read_table(path).equals(source)
     with duckdb.connect() as db:
         assert db.read_parquet(str(path)).fetchall() == list(zip(flags, required))
+
+
+def test_gzip_read_budget_and_corrupt_page(tmp_path):
+    import zlib
+
+    path = tmp_path / "page.parquet"
+    source = pa.table({"text": ["abcdef" * 512] * 128})
+    pq.write_table(source, path, compression="gzip", use_dictionary=False,
+                   data_page_version="1.0", write_statistics=False)
+    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        with pytest.raises(qe.ResourceLimitError):
+            session.scan_parquet(path).collect(memory_limit="64 KiB")
+        assert pa.table(session.scan_parquet(path).collect()).equals(source)
+
+        # Locate the member end independently of the Parquet page header.
+        wire = bytearray(path.read_bytes())
+        page = pq.read_metadata(path).row_group(0).column(0).data_page_offset
+        start = wire.index(b"\x1f\x8b\x08", page)
+        member = zlib.decompressobj(wbits=31)
+        member.decompress(wire[start:])
+        assert member.eof
+        wire[len(wire) - len(member.unused_data) - 8] ^= 1
+        path.write_bytes(wire)
+        with pytest.raises(ValueError, match="CRC32"):
+            session.scan_parquet(path).collect()
+        assert runtime.stats()["working_live_bytes"] == 0

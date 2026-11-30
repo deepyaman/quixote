@@ -7,6 +7,7 @@
 #include "batch.h"
 #include "page.h"
 #include "block_codec.h"
+#include "gzip_codec.h"
 #include <unordered_map>
 
 namespace quixote::detail::parquet_scan {
@@ -73,6 +74,7 @@ class ColumnReader {
   bool ContainsConsecutiveKeys(int64_t first, uint32_t rows) const;
   uint8_t PrivateWidth() const { return type_.id() == TypeId::Decimal128 && StorageWidth() < 16 ? StorageWidth() : 0; }
  private:
+  bool AdvanceDecoder(size_t& quantum);
   void LoadPage(Page);
   void FinishPage(Page);
   template <class Word> void ReadValues(Word* out, int count);
@@ -99,6 +101,7 @@ class ColumnReader {
   std::shared_ptr<QueryBudget> budget_;
   ZstdDecoder& decoder_;
   parquet_block::Decoder block_decoder_;
+  std::shared_ptr<parquet_gzip::Decoder> gzip_;
   DecodedPages* pages_;
   bool save_pages_;
   int64_t page_offset_ = 0;

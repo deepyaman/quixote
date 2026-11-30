@@ -23,6 +23,7 @@ namespace thrift = quixote_thrift::thrift;
 Codec ReadCodec(format::CompressionCodec::type codec) {
   switch (codec) {
     case format::CompressionCodec::UNCOMPRESSED: return Codec::Uncompressed;
+    case format::CompressionCodec::GZIP: return Codec::Gzip;
     case format::CompressionCodec::ZSTD: return Codec::Zstd;
     case format::CompressionCodec::SNAPPY: return Codec::Snappy;
     case format::CompressionCodec::LZ4_RAW: return Codec::Lz4Raw;

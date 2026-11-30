@@ -144,12 +144,16 @@ ColumnReader::ColumnReader(std::shared_ptr<QueryBudget> budget, ZstdDecoder& dec
     throw EngineError(ErrorCode::Type, "unsupported Parquet column type");
 }
 
+bool ColumnReader::AdvanceDecoder(size_t& quantum) {
+  if (codec_ == Codec::Gzip) return gzip_->Advance(quantum);
+  if (codec_ == Codec::Zstd) return decoder_.Advance(quantum);
+  return block_decoder_.Advance(quantum);
+}
+
 bool ColumnReader::Prepare(PageInput& input, std::size_t& decode_bytes, uint64_t skip_rows) {
   while (!page_left_) {
     if (decoding_) {
-      const bool complete = codec_ == Codec::Zstd ? decoder_.Advance(decode_bytes)
-                                                   : block_decoder_.Advance(decode_bytes);
-      if (!complete) return false;
+      if (!AdvanceDecoder(decode_bytes)) return false;
       auto decoded = std::move(decoded_).Freeze();
       if (save_pages_) pages_->Save(page_offset_, encoded_, decoded);
       encoded_.data = std::move(decoded);
@@ -218,9 +222,16 @@ void ColumnReader::LoadPage(Page page) {
       decoded_ = std::move(decoded);
       const auto input = std::span(encoded_.data.data(), encoded_.data.size()).subspan(levels_bytes);
       const auto output = std::span(decoded_.data(), decoded_.size()).subspan(levels_bytes);
-      if (codec_ == Codec::Zstd) decoder_.Begin(input, output);
-      else block_decoder_.Begin(codec_ == Codec::Snappy ? ParquetCompression::Snappy
-                                                       : ParquetCompression::Lz4Raw, input, output);
+      if (codec_ == Codec::Zstd) {
+        decoder_.Begin(input, output);
+      } else if (codec_ == Codec::Gzip) {
+        if (!gzip_) gzip_ = std::allocate_shared<parquet_gzip::Decoder>(
+            ResourceAllocator<parquet_gzip::Decoder>(std::make_shared<BudgetResource>(budget_)));
+        gzip_->Begin(input, output);
+      } else {
+        const auto codec = codec_ == Codec::Snappy ? ParquetCompression::Snappy : ParquetCompression::Lz4Raw;
+        block_decoder_.Begin(codec, input, output);
+      }
       decoding_ = true;
       return;
     }

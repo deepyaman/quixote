@@ -32,6 +32,7 @@ format::CompressionCodec::type WireCodec(ParquetCompression codec) {
     case ParquetCompression::Uncompressed: return format::CompressionCodec::UNCOMPRESSED;
     case ParquetCompression::Snappy: return format::CompressionCodec::SNAPPY;
     case ParquetCompression::Lz4Raw: return format::CompressionCodec::LZ4_RAW;
+    case ParquetCompression::Gzip: return format::CompressionCodec::GZIP;
     case ParquetCompression::Zstd: return format::CompressionCodec::ZSTD;
   }
   throw EngineError(ErrorCode::Invalid, "invalid Parquet compression codec");

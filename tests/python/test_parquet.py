@@ -133,7 +133,7 @@ def test_projection_from_wide_flat_schema(tmp_path):
         "flag": [True, False, None, True, False],
         "narrow": pa.array(range(5), type=pa.uint32()),
     }), path, row_group_size=2, use_dictionary=True,
-        compression={"note": "gzip", "value": "zstd", "price": "gzip", "day": "NONE", "flag": "NONE", "narrow": "NONE"})
+        compression={"note": "brotli", "value": "zstd", "price": "brotli", "day": "NONE", "flag": "NONE", "narrow": "NONE"})
     with make_runtime(cpu_threads=1, io_threads=1) as runtime, qe.Session(runtime) as session:
         scan = session.scan_parquet(str(path), columns=["day", "value"])
         all_values = pa.table(scan.collect())
@@ -870,7 +870,7 @@ def test_disjunction_of_string_keys_keeps_branch_conditions(tmp_path):
 def test_grouped_semi_join_keeps_outer_payload_unopened(tmp_path):
     path = tmp_path / "sales.parquet"
     pq.write_table(pa.table({"k": [1, 3], "qty": [4, 5], "price": [10, 20]}), path,
-                   compression={"k": "zstd", "qty": "zstd", "price": "gzip"})
+                   compression={"k": "zstd", "qty": "zstd", "price": "brotli"})
     with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
         parts = session.from_arrow(pa.table({"k": [2]}))
         sales = session.scan_parquet(path, columns=["k", "qty"])

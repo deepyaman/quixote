@@ -382,8 +382,9 @@ void Bind(nb::module_& module) {
                                  .page_rows = WriterRows(page_rows), .overwrite = overwrite};
       if (compression == "uncompressed") options.compression = ParquetCompression::Uncompressed;
       else if (compression == "snappy") options.compression = ParquetCompression::Snappy;
+      else if (compression == "gzip") options.compression = ParquetCompression::Gzip;
       else if (compression == "lz4") options.compression = ParquetCompression::Lz4Raw;
-      else if (compression != "zstd") throw nb::value_error("compression must be zstd, snappy, lz4 or uncompressed");
+      else if (compression != "zstd") throw nb::value_error("compression must be zstd, snappy, lz4, gzip or uncompressed");
       auto operation = [&] {
         WithoutGil unlock;
         using namespace detail::parquet_write;
@@ -395,7 +396,7 @@ void Bind(nb::module_& module) {
 #endif
     }, "path"_a, nb::kw_only(), "compression"_a = "zstd", "row_group_rows"_a = 131072,
        "page_rows"_a = 8192, "overwrite"_a = false, "memory_limit"_a = nb::none(), "max_contexts"_a = nb::none(),
-       "Execute a bounded local Parquet write. compression is zstd, snappy, lz4 or uncompressed.\nPaths accept str/PathLike[str]; overwrite is explicit. Waits for footer/close\nand removes a newly created partial output on failure.")
+       "Execute a bounded local Parquet write. compression is zstd, snappy, lz4, gzip or uncompressed.\nPaths accept str/PathLike[str]; overwrite is explicit. Waits for footer/close\nand removes a newly created partial output on failure.")
     .def("collect", [](const PyQuery& self, nb::handle memory, nb::handle contexts) {
       CheckSignals(); const auto options = Options(memory, contexts);
       auto collection = [&] { WithoutGil unlock; return detail::QueryAccess::StartCollect(*self.value, options); }();
