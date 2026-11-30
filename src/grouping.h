@@ -56,7 +56,8 @@ struct GroupScratch {
 struct Vector;
 class GroupState {
  public:
-  GroupState(std::pmr::memory_resource*, const BoundPlan& plan);
+  GroupState(std::pmr::memory_resource*, const BoundPlan& plan,
+             std::pmr::memory_resource* key_storage);
 #if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   void Map(std::span<const int64_t> keys, std::span<const uint8_t> valid,
            std::span<const uint32_t> hashes, std::span<uint32_t> ids);

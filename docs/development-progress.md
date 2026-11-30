@@ -4,6 +4,21 @@ Updated 2026-11-30. Development uses feature branches and PRs against `main`.
 Frozen source/binary manifests identify tested revisions. The
 [development goal](development-goal.md) remains active as `quixote#hmn6`.
 
+**UTF-8 grouping at the query memory limit.** The Linux crash on `37f5d80`
+matched [GCC PR 128264](https://github.com/gcc-mirror/gcc/commit/4a051eb720e9).
+Grouping now allocates interned keys from a context-owned monotonic arena.
+The four-worker budget test passed in 50 fresh processes. A single worker
+returned both working and reserved bytes to zero at 112 query limits.
+
+On Linux x86-64, grouping 240,006 rows by 120,003 UTF-8 keys took 44.17 ms,
+down from 54.42 ms on `37f5d80`. Process CPU rose from 173.76 to 179.24 ms.
+At SF 1 with eight workers, Q01 moved from 30.52 to 30.70 ms, Q09 from
+87.86 to 88.04 ms, Q13 from 46.89 to 46.88 ms and Q16 from 25.40 to
+25.64 ms. These are means of four block medians per image, in ABBA/BAAB
+order, using GCC 15.2 and `-O2`. All timed results matched their references.
+The verified evidence capsule SHA256 is
+`12658006c6212bf742a5099195f7f98e69786447c87715f6d83a5a615e451762`.
+
 **UTF-8 filters and plain Parquet strings.** On Linux x86-64, Q13 fell
 from 54.77 to 43.39 ms at SF 1.0. Across all 22 queries, the sum of mean
 block medians fell from 878.33 to 858.07 ms. The control was `32a6ba7`.

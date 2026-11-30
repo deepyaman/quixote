@@ -134,7 +134,7 @@ int main(int argc, char** argv) {
         std::vector<GroupState> groups;
         std::vector<KernelScratch> scratch;
         for (std::size_t c = 0; c < contexts; ++c) {
-          groups.emplace_back(&resource, bound);
+          groups.emplace_back(&resource, bound, &resource);
           scratch.emplace_back(&resource);
         }
         auto phase_cpu = Cpu();

@@ -12,9 +12,10 @@
 #include <limits>
 
 namespace quixote::detail {
-GroupState::GroupState(std::pmr::memory_resource* resource, const BoundPlan& plan)
+GroupState::GroupState(std::pmr::memory_resource* resource, const BoundPlan& plan,
+                       std::pmr::memory_resource* key_storage)
     : scratch(resource),
-      strings(resource),
+      strings(key_storage, resource),
       extrema(resource),
       plan(plan),
       resource_(resource),
@@ -710,7 +711,7 @@ void GroupState::DropLookup() {
 }
 
 void GroupState::Reset() {
-  strings = StringPool(resource_);
+  strings = StringPool(resource_, resource_);
   StringExtrema(resource_).swap(extrema);
   std::pmr::vector<int64_t>(resource_).swap(keys_);
   std::pmr::vector<uint8_t>(resource_).swap(valid_);

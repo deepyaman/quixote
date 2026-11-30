@@ -256,6 +256,22 @@ def test_physical_int64_decimal_group_expressions(tmp_path):
             assert got == {k: sum((1 - d) * (d + 2) for d in data[k::2]) for k in (0, 1)}
 
 
+def test_string_group_budget_exhaustion_releases_each_query():
+    table = pa.table({"key": [f"customer-{i:06d}-long-key" for i in range(4096)]})
+    with qe.Runtime(cpu_threads=1) as rt, qe.Session(rt) as session:
+        def grouped():
+            return session.from_arrow(table).group_by("key").agg(qe.count_rows())
+
+        # One context makes the allocation order independent of worker scheduling.
+        # Vary the available capacity as the string index and group buffers grow.
+        for kib in range(32, 256, 2):
+            with pytest.raises(qe.ResourceLimitError):
+                grouped().collect(memory_limit=kib * 1024)
+            stats = rt.stats()
+            assert stats["working_live_bytes"] == stats["active_reserved_bytes"] == 0
+        assert pa.table(grouped().collect()).num_rows == table.num_rows
+
+
 def test_high_cardinality_string_keys_merge_and_release():
     keys = [f"customer-{i:06d}-long-key" for i in range(36007)]
     first = pa.record_batch({"key": keys})

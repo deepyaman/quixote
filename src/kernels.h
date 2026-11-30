@@ -18,7 +18,8 @@ class StringPool {
     size_t operator()(std::string_view text) const noexcept { return std::hash<std::string_view>{}(text); }
   };
  public:
-  explicit StringPool(std::pmr::memory_resource* r) : ids_(r), strings_(r) {}
+  StringPool(std::pmr::memory_resource* key_storage, std::pmr::memory_resource* resource)
+      : ids_(key_storage), strings_(resource) {}
   int64_t Intern(std::string_view text) {
     auto found = ids_.find(text);
     if (found != ids_.end()) return found->second;

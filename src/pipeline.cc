@@ -72,20 +72,18 @@ uint64_t ReductionWorkingBytes(const BoundPlan& plan, uint64_t scan_bytes,
   return total.bytes();
 }
 
-// A context owns its interned strings until it is merged or published. Charge
-// small allocations in chunks so workers don't lock the budget for every key.
+// Interned keys live until their context is merged or published. Charge them
+// in chunks, while resizable group buffers release capacity as they grow.
 struct GroupContext {
-  std::optional<std::pmr::unsynchronized_pool_resource> pool;
+  std::optional<std::pmr::monotonic_buffer_resource> key_storage;
   std::optional<GroupState> state;
 
   void Init(std::pmr::memory_resource* resource, const BoundPlan& plan) {
-    if (std::ranges::any_of(plan.keys, [](const auto& key) { return key->type == Type::Utf8; }))
-      resource = &pool.emplace(std::pmr::pool_options{256, 128}, resource);
-    state.emplace(resource, plan);
+    state.emplace(resource, plan, &key_storage.emplace(resource));
   }
   void Reset() {
     state.reset();
-    pool.reset();
+    key_storage.reset();
   }
 };
 
@@ -126,7 +124,7 @@ struct ParallelGroupMerge {
     if (prefix) counts.reserve(partitions);
     for (auto& target : targets) {
       target.Init(resource, plan);
-      if (prefix) counts.emplace_back(target.state->scratch.ids.get_allocator().resource(), *prefix);
+      if (prefix) counts.emplace_back(resource, *prefix, &*target.key_storage);
     }
   }
 
@@ -155,7 +153,7 @@ struct ParallelGroupMerge {
     }
     if (cursor.source == groups.size()) {
       if (!counts.empty()) {
-        // Both states use this partition's pool. Keep the same intern IDs and
+        // Both states use this partition's arena. Keep the same intern IDs and
         // the storage their views point into through final publication.
         auto& subtotal = counts[partition];
         subtotal.strings = std::move(target.strings);
