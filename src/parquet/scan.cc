@@ -759,6 +759,24 @@ SelectedPrefix State::SelectScanRows(Context& context, uint32_t count, ScanWork&
   const bool membership = integer_membership_ && strings.size() == dictionary_filters_.size();
   const size_t consumed = strings.size() + membership;
   auto ranges = BindScanRanges(predicates_.subspan(consumed), context.filters, 0);
+  auto prefix = consumed + ranges.predicates;
+  const std::byte* left = nullptr;
+  const std::byte* right = nullptr;
+  // Intersect a date comparison with join membership before emitting row
+  // positions. Nullable pairs use the ordinary predicate evaluator.
+  if (prefix < predicates_.size()) {
+    const auto& term = *predicates_[prefix];
+    if (term.op == Op::Less && term.left->op == Op::Column && term.right->op == Op::Column &&
+        term.left->type == Type::Date32 && term.right->type == Type::Date32) {
+      const auto& a = context.filters[term.left->column];
+      const auto& b = context.filters[term.right->column];
+      if (!a.validity.size() && !b.validity.size()) {
+        left = a.values.data() + a.offset * sizeof(int32_t);
+        right = b.values.data() + b.offset * sizeof(int32_t);
+        ++prefix;
+      }
+    }
+  }
   size_t matches = 0;
   for (uint32_t start = 0; start < count; start += 64) {
     const auto lanes = std::min(64u, count - start);
@@ -797,12 +815,15 @@ SelectedPrefix State::SelectScanRows(Context& context, uint32_t count, ScanWork&
       if (!word) break;
       intersect(binding.column, *binding.filter);
     }
+    if (word && left)
+      word &= PairMask(left + start * sizeof(int32_t), right + start * sizeof(int32_t),
+                       sizeof(int32_t), lanes, true);
     while (word) {
       selection[matches++] = start + std::countr_zero(word);
       word &= word - 1;
     }
   }
-  return {consumed + ranges.predicates, matches};
+  return {prefix, matches};
 }
 
 ScanStatus State::Prepare(QueryState& query, Context& context, std::size_t index,

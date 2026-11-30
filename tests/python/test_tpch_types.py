@@ -302,3 +302,20 @@ def test_decimal_sum_and_avg_when_group_count_grows():
             assert row["sum"] == (sum(group) if group else None)
             assert row["avg"] == (pytest.approx(float(sum(group) / len(group))) if group else None)
         assert {r["k"] for r in rows} == set(keys)
+
+
+@pytest.mark.skipif(not os.getenv("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
+def test_grouped_decimal_partial_sums_exceed_int64(tmp_path):
+    # A single group's values at every fourth position exceed INT64_MAX in
+    # a 512-row block. The neighboring group has the opposite sign.
+    keys = [i % 4 for i in range(1031)]
+    unit = 10**17
+    amounts = [Decimal(unit if k == 0 else -unit if k == 1 else k) for k in keys]
+    path = tmp_path / "wide-partials.parquet"
+    pq.write_table(pa.table({"k": keys, "v": pa.array(amounts, pa.decimal128(18, 0))}),
+                   path, store_decimal_as_integer=True, use_dictionary=False)
+    with qe.Runtime(cpu_threads=2) as rt, qe.Session(rt) as session:
+        v = qe.col("v")
+        query = session.scan_parquet(path).group_by("k").agg(v.sum().alias("s"), qe.count_rows().alias("n"))
+        assert {r["k"]: (r["s"], r["n"]) for r in pa.table(query.collect()).to_pylist()} == {
+            0: (258 * unit, 258), 1: (-258 * unit, 258), 2: (516, 258), 3: (771, 257)}
