@@ -170,8 +170,6 @@ def retime_dataset(
     timing_runs: int = 3,
 ) -> dict:
     """Re-measure DuckDB timings on an existing dataset without rewriting Parquet files."""
-    import duckdb
-
     if threads <= 0:
         raise ValueError("threads must be positive")
     if timing_runs <= 0:
@@ -198,9 +196,7 @@ def retime_dataset(
             raise FileNotFoundError(f"missing table file: {table_path}")
         actual_sha = sha256_file(table_path)
         if actual_sha != info["sha256"]:
-            raise ValueError(
-                f"corrupt table {table}: expected {info['sha256']}, got {actual_sha}"
-            )
+            raise ValueError(f"corrupt table {table}")
         table_paths[table] = table_path
 
     queries_info = manifest.get("queries", {})
@@ -208,6 +204,8 @@ def retime_dataset(
         qname = f"Q{qid:02d}"
         if qname not in queries_info:
             raise ValueError(f"manifest missing query entry: {qname}")
+
+    import duckdb
 
     with tempfile.TemporaryDirectory(prefix="tpch-duckdb-ext-", dir=output_dir) as ext_dir:
         with duckdb.connect(
