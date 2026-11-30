@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "join.h"
+#include "sort.h"
 #include "kernels_ext.h"
 #include "task_trace.h"
 #include "grouping.h"
@@ -69,6 +70,18 @@ uint64_t ReductionWorkingBytes(const BoundPlan& plan, uint64_t scan_bytes,
   return total.bytes();
 }
 
+// A context owns its interned strings until it is merged or published. Charge
+// small allocations in chunks so workers don't lock the budget for every key.
+struct GroupContext {
+  std::optional<std::pmr::unsynchronized_pool_resource> pool;
+  std::optional<GroupState> state;
+
+  void Reset() {
+    state.reset();
+    pool.reset();
+  }
+};
+
 class Pipeline : public std::enable_shared_from_this<Pipeline> {
  public:
   // The rebound allocate_shared object must fit this checked envelope.
@@ -91,17 +104,21 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       const ScanProjection& projection)
       : resource_(std::move(resource)), budget_(std::move(budget)), input_(std::move(input)),
         plan_(std::move(plan)), output_(std::move(output)), collect_(collect),
-        locals_(resource_.get()), groups_(resource_.get()), ordered_(contexts, resource_.get()),
+        locals_(resource_.get()), groups_(plan_->keys.empty() ? 0 : contexts, resource_.get()),
+        ordered_(contexts, resource_.get()),
         collected_resource_(std::make_shared<BudgetResource>(budget_)),
         collected_(collected_resource_.get()) {
     locals_.reserve(contexts);
     has_decimal_sums_ = plan_->aggregate && std::any_of(plan_->values.begin(), plan_->values.end(),
         [](const auto& value) { return WideAggregate(*value); });
     for (std::size_t i = 0; i < contexts; ++i) locals_.emplace_back(resource_.get());
-    if (!plan_->keys.empty()) {
-      groups_.reserve(contexts);
-      for (std::size_t i = 0; i < contexts; ++i)
-        groups_.emplace_back(resource_.get(), *plan_);
+    const bool string_keys = std::any_of(plan_->keys.begin(), plan_->keys.end(),
+        [](const auto& key) { return key->type == Type::Utf8; });
+    for (auto& group : groups_) {
+      std::pmr::memory_resource* allocations = resource_.get();
+      if (string_keys)
+        allocations = &group.pool.emplace(std::pmr::pool_options{256, 128}, allocations);
+      group.state.emplace(allocations, *plan_);
     }
     if (input_->scan) scan_ = input_->scan->Open(budget_, projection, contexts);
     decimal_product_ = BindDecimalProduct(*plan_);
@@ -273,7 +290,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     std::optional<Batch> result;
     if (!reduced) {
       if (!groups_.empty()) {
-        AccumulateGroups(local.scratch, *plan_, columns, begin, count, selection, groups_[index]);
+        AccumulateGroups(local.scratch, *plan_, columns, begin, count, selection, *groups_[index].state);
       } else if (plan_->aggregate) {
         if (local.accumulators.empty()) local.accumulators.resize(plan_->values.size());
         if (has_decimal_sums_ && local.decimals.empty()) local.decimals.resize(plan_->values.size());
@@ -452,27 +469,30 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     if (!merge_target_) {
       std::size_t largest = 0;
       for (std::size_t i = 1; i < groups_.size(); ++i)
-        if (groups_[i].size() > groups_[largest].size()) largest = i;
+        if (groups_[i].state->size() > groups_[largest].state->size()) largest = i;
       merge_target_ = largest;
       // Expression/selection scratch is no longer used once all input settles.
       for (auto& local : locals_) {
         local.scratch = KernelScratch(resource_.get());
         std::pmr::vector<uint32_t>(resource_.get()).swap(local.selection);
       }
-      for (auto& group : groups_) group.scratch = GroupScratch(resource_.get());
+      for (auto& group : groups_) {
+        auto& scratch = group.state->scratch;
+        scratch = GroupScratch(scratch.ids.get_allocator().resource());
+      }
     }
-    auto& target = groups_[*merge_target_];
+    auto& target = *groups_[*merge_target_].state;
     if (!merged_) {
       std::size_t remaining = 32768;
       while (merge_source_ < groups_.size() && remaining) {
         if (merge_source_ == *merge_target_) { ++merge_source_; continue; }
-        auto& source = groups_[merge_source_];
+        auto& source = *groups_[merge_source_].state;
         const auto count = std::min(remaining, source.size() - merge_offset_);
         target.Merge(source, merge_offset_, count);
         merge_offset_ += count;
         remaining -= count;
         if (merge_offset_ == source.size()) {
-          source.Reset();
+          groups_[merge_source_].Reset();
           ++merge_source_;
           merge_offset_ = 0;
         }
@@ -493,7 +513,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       else output_->batch.emplace(std::move(batch));
     }
     if (group_output_ == target.size()) {
-      target.Reset();
+      groups_[*merge_target_].Reset();
       if (collect_) {
         output_->table.emplace(MakeTable(plan_->schema, collected_resource_, std::move(collected_)));
         QUIXOTE_TRACE(task_trace::MarkQuery(task_trace::Kind::output_publish);)
@@ -555,7 +575,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   std::optional<DecimalProduct> decimal_product_;
   bool has_decimal_sums_ = false;
   std::pmr::vector<Local> locals_;
-  std::pmr::vector<GroupState> groups_;
+  std::pmr::vector<GroupContext> groups_;
   std::optional<std::size_t> merge_target_;
   std::size_t merge_source_ = 0, merge_offset_ = 0, group_output_ = 0;
   bool merged_ = false;
@@ -661,11 +681,21 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
   std::vector<std::shared_ptr<const BoundPlan>> plans;
   for (auto stage = plan; stage; stage = stage->upstream) plans.push_back(stage);
   for (auto it = plans.rbegin(); it != plans.rend(); ++it) {
+    auto stage = *it;
+    const auto next = std::next(it);
+    // Keep larger sorts on the resumable merge path. Small limits fit in one sort run.
+    const auto k = next == plans.rend() ? 0 : (*next)->row_limit.value_or(0);
+    if (!stage->order.empty() && k && k <= RowOrder::run_rows) {
+      auto top = std::make_shared<BoundPlan>(*stage);
+      top->row_limit = k;
+      stage = std::move(top);
+      ++it;
+    }
     const bool last = *it == plan;
     auto destination = last ? output : Channel();
     if ((*it)->row_limit == 0)
       for (auto j = begin; j < stages.size(); ++j) stages[j].output->stopped = true;
-    auto prepared = MakeStagePipeline(input, *it, destination, last && collect,
+    auto prepared = MakeStagePipeline(input, stage, destination, last && collect,
                                       contexts, limit, false);
     stages.push_back({std::move(prepared.invoke), destination, begin, input->source});
     input = std::make_shared<Input>((*it)->schema, destination);

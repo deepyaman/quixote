@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "grouping.h"
 #include "kernels_ext.h"
+#include "vendor/arrow/bit_util.h"
 #include "quixote/error.h"
 #include <algorithm>
-#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
 #include <array>
-#else
+#include <cstring>
 #include <limits>
-#endif
 
 namespace quixote::detail {
 GroupState::GroupState(std::pmr::memory_resource* resource, const BoundPlan& plan)
@@ -133,6 +132,42 @@ void GroupState::MapMinibatch(std::span<const int64_t> keys, std::span<const uin
                      &input);
 }
 #else
+bool GroupState::MapBytePairs(std::span<const Column> input, uint64_t begin, uint64_t count,
+                              Selection selection) {
+  for (const auto& key : plan.keys)
+    if (key->op != Op::Column || key->type != Type::Utf8) return false;
+  const auto& a = input[plan.keys[0]->column];
+  const auto& b = input[plan.keys[1]->column];
+  if (a.validity.size() || b.validity.size()) return false;
+
+  const auto* adata = a.values.data();
+  const auto* bdata = b.values.data();
+  const auto* aoffsets = a.offsets.data() + 4 * (a.offset + begin);
+  const auto* boffsets = b.offsets.data() + 4 * (b.offset + begin);
+  struct Entry { unsigned tag; uint32_t id; };
+  std::array<Entry, 64> cache{};
+  const auto rows = selection ? selection->size() : count;
+  for (size_t r = 0; r < rows; ++r) {
+    const auto i = selection ? (*selection)[r] : r;
+    int32_t ao[2], bo[2];
+    std::memcpy(ao, aoffsets + 4 * i, sizeof(ao));
+    std::memcpy(bo, boffsets + 4 * i, sizeof(bo));
+    if (ao[1] - ao[0] != 1 || bo[1] - bo[0] != 1) return false;
+    const auto x = unsigned(adata[ao[0]]), y = unsigned(bdata[bo[0]]);
+    const unsigned tag = 1 + (x << 8) + y;
+    auto& entry = cache[(x * 31 + y) % cache.size()];
+    if (entry.tag != tag) {
+      int64_t keys[]{strings.Intern({reinterpret_cast<const char*>(adata + ao[0]), 1}),
+                     strings.Intern({reinterpret_cast<const char*>(bdata + bo[0]), 1})};
+      constexpr uint8_t valid[]{1, 1};
+      const auto hash = HashGroupKey(HashGroupKey(0, keys[0], true), keys[1], true);
+      entry = {tag, FindOrInsert(keys, valid, hash)};
+    }
+    scratch.ids[r] = entry.id;
+  }
+  return true;
+}
+
 void GroupState::Grow() {
   const auto capacity = slots_.empty() ? 32 : CheckedSize(slots_.size(), 2);
   std::pmr::vector<uint32_t> slots(capacity, resource_);
@@ -163,6 +198,53 @@ uint32_t GroupState::Insert(std::span<const int64_t> key, std::span<const uint8_
   return id;
 }
 #endif
+
+// Decimal SUM and AVG keep exactly the same wide sum and non-null count.
+bool GroupState::ReuseDecimalColumn(size_t aggregate) {
+  const auto& input = *plan.values[aggregate]->left;
+  if (input.op != Op::Column) return false;
+  for (size_t c = 0; c < aggregate; ++c) {
+    const auto& other = *plan.values[c];
+    if ((other.op != Op::Sum && other.op != Op::Avg) ||
+        other.left->op != Op::Column || other.left->column != input.column) continue;
+    for (size_t group = 0; group < size(); ++group) {
+      auto* accum = accumulators_.data() + group * aggregate_count_;
+      accum[aggregate] = accum[c];
+      Decimal(group, aggregate) = Decimal(group, c);
+    }
+    return true;
+  }
+  return false;
+}
+
+void GroupState::AddDecimals(size_t aggregate, const Vector& v, std::span<const uint32_t> ids) {
+  const auto aggregates = plan.values.size();
+  if (v.kind == Vector::Decimal64 && !v.validity) {
+    // A block of at most 512 signed 64-bit addends fits exactly in 128 bits.
+    std::array<Int128, small_groups> sums{};
+    std::array<unsigned, small_groups> counts{};
+    const auto* values = v.values + v.offset * 8;
+    for (size_t i = 0; i < ids.size(); ++i) {
+      int64_t value;
+      std::memcpy(&value, values + i * 8, 8);
+      sums[ids[i]] += value;
+      ++counts[ids[i]];
+    }
+    for (size_t id = 0; id < size(); ++id) {
+      auto& count = accumulators_[id * aggregates + aggregate].count;
+      if (counts[id] > UINT64_MAX - count) throw EngineError(ErrorCode::Invalid, "decimal sum row count overflow");
+      count += counts[id];
+      Decimal(id, aggregate).Add(sums[id]);
+    }
+    return;
+  }
+  for (size_t i = 0; i < ids.size(); ++i) {
+    if (v.validity && !bits::GetBit(v.validity, v.offset + i)) continue;
+    if (!++accumulators_[size_t(ids[i]) * aggregates + aggregate].count)
+      throw EngineError(ErrorCode::Invalid, "decimal sum row count overflow");
+    Decimal(ids[i], aggregate).Add(ReadLane(v, i));
+  }
+}
 
 GroupHash GroupState::RemapStrings(std::span<int64_t> key, std::span<const uint8_t> valid,
                                    const StringPool& source) {

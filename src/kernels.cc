@@ -184,7 +184,7 @@ bool AnyErrors(const Vector& left, const Vector& right, uint64_t count,
 }
 
 Vector Evaluate(KernelScratch& scratch, const BoundExpr& expr, std::span<const Column> batch,
-                uint64_t begin, uint64_t count, Selection selection) {
+                uint64_t begin, uint64_t count, Selection selection, bool narrow_decimals = false) {
   if (expr.op == Op::Literal) {
     if (expr.type.id() == TypeId::Decimal128) return {.kind = Vector::DecimalScalar, .decimal = expr.decimal};
     return {.scalar = expr.value, .string_literal = expr.text};
@@ -192,16 +192,20 @@ Vector Evaluate(KernelScratch& scratch, const BoundExpr& expr, std::span<const C
   if (expr.op == Op::Column) return ColumnVector(expr.type, batch[expr.column], begin);
   const auto slot = scratch.next++;
   if (slot == scratch.slots.size()) scratch.slots.emplace_back(scratch.slots.get_allocator().resource());
-  const auto left = Evaluate(scratch, *expr.left, batch, begin, count, selection);
-  const auto right = expr.right ? Evaluate(scratch, *expr.right, batch, begin, count, selection) : Vector{};
+  const auto left = Evaluate(scratch, *expr.left, batch, begin, count, selection, narrow_decimals);
+  const auto right = expr.right ? Evaluate(scratch, *expr.right, batch, begin, count, selection, narrow_decimals) : Vector{};
   if (expr.op >= Op::IfElse) {
-    const auto other = expr.otherwise ? Evaluate(scratch, *expr.otherwise, batch, begin, count, selection) : Vector{};
+    const auto other = expr.otherwise ? Evaluate(scratch, *expr.otherwise, batch, begin, count, selection, narrow_decimals) : Vector{};
     scratch.next = slot + 1;
     return EvaluateExprOp(expr, left, right, other, count, selection, scratch.slots[slot]);
   }
   // Recursion may move descriptors, but never the payloads in their PMR vectors.
   auto& output = scratch.slots[slot];
   const bool decimal = expr.type.id() == TypeId::Decimal128;
+  if (narrow_decimals && decimal && TryDecimal64(expr, left, right, count, output)) {
+    scratch.next = slot + 1;
+    return {Vector::Decimal64, reinterpret_cast<const std::byte*>(output.values.data())};
+  }
   if (decimal) output.decimals.resize(count); else output.values.resize(count);
   const bool checked = decimal && (expr.op == Op::Add || expr.op == Op::Subtract || expr.op == Op::Multiply);
   ArithmeticErrors errors;
@@ -469,7 +473,7 @@ std::span<const uint32_t> SelectRows(KernelScratch& scratch, const BoundPlan& pl
 Column GatherColumn(const std::shared_ptr<QueryBudget>& budget, const Field& field,
                     const Column& column, std::span<const uint32_t> selection, bool preserve_storage) {
   if (field.type == Type::Utf8)
-    return MakeStrings(budget, selection.size(), [&](size_t i) { return StringAt(column, selection[i]); });
+    return GatherStrings(budget, column, selection);
   if (selection.empty()) return {};
   if (preserve_storage && column.value_width && field.type.precision() <= 18) {
     OutputColumn output(budget, field, selection.size(), column.value_width);
@@ -644,7 +648,9 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
     groups.Map(work.keys, work.valid, work.hashes, work.ids);
   }
 #else
-  if (keys == 1) {
+  if (keys == 2 && groups.MapBytePairs(input, begin, count, selection)) {
+    // The two key bytes identify an exact tuple in the batch cache.
+  } else if (keys == 1) {
     auto* ids = work.ids.data();
     VisitRows(selection.has_value(), selection.value_or(std::span<const uint32_t>{}), [&](auto index) {
       VisitGroupKey(groups, scratch, *plan.keys[0], input, begin, count, selection, [&](auto get, auto valid) {
@@ -683,6 +689,19 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
   const auto* ids = work.ids.data();
   for (std::size_t c = 0; c < aggregates; ++c) {
     const auto& expr = *plan.values[c];
+    if (!selection && groups.size() <= GroupState::small_groups &&
+        (expr.op == Op::Sum || expr.op == Op::Avg) && expr.left->type.id() == TypeId::Decimal128) {
+      if (groups.ReuseDecimalColumn(c)) continue;
+      // Evaluate and consume cache-sized blocks. Wide or nullable values keep their exact semantics.
+      for (uint64_t first = 0; first < count; first += 512) {
+        const auto n = std::min<uint64_t>(512, count - first);
+        scratch.next = 0;
+        const auto v = Evaluate(scratch, *expr.left, input, begin + first, n, {}, true);
+        if (AnyErrors(v, {}, n, {}, false)) throw EngineError(ErrorCode::Invalid, "decimal arithmetic overflow");
+        groups.AddDecimals(c, v, std::span(ids + first, n));
+      }
+      continue;
+    }
     if (ExtendedAggregate(expr)) {
       scratch.next = 0;
       auto v = Evaluate(scratch,*expr.left,input,begin,count,selection);

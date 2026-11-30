@@ -4,6 +4,27 @@ Updated 2026-11-29. Development uses feature branches and PRs against `main`.
 Frozen source/binary manifests identify tested revisions. The
 [development goal](development-goal.md) remains active as `quixote#hmn6`.
 
+**Grouped decimals and bounded sorts.** On Linux x86-64, Q01 took 70.7 and
+70.8 ms at SF 1 with eight CPU threads and two I/O threads. The 55 ms target
+remains open. The saved DuckDB reference is 51.25 ms. In matched CPU profiles,
+grouped aggregation fell from 56.0% to 17.5% of samples. Parquet string
+decoding accounted for 47.0% of the candidate's samples.
+
+Each cell gives the median wall time from two independent seven-block series.
+The control used `a8ab395`. Both native modules used `-O2`.
+
+| Workload | Control ms | Candidate ms |
+| --- | ---: | ---: |
+| Q01 | 170.1 / 171.1 | 70.7 / 70.8 |
+| Q10 | 303.6 / 295.9 | 253.2 / 259.7 |
+| Group 240,006 rows by 120,003 distinct UTF-8 keys | 344.2 / 352.2 | 116.1 / 88.6 |
+
+Q09 was 7.1% slower in the first series and within 0.2% in the second.
+Q02, Q03 and Q11 had mixed wall-time results. The installed wheel matched
+Q01–Q12, Q18 and Q21 at SF 0.01, 0.1 and 1. The x86 audit found zero baseline AVX leaks
+and zero NEON symmetry gaps. The decimal boundary tests passed under AArch64
+Linux emulation. Apple Silicon performance remains unmeasured.
+
 **TPC-H Q1 through Q12.** All twelve Quixote plans passed the DuckDB 1.5.6
 golden comparison on Linux x86-64 at SF 0.01, 0.1 and 1.0. Q2 through Q5
 and Q7 through Q12 use the existing Parquet, join and aggregate operators.

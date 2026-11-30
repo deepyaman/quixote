@@ -44,7 +44,7 @@ class SortState {
       std::shared_ptr<OutputState> output, bool collect)
       : resource_(std::move(resource)), budget_(std::move(budget)), input_(std::move(input)),
         plan_(std::move(plan)), output_(std::move(output)), collect_(collect),
-        batches_(resource_.get()), order_(resource_.get()),
+        batches_(resource_.get()), order_(resource_.get()), best_(resource_.get()),
         collected_resource_(std::make_shared<BudgetResource>(budget_)),
         collected_(collected_resource_.get()) {
     if (!input_->channel) throw EngineError(ErrorCode::Internal, "sort requires a stage channel");
@@ -53,6 +53,10 @@ class SortState {
   InvokeResult Invoke(QueryState& query) {
     if (query.IsTerminal()) return InvokeResult::Cancelled;
     if (output_->stopped) return InvokeResult::Finished;
+    if (pending_) {
+      KeepBest();
+      return InvokeResult::Ready;
+    }
     if (!input_finished_) {
       std::optional<Batch> batch;
       bool eof;
@@ -63,6 +67,12 @@ class SortState {
         eof = source.finished;
       }
       if (batch) {
+        if (plan_->row_limit) {
+          pending_.swap(batch);
+          KeepBest();
+          query.Wake();
+          return InvokeResult::Ready;
+        }
         const auto index = batches_.size();
         batches_.push_back(*batch);
         for (uint64_t row = 0; row < batch->num_rows(); ++row) order_.rows.push_back({index, row});
@@ -70,6 +80,16 @@ class SortState {
         return InvokeResult::Ready;
       }
       if (!eof) return InvokeResult::Waiting;
+      if (plan_->row_limit) {
+        const auto before = [this](const Winner& a, const Winner& b) { return Before(a, b); };
+        std::sort_heap(best_.begin(), best_.end(), before);
+        for (const auto& winner : best_) {
+          order_.rows.push_back({batches_.size(), winner.row});
+          batches_.push_back(winner.batch);
+        }
+        std::pmr::vector<Winner>(resource_.get()).swap(best_);
+        sorted_ = true;
+      }
       input_finished_ = true;
       return InvokeResult::Ready;
     }
@@ -78,25 +98,8 @@ class SortState {
       sorted_ = order_.Step([&](const SortRow& left, const SortRow& right) {
         if (++comparisons % 4096 == 0 && query.IsTerminal())
           throw EngineError(ErrorCode::Cancelled, "sort cancelled");
-        const auto a = Columns(batches_[left.batch]), b = Columns(batches_[right.batch]);
-        for (const auto& key : plan_->order) {
-          const auto& ca = a[key.column];
-          const auto& cb = b[key.column];
-          const auto va = Valid(ca, left.row), vb = Valid(cb, right.row);
-          if (va != vb) return key.nulls_first ? !va : va;
-          if (!va) continue;
-          const auto type = plan_->schema.fields[key.column].type;
-          if (type == Type::Utf8 || type == Type::Float64) {
-            auto cmp = type == Type::Utf8 ? StringAt(ca,left.row)->compare(*StringAt(cb,right.row)) :
-                      FloatCompare(Load<double>(ca,left.row), Load<double>(cb,right.row));
-            if (cmp) return key.descending ? cmp > 0 : cmp < 0;
-            continue;
-          }
-          const auto av = Value(type, ca, left.row), bv = Value(type, cb, right.row);
-          if (av != bv) return key.descending ? av > bv : av < bv;
-        }
-        // Input ordinals give stable ties without std::stable_sort's extra allocation.
-        return std::tie(left.batch, left.row) < std::tie(right.batch, right.row);
+        return Before(Columns(batches_[left.batch]), left.row, Columns(batches_[right.batch]), right.row,
+                      std::tie(left.batch, left.row) < std::tie(right.batch, right.row));
       });
       return InvokeResult::Ready;
     }
@@ -144,6 +147,61 @@ class SortState {
   }
 
  private:
+  bool Before(std::span<const Column> a, uint64_t left, std::span<const Column> b, uint64_t right,
+              bool earlier_ordinal) const {
+    for (const auto& key : plan_->order) {
+      const auto& ca = a[key.column];
+      const auto& cb = b[key.column];
+      const auto va = Valid(ca, left), vb = Valid(cb, right);
+      if (va != vb) return key.nulls_first ? !va : va;
+      if (!va) continue;
+      const auto type = plan_->schema.fields[key.column].type;
+      if (type == Type::Utf8 || type == Type::Float64) {
+        auto cmp = type == Type::Utf8 ? StringAt(ca,left)->compare(*StringAt(cb,right)) :
+                  FloatCompare(Load<double>(ca,left), Load<double>(cb,right));
+        if (cmp) return key.descending ? cmp > 0 : cmp < 0;
+        continue;
+      }
+      const auto av = Value(type, ca, left), bv = Value(type, cb, right);
+      if (av != bv) return key.descending ? av > bv : av < bv;
+    }
+    return earlier_ordinal;
+  }
+
+  struct Winner {
+    Batch batch;
+    uint64_t row, batch_number;
+  };
+  bool Before(const Winner& a, const Winner& b) const {
+    return Before(Columns(a.batch), a.row, Columns(b.batch), b.row,
+                  std::tie(a.batch_number, a.row) < std::tie(b.batch_number, b.row));
+  }
+
+  void KeepBest() {
+    const auto& batch = *pending_;
+    const auto rows = batch.num_rows();
+    const auto end = next_row_ + std::min<uint64_t>(rows - next_row_, RowOrder::run_rows);
+    const auto columns = Columns(batch);
+    const auto before = [this](const Winner& a, const Winner& b) { return Before(a, b); };
+    for (uint64_t row = next_row_; row < end; ++row) {
+      if (best_.size() == *plan_->row_limit) {
+        const auto& worst = best_.front();
+        // Input arrives in stable ordinal order, so a new tie always loses.
+        if (!Before(columns, row, Columns(worst.batch), worst.row, false)) continue;
+        std::pop_heap(best_.begin(), best_.end(), before);
+        best_.pop_back();
+      }
+      best_.push_back({batch, row, batch_number_});
+      std::push_heap(best_.begin(), best_.end(), before);
+    }
+    next_row_ = end;
+    if (end == rows) {
+      pending_.reset();
+      next_row_ = 0;
+      ++batch_number_;
+    }
+  }
+
   Batch Materialize(std::size_t count) {
     std::pmr::vector<Column> columns(resource_.get());
     for (std::size_t c = 0; c < plan_->schema.fields.size(); ++c) {
@@ -191,6 +249,9 @@ class SortState {
   bool collect_, input_finished_ = false, sorted_ = false, published_ = false;
   std::pmr::vector<Batch> batches_;
   RowOrder order_;
+  std::pmr::vector<Winner> best_;
+  std::optional<Batch> pending_;
+  uint64_t batch_number_ = 0, next_row_ = 0;
   std::shared_ptr<BudgetResource> collected_resource_;
   std::pmr::vector<Batch> collected_;
   std::size_t position_ = 0;

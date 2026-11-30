@@ -30,6 +30,8 @@ inline int FloatCompare(double a, double b) {
   return (a > b) - (a < b);
 }
 bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result);
+Column GatherStrings(const std::shared_ptr<QueryBudget>&, const Column&, std::span<const uint32_t>);
+bool TryDecimal64(const BoundExpr&, const Vector&, const Vector&, size_t, KernelScratch::Slot&);
 bool ExtendedOp(const BoundExpr&);
 void EvaluateExtended(const BoundExpr&, const Vector&, const Vector&, uint64_t, Selection,
                       KernelScratch::Slot&, uint8_t* validity, uint8_t* errors, bool& failed);

@@ -2,7 +2,7 @@
 #pragma once
 #include <memory_resource>
 #include <optional>
-#include <map>
+#include <unordered_map>
 #include <vector>
 #include "expression.h"
 #include "batch.h"
@@ -13,19 +13,23 @@ namespace quixote::detail {
 // Slots form a stack: a parent reclaims its children's slots after evaluation.
 // Map nodes keep the reverse index's views stable across insertions.
 class StringPool {
+  struct Hash {
+    using is_transparent = void;
+    size_t operator()(std::string_view text) const noexcept { return std::hash<std::string_view>{}(text); }
+  };
  public:
   explicit StringPool(std::pmr::memory_resource* r) : ids_(r), strings_(r) {}
   int64_t Intern(std::string_view text) {
-    auto found = ids_.lower_bound(text);
-    if (found != ids_.end() && found->first == text) return found->second;
+    auto found = ids_.find(text);
+    if (found != ids_.end()) return found->second;
     auto id = strings_.size();
-    auto entry = ids_.emplace_hint(found, std::pmr::string(text, ids_.get_allocator().resource()), id);
+    auto entry = ids_.emplace(std::pmr::string(text, ids_.get_allocator().resource()), id).first;
     strings_.push_back(entry->first);
     return id;
   }
   std::string_view Get(size_t id) const { return strings_[id]; }
  private:
-  std::pmr::map<std::pmr::string, int64_t, std::less<>> ids_;
+  std::pmr::unordered_map<std::pmr::string, int64_t, Hash, std::equal_to<>> ids_;
   std::pmr::vector<std::string_view> strings_;
 };
 // One owned string per non-null UTF-8 extrema accumulator. Its sum field holds the index.

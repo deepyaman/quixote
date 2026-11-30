@@ -53,6 +53,7 @@ struct GroupScratch {
 
 // Dense payloads are independent of SwissTable slot order.
 // Only the owning execution context mutates this state until final merging.
+struct Vector;
 class GroupState {
  public:
   GroupState(std::pmr::memory_resource*, const BoundPlan& plan);
@@ -86,6 +87,12 @@ class GroupState {
     }
     return Insert(key, valid, hash, slot);
   }
+#endif
+  static constexpr size_t small_groups = 16;
+  bool ReuseDecimalColumn(size_t aggregate);
+  void AddDecimals(size_t aggregate, const Vector&, std::span<const uint32_t> ids);
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+  bool MapBytePairs(std::span<const Column>, uint64_t begin, uint64_t count, Selection);
 #endif
   void Merge(const GroupState&, std::size_t begin, std::size_t count);
   void Reset();

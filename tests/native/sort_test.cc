@@ -24,6 +24,11 @@ void SortBatchesAndCompose(std::size_t workers) {
   CHECK(Values(result, 1) == (std::vector<Cell>{5, 4, 7, 3, 8, 6}));
   CHECK(Values(query.Limit(2).Select({Col("value").Sum()}).Collect()) == (std::vector<Cell>{9}));
   CHECK(query.Explain().find("sort [key asc nulls last, value desc nulls last]") != std::string::npos);
+  for (auto limit : {0, 3, 6, 7}) {
+    auto top = query.Limit(limit).Collect();
+    const auto expected = std::vector<Cell>{5, 4, 7, 3, 8, 6};
+    CHECK(Values(top, 1) == std::vector<Cell>(expected.begin(), expected.begin() + std::min(limit, 6)));
+  }
   auto stream = query.Stream();
   auto first = stream.Next();
   CHECK(first && first->num_rows() == 6);

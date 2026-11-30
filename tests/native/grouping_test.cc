@@ -4,6 +4,7 @@
 #include "quixote/query.h"
 #include "quixote/error.h"
 #include "pipeline.h"
+#include "kernels_ext.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -278,8 +279,46 @@ void MergeYieldsAndCancels(bool cancel) {
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
+// A physical int64 input starts one byte past alignment and one row into its buffer.
+void NarrowDecimalBoundaries() {
+  using namespace quixote::detail;
+  const auto decimal = Type::Decimal128(19, 0);
+  const auto operand = std::make_shared<BoundExpr>(BoundExpr{Op::Column, decimal, false});
+  BoundExpr expr{Op::Multiply, Type::Decimal128(38, 0), false};
+  expr.left = expr.right = operand;
+  std::array<int64_t, 6> values{999, -7, INT32_MIN, INT32_MAX, 0, INT64_MAX};
+  std::array<std::byte, 1 + sizeof(values)> bytes;
+  std::memcpy(bytes.data() + 1, values.data(), sizeof(values));
+  Vector left{Vector::Decimal64, bytes.data() + 1, nullptr, 1};
+  Vector right{.kind = Vector::DecimalScalar, .decimal = -1};
+  KernelScratch::Slot slot(std::pmr::get_default_resource());
+  CHECK(TryDecimal64(expr, left, right, 5, slot));
+  CHECK(std::ranges::equal(slot.values, std::array<int64_t, 5>{7, 2147483648, -2147483647, 0, -INT64_MAX}));
+  right.decimal = 2;
+  CHECK(!TryDecimal64(expr, left, right, 5, slot));
+  expr.op = Op::Add;
+  CHECK(!TryDecimal64(expr, left, right, 5, slot));
+  expr.op = Op::Subtract;
+  right.decimal = -1;
+  CHECK(!TryDecimal64(expr, left, right, 5, slot));
+  expr.type = Type::Decimal128(9, 0);
+  CHECK(!TryDecimal64(expr, left, right, 4, slot));
+
+  std::array<Int128, 6> wide{123, INT64_MIN, INT64_MAX, -1, 4, Int128(INT64_MAX) + 1};
+  std::array<int32_t, 4> small{0, 0, 2, -5};
+  left = {Vector::Decimal128, reinterpret_cast<const std::byte*>(wide.data()), nullptr, 1};
+  right = {Vector::Decimal32, reinterpret_cast<const std::byte*>(small.data())};
+  expr.type = Type::Decimal128(38, 0);
+  expr.op = Op::Add;
+  CHECK(TryDecimal64(expr, left, right, 4, slot));
+  CHECK(std::ranges::equal(slot.values, std::array<int64_t, 4>{INT64_MIN, INT64_MAX, 1, -1}));
+  left.offset = 2;
+  CHECK(!TryDecimal64(expr, left, right, 4, slot));
+}
+
 int main() {
   try {
+    NarrowDecimalBoundaries();
     NullableTuplesAndExpressions(); NullEmptyOverflowAndBinding();
     FilteredMinibatchTail(); SingleKeyGroupingFitsSmallBudget();
     GrowthStreamingAndBudget(); FailureAndCancellation();

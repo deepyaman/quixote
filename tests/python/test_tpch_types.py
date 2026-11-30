@@ -1,5 +1,7 @@
 """TPC-H scalar types across Arrow, Parquet, and query operators."""
 import os
+from collections import Counter
+from decimal import Decimal, localcontext
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -179,3 +181,108 @@ def test_parquet_large_string_literal_min(tmp_path):
             query.collect(memory_limit="128 KiB", max_contexts=1)
         result = query.collect(memory_limit="4 MiB", max_contexts=1)
         assert pa.table(result).column("winner").to_pylist() == [value]
+
+
+@pytest.mark.parametrize("k", [0, 13, 128, 4097])
+def test_topk_sliced_stable_ties(k):
+    rows = [(None if i % 5 == 0 else i % 3, i % 4, i) for i in range(4096)]
+    table = pa.table({name: [r[c] for r in rows] for c, name in enumerate(("a", "b", "id"))})
+    table = pa.Table.from_batches(table.slice(1).to_batches(max_chunksize=113))
+    expected = sorted(rows[1:], key=lambda r: (r[0] is not None, r[0], -r[1]))[:k]
+    with qe.Runtime(cpu_threads=2) as rt, qe.Session(rt) as session:
+        q = session.from_arrow(table).sort("a", "b", descending=[False, True], nulls_first=True)
+        assert pa.table(q.limit(k).collect())["id"].to_pylist() == [r[2] for r in expected]
+
+
+def test_topk_under_small_index_budget():
+    with qe.Runtime(cpu_threads=1) as rt, qe.Session(rt) as session:
+        q = session.from_arrow(pa.record_batch({"x": range(32768)})).sort("x", descending=True)
+        assert pa.table(q.limit(3).collect(memory_limit="480 KiB"))["x"].to_pylist() == [32767, 32766, 32765]
+        assert rt.stats()["working_live_bytes"] == 0
+
+
+def test_short_pair_group_keys_with_mixed_batches():
+    pairs = [("A", "F"), ("C", "H"), ("N", "O"), ("", "F"), ("long key" * 9, "F"),
+             ("\0", "F"), (None, "F"), ("A", None), ("é", "F")]
+    rows = [pairs[i % 3] if i < 33001 else pairs[i % len(pairs)] for i in range(70003)]
+    batches = [
+        pa.record_batch({"a": [a for a, b in chunk], "b": [b for a, b in chunk]})
+        for chunk in (rows[:33001], rows[33001:])
+    ]
+    table = pa.Table.from_batches(batches).slice(1)
+    with qe.Runtime(cpu_threads=4) as rt, qe.Session(rt) as session:
+        result = pa.table(session.from_arrow(table).group_by("a", "b").agg(qe.count_rows().alias("n")).collect())
+        assert {(r["a"], r["b"]): r["n"] for r in result.to_pylist()} == Counter(rows[1:])
+
+
+def test_grouped_narrow_decimal_products_and_fallback():
+    with localcontext() as ctx:
+        ctx.prec = 60
+        raw = [0, 10, -100, 2**31, 2**63 - 1, -(2**63), 10**19] * 9
+        v = [Decimal(x).scaleb(-2) for x in raw]
+        t = pa.table({"key": [i % 3 for i in range(len(v))],
+                      "v": pa.array(v, pa.decimal128(24, 2))}).slice(1)
+        with qe.Runtime(cpu_threads=2) as rt, qe.Session(rt) as session:
+            col = qe.col("v")
+            expression = (Decimal("1") - col) * Decimal("1.03") + col
+            q = session.from_arrow(t).group_by("key").agg(expression.sum().alias("s"))
+            got = pa.table(q.collect()).to_pylist()
+            assert {r["key"]: r["s"] for r in got} == {
+                k: sum((1 - v[i]) * Decimal("1.03") + v[i] for i in range(1, len(v)) if i % 3 == k)
+                for k in range(3)}
+            with pytest.raises(ValueError, match="overflow"):
+                session.from_arrow(t).group_by("key").agg((col * col).sum()).collect()
+            assert rt.stats()["working_live_bytes"] == 0
+
+
+@pytest.mark.skipif(not os.getenv("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
+def test_physical_int64_decimal_group_expressions(tmp_path):
+    # Four-lane blocks include 32-bit product overflow, 64-bit product overflow,
+    # cancellation, and a scalar tail. Parquet exposes the physical INT64 lanes.
+    values = [1, -9, 30, 12, 2**31, 2**32, -10**17] * 75
+    with localcontext() as ctx:
+        ctx.prec = 60
+        data = [Decimal(n).scaleb(-2) for n in values]
+        path = tmp_path / "narrow.parquet"
+        pq.write_table(pa.table({"k": [i % 2 for i in range(len(data))],
+                                 "x": pa.array(data, pa.decimal128(18, 2))}), path,
+                       store_decimal_as_integer=True, use_dictionary=False, compression="NONE")
+        assert pq.ParquetFile(path).schema.column(1).physical_type == "INT64"
+        with qe.Runtime(cpu_threads=2) as rt, qe.Session(rt) as session:
+            x = qe.col("x")
+            result = session.scan_parquet(path).group_by("k").agg(
+                ((Decimal("1") - x) * (x + Decimal("2"))).sum().alias("s"))
+            got = {r["k"]: r["s"] for r in pa.table(result.collect()).to_pylist()}
+            assert got == {k: sum((1 - d) * (d + 2) for d in data[k::2]) for k in (0, 1)}
+
+
+def test_high_cardinality_string_keys_merge_and_release():
+    keys = [f"customer-{i:06d}-long-key" for i in range(36007)]
+    first = pa.record_batch({"key": keys})
+    second = pa.record_batch({"key": keys[::-1]})
+    with qe.Runtime(cpu_threads=4) as rt, qe.Session(rt) as session:
+        table = pa.Table.from_batches([first, second])
+        with pytest.raises(qe.ResourceLimitError):
+            session.from_arrow(table).group_by("key").agg(qe.count_rows()).collect(memory_limit="512 KiB")
+        assert rt.stats()["working_live_bytes"] == rt.stats()["active_reserved_bytes"] == 0
+        q = session.from_arrow(table)
+        result = pa.table(q.group_by("key").agg(qe.count_rows().alias("n")).collect())
+        assert dict(zip(result["key"].to_pylist(), result["n"].to_pylist(), strict=True)) == dict.fromkeys(keys, 2)
+        assert result.num_rows == len(keys)
+        assert rt.stats()["working_live_bytes"] == 0
+
+
+def test_decimal_sum_and_avg_when_group_count_grows():
+    keys = [0, 1, 2] * 1024 + list(range(32)) * 8
+    values = [None if k == 1 or i % 11 == 0 else Decimal(i % 23 - 7) for i, k in enumerate(keys)]
+    table = pa.table({"k": keys, "v": pa.array(values, pa.decimal128(15, 2))})
+    table = pa.Table.from_batches(table.to_batches(max_chunksize=1024))
+    with qe.Runtime(cpu_threads=1) as rt, qe.Session(rt) as session:
+        v = qe.col("v")
+        q = session.from_arrow(table).group_by("k").agg(v.avg().alias("avg"), v.sum().alias("sum"))
+        rows = pa.table(q.collect()).to_pylist()
+        for row in rows:
+            group = [v for k, v in zip(keys, values, strict=True) if k == row["k"] and v is not None]
+            assert row["sum"] == (sum(group) if group else None)
+            assert row["avg"] == (pytest.approx(float(sum(group) / len(group))) if group else None)
+        assert {r["k"] for r in rows} == set(keys)

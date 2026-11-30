@@ -12,6 +12,7 @@ struct SortRow { std::size_t batch; uint64_t row; };
 // most one merge quantum; neither a full sort nor a full merge holds a worker.
 class RowOrder {
  public:
+  static constexpr std::size_t run_rows = 2048;
   explicit RowOrder(std::pmr::memory_resource* resource) : rows(resource), scratch_(resource) {}
   std::pmr::vector<SortRow> rows;
 
@@ -57,7 +58,7 @@ class RowOrder {
   }
 
  private:
-  static constexpr std::size_t run_rows = 2048, merge_rows = 32768;
+  static constexpr std::size_t merge_rows = 32768;
   std::pmr::vector<SortRow> scratch_;
   std::size_t run_ = 0, width_ = run_rows, base_ = 0;
   std::size_t left_ = 0, middle_ = 0, right_ = 0, end_ = 0;
