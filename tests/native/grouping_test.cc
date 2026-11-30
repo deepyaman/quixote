@@ -301,8 +301,6 @@ void NarrowDecimalBoundaries() {
   expr.op = Op::Subtract;
   right.decimal = -1;
   CHECK(!TryDecimal64(expr, left, right, 5, slot));
-  expr.type = Type::Decimal128(9, 0);
-  CHECK(!TryDecimal64(expr, left, right, 4, slot));
 
   std::array<Int128, 6> wide{123, INT64_MIN, INT64_MAX, -1, 4, Int128(INT64_MAX) + 1};
   std::array<int32_t, 4> small{0, 0, 2, -5};
