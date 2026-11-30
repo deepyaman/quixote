@@ -267,6 +267,10 @@ def test_unused_corrupt_column_is_not_read(tmp_path):
         scan = session.scan_parquet(str(path))
         assert pa.table(scan.select(qe.col("x")).collect()).to_pydict() == {"x": [1, 2, 3]}
         assert pa.table(scan.select(qe.count_rows().alias("n")).collect()).to_pydict() == {"n": [3]}
+        shared = scan.filter(qe.col("x") > 1)
+        total = shared.select(qe.col("x").sum().alias("total"))
+        count = shared.select(qe.count_rows().alias("n"))
+        assert pa.table(total.join(count, how="cross").collect()).to_pydict() == {"total": [5], "n": [2]}
         with pytest.raises(ValueError):
             scan.select(qe.col("bad")).collect()
         assert runtime.stats()["active_reserved_bytes"] == 0

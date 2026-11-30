@@ -52,8 +52,11 @@ bool NeedsValues(const QueryData& parent, const QueryData& child) {
   const bool reduces_rows = next.aggregate && next.predicates == child.plan->predicates;
   if (!reduces_rows && !std::ranges::all_of(child.plan->predicates,
       [](const auto& e) { return IsNonThrowingScanExpr(*e); })) return false;
+  // Materializing a fused file scan can decode columns its consumers prune.
+  // Even a plain column reference can fail when its Parquet page is corrupt.
+  const bool reads_file = child.input->scan && !child.plan->upstream;
   return std::ranges::all_of(child.plan->values, [&](const auto& expr) {
-    if (IsNonThrowingScanExpr(*expr)) return true;
+    if (!reads_file && IsNonThrowingScanExpr(*expr)) return true;
     if (!reduces_rows) return false;
     if (std::ranges::find(next.keys, expr) != next.keys.end()) return true;
     return std::ranges::any_of(next.values, [&](const auto& value) { return value->left == expr; });
