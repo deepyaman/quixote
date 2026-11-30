@@ -81,6 +81,25 @@ int main() {
       CHECK(Values(scan.Join(build, {"key"}, {"k"}, type).Collect({{}, threads})) ==
             (std::vector<Cell>{20, 40}));
     }
+    // The outer join selects keys 4 and 7. The middle row group overlaps
+    // those bounds but contains neither key, so its payload can stay unread.
+    auto broad = session.FromTable(Table::FromBatches(rhs, {
+        FixtureBatch(rhs, {{2, 4, 6, 7, 9, 100, 101, 102}})}));
+    auto nested = scan.Join(broad, {"key"}, {"k"}, JoinType::LeftSemi);
+    CHECK(Values(nested.Join(build, {"key"}, {"k"}).Collect({{}, threads})) ==
+          (std::vector<Cell>{20, 40}));
+    // Nearly every payload value occurs in the second build key. Only the
+    // sparse first key needs to be read from groups with no matching rows.
+    const Schema pairs{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, false, {}}}, {}};
+    std::vector<Cell> first, second;
+    for (int64_t value = 20; value <= 40; ++value) {
+      if (value == 30) continue;
+      first.push_back(value == 21 ? -100 : value == 40 ? 7 : 4);
+      second.push_back(value);
+    }
+    auto paired = session.FromTable(Table::FromBatches(pairs, {FixtureBatch(pairs, {first, second})}));
+    CHECK(Values(scan.Join(paired, {"key", "payload"}, {"k", "v"}).Collect({{}, threads})) ==
+          (std::vector<Cell>{20, 40}));
     auto empty = session.FromTable(Table::FromBatches(rhs, {}));
     auto reads = file->data_reads.load();
     CHECK(scan.Join(empty, {"key"}, {"k"}).Collect().num_rows() == 0);

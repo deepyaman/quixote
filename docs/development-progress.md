@@ -4,6 +4,31 @@ Updated 2026-11-30. Development uses feature branches and PRs against `main`.
 Frozen source/binary manifests identify tested revisions. The
 [development goal](development-goal.md) remains active as `quixote#hmn6`.
 
+**Nested join filters and joined payloads.** On Linux x86-64 at TPC-H SF 1.0
+with eight workers, the 22-query sum fell from 710.95 ms on `47df4b9` to
+695.89 ms. Q09 fell from 73.16 to 69.42 ms and Q21 from 65.21 to 60.24 ms.
+All 22 candidate means beat the saved DuckDB 1.5.6 medians. Q05 took
+36.61 ms (0.899× DuckDB) and Q07 took 36.68 ms (0.840×).
+
+A Parquet probe can apply membership from a later join before the first join
+gathers its output. This reduced Q07's probe rows from 145,703 to 11,723 and
+Q08's from 43,693 to 2,603. Both still needed all 92 extended-price data
+pages. The first join can also leave unreferenced columns out of its output.
+Q09's supplier bitmap admitted all 319,404 rows that survived the part
+filter. Using bounds for that nearly full second key keeps the supplier
+column in the payload until the first key admits rows.
+
+Six queries had higher wall means in the five-observation ABBA/BAAB run.
+In a 19-observation-per-block repeat, Q01, Q03, Q04, Q10 and Q13 improved.
+Q15 remained slower at 18.99 to 19.20 ms. The per-query regression gate on
+Q15, the 640 ms Linux target and native M4 qualification remain open.
+
+The measured Linux module passed 44 CTests, 964 staged pytest cases, 132
+TPC-H golden comparisons and 10 fresh-process string-group release checks.
+The x86 SIMD audit reported zero baseline leaks and zero NEON symmetry gaps.
+Verified evidence SHA-256
+`60ba59a8ae8507600de6395efacd695f99f7bfd18dd27e863c415ce0e43a2145`.
+
 **Parallel group output and stable top-k.** At TPC-H SF 1.0 with eight CPU
 workers, the Linux x86-64 sum fell from 729.41 ms on `49c0a2c` to 693.54 ms
 (-4.9%). The candidate beat 22 of 22 saved DuckDB 1.5.6 medians (961.19 ms total).

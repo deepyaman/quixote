@@ -140,6 +140,7 @@ class IntegerIndex {
   }
   bool FullRange() const {
     if (!enabled || paired_ || first_.empty()) return false;
+    if (consecutive_) return true;
     if (ordered_) return false;  // Selected only for sparse ranges.
     if (!slots_.empty()) return populated_ == slots_.size();
     uint64_t distinct = 0;
@@ -236,6 +237,20 @@ class IntegerIndex {
   size_t Prepare(size_t contexts, const JoinFilters* filters, QueryState& query) {
     if (first_.empty()) return 0;
     const auto span = Int128(range_.high) - range_.low + 1;
+    if (span == first_.size()) {
+      consecutive_ = true;
+      for (const auto& chunk : chunks_) {
+        if (query.IsTerminal()) return 0;
+        for (size_t i = chunk.start; i < size_t(chunk.start) + chunk.count; ++i) {
+          if (uint64_t(first_[i]) - uint64_t(range_.low) != i) {
+            consecutive_ = false;
+            break;
+          }
+        }
+        if (!consecutive_) break;
+      }
+      if (consecutive_) return 0;
+    }
     // At most eight bytes of slot storage per staged key, comparable to
     // the chains alone in the partitioned index. Compute the span in 128 bits.
     if (!paired_ && span <= Int128(first_.size()) * 2) {
@@ -328,6 +343,15 @@ class IntegerIndex {
     swiss_util::TempVectorHolder<IntegerLanes> storage(&s.workspace, 1);
     auto& lanes = *storage.mutable_data();
     Load(batch, columns, start, count, lanes, s);
+    if (consecutive_) {
+      for (uint32_t i = 0; i < count; ++i) {
+        const auto pos = uint64_t(lanes.first[i]) - uint64_t(range_.low);
+        const bool match = s.valid[i] && pos < first_.size() &&
+            (!paired_ || second_[pos] == lanes.second[i]);
+        s.groups[i] = match ? (membership_ ? 0 : Payload(pos)) : missing;
+      }
+      return;
+    }
     if (!slots_.empty()) {
       LookupJoinSlots(slots_, range_.low, std::span(lanes.first).first(count), s.groups.data());
       if (Columns(batch)[columns.front()].validity.size())
@@ -430,7 +454,7 @@ class IntegerIndex {
                          &s.workspace, Compare, &keys);
   }
 
-  bool membership_, paired_, ordered_ = false;
+  bool membership_, paired_, ordered_ = false, consecutive_ = false;
   KeyRange range_;
   std::pmr::vector<int64_t> first_, second_;
   std::pmr::vector<uint32_t> payload_;
@@ -601,11 +625,15 @@ class BuildStore {
       if (query.IsTerminal()) return;
       const auto count = integer_.enabled ? integer_.Values(key).size() : chains_.size();
       // Bounds still prune outlying groups when the sampled keys all match.
-      const bool range_only = !plan_.left.input->scan || integer_.FullRange() ||
+      const bool range_only = integer_.FullRange() ||
           integer_.SampleMatches(*filters.scan, binding.source_column, scratch);
       auto filter = std::allocate_shared<RuntimeFilter>(ResourceAllocator<RuntimeFilter>(resource),
           range.low, range.high, count, range_only ? 0 : cap, resource.get(), integer_.ordered());
       if (!filter->words().empty()) visit([&](int64_t v) { filter->Insert(v); });
+      // A sparse first key already avoids hydrating most rows. Keep a
+      // nearly complete secondary key in the payload until those rows survive.
+      if (&binding != &filters.keys.front() && filters.keys.front().filter->sparse_exact())
+        filter->KeepBoundsIfNearlyFull();
       binding.filter = std::move(filter);
       if (query.IsTerminal()) return;
     }
@@ -643,9 +671,12 @@ class BuildStore {
       }
       return GatherColumn(budget, field, col, offsets, true);
     };
-    for (size_t c = 0; c < nleft; ++c)
-      columns.push_back(gather(schema.fields[c], Columns(left)[c], consecutive));
-    if (schema.fields.size() == nleft) return MakeSinkBatch(budget, schema, pairs.size(), columns);
+    const auto& projected = plan_.output_columns;
+    auto source = [&](size_t out) { return projected.empty() ? out : projected[out]; };
+    size_t out = 0;
+    for (; out < schema.fields.size() && source(out) < nleft; ++out)
+      columns.push_back(gather(schema.fields[out], Columns(left)[source(out)], consecutive));
+    if (out == schema.fields.size()) return MakeSinkBatch(budget, schema, pairs.size(), columns);
 
     const auto first_batch = pairs.front().right == missing ? missing : rows_[pairs.front().right].batch;
     bool same_batch = first_batch != missing;
@@ -658,13 +689,14 @@ class BuildStore {
       const auto data = Columns(batches_[first_batch]);
       const bool run = std::adjacent_find(offsets.begin(), offsets.end(),
           [](uint32_t a, uint32_t b) { return b != a + 1; }) == offsets.end();
-      for (size_t c = 0; c < data.size(); ++c)
-        columns.push_back(gather(schema.fields[nleft + c], data[c], run));
+      for (; out < schema.fields.size(); ++out)
+        columns.push_back(gather(schema.fields[out], data[source(out) - nleft], run));
       return MakeSinkBatch(budget, schema, pairs.size(), columns);
     }
-    const auto nright = schema.fields.size() - nleft;
-    for (size_t c = 0; c < nright; ++c) {
-      const auto& field = schema.fields[nleft + c];
+    const auto nright = plan_.right.plan->schema.fields.size();
+    for (; out < schema.fields.size(); ++out) {
+      const auto c = source(out) - nleft;
+      const auto& field = schema.fields[out];
       auto visit = [&](size_t i, auto get_value) {
         const auto id = pairs[i].right;
         if (id == missing) return false;

@@ -18,6 +18,13 @@ class RuntimeFilter {
   uint64_t Mask(const std::byte* values, unsigned width, unsigned count) const;
   bool empty() const { return low > high; }
   bool sparse_exact() const { return dense_ && distinct_ <= (uint64_t(high) - uint64_t(low)) / 8; }
+  void KeepBoundsIfNearlyFull() {
+    if (!dense_) return;
+    const auto span = uint64_t(high) - uint64_t(low) + 1;
+    if (span - distinct_ > span / 8) return;
+    std::pmr::vector<uint64_t>(words_.get_allocator()).swap(words_);
+    dense_ = false;
+  }
   bool same_members(const RuntimeFilter& other) const {
     return dense_ && other.dense_ && low == other.low && high == other.high && words_ == other.words_;
   }

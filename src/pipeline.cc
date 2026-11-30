@@ -10,6 +10,7 @@
 #include "decimal_reduce.h"
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include "batch.h"
 #include "quixote/error.h"
 
@@ -226,7 +227,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       : resource_(std::move(resource)), budget_(std::move(budget)), input_(std::move(input)),
         plan_(std::move(plan)), output_(std::move(output)), collect_(collect), sum_filter_(sum_filter), prefix_(std::move(prefix)),
         locals_(resource_.get()), groups_(plan_->keys.empty() ? 0 : contexts, resource_.get()),
-        runtime_filters_(resource_.get()),
+        runtime_filters_(resource_.get()), payload_filters_(resource_.get()),
         scan_ahead_(contexts > 1 && input_->scan && (projection.filtering || filters) && output_->internal_sink &&
                     !plan_->aggregate && !plan_->row_limit),
         ordered_(scan_ahead_ ? CheckedSize(contexts, 2) : contexts, resource_.get()),
@@ -243,6 +244,18 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         if (filter.empty()) { eof_ = true; break; }
         if (!input_->scan->NeedsRuntimeFilter(binding.source_column, filter)) continue;
         auto pos = std::ranges::find(projection.filters, binding.source_column);
+        // A later join cannot force a payload read in a group rejected by
+        // the first join. Apply its bitmap to hydrated survivors instead.
+        if (group != filters && !runtime_filters_.empty() && !filter.words().empty() &&
+            pos == projection.filters.end()) {
+          auto output = std::ranges::find(projection.outputs, binding.source_column);
+          if (output != projection.outputs.end()) {
+            auto type = input_->schema.fields[binding.source_column].type;
+            payload_filters_.push_back({size_t(output - projection.outputs.begin()),
+                                        ValueBitWidth(type) / 8, &filter});
+          }
+          continue;
+        }
         // Keep a later join key in the payload when the earlier filter already
         // selects rows and the bounds would admit every sampled row group.
         if (!runtime_filters_.empty() && filter.words().empty() && pos == projection.filters.end() &&
@@ -444,6 +457,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         columns = hydrated.columns;
         if (hydrated.compacted) count = selected.size();
         else selection = selected;
+        if (!payload_filters_.empty())
+          selection = SelectPayload(columns, count, selection, local.payload_rows);
       }
     }
     if (!scan_) {
@@ -501,13 +516,43 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
 
   struct Local {
     explicit Local(std::pmr::memory_resource* resource)
-        : scratch(resource), selection(resource), accumulators(resource), decimals(resource) {}
+        : scratch(resource), selection(resource), payload_rows(resource), accumulators(resource), decimals(resource) {}
     KernelScratch scratch;
-    std::pmr::vector<uint32_t> selection;
+    std::pmr::vector<uint32_t> selection, payload_rows;
     std::pmr::vector<Accumulator> accumulators;
     std::pmr::vector<DecimalSum> decimals;
     bool finished = false;
   };
+  struct PayloadFilter {
+    size_t column, width;
+    const RuntimeFilter* filter;
+  };
+  std::span<const uint32_t> SelectPayload(std::span<const Column> columns, uint64_t count,
+      Selection rows, std::pmr::vector<uint32_t>& output) const {
+    output.clear();
+    const auto size = rows ? rows->size() : count;
+    output.reserve(size);
+    for (size_t i = 0; i < size; ++i) {
+      const auto row = rows ? (*rows)[i] : static_cast<uint32_t>(i);
+      const bool keep = std::ranges::all_of(payload_filters_, [&](const PayloadFilter& key) {
+        const auto& column = columns[key.column];
+        const auto offset = column.offset + row;
+        if (column.validity.size() && !(uint8_t(column.validity.data()[offset / 8]) & (1u << (offset % 8))))
+          return false;
+        const auto* value = column.values.data() + offset * key.width;
+        if (key.width == sizeof(int32_t)) {
+          int32_t narrow;
+          std::memcpy(&narrow, value, sizeof(narrow));
+          return key.filter->Contains(narrow);
+        }
+        int64_t wide;
+        std::memcpy(&wide, value, sizeof(wide));
+        return key.filter->Contains(wide);
+      });
+      if (keep) output.push_back(row);
+    }
+    return output;
+  }
   bool ReduceDecimal(Local& local, std::span<const Column> columns, uint64_t begin,
                      uint64_t count, std::size_t context) {
     if (!count) return true;
@@ -932,6 +977,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   bool merged_ = false, parallel_output_ = false;
   std::unique_ptr<ScanState> scan_;
   std::pmr::vector<ScanKeyFilter> runtime_filters_;
+  std::pmr::vector<PayloadFilter> payload_filters_;
   const bool scan_ahead_;
   OrderedBatches ordered_;
   std::shared_ptr<BudgetResource> collected_resource_;
@@ -1087,6 +1133,8 @@ bool IsIdentityProjection(const BoundPlan& plan, const Schema& schema) {
 void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     std::shared_ptr<const BoundPlan> plan, std::shared_ptr<OutputState> output,
     bool collect, std::size_t contexts, uint64_t limit, std::shared_ptr<JoinFilters> filters = {}) {
+  std::vector<std::shared_ptr<const BoundPlan>> plans;
+  for (auto stage = plan; stage; stage = stage->upstream) plans.push_back(stage);
   const auto begin = stages.size();
   if (auto join = input->join) {
     // Internal identity projections can forward the join's own private batch.
@@ -1122,12 +1170,26 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     if (!join->left.input->shared)
       stages[begin].build_gates.push_back(probe_filters && probe_filters->probe_gate ? probe_filters->probe_gate : built);
     AppendStages(stages, std::move(build_input), join->right.plan, right, false, contexts, limit);
+    // Keep all inputs to residual evaluation. A filter-only semi join can
+    // forward its probe batch directly, so keep its full schema as well.
+    if (!forward && !join->filter && (join->type == JoinType::Inner || join->type == JoinType::Left ||
+        join->type == JoinType::Cross) && plans.back()->order.empty()) {
+      auto consumer = std::make_shared<BoundPlan>(*plans.back());
+      auto columns = PruneJoinInput(*consumer, join->schema.fields.size());
+      if (!columns.empty()) {
+        auto projected = std::make_shared<JoinPlan>(*join);
+        projected->schema.fields.clear();
+        for (auto c : columns) projected->schema.fields.push_back(join->schema.fields[c]);
+        projected->output_columns = std::move(columns);
+        join = std::move(projected);
+        if (plans.back() == plan) plan = consumer;
+        plans.back() = std::move(consumer);
+      }
+    }
     stages.push_back({MakeJoinPipeline(join, left, right, joined, built, contexts, std::move(probe_filters)), joined, begin});
     if (forward) return;
     input = std::make_shared<Input>(join->schema, joined);
   }
-  std::vector<std::shared_ptr<const BoundPlan>> plans;
-  for (auto stage = plan; stage; stage = stage->upstream) plans.push_back(stage);
   for (auto it = plans.rbegin(); it != plans.rend(); ++it) {
     auto stage = *it;
     const auto next = std::next(it);

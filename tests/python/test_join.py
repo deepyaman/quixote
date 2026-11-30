@@ -142,6 +142,34 @@ def test_build_budget_failure_then_reuse_session():
         assert pa.table(join.select(qe.col("k_right").sum()).collect())[0][0].as_py() == 199990000
 
 
+def test_consecutive_composite_build_keys_fit_under_budget():
+    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        probe = session.from_arrow(pa.record_batch({
+            "a": [None, -4, -3, -2, -2, 100000], "b": [2, 0, 3, None, 2, 3],
+        }))
+        build = session.from_arrow(pa.record_batch({
+            "u": range(-4, 31996), "v": [i % 5 for i in range(32000)],
+        }))
+        query = probe.join(build, left_on=["a", "b"], right_on=["u", "v"], how="semi")
+        assert pa.table(query.collect(memory_limit="1 MiB")).to_pydict() == {
+            "a": [-4, -2], "b": [0, 2],
+        }
+
+
+def test_grouped_join_skips_unreferenced_string_payload():
+    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        left = session.from_arrow(pa.record_batch({"k": [1, None, 2] * 400}))
+        right = session.from_arrow(pa.record_batch({
+            "id": [1, 1, 2], "unused": ["a" * 4096] * 3, "value": [None, 2, 5],
+        }))
+        joined = left.join(right, left_on="k", right_on="id", how="left")
+        result = pa.table(joined.group_by("k").agg(qe.col("value").sum().alias("s"))
+                          .collect(memory_limit="1 MiB"))
+    assert dict(zip(result["k"].to_pylist(), result["s"].to_pylist())) == {
+        None: None, 1: 800, 2: 2000,
+    }
+
+
 @pytest.mark.parametrize("how", ["inner", "left", "semi", "anti"])
 def test_residual_spans_duplicate_chain(how):
     count = 10001

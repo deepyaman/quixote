@@ -26,7 +26,10 @@ struct JoinPlan {
   Schema schema, combined;
   std::vector<std::size_t> left_keys, right_keys;
   std::optional<BoundPlan> filter;
+  std::vector<std::size_t> output_columns;
 };
+// Remap the first consumer's expressions to the columns the join must gather.
+std::vector<std::size_t> PruneJoinInput(BoundPlan&, std::size_t width);
 std::shared_ptr<const JoinPlan> BindJoin(JoinChild left, JoinChild right,
     const std::vector<std::string>& left_keys, const std::vector<std::string>& right_keys,
     JoinType type, const std::optional<Expr>& filter, const std::string& suffix);
