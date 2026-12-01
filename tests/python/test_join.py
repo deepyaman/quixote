@@ -434,6 +434,16 @@ def test_limited_branches_pull_only_needed_stream_batches(workers, projected):
         assert rt.stats()["working_live_bytes"] == 0
 
 
+def test_shared_stream_releases_batches_after_limited_build():
+    # Each batch has exactly one row matching the first build key.
+    batch = pa.record_batch({"v": range(4096)})
+    stream = pa.RecordBatchReader.from_batches(batch.schema, [batch] * 128)
+    with make_runtime(cpu_threads=1) as rt, qe.Session(rt) as session:
+        q = session.from_arrow(stream)
+        matched = q.join(q.limit(1), "v", how="semi").select(qe.count_rows().alias("n"))
+        assert pa.table(matched.collect(memory_limit="1 MiB")).to_pydict() == {"n": [128]}
+
+
 def test_shared_projection_preserves_validity_only_count():
     from decimal import Decimal
 

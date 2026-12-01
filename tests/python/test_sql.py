@@ -422,6 +422,19 @@ def test_shared_stream_with_bounded_readers(filtered):
         assert reads == list(range(expected[0] + 3))
 
 
+def test_shared_stream_count_cte_fits_query_budget():
+    batch = pa.record_batch({"v": range(4096)})
+    stream = pa.RecordBatchReader.from_batches(batch.schema, [batch] * 128)
+    with make_runtime(cpu_threads=1) as rt, qe.Session(rt) as session:
+        session.register("t", session.from_arrow(stream))
+        query = session.sql("with c as (select count(*) as n from t) "
+                            "select a.n, b.n as m from c a join c b on a.n = b.n")
+        assert query.limit(0).collect(memory_limit="1 MiB").num_rows == 0
+        assert pa.table(query.collect(memory_limit="1 MiB")).to_pydict() == {
+            "n": [524288], "m": [524288],
+        }
+
+
 def test_shared_stream_window_needs_whole_partition():
     data = pa.table({"v": [1, 2, 3, 4]})
     with make_runtime() as rt, qe.Session(rt) as session:

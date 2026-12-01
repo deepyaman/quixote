@@ -2,6 +2,7 @@
 #include "shared_subplan.h"
 #include "scan_predicate.h"
 #include <algorithm>
+#include <deque>
 #include <numeric>
 #include <unordered_map>
 
@@ -124,7 +125,9 @@ class SharedPlanner {
     for (auto it = order_.rbegin(); it != order_.rend(); ++it) {
       const auto& node = **it;
       auto& use = uses_.at(&node);
-      use.share = use.readers > 1 && !node.input->source && !streaming_limit &&
+      // A reduction consumes the stream in full. Reuse its result so a second
+      // consumer doesn't have to retain and replay the reduction's raw input.
+      use.share = use.readers > 1 && (!node.input->source || node.plan->aggregate) && !streaming_limit &&
                   !use.probe && use.needs_values && HasSharedWork(node);
       if (!use.readers || node.plan->row_limit == 0) continue;
       for (const auto* input : {node.left.get(), node.right.get()}) {
@@ -181,59 +184,37 @@ class SharedPlanner {
 class ReplaySource {
  public:
   ReplaySource(std::shared_ptr<BatchSource> source, size_t readers)
-      : input(std::move(source)), readers_(readers) {}
+      : input(std::move(source)), cursors_(readers, 0) {}
   ~ReplaySource() { Cancel(); }
 
-  struct Cache {
-    explicit Cache(std::shared_ptr<QueryBudget> b)
-        : budget(std::move(b)), resource(budget), batches(&resource) {}
-    std::shared_ptr<QueryBudget> budget;
-    BudgetResource resource;
-    std::pmr::vector<Batch> batches;
-  };
-  std::optional<Batch> Next(size_t& cursor, const bool& stopped) {
+  std::optional<Batch> Next(size_t reader) {
     std::unique_lock lock(mutex_);
-    ready_.wait(lock, [&] { return stopped || cancelled_ || cursor < cache->batches.size() || !pulling_; });
-    if (stopped || cancelled_) return {};
-    if (cursor < cache->batches.size()) return cache->batches[cursor++];
-    if (error_) std::rethrow_exception(error_);
-    if (eof_) return {};
-    try {
-      if (!claimed_) {
-        claimed_ = input.ClaimSource();
-        if (!claimed_) throw EngineError(ErrorCode::Invalid, "stream input has already been executed");
+    auto& cursor = cursors_[reader];
+    auto cached = [&] { return cache_ && cursor - first_ < cache_->batches.size(); };
+    ready_.wait(lock, [&] { return cursor == stopped || !pulling_ || cached(); });
+    if (cursor == stopped) return {};
+    if (!cached()) {
+      if (!error_ && !eof_) Pull(lock);
+      if (error_) std::rethrow_exception(error_);
+      if (cursor == stopped) return {};
+      if (eof_) {
+        cursor = stopped;
+        EvictConsumed();
+        return {};
       }
-      pulling_ = true;
-      lock.unlock();
-      auto next = input.source->Next();
-      if (next) {
-        if (next->schema() != input.schema) throw EngineError(ErrorCode::Type, "source batch schema changed");
-        auto imported = ImportBatch(cache->budget, &cache->resource, *next);
-        next = OwnSharedBuffers(cache->budget, &cache->resource, std::move(imported));
-      }
-      lock.lock();
-      if (next) cache->batches.push_back(*next);
-      else eof_ = true;
-      if (next) ++cursor;
-      pulling_ = false;
-      ready_.notify_all();
-      return next;
-    } catch (...) {
-      if (!lock.owns_lock()) lock.lock();
-      error_ = std::current_exception();
-      pulling_ = false;
-      ready_.notify_all();
-      throw;
     }
+    auto batch = cache_->batches[cursor - first_];
+    if (cursor++ == first_) EvictConsumed();
+    return batch;
   }
 
-  void StopReader(bool& stopped) noexcept {
+  void StopReader(size_t reader) noexcept {
     {
       std::lock_guard lock(mutex_);
-      if (stopped) return;
-      stopped = true;
+      if (cursors_[reader] == stopped) return;
+      cursors_[reader] = stopped;
       ready_.notify_all();
-      if (--readers_) return;
+      if (!EvictConsumed()) return;
     }
     Cancel();
   }
@@ -242,31 +223,77 @@ class ReplaySource {
       std::lock_guard lock(mutex_);
       if (cancelled_) return;
       cancelled_ = true;
+      std::ranges::fill(cursors_, stopped);
+      EvictConsumed();
       ready_.notify_all();
       if (!claimed_ || eof_) return;
     }
     input.source->RequestCancel();
   }
   Input input;
-  std::optional<Cache> cache;
+  std::shared_ptr<QueryBudget> budget;
  private:
+  struct Cache {
+    explicit Cache(const std::shared_ptr<QueryBudget>& budget) : resource(budget), batches(&resource) {}
+    BudgetResource resource;
+    std::pmr::deque<Batch> batches;
+  };
+  void Pull(std::unique_lock<std::mutex>& lock) {
+    try {
+      if (!claimed_) {
+        cache_.emplace(budget);
+        claimed_ = input.ClaimSource();
+        if (!claimed_) throw EngineError(ErrorCode::Invalid, "stream input has already been executed");
+      }
+      pulling_ = true;
+      lock.unlock();
+      auto next = input.source->Next();
+      if (next) {
+        if (next->schema() != input.schema) throw EngineError(ErrorCode::Type, "source batch schema changed");
+        auto imported = ImportBatch(budget, &cache_->resource, *next);
+        next = OwnSharedBuffers(budget, &cache_->resource, std::move(imported));
+      }
+      lock.lock();
+      if (!next) eof_ = true;
+      else if (!cancelled_) cache_->batches.push_back(*next);
+    } catch (...) {
+      if (!lock.owns_lock()) lock.lock();
+      error_ = std::current_exception();
+    }
+    pulling_ = false;
+    ready_.notify_all();
+  }
+  // Under the mutex. Unstarted readers pin batch zero. Stopped readers
+  // sort after every live cursor and no longer pin any batches.
+  bool EvictConsumed() noexcept {
+    const size_t oldest = std::ranges::min(cursors_);
+    while (cache_ && !cache_->batches.empty() && first_ < oldest) {
+      cache_->batches.pop_front();
+      ++first_;
+    }
+    return oldest == stopped;
+  }
+  static constexpr size_t stopped = SIZE_MAX;
+  std::optional<Cache> cache_;
   std::mutex mutex_;
   std::condition_variable ready_;
-  size_t readers_;
+  std::vector<size_t> cursors_;
+  size_t first_ = 0;
   bool claimed_ = false, cancelled_ = false, pulling_ = false, eof_ = false;
   std::exception_ptr error_;
 };
 
 class ReplayReader final : public BatchSource {
  public:
-  explicit ReplayReader(std::shared_ptr<ReplaySource> source) : source_(std::move(source)) {}
+  ReplayReader(std::shared_ptr<ReplaySource> source, size_t reader)
+      : source_(std::move(source)), reader_(reader) {}
+  ~ReplayReader() override { RequestCancel(); }
   const Schema& schema() const override { return source_->input.schema; }
-  std::optional<Batch> Next() override { return source_->Next(cursor_, stopped_); }
-  void RequestCancel() noexcept override { source_->StopReader(stopped_); }
+  std::optional<Batch> Next() override { return source_->Next(reader_); }
+  void RequestCancel() noexcept override { source_->StopReader(reader_); }
  private:
   std::shared_ptr<ReplaySource> source_;
-  size_t cursor_ = 0;
-  bool stopped_ = false;
+  size_t reader_;
 };
 
 // Keep one physical Input per occurrence of a stream. A shared JoinPlan can
@@ -307,7 +334,8 @@ PreparedPipeline PrepareQuery(const QueryData& data, std::shared_ptr<OutputState
   for (const auto& [_, readers] : scans) {
     if (readers.size() < 2) continue;
     auto state = std::make_shared<ReplaySource>(readers.front()->source, readers.size());
-    for (const auto& reader : readers) reader->source = std::make_shared<ReplayReader>(state);
+    for (size_t i = 0; i < readers.size(); ++i)
+      readers[i]->source = std::make_shared<ReplayReader>(state, i);
     sources.push_back(std::move(state));
   }
   auto pipeline = MakePipeline(ReuseGroupedProbePages(root.input), root.plan, std::move(output),
@@ -316,7 +344,7 @@ PreparedPipeline PrepareQuery(const QueryData& data, std::shared_ptr<OutputState
   auto init = std::make_shared<std::once_flag>();
   pipeline.invoke = [invoke = std::move(pipeline.invoke), sources, init](QueryState& query, size_t index) {
     std::call_once(*init, [&] {
-      for (const auto& source : sources) source->cache.emplace(query.budget());
+      for (const auto& source : sources) source->budget = query.budget();
     });
     return invoke(query, index);
   };
