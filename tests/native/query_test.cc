@@ -13,6 +13,7 @@
 
 #include "array_fixture.h"
 #include "decimal.h"
+#include "grouping.h"
 #include "quixote/error.h"
 #include "quixote/query.h"
 #include "query.h"
@@ -1472,6 +1473,41 @@ void SetOperations() {
   CHECK(sorted(l.Except(r, true)) == (std::vector<Cell>{{}, 7, 9, 9}));
 }
 
+void SetCountGroupOffsetLimits() {
+  using namespace quixote::detail;
+  const Schema schema{{{"text", Type::Utf8}, {"bytes", Type::Binary()}, {"id", Type::Int64}}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("text"), Col("bytes"), Col("id")}, {CountRows()});
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 16 << 20);
+  BudgetResource resource(budget);
+  GroupState groups(&resource, plan, &resource);
+  KernelScratch scratch(&resource);
+  const std::string large(1 << 20, 'x');
+  constexpr size_t chunk = 8;
+  const auto data = MakeStrings(budget, chunk, [&](size_t) -> StringValue { return large; });
+  const auto nulls = MakeStrings(budget, chunk, [](size_t) -> StringValue { return {}; });
+  std::vector<Cell> ids(4096);
+  for (size_t i = 0; i < ids.size(); ++i) ids[i] = i;
+  const auto ordinals = FixtureBatch(Schema{{schema.fields.back()}}, {ids});
+  for (size_t start = 0; start < ids.size(); start += chunk) {
+    const bool text = start < 2048;
+    std::array columns{text ? data : nulls, text ? nulls : data, Columns(ordinals)[0]};
+    columns.back().offset = start;
+    AccumulateGroups(scratch, plan, columns, 0, chunk, {}, groups);
+  }
+  CHECK(groups.size() == 4096);
+  // Each half contains 2 GiB in one column. The middle slice fits one
+  // remaining text group and 2047 binary groups in independent offset buffers.
+  size_t start = 0;
+  for (size_t expected : {2047, 2048, 1}) {
+    const auto rows = SetCountBatchRows(groups, start, groups.size() - start);
+    CHECK(rows == expected);
+    start += rows;
+  }
+  CHECK(start == groups.size());
+  const auto tail = ReduceGroups(budget, &resource, plan, groups, start - 1, 1);
+  CHECK(!StringAt(Columns(tail)[0], 0) && StringAt(Columns(tail)[1], 0) == large);
+}
+
 void SetOperationOffsetLimits() {
   using namespace quixote::detail;
   const Schema schema{{{"text", Type::Utf8}, {"bytes", Type::Binary()},
@@ -1516,6 +1552,14 @@ void SetOperationOffsetLimits() {
   std::vector<Column> columns(2048, text);
   for (size_t i = 0; i < columns.size(); ++i)
     wide.fields.push_back({std::to_string(i), Type::Utf8});
+  auto wide_plan = BindInput(wide);
+  wide_plan.keys.swap(wide_plan.values);
+  wide_plan.aggregate = true;
+  BudgetResource resource(budget);
+  GroupState wide_groups(&resource, wide_plan, &resource);
+  KernelScratch scratch(&resource);
+  AccumulateGroups(scratch, wide_plan, columns, 0, 2, {}, wide_groups);
+  CHECK(wide_groups.size() == 2 && SetCountBatchRows(wide_groups, 0, 2) == 2);
   const auto counts = FixtureBatch(count_schema, {{2}, {2}});
   wide.fields.insert(wide.fields.end(), count_schema.fields.begin(), count_schema.fields.end());
   columns.insert(columns.end(), Columns(counts).begin(), Columns(counts).end());
@@ -1568,6 +1612,7 @@ void SetOperationSpill() {
 int main() {
   try {
     SetOperations();
+    SetCountGroupOffsetLimits();
     SetOperationOffsetLimits();
     SetOperationSpill();
     NonfiniteStatisticalPartials();

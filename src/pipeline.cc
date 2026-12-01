@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <limits>
 #include <unordered_map>
 #include <numeric>
 #include <ranges>
@@ -22,6 +23,27 @@
 #include "quixote/error.h"
 
 namespace quixote::detail {
+size_t SetCountBatchRows(const GroupState& groups, size_t begin, size_t count) {
+  // Each key has its own Arrow offsets. Shorten the common prefix for each
+  // variable-width column before ReduceGroups allocates any of its buffers.
+  constexpr size_t limit = std::numeric_limits<int32_t>::max();
+  for (size_t c = 0; c < groups.plan.keys.size() && count > 1; ++c) {
+    if (!groups.plan.keys[c]->type.has_byte_offsets()) continue;
+    size_t bytes = 0;
+    for (size_t r = 0; r < count; ++r) {
+      const auto id = begin + r;
+      if (!groups.Valid(id)[c]) continue;
+      const auto length = groups.strings.Get(groups.Key(id)[c]).size();
+      if (length > limit - bytes) {
+        count = r;
+        break;
+      }
+      bytes += length;
+    }
+  }
+  return count;
+}
+
 void OutputState::Fail() noexcept {
   std::optional<Batch> discard_batch;
   std::optional<Table> discard_table;
@@ -1217,6 +1239,11 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     return InvokeResult::Ready;
   }
 
+  size_t GroupBatchRows(const GroupState& groups, size_t begin, size_t end, size_t max_rows = 32768) const {
+    const auto count = std::min(max_rows, end - begin);
+    return output_->set_count_keys_have_offsets ? SetCountBatchRows(groups, begin, count) : count;
+  }
+
   // Claim disjoint ranges of the finalized groups. OrderedBatches bounds
   // speculative output to one batch per context and retains slice order.
   InvokeResult PublishGroupSlice(QueryState& query, size_t index, std::unique_lock<std::mutex>& lock) {
@@ -1237,7 +1264,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     auto& slice = group_slices_.back();
     auto& source = slice.source == groups_.size() ? *boundary_groups_ : groups_[slice.source];
     const auto begin = slice.begin;
-    const auto count = std::min<size_t>(32768, slice.end - begin);
+    const auto count = GroupBatchRows(*source.state, begin, slice.end);
     slice.begin += count;
     if (slice.begin == slice.end) {
       source.last_slice_claimed = slice.last;
@@ -1447,7 +1474,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     } else {
       std::lock_guard lock(output_->mutex);
       if (output_->batch) return InvokeResult::OutputBlocked;
-      const auto n = std::min<size_t>(1024, target.size() - position);
+      const auto n = GroupBatchRows(target, position, target.size(), 1024);
       auto batch = sum_filter_ ? sum_filter_->Reduce(budget_, resource_.get(), target, position, n) :
           std::optional(ReduceGroups(budget_, resource_.get(), plan, target, position, n));
       position += n;
@@ -1514,7 +1541,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     } else
 #endif
     if (group_output_ < end) {
-      const auto count = std::min<size_t>(32768, end - group_output_);
+      const auto count = GroupBatchRows(target, group_output_, end);
       auto batch = sum_filter_ ? sum_filter_->Reduce(budget_, resource_.get(), target, group_output_, count) :
           std::optional(ReduceGroups(budget_, resource_.get(), target.plan, target, group_output_, count));
       group_output_ += count;
@@ -1923,6 +1950,8 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
   if (input->set_op && input->set_op->kind != SetKind::UnionAll) {
     auto counts = CountSetInputs(*input->set_op, input->schema);
     auto groups = Channel(), rows = Channel();
+    groups->set_count_keys_have_offsets = std::ranges::any_of(input->schema.fields,
+        [](const Field& field) { return field.type.has_byte_offsets(); });
     AppendStages(stages, counts.input, counts.plan, groups, false, contexts, limit);
     stages.push_back({EmitSetRows(input->set_op->kind, input->schema, groups, rows), rows, begin});
     input = std::make_shared<Input>(input->schema, rows);
