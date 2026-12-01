@@ -737,3 +737,75 @@ def test_spilled_join_preserves_source_error(tmp_path, side):
             next(left.join(right, "k").stream(memory_limit="4 MiB"))
         assert rt.stats()["total_spilled_bytes"] > 0 and rt.stats()["spilled_bytes"] == 0
         assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("how", ["inner", "semi", "anti"])
+def test_large_membership_filter_preserves_nulls_and_multiplicity(tmp_path, how):
+    import os
+    import pyarrow.parquet as pq
+
+    if not os.environ.get("QUIXOTE_TEST_PARQUET"):
+        pytest.skip("Parquet component")
+
+    # The exact map spans more than a MiB. One key occurs in two build batches.
+    low = 2**63 - 10_000_000
+    keys = pa.array(range(low, low + 9_000_000, 30), type=pa.int64())
+    build = pa.Table.from_batches([
+        pa.record_batch({"k": keys}), pa.record_batch({"k": [low, None]}),
+    ])
+    high = keys[-1].as_py()
+    path = tmp_path / "probe.parquet"
+    pq.write_table(pa.table({"k": [None, low - 1, low, low + 1, high, high + 1],
+                             "v": [0, 1, 2, 3, 4, 5]}), path, row_group_size=2)
+    with make_runtime(cpu_threads=1, spill_directory=tmp_path.resolve()) as rt, qe.Session(rt) as s:
+        joined = s.scan_parquet(path).join(s.from_arrow(build), on="k", how=how)
+        got = pa.table(joined.select("v").collect(memory_limit="256 MiB"))
+        assert got["v"].to_pylist() == {"inner": [2, 2, 4], "semi": [2, 4], "anti": [0, 1, 3, 5]}[how]
+
+
+@pytest.mark.parametrize("how", ["inner", "left", "right", "full", "semi", "anti"])
+def test_composite_integer_join_on_short_ordered_runs(how):
+    low = 2**63 - 20
+    build = pa.Table.from_batches([
+        pa.record_batch({"a": [low, low, low], "b": [2, None, 1], "y": [10, 11, 12]}),
+        pa.record_batch({"a": [low, low + 5, low + 5], "b": [2, 3, 4], "y": [13, 14, 15]}),
+    ])
+    probe = pa.table({"a": [low, low + 1, low + 5, low, None, -2**63],
+                      "b": [2, 2, 4, None, 3, 1], "x": [1, 2, 3, 4, 5, 6]})
+    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as s:
+        joined = s.from_arrow(probe).join(s.from_arrow(build), on=["a", "b"], how=how)
+        if how in ("semi", "anti"):
+            assert pa.table(joined.select("x").collect())["x"].to_pylist() == (
+                [1, 3] if how == "semi" else [2, 4, 5, 6])
+        else:
+            result = pa.table(joined.select("x", "y").collect()).to_pydict()
+            pairs = list(zip(result["x"], result["y"]))
+            matched = [(1, 10), (1, 13), (3, 15)]
+            if how in ("left", "full"):
+                matched = [*matched[:2], (2, None), matched[2], (4, None), (5, None), (6, None)]
+            if how in ("right", "full"):
+                matched.extend([(None, 11), (None, 12), (None, 14)])
+            assert pairs == matched
+
+
+def test_finished_lookup_releases_build_budget_for_sibling():
+    with make_runtime(cpu_threads=1) as rt, qe.Session(rt) as s:
+        def lookup(key, name):
+            build = s.from_arrow(pa.table({"k": range(250_000), "v": range(250_000)}))
+            probe = s.from_arrow(pa.table({"k": [key]}))
+            return probe.join(build, on="k").select(qe.col("v").sum().alias(name))
+
+        query = lookup(123, "x").join(lookup(456, "y"), how="cross")
+        assert pa.table(query.collect(memory_limit="10 MiB")).to_pydict() == {"x": [123], "y": [456]}
+
+
+@pytest.mark.parametrize(("how", "expected"), [("semi", [0, 3]), ("anti", [1, 2, 4, 5])])
+def test_short_composite_runs_with_nullable_residual(how, expected):
+    build = pa.table({"a": [1, 1, 1, 1, 2, 2], "b": [3, 4, 3, 3, 4, 4],
+                      "supplier": [None, 7, 7, 8, 7, None]})
+    probe = pa.table({"a": [1, 1, 1, 2, 2, None], "b": [3, 4, 3, 4, 4, 4],
+                      "supplier": [7, 7, None, 6, 7, 9], "id": range(6)})
+    with make_runtime(cpu_threads=1) as rt, qe.Session(rt) as s:
+        other = qe.col("supplier") != qe.col("supplier_right")
+        joined = s.from_arrow(probe).join(s.from_arrow(build), on=["a", "b"], how=how, filter=other)
+        assert pa.table(joined.select("id").collect())["id"].to_pylist() == expected

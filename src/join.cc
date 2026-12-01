@@ -50,6 +50,7 @@ std::size_t KeyIndex(const Schema& schema, const std::string& name) {
 // arbitrarily many invocations without increasing the per-context workspace.
 constexpr uint32_t kLookup = 1024;
 constexpr uint32_t kPairs = 4096;
+constexpr size_t kPrefetchRows = 1u << 20;
 constexpr uint32_t missing = UINT32_MAX;
 bool Valid(const Column& col, uint32_t row) {
   return !col.validity.size() || bits::GetBit(
@@ -174,6 +175,10 @@ class IntegerIndex {
 
   std::span<const int64_t> Values(size_t key) const { return key == 0 ? first_ : second_; }
   KeyRange range() const { return range_; }
+  void ReserveKeys(size_t rows) {
+    first_.reserve(rows);
+    if (paired_) second_.reserve(rows);
+  }
   void ReleaseMembershipKeys() {
     std::pmr::vector<int64_t>(first_.get_allocator()).swap(first_);
     std::pmr::vector<Chunk>(chunks_.get_allocator()).swap(chunks_);
@@ -297,6 +302,26 @@ class IntegerIndex {
       slots_.resize(static_cast<size_t>(span), missing);
       return 1;
     }
+    // When a composite build has short runs of the leading key, a slot can
+    // point directly into the two staged key arrays. Bound both the slot
+    // space and the work needed to check the trailing key.
+    if (paired_ && span <= Int128(first_.size()) * 8 &&
+        span * sizeof(uint32_t) <= query.budget()->state()->limit / 16) {
+      size_t run = 1;
+      bool short_runs = true;
+      for (size_t i = 1; i < first_.size(); ++i) {
+        if ((i % 32768) == 0 && query.IsTerminal()) return 0;
+        run = first_[i] == first_[i - 1] ? run + 1 : 1;
+        if (first_[i] < first_[i - 1] || run > 8) {
+          short_runs = false;
+          break;
+        }
+      }
+      if (short_runs) {
+        slots_.resize(static_cast<size_t>(span), missing);
+        return 1;
+      }
+    }
     const auto n = std::min<size_t>({contexts, 8, (first_.size() + 32767) / 32768});
     if (!paired_ && filters && first_.size() >= kLookup) {
       std::array<int64_t, 32> sample;
@@ -327,6 +352,18 @@ class IntegerIndex {
   void Build(size_t partition, Lookup& s, std::pmr::vector<Row>& rows, QueryState& query) {
     swiss_util::TempVectorHolder<IntegerLanes> storage(&s.workspace, 1);
     auto& lanes = *storage.mutable_data();
+    if (paired_ && !slots_.empty()) {
+      for (size_t i = first_.size(); i-- > 0;) {
+        if ((i % 32768) == 0 && query.IsTerminal()) return;
+        auto& slot = slots_[uint64_t(first_[i]) - uint64_t(range_.low)];
+        if (!membership_ && slot != missing) {
+          const auto next = FindPair(slot, first_[i], second_[i]);
+          if (next != missing) rows[Payload(i)].next = Payload(next);
+        }
+        slot = static_cast<uint32_t>(i);
+      }
+      return;
+    }
     if (!slots_.empty()) {
       // Prepend in reverse input order so duplicates retain their build order.
       for (size_t i = first_.size(); i-- > 0;) {
@@ -394,6 +431,13 @@ class IntegerIndex {
     }
     if (!slots_.empty()) {
       LookupJoinSlots(slots_, range_.low, std::span(lanes.first).first(count), s.groups.data());
+      if (paired_) {
+        for (uint32_t i = 0; i < count; ++i) {
+          const auto row = s.valid[i] ? FindPair(s.groups[i], lanes.first[i], lanes.second[i]) : missing;
+          s.groups[i] = row == missing ? missing : membership_ ? 0 : Payload(row);
+        }
+        return;
+      }
       if (Columns(batch)[columns.front()].validity.size())
         for (uint32_t i = 0; i < count; ++i) if (!s.valid[i]) s.groups[i] = missing;
       return;
@@ -435,6 +479,12 @@ class IntegerIndex {
   }
 
  private:
+  uint32_t FindPair(uint32_t start, int64_t first, int64_t second) const {
+    for (size_t i = start; i < first_.size() && first_[i] == first; ++i)
+      if (second_[i] == second) return static_cast<uint32_t>(i);
+    return missing;
+  }
+
   uint32_t Payload(size_t i) const { return payload_.empty() ? static_cast<uint32_t>(i) : payload_[i]; }
 
   static void Load(const Batch& batch, const std::vector<std::size_t>& keys, uint32_t start,
@@ -523,6 +573,19 @@ class BuildStore {
       : integer_(plan, r), plan_(plan), batches_(r), views_(r), key_columns_(r),
         rows_(r), chains_(r), index_(r) {}
 
+  void ReserveStaged(const std::pmr::deque<Batch>& staged, QueryState& query) {
+    size_t rows = 0, valid_rows = 0;
+    for (const auto& batch : staged) {
+      if (query.IsTerminal() || batch.num_rows() > missing - rows) return;
+      rows += batch.num_rows();
+      if (integer_.enabled && std::ranges::none_of(plan_.right_keys, [&](auto k) {
+            return Columns(batch)[k].validity.size();
+          })) valid_rows += batch.num_rows();
+    }
+    if (!integer_.enabled || !integer_.membership()) rows_.reserve(rows);
+    if (integer_.enabled) integer_.ReserveKeys(valid_rows);
+  }
+
   void Append(Batch batch, Lookup& scratch, QueryState& query) {
     if (!batch.num_rows()) return;
     const bool keys_only = !integer_.enabled && integer_.membership();
@@ -590,6 +653,11 @@ class BuildStore {
     }
     if (integer_.enabled) {
       integer_.Probe(batch, plan_.left_keys, start, count, scratch);
+      // Expansion follows these build-row links immediately after the minibatch.
+      if (rows_.size() >= kPrefetchRows) {
+        for (auto id : std::span(scratch.groups).first(count))
+          if (id != missing) __builtin_prefetch(&rows_[id], 0, 1);
+      }
       return;
     }
     KeyBatch keys{*this, batch, plan_.left_keys, start};
@@ -597,6 +665,14 @@ class BuildStore {
     for (uint32_t i = 0; i < count; ++i)
       scratch.groups[i] = scratch.valid[i] && swiss_util::GetBit(scratch.matches.data(), i)
           ? chains_[scratch.groups[i]].first : missing;
+  }
+
+  // Let large builds use an exact bitmap when its cost is proportional to
+  // the number of keys. Keep all scan filters for this join within 1/64 of
+  // the working budget, including the rounding to power-of-two word counts.
+  static uint64_t FilterCapacity(size_t rows, QueryState& query) {
+    return std::min(query.budget()->state()->limit / 64,
+                    std::max<uint64_t>(1 << 20, std::bit_ceil(uint64_t(rows) * 16)));
   }
 
   // A single exact membership test settles a semi join. Require the file
@@ -608,7 +684,7 @@ class BuildStore {
     const auto range = integer_.range();
     const auto values = integer_.Values(0);
     if (values.empty()) return false;
-    const auto cap = std::min<uint64_t>(1 << 20, query.budget()->state()->limit / 64);
+    const auto cap = FilterCapacity(values.size(), query);
     if ((uint64_t(range.high) - uint64_t(range.low)) / 64 >= std::bit_floor(cap / 8)) return false;
     std::shared_ptr<RuntimeFilter> bitmap;
     try {
@@ -634,7 +710,6 @@ class BuildStore {
                    QueryState& query, Lookup& scratch) const {
     // Divide the optional bitmap allowance across keys. Larger ranges use
     // bounded Bloom storage. Descriptor and bitmap allocations charge the query.
-    const auto cap = std::min<uint64_t>(1 << 20, query.budget()->state()->limit / 64) / filters.keys.size();
     for (auto& binding : filters.keys) {
       const auto key = binding.key;
       const auto column = plan_.right_keys[key];
@@ -664,6 +739,7 @@ class BuildStore {
       else visit([&](int64_t v) { range.Include(v); });
       if (query.IsTerminal()) return;
       const auto count = integer_.enabled ? integer_.Values(key).size() : chains_.size();
+      const auto cap = FilterCapacity(count, query) / filters.keys.size();
       // Bounds still prune outlying groups when the sampled keys all match.
       const bool range_only = integer_.FullRange() ||
           integer_.SampleMatches(*filters.scan, binding.source_column, scratch);
@@ -778,6 +854,9 @@ class BuildStore {
           visit(i, [&](const PayloadView& col, uint64_t row) {
             const auto start = swiss_util::SafeLoadAs<int32_t>(col.offsets + row * 4);
             const auto end = swiss_util::SafeLoadAs<int32_t>(col.offsets + (row + 1) * 4);
+            // The sizing pass can fetch the bytes ahead of the copy pass.
+            if (rows_.size() >= kPrefetchRows && end > start)
+              __builtin_prefetch(col.data + start, 0, 1);
             value = end == start ? std::string_view{} :
                 std::string_view(reinterpret_cast<const char*>(col.data + start), end - start);
           });
@@ -943,7 +1022,10 @@ class GraceJoin {
         spilled_ = Pressure(index_bytes_);
         if (spilled_) AddPartitions(0);
       }
-    } else if (!batch) build_eof_ = true;
+    } else if (!batch) {
+      build_eof_ = true;
+      if (!spilled_) store.ReserveStaged(staged_, q);
+    }
     q.Wake();
     return InvokeResult::Ready;
   }
@@ -1293,7 +1375,7 @@ class JoinState {
   JoinState(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,
             const JoinPlan& plan, std::size_t contexts)
       : resource_(std::move(resource)), budget_(std::move(budget)), plan_(plan),
-        store_(plan, resource_.get()), matched_build_(resource_.get()), locals_(contexts, resource_.get()) {}
+        store_(std::in_place, plan, resource_.get()), matched_build_(resource_.get()), locals_(contexts, resource_.get()) {}
 
   InvokeResult Invoke(QueryState& query, std::size_t index, OutputState& left, OutputState& right,
                       OutputState& output, std::atomic<bool>& built, JoinFilters* filters) {
@@ -1302,7 +1384,7 @@ class JoinState {
       // index may consume them.
       auto publish = [&] {
         if (filters && (!filters->probe_gate || !*filters->probe_gate))
-          store_.MakeFilters(*filters, resource_, query, Local(index).lookup);
+          store_->MakeFilters(*filters, resource_, query, Local(index).lookup);
         if (!query.IsTerminal()) {
           built = true;
           if (filters && filters->probe_gate) *filters->probe_gate = true;
@@ -1324,15 +1406,15 @@ class JoinState {
           if (!batch && !right.finished) return InvokeResult::Waiting;
         }
         if (batch) {
-          store_.Append(std::move(*batch), Local(0).lookup, query);
+          store_->Append(std::move(*batch), Local(0).lookup, query);
           received_build_batch_.store(true, std::memory_order_relaxed);
         } else {
-          if (KeepUnmatchedRight(plan_.type)) matched_build_.resize(store_.row_count());
-          filter_only_ = store_.TryScanMembership(filters, resource_, query);
+          if (KeepUnmatchedRight(plan_.type)) matched_build_.resize(store_->row_count());
+          filter_only_ = store_->TryScanMembership(filters, resource_, query);
           if (query.IsTerminal()) return InvokeResult::Cancelled;
           if (filter_only_) built = true;
           else {
-            const auto count = store_.Prepare(locals_.size(), filters, query);
+            const auto count = store_->Prepare(locals_.size(), filters, query);
             if (count) partitions_ = count;
             else publish();
           }
@@ -1341,7 +1423,7 @@ class JoinState {
         auto task = next_partition_.load();
         while (task < partitions && !next_partition_.compare_exchange_weak(task, task + 1)) {}
         if (task >= partitions) return InvokeResult::Waiting;
-        store_.Build(task, Local(index).lookup, query);
+        store_->Build(task, Local(index).lookup, query);
         if (++completed_ == partitions) publish();
       }
       query.Wake();
@@ -1414,7 +1496,7 @@ class JoinState {
       return InvokeResult::Ready;
     }
     if (local.count && local.lane == 0 && local.next == missing) {
-      store_.Probe(*local.left, local.begin, local.count, local.lookup);
+      store_->Probe(*local.left, local.begin, local.count, local.lookup);
       local.next = local.lookup.groups[0];
     }
     Expand(local);
@@ -1427,12 +1509,15 @@ class JoinState {
   InvokeResult FinishProbe(QueryState& query, ProbeContext& local, OutputState& output) {
     std::lock_guard lock(output.mutex);
     if (tail_position_ == matched_build_.size()) {
+      // All assigned probe ranges and the unmatched tail have published
+      // their own buffers. Downstream joins can reuse the build budget.
+      store_.reset();
       output.finished = true;
       output.Notify();
       return InvokeResult::Finished;
     }
     if (output.batch) return InvokeResult::OutputBlocked;
-    output.batch = store_.GatherUnmatched(budget_, matched_build_, tail_position_, local.selection);
+    output.batch = store_->GatherUnmatched(budget_, matched_build_, tail_position_, local.selection);
     if (output.batch) output.Notify();
     query.Wake();
     return InvokeResult::Ready;
@@ -1453,7 +1538,7 @@ class JoinState {
     while (p.lane < p.count) {
       const auto n = std::min(kLookup, p.count - p.lane);
       const auto begin = p.begin + p.lane;
-      store_.Probe(*p.left, begin, n, p.lookup);
+      store_->Probe(*p.left, begin, n, p.lookup);
       for (uint32_t i = 0; i < n; ++i) {
         p.selection[rows] = begin + i;
         rows += (p.lookup.groups[i] != missing) == semi;
@@ -1481,14 +1566,14 @@ class JoinState {
     while (p.lane < p.count && p.result.size() < kPairs) {
       if (p.lane == p.probed) {
         const auto n = std::min(kLookup, p.count - p.lane);
-        store_.Probe(*p.left, p.begin + p.lane, n, p.lookup);
+        store_->Probe(*p.left, p.begin + p.lane, n, p.lookup);
         p.probed += n;
         p.next = p.lookup.groups[0];
       }
       const auto left = p.begin + p.lane;
       if (p.next != missing) {
         p.result.push_back({left, p.next});
-        p.next = store_.Next(p.next);
+        p.next = store_->Next(p.next);
         if (p.next != missing) continue;
       } else if (keep_left) {
         p.result.push_back({left, missing});
@@ -1496,7 +1581,7 @@ class JoinState {
       ++p.lane;
       if (p.lane < p.probed) p.next = p.lookup.groups[p.lane % kLookup];
     }
-    if (!p.result.empty()) p.pending = store_.Gather(budget_, *resource_, plan_.schema, *p.left, p.result);
+    if (!p.result.empty()) p.pending = store_->Gather(budget_, *resource_, plan_.schema, *p.left, p.result);
   }
 
   void Expand(ProbeContext& p) {
@@ -1510,7 +1595,7 @@ class JoinState {
     while (p.lane < p.count && candidates.size() < kPairs) {
       if (p.next != missing) {
         candidates.push_back({p.begin + p.lane, p.next});
-        p.next = store_.Next(p.next);
+        p.next = store_->Next(p.next);
       }
       if (p.next == missing) {
         ++p.lane;
@@ -1519,7 +1604,7 @@ class JoinState {
     }
     std::span<const uint32_t> selected;
     if (!candidates.empty()) {
-      auto batch = store_.Gather(budget_, *resource_, plan_.combined, *p.left, candidates);
+      auto batch = store_->Gather(budget_, *resource_, plan_.combined, *p.left, candidates);
       selected = SelectRows(p.scratch, *plan_.filter, Columns(batch), 0, candidates.size(), p.selection);
     }
     std::size_t i = 0, selected_at = 0;
@@ -1544,13 +1629,13 @@ class JoinState {
         p.result.push_back({row, missing});
       p.matched = false;
     }
-    if (!p.result.empty()) p.pending = store_.Gather(budget_, *resource_, plan_.schema, *p.left, p.result);
+    if (!p.result.empty()) p.pending = store_->Gather(budget_, *resource_, plan_.schema, *p.left, p.result);
   }
 
   std::shared_ptr<BudgetResource> resource_;
   std::shared_ptr<QueryBudget> budget_;
   const JoinPlan& plan_;
-  BuildStore store_;
+  std::optional<BuildStore> store_;
   std::pmr::vector<bool> matched_build_;
   size_t tail_position_ = 0;
   std::pmr::vector<std::shared_ptr<ProbeContext>> locals_;
@@ -1576,7 +1661,7 @@ class SpillableJoinState final : public JoinState {
     if (!lock) return InvokeResult::Waiting;
     if (in_memory_) return InvokeResult::Ready;
     if (built) return grace_.Probe(query, index, left, output, Local(0));
-    if (auto step = grace_.BuildInput(query, index, right, store_, Local(0).lookup)) return *step;
+    if (auto step = grace_.BuildInput(query, index, right, *store_, Local(0).lookup)) return *step;
     if (grace_.spilled()) {
       // Bound Parquet probe scans dereference every binding when the gate
       // opens. Keep an observed covering range, or admit all keys for replay.
