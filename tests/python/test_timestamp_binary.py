@@ -153,3 +153,40 @@ def test_written_bounds_skip_damaged_pages(tmp_path, typ, values, bound):
         assert pa.table(selected.collect())[0].to_pylist() == batch[0].slice(2, 2).to_pylist()
         with pytest.raises(ValueError):
             scan.collect()
+
+
+@pytest.mark.parametrize("dtype", [pa.date32(), pa.timestamp("us"), pa.timestamp("us", "UTC")])
+def test_calendar_truncation_and_extraction(dtype):
+    is_date = pa.types.is_date32(dtype)
+    units = ["year", "month", "day"] if is_date else ["year", "month", "day", "hour", "minute", "second"]
+    # Includes 1900 (not a leap year), the final microsecond of 1969 and leap day 2000.
+    days = [-25508, -1, 0, 11016, None]
+    values = days if is_date else [None if d is None else (d + 1) * 86400000000 - 1 for d in days]
+    batch = pa.record_batch({"t": pa.array(values, dtype)})
+    with qe.Runtime() as rt, qe.Session(rt) as s, duckdb.connect(config={"TimeZone": "UTC"}) as db:
+        q = s.from_arrow(batch)
+        t = qe.col("t")
+        db.register("dates", batch)
+        for unit in units:
+            result = pa.table(q.select(getattr(t, unit)().alias("part"), t.date_trunc(unit).alias("start")).collect())
+            expected = db.sql(f"select {unit}(t), date_trunc('{unit}', t) from dates").fetchall()
+            assert result[1].type == dtype
+            if unit in ("hour", "minute", "second"):
+                assert result[0].type == pa.int32()
+            for row, (part, start) in zip(result.to_pylist(), expected, strict=True):
+                assert row["part"] == part
+                assert row["start"] == (start.date() if is_date and isinstance(start, datetime) else start)
+        for unit in ["week", "minute" if is_date else ""]:
+            with pytest.raises(ValueError):
+                q.select(t.date_trunc(unit))
+        if is_date:
+            with pytest.raises(TypeError):
+                q.select(t.hour())
+
+
+def test_date_trunc_checks_unrepresentable_lower_boundary():
+    with qe.Runtime() as rt, qe.Session(rt) as s:
+        for dtype, value in [(pa.date32(), -(1 << 31)), (pa.timestamp("us"), -(1 << 63))]:
+            q = s.from_arrow(pa.record_batch({"t": pa.array([value], dtype)}))
+            with pytest.raises(ValueError, match="overflow"):
+                q.select(qe.col("t").date_trunc("year")).collect()

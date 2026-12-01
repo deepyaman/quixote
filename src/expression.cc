@@ -85,6 +85,35 @@ Expr IfElse(Expr condition, Expr then_expr, Expr else_expr) {
   return detail::ExprAccess::Make(std::move(node));
 }
 Expr Expr::Year() const { return detail::ExprAccess::Make({detail::Op::Year, {}, 0, Type::Int64, node_}); }
+Expr Expr::Abs() const { return detail::ExprAccess::Make({detail::Op::Abs, {}, 0, Type::Int64, node_}); }
+Expr Expr::Floor() const { return detail::ExprAccess::Make({detail::Op::Floor, {}, 0, Type::Int64, node_}); }
+Expr Expr::Ceil() const { return detail::ExprAccess::Make({detail::Op::Ceil, {}, 0, Type::Int64, node_}); }
+Expr Expr::Round(int32_t digits) const {
+  return detail::ExprAccess::Make({detail::Op::Round, {}, digits, Type::Int64, node_});
+}
+Expr Expr::Hour() const { return detail::ExprAccess::Make({detail::Op::Hour, {}, 0, Type::Int32, node_}); }
+Expr Expr::Minute() const { return detail::ExprAccess::Make({detail::Op::Minute, {}, 0, Type::Int32, node_}); }
+Expr Expr::Second() const { return detail::ExprAccess::Make({detail::Op::Second, {}, 0, Type::Int32, node_}); }
+Expr Expr::DateTrunc(std::string unit) const {
+  constexpr std::string_view units[]{"year", "month", "day", "hour", "minute", "second"};
+  auto it = std::ranges::find(units, unit);
+  if (it == std::end(units)) throw EngineError(ErrorCode::Invalid, "invalid date_trunc unit: " + unit);
+  return detail::ExprAccess::Make({detail::Op::DateTrunc, std::move(unit), it - units, Type::Date32, node_});
+}
+Expr Coalesce(std::vector<Expr> expressions) {
+  if (expressions.size() < 2) throw EngineError(ErrorCode::Invalid, "coalesce requires at least two arguments");
+  // Keep the evaluation stack shallow while preserving left-to-right precedence.
+  while (expressions.size() > 1) {
+    size_t count = 0;
+    for (size_t i = 0; i < expressions.size(); i += 2) {
+      if (i + 1 == expressions.size()) expressions[count++] = expressions[i];
+      else expressions[count++] = detail::ExprAccess::Make({
+          detail::Op::Coalesce, {}, 0, Type::Int64, expressions[i].node_, expressions[i + 1].node_});
+    }
+    expressions.erase(expressions.begin() + count, expressions.end());
+  }
+  return expressions.front();
+}
 Expr Expr::Month() const {
   return detail::ExprAccess::Make({detail::Op::Month, {}, 0, Type::Int32, node_});
 }
@@ -288,6 +317,30 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     std::string name;
     switch (node.op) {
       case Op::Year: name = "year"; break;
+      case Op::Coalesce: name = "coalesce"; result->type = type; break;
+      case Op::Abs: case Op::Floor: case Op::Ceil: case Op::Round: {
+        name = node.op == Op::Abs ? "abs" : node.op == Op::Floor ? "floor" : node.op == Op::Ceil ? "ceil" : "round";
+        if (!numeric(type)) throw EngineError(ErrorCode::Type, name + " requires numeric input");
+        result->type = type;
+        if (node.op != Op::Abs && type.id() == TypeId::Decimal128) {
+          int scale = node.op == Op::Round ? std::clamp<int>(node.value, 0, type.scale()) : 0;
+          result->type = Type::Decimal128(type.precision(), scale);
+        } else if (node.op == Op::Round && type != Type::Float64)
+          throw EngineError(ErrorCode::Type, "round requires Float64 or Decimal128");
+        break;
+      }
+      case Op::Hour: case Op::Minute: case Op::Second:
+        name = node.op == Op::Hour ? "hour" : node.op == Op::Minute ? "minute" : "second";
+        if (type.id() != TypeId::Timestamp) throw EngineError(ErrorCode::Type, name + " requires Timestamp");
+        break;
+      case Op::DateTrunc:
+        name = "date_trunc";
+        if (type != Type::Date32 && type.id() != TypeId::Timestamp)
+          throw EngineError(ErrorCode::Type, "date_trunc requires Date32 or Timestamp");
+        if (type == Type::Date32 && static_cast<DateUnit>(node.value) > DateUnit::Day)
+          throw EngineError(ErrorCode::Invalid, "invalid Date32 truncation unit: " + node.name);
+        result->type = type;
+        break;
       case Op::Month: name = "month"; break;
       case Op::Day: name = "day"; break;
       case Op::DateAddDays: name = "date_add_days"; break;
@@ -321,7 +374,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     if (node.op <= Op::DateDiffDays && type != Type::Date32 &&
         !(node.op <= Op::Day && type.id() == TypeId::Timestamp))
       throw EngineError(ErrorCode::Type, name + " requires Date32");
-    if (node.op >= Op::StartsWith && type != Type::Utf8 &&
+    if (node.op >= Op::StartsWith && node.op <= Op::Concat && type != Type::Utf8 &&
         !(node.op == Op::ByteLength && type == Type::Binary()))
       throw EngineError(ErrorCode::Type, name + " requires UTF-8");
     if (node.right) {
@@ -334,8 +387,15 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       if (node.op == Op::Concat && rhs != Type::Utf8)
         throw EngineError(ErrorCode::Type, "concat requires UTF-8");
       result->right = right.expr;
-      result->nullable |= right.field.nullable;
+      if (node.op == Op::Coalesce) {
+        if (type != rhs) throw EngineError(ErrorCode::Type, "coalesce requires identical argument types");
+        result->nullable &= right.field.nullable;
+      } else result->nullable |= right.field.nullable;
       arguments += ", " + right.field.name;
+    } else if (node.op == Op::Round) {
+      arguments += ", " + std::to_string(node.value);
+    } else if (node.op == Op::DateTrunc) {
+      arguments += ", '" + node.name + "'";
     } else if (node.op == Op::Substr) {
       arguments += ", " + std::to_string(node.value) + ", " + std::to_string(node.length);
     } else if (node.op >= Op::StartsWith && node.op <= Op::Like) {
@@ -604,9 +664,10 @@ BoundPlan BindGroupBy(const BoundPlan& input, const std::vector<Expr>& keys,
   return plan;
 }
 
-BoundPlan BindLimit(const BoundPlan& input, uint64_t rows) {
+BoundPlan BindLimit(const BoundPlan& input, uint64_t rows, uint64_t offset) {
   auto plan = StageInput(input);
   plan.row_limit = rows;
+  plan.row_offset = offset;
   return plan;
 }
 

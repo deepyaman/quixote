@@ -61,6 +61,69 @@ CivilDate GregorianDate(int64_t days) {
           march_month + (march_month < 10 ? 3 : -9),
           ordinal - (153 * march_month + 2) / 5 + 1};
 }
+
+constexpr int64_t second_us = 1000000, minute_us = 60 * second_us,
+                  hour_us = 60 * minute_us, day_us = 24 * hour_us;
+
+int64_t FloorQuotient(int64_t value, int64_t divisor) {
+  return value / divisor - (value % divisor < 0);
+}
+
+bool TruncateDate(int64_t value, Type type, DateUnit unit, int64_t& output) {
+  const bool timestamp = type.id() == TypeId::Timestamp;
+  if (unit >= DateUnit::Hour) {
+    const auto width = unit == DateUnit::Hour ? hour_us : unit == DateUnit::Minute ? minute_us : second_us;
+    return !__builtin_mul_overflow(FloorQuotient(value, width), width, &output);
+  }
+  auto days = timestamp ? FloorQuotient(value, day_us) : value;
+  if (unit != DateUnit::Day) {
+    const auto [year, month, day] = GregorianDate(days);
+    days -= day - 1;
+    if (unit == DateUnit::Year) {
+      constexpr int starts[]{0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
+      const bool leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+      days -= starts[month - 1] + (leap && month > 2);
+    }
+  }
+  if (timestamp) return !__builtin_mul_overflow(days, day_us, &output);
+  output = days;
+  return days >= INT32_MIN;
+}
+
+bool DecimalMath(const BoundExpr& expr, Int128 value, Int128& output) {
+  if (expr.op == Op::Abs) {
+    if (value < 0 && __builtin_sub_overflow(Int128{0}, value, &value)) return false;
+    output = value;
+  } else {
+    const auto digits = expr.op == Op::Round ? expr.value : 0;
+    const auto drop = expr.left->type.scale() - digits;
+    if (drop <= 0) output = value;
+    else if (drop > expr.left->type.precision()) output = 0;
+    else {
+      const auto divisor = DecimalPower(drop);
+      output = value / divisor;
+      const auto remainder = value % divisor;
+      if (expr.op == Op::Floor) output -= remainder < 0;
+      else if (expr.op == Op::Ceil) output += remainder > 0;
+      else {
+        output += (remainder >= divisor / 2) - (remainder <= -divisor / 2);
+        if (digits < 0 && __builtin_mul_overflow(output, DecimalPower(-digits), &output)) return false;
+      }
+    }
+  }
+  return FitsDecimal(output, expr.type);
+}
+
+double FloatMath(Op op, double x, int64_t digits, double factor) {
+  if (op == Op::Abs) return std::abs(x);
+  if (op == Op::Floor) return std::floor(x);
+  if (op == Op::Ceil) return std::ceil(x);
+  if (!digits || !std::isfinite(x)) return std::round(x);
+  if (!std::isfinite(factor)) return digits > 0 ? x : 0.;
+  if (digits < 0) return std::round(x / factor) * factor;
+  const double scaled = x * factor;
+  return std::isfinite(scaled) ? std::round(scaled) / factor : x;
+}
 }
 
 Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& right,
@@ -89,7 +152,8 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
     out.validity.assign((count + 7) / 8, 0);
     result.validity = out.validity.data();
   }
-  if (decimal || expr.op == Op::DateAddDays || left.errors || right.errors || other.errors)
+  if (decimal || expr.op == Op::DateAddDays || expr.op == Op::DateTrunc || expr.op == Op::Abs ||
+      left.errors || right.errors || other.errors)
     out.errors.assign((count + 7) / 8, 0);
   // Borrow physical string buffers once. Arrow inputs can have unaligned
   // offsets and sliced validity. Call this only after checking the lane.
@@ -106,23 +170,26 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
   const auto search = NativeByteSearch();
   const auto literals = expr.op == Op::Like ? LikeLiterals::Parse(expr.text) : LikeLiterals{};
   const auto literal_search = literals.first.empty() ? nullptr : NativeLiteralSearch();
+  const auto factor = expr.op == Op::Round && expr.type == Type::Float64
+                          ? std::pow(10., std::abs(expr.value)) : 1.;
   for (size_t j = 0; j < (selection ? selection->size() : count); ++j) {
     const auto row = selection ? (*selection)[j] : j;
     bool valid = Valid(left, row);
     bool failed = Failed(left, row);
-    if (expr.right && expr.op != Op::IfElse) {
+    if (expr.right && expr.op != Op::IfElse && expr.op != Op::Coalesce) {
       valid = valid && Valid(right, row);
       failed = valid && (failed || Failed(right, row));
     }
-    if (expr.op == Op::IfElse) {
-      const bool then_arm = !failed && valid && ReadLane(left, row);
-      const auto& arm = then_arm ? right : other;
+    if (expr.op == Op::IfElse || expr.op == Op::Coalesce) {
+      const bool coalesce = expr.op == Op::Coalesce;
+      const bool first = coalesce ? valid : !failed && valid && ReadLane(left, row);
+      const auto& arm = coalesce ? (first ? left : right) : (first ? right : other);
       failed |= Failed(arm, row);
       valid = Valid(arm, row);
       if (valid && !failed) {
         if (string) out.strings[row] = *ReadString(arm, row);
         else if (decimal) {
-          const auto input_type = then_arm ? expr.right->type : expr.otherwise->type;
+          const auto input_type = coalesce ? expr.type : first ? expr.right->type : expr.otherwise->type;
           const auto value = ReadLane(arm, row);
           if (value == 0 || input_type.scale() == expr.type.scale()) out.decimals[row] = value;
           else failed = !ConvertNumeric(value, input_type, expr.type, out.decimals[row]);
@@ -132,12 +199,31 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
       switch (expr.op) {
         case Op::Year: case Op::Month: case Op::Day: {
           int64_t days = ReadLane(left, row);
-          if (expr.left->type.id() == TypeId::Timestamp) {
-            constexpr int64_t day = 86400000000LL;
-            days = days / day - (days % day < 0);
-          }
+          if (expr.left->type.id() == TypeId::Timestamp) days = FloorQuotient(days, day_us);
           auto date = GregorianDate(days);
           out.values[row] = expr.op == Op::Year ? date.year : expr.op == Op::Month ? date.month : date.day;
+          break;
+        }
+        case Op::Hour: case Op::Minute: case Op::Second: {
+          auto time = static_cast<int64_t>(ReadLane(left, row)) % day_us;
+          if (time < 0) time += day_us;
+          out.values[row] = expr.op == Op::Hour ? time / hour_us :
+                            expr.op == Op::Minute ? time / minute_us % 60 : time / second_us % 60;
+          break;
+        }
+        case Op::DateTrunc:
+          failed = !TruncateDate(ReadLane(left, row), expr.type, static_cast<DateUnit>(expr.value), out.values[row]);
+          break;
+        case Op::Abs: case Op::Floor: case Op::Ceil: case Op::Round: {
+          const auto value = ReadLane(left, row);
+          if (decimal) failed = !DecimalMath(expr, value, out.decimals[row]);
+          else if (expr.type == Type::Float64) {
+            const auto x = std::bit_cast<double>(static_cast<int64_t>(value));
+            out.values[row] = std::bit_cast<int64_t>(FloatMath(expr.op, x, expr.value, factor));
+          } else if (expr.op == Op::Abs && value < 0) {
+            failed = value == (expr.type == Type::Int32 ? INT32_MIN : INT64_MIN);
+            if (!failed) out.values[row] = -value;
+          } else out.values[row] = value;
           break;
         }
         case Op::DateAddDays: {

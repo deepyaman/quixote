@@ -38,6 +38,14 @@ class QUIXOTE_EXPORT Expr {
   Expr IsNull() const;
   Expr IsNotNull() const;
   Expr Year() const;
+  Expr Abs() const;
+  Expr Floor() const;
+  Expr Ceil() const;
+  Expr Round(int32_t digits = 0) const;
+  Expr Hour() const;
+  Expr Minute() const;
+  Expr Second() const;
+  Expr DateTrunc(std::string unit) const;
   Expr Month() const;
   Expr Day() const;
   Expr DateAddDays(Expr days) const;
@@ -64,6 +72,7 @@ class QUIXOTE_EXPORT Expr {
   Expr Alias(std::string name) const;
  private:
   friend QUIXOTE_EXPORT Expr IfElse(Expr, Expr, Expr);
+  friend QUIXOTE_EXPORT Expr Coalesce(std::vector<Expr>);
   friend struct detail::ExprAccess;
   explicit Expr(std::shared_ptr<const detail::ExprNode> node);
   std::shared_ptr<const detail::ExprNode> node_;
@@ -79,6 +88,7 @@ QUIXOTE_EXPORT Expr Lit(std::chrono::sys_days value);
 QUIXOTE_EXPORT Expr LitDecimal(std::string_view value);
 QUIXOTE_EXPORT Expr IfElse(Expr condition, Expr then_expr, Expr else_expr);
 QUIXOTE_EXPORT Expr CountRows();
+QUIXOTE_EXPORT Expr Coalesce(std::vector<Expr> expressions);
 QUIXOTE_EXPORT Expr RowNumber();
 QUIXOTE_EXPORT Expr Rank();
 QUIXOTE_EXPORT Expr DenseRank();

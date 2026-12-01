@@ -1152,6 +1152,8 @@ void OrderedLimits() {
   CHECK(Values(input.Filter(Lit(int64_t{2}).LessEqual(Col("x"))).Limit(4).Collect()) ==
         (std::vector<Cell>{2, 3, 5}));
   CHECK(Values(input.Limit(2).Select({Col("x").Sum()}).Collect()) == (std::vector<Cell>{1}));
+  CHECK(Values(input.Limit(UINT64_MAX, 3).Limit(2, 1).Collect()) == (std::vector<Cell>{{}, 5}));
+  CHECK(input.Limit(1, UINT64_MAX).Collect().num_rows() == 0);
   CHECK(input.Limit(0).schema() == schema);
   CHECK(input.Limit(0).Collect().num_rows() == 0);
   CHECK(Values(input.Limit(0).Select({Col("x").Sum(), CountRows()}).Collect(), 0) ==
@@ -1165,7 +1167,7 @@ void OrderedLimits() {
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
-void LimitDrainsAcceptedSourceIO() {
+void LimitDrainsAcceptedSourceIO(uint64_t offset) {
   using namespace quixote::detail;
   struct TailSource final : BatchSource {
     TailSource(Batch value, bool failure) : batch(std::move(value)), fail(failure),
@@ -1198,7 +1200,7 @@ void LimitDrainsAcceptedSourceIO() {
     // submission-side captures before checking the runtime's drain.
     auto state = [&] {
       auto prepared = MakePipeline(std::make_shared<Input>(source),
-          std::make_shared<BoundPlan>(BindLimit(BindInput(schema), 1)), output, false, 4, 4 << 20);
+          std::make_shared<BoundPlan>(BindLimit(BindInput(schema), 1, offset)), output, false, 4, 4 << 20);
       // One CPU worker makes the gate deterministic: after the first data quantum,
       // publishing its channel batch also submits the tail read. Hold that return
       // until the real I/O worker has entered Next, before allowing Limit to run.
@@ -1245,7 +1247,7 @@ void LimitDrainsAcceptedSourceIO() {
     CHECK(saw_io_error == fail);
     if (!fail) {
       CHECK(retained && retained->num_rows() == 1);
-      CHECK(Values(Table::FromBatches(schema, {*retained})) == (std::vector<Cell>{1}));
+      CHECK(Values(Table::FromBatches(schema, {*retained})) == (std::vector<Cell>{static_cast<int64_t>(offset + 1)}));
     }
     CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
   }
@@ -1409,7 +1411,8 @@ int main() {
     BooleanLogicAndCheckedErrors();
     AggregateStages();
     OrderedLimits();
-    LimitDrainsAcceptedSourceIO();
+    LimitDrainsAcceptedSourceIO(0);
+    LimitDrainsAcceptedSourceIO(1);
     StagedSourceOwnershipAndCancellation();
     Dates();
     Multiplication();

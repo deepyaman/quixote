@@ -51,6 +51,21 @@ void AggregateStages() {
     auto runtime = MakeConsumerRuntime({1, 1, 512 << 10});
     Session session(runtime, 128 << 10);
     auto rows = session.FromTable(Table::FromBatches(input.schema(), {input}));
+    auto page = rows.Limit(1, 1).Select({
+        Coalesce({Col("x").Negate().Abs(), Lit(int64_t{0})}).Alias("magnitude"),
+        LitDecimal("-12.51").Round(1).Floor().Ceil().Cast(Type::Int64).Alias("rounded"),
+        LitTimestamp({-1, true}).DateTrunc("minute").Cast(Type::Int64).Alias("minute")}).Collect();
+    CHECK(page.num_rows() == 1);
+    ArrowSchema page_schema{}; ArrowArray page_array{};
+    ExportArray(page.batches()[0], &page_schema, &page_array);
+    int64_t expected[]{2, -13, -60000000};
+    for (size_t i = 0; i < 3; ++i) {
+      auto* column = page_array.children[i];
+      int64_t value;
+      std::memcpy(&value, static_cast<const char*>(column->buffers[1]) + 8 * column->offset, 8);
+      CHECK(value == expected[i]);
+    }
+    page_array.release(&page_array); page_schema.release(&page_schema);
     auto unique = rows.UnionAll(rows).Distinct();
     CHECK(unique.Collect().num_rows() == 3);
     auto counts = unique.GroupBy({}, {Col("x").CountDistinct()}).Collect();

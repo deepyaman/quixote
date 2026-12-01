@@ -23,6 +23,13 @@ You can also filter, select or aggregate again after grouping. Operations run
 in their written order. Filtering before a limit can give a different result
 from limiting before the filter.
 
+To page through sales by amount, choose a fallback for missing payments, round
+the amount, then skip the first row in sort order.
+
+```python
+--8<-- "examples/sales_page.py"
+```
+
 ## Build and run a query
 
 - Use `session.from_arrow()` with an Arrow C Array or C Stream producer. A

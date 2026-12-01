@@ -214,6 +214,7 @@ class SortState {
         collected_resource_(std::make_shared<BudgetResource>(budget_)),
         collected_(collected_resource_.get()) {
     heap_ = plan_->row_limit && *plan_->row_limit <= RowOrder::run_rows;
+    if (heap_) position_ = plan_->row_offset;
     if (resource_->ledger()->spill)
       external_ = std::allocate_shared<ExternalSort>(ResourceAllocator<ExternalSort>(resource_), resource_.get());
     if (!heap_ && SortRanks::Supports(*plan_)) ranks_.emplace(resource_.get(), *plan_);

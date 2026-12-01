@@ -146,3 +146,95 @@ def test_parquet_narrow_decimal_subtraction_and_inequality(tmp_path):
         query = session.scan_parquet(path).filter(qe.col("x") != qe.col("y")).select(
             (qe.col("x") - qe.col("y")).alias("difference"))
         assert pa.table(query.collect()).to_pydict() == {"difference": [Decimal("1.107")]}
+
+
+@pytest.mark.parametrize("dtype,first,second", [
+    (pa.int32(), 1, -2), (pa.int64(), -3, 4), (pa.float64(), 1.25, -0.5),
+    (pa.bool_(), False, True), (pa.date32(), -1, 1),
+    (pa.decimal128(9, 2), Decimal("-3.10"), Decimal("2.99")),
+    (pa.string(), "", "雪"), (pa.binary(), b"", b"\xff\x00"),
+    (pa.timestamp("us"), -1, 5), (pa.timestamp("us", "UTC"), 7, -8),
+])
+def test_coalesce_strict_types_nullability_and_order(dtype, first, second):
+    schema = pa.schema([pa.field("a", dtype), pa.field("b", dtype),
+                        pa.field("c", dtype, nullable=False)])
+    data = pa.record_batch([[None, first, None, None], [None, second, second, None],
+                            [first, first, first, first]], schema=schema).slice(1)
+    a, b, c = (qe.col(name) for name in schema.names)
+    with make_runtime() as rt, qe.Session(rt) as s:
+        query = s.from_arrow(data).select(qe.coalesce(a, b).alias("ab"), qe.coalesce(a, b, c).alias("abc"))
+        assert [field.nullable for field in query.schema.fields] == [True, False]
+        result = pa.table(query.collect())
+        assert result[0].combine_chunks().equals(pa.array([first, second, None], dtype))
+        assert result[1].combine_chunks().equals(pa.array([first, second, first], dtype))
+
+
+def test_coalesce_rejects_mixed_types_and_ignores_unused_errors():
+    with make_runtime() as rt, qe.Session(rt) as s:
+        q = s.from_arrow(pa.record_batch({"x": [-(1 << 63), 9], "b": [1, None]}))
+        x, b = qe.col("x"), qe.col("b")
+        assert pa.table(q.select(qe.coalesce(b, x.abs())).collect())[0].to_pylist() == [1, 9]
+        for args in [(), (x,)]:
+            with pytest.raises(ValueError):
+                qe.coalesce(*args)
+        for expr in [qe.coalesce(x, x.cast(qe.Type.int32)), qe.coalesce(x, 1.0),
+                     qe.coalesce(Decimal("1.10"), Decimal("1.1")),
+                     qe.coalesce(x.cast(qe.Type.timestamp("us")), x.cast(qe.Type.timestamp("us", tz="UTC")))]:
+            with pytest.raises(TypeError):
+                q.select(expr)
+
+
+@pytest.mark.parametrize("dtype", [pa.float64(), pa.decimal128(7, 3)])
+def test_scalar_math_matches_duckdb(dtype):
+    import duckdb
+
+    numbers = ["-125.500", "-1.250", "-0.500", "0.000", "0.500", "1.250", "125.500"]
+    values = [Decimal(n) for n in numbers] if pa.types.is_decimal(dtype) else [float(n) for n in numbers]
+    batch = pa.record_batch({"v": pa.array([None, *values, None], dtype)}).slice(1)
+    with make_runtime() as rt, qe.Session(rt) as s, duckdb.connect() as db:
+        db.register("numbers", batch)
+        v = qe.col("v")
+        exprs = [v.abs(), v.floor(), v.ceil(), v.round()]
+        sql = ["abs(v)", "floor(v)", "ceil(v)", "round(v)"]
+        for digits in [-100, -2, -1, 1, 6, 100]:
+            exprs.append(v.round(digits=digits))
+            sql.append(f"round(v, {digits})")
+        actual = pa.table(s.from_arrow(batch).select(*exprs).collect())
+        expected = db.sql("select " + ", ".join(sql) + " from numbers").to_arrow_table()
+        for a, b in zip(actual.columns, expected.columns, strict=True):
+            assert a.to_pylist() == b.to_pylist()
+            if pa.types.is_decimal(dtype):
+                assert a.type.scale == b.type.scale
+
+
+@pytest.mark.parametrize("dtype,bits", [(pa.int32(), 32), (pa.int64(), 64)])
+def test_checked_abs_boundary_and_selected_rows(dtype, bits):
+    minimum = -(1 << (bits - 1))
+    with make_runtime() as rt, qe.Session(rt) as s:
+        q = s.from_arrow(pa.record_batch({"v": pa.array([minimum, minimum + 1, None], dtype)}))
+        v = qe.col("v")
+        with pytest.raises(ValueError, match="overflow"):
+            q.select(v.abs()).collect()
+        assert pa.table(q.limit(2, 1).select(v.abs()).collect())[0].to_pylist() == [-minimum - 1, None]
+        with pytest.raises(TypeError):
+            q.select(v.is_null().abs())
+
+
+def test_decimal_round_extreme_digits_and_precision():
+    high = Decimal("9" * 38)
+    with make_runtime() as rt, qe.Session(rt) as s:
+        q = s.from_arrow(pa.record_batch({"v": pa.array([high, high.copy_negate(), None], pa.decimal128(38, 0))}))
+        v = qe.col("v")
+        for digits in [-1, -38]:
+            with pytest.raises(ValueError, match="overflow"):
+                q.select(v.round(digits)).collect()
+        out = pa.table(q.select(v.round(-(1 << 31)).alias("zero"), v.round((1 << 31) - 1).alias("same"),
+                                v.abs().alias("magnitude")).collect())
+        assert out.to_pydict() == {"zero": [0, 0, None], "same": [high, high.copy_negate(), None],
+                                   "magnitude": [high, high, None]}
+
+
+def test_round_requires_signed_integer_digits():
+    for bad in [True, False, 1.5, "1", 1 << 31, -(1 << 31) - 1]:
+        with pytest.raises((TypeError, OverflowError)):
+            qe.col("v").round(bad)

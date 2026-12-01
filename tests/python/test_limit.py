@@ -123,3 +123,39 @@ def test_limit_parquet_order_and_sink_preserve_private_decimals(tmp_path):
         assert pq.read_table(tmp_path / "empty.parquet").num_rows == 0
         assert runtime.stats()["active_reserved_bytes"] == 0
         assert runtime.stats()["working_live_bytes"] == 0
+
+
+@pytest.mark.parametrize("rows,offset,expected", [
+    (3, 2, [2, 3, 4]), (10, 4, [4, 5]), (0, 3, []), (3, 6, []),
+    (1, (1 << 64) - 1, []), ((1 << 64) - 1, 2, [2, 3, 4, 5]),
+])
+def test_offset_across_union_and_batches(rows, offset, expected):
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+        def part(start):
+            return session.from_arrow(pa.record_batch({"x": range(start, start + 3)}))
+        q = part(0).union_all(part(3)).limit(rows=rows, offset=offset)
+        assert f"offset {offset}" in q.explain()
+        assert pa.table(q.collect())["x"].to_pylist() == expected
+        with q.stream() as stream:
+            assert pa.table(stream)["x"].to_pylist() == expected
+
+
+def test_offset_stops_source_and_preserves_slices():
+    pulls = []
+    schema = pa.schema([("x", pa.int64()), ("text", pa.string())])
+
+    def batches():
+        for i in range(1000):
+            pulls.append(i)
+            yield pa.record_batch([[None, 2*i, 2*i+1], ["unused", None, str(i)]], schema=schema).slice(1)
+
+    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        query = session.from_arrow(pa.RecordBatchReader.from_batches(schema, batches()))
+        assert query.limit(0, offset=100).collect().num_rows == 0
+        assert pulls == []
+        for bad in [True, 1.5, -1, 1 << 64]:
+            with pytest.raises((TypeError, ValueError, OverflowError)):
+                query.limit(5, offset=bad)
+        out = pa.table(query.limit(3, 5).collect(max_contexts=1))
+        assert out.to_pydict() == {"x": [5, 6, 7], "text": ["2", None, "3"]}
+        assert len(pulls) < 10

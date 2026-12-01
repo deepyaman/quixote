@@ -10,11 +10,13 @@ namespace quixote::detail {
 enum class Op { Column, Literal, Add, Multiply, Less, Equal, Sum, Count, CountRows, Alias, LessEqual,
                 Divide, Negate, Cast, Avg, Min, Max, Subtract, NotEqual, And, Or, Not, IsNull, IsNotNull,
                 IfElse, Year, Month, Day, DateAddDays, DateDiffDays, IsIn, StartsWith, EndsWith, Contains, Like, Substr,
-                Length, ByteLength, Lower, Upper, Trim, LTrim, RTrim, Concat, CountDistinct, RowNumber, Rank, DenseRank, Lag, Lead };
+                Length, ByteLength, Lower, Upper, Trim, LTrim, RTrim, Concat, Coalesce, Abs, Floor, Ceil, Round, Hour, Minute, Second, DateTrunc,
+                CountDistinct, RowNumber, Rank, DenseRank, Lag, Lead };
 
 inline bool OwnsStringBytes(Op op) {
   return op == Op::Lower || op == Op::Upper || op == Op::Concat;
 }
+enum class DateUnit { Year, Month, Day, Hour, Minute, Second };
 struct InList {
   std::optional<Type> element_type;
   std::vector<int64_t> integers;
@@ -59,6 +61,7 @@ struct BoundPlan {
   std::vector<std::shared_ptr<const BoundExpr>> keys;
   std::shared_ptr<const BoundPlan> upstream;
   std::optional<uint64_t> row_limit;
+  uint64_t row_offset = 0;
   struct OrderKey { std::size_t column; bool descending, nulls_first; };
   std::vector<OrderKey> order;
   std::shared_ptr<const WindowPlan> window;
@@ -67,7 +70,7 @@ BoundPlan BindInput(const Schema& schema);
 BoundPlan BindFilter(const BoundPlan& input, const Expr& predicate);
 BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expressions);
 BoundPlan BindDistinct(const BoundPlan&);
-BoundPlan BindLimit(const BoundPlan& input, uint64_t rows);
+BoundPlan BindLimit(const BoundPlan& input, uint64_t rows, uint64_t offset = 0);
 BoundPlan BindSort(const BoundPlan& input, const std::vector<SortKey>& keys);
 BoundPlan BindWindow(const BoundPlan&, const std::vector<std::string>& partitions,
                      const std::vector<SortKey>& order, const std::vector<Expr>& expressions);

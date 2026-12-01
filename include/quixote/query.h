@@ -64,7 +64,7 @@ class QUIXOTE_EXPORT Query {
              std::string right_suffix = "_right") const;
   Query Window(std::vector<std::string> partition_by, std::vector<SortKey> order_by,
                std::vector<Expr> expressions) const;
-  Query Limit(uint64_t rows) const;
+  Query Limit(uint64_t rows, uint64_t offset = 0) const;
   Query Sort(std::vector<SortKey> keys) const;
   const Schema& schema() const noexcept;
   std::string Explain() const;

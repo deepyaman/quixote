@@ -34,11 +34,28 @@ argument can fail the query.
 Decimal branches use a common scale and can include integer literals. A selected
 value that needs more than 38 digits at that scale raises an overflow error.
 
+`coalesce(a, b, ...)` returns the first non-null value per row. Supply at least
+two arguments with identical types, including decimal precision and scale or
+timestamp timezone. The result is nullable only when every argument is nullable.
+
+`abs()` accepts integers, Float64 and Decimal128. The minimum signed integer
+raises an overflow error. `floor()` and `ceil()` accept the same types and leave
+integers unchanged. `round(digits=0)` accepts Float64 and Decimal128 and rounds
+ties away from zero. Negative digits round to the left of the decimal point.
+Decimal results retain their precision. Floor and ceil use scale zero. Round
+clamps the output scale to the range between zero and the input scale.
+A result outside the decimal precision raises an overflow error.
+These operations preserve nulls.
+
 Casting a timestamp to Int64 gives its signed microsecond count. Casting that
 count to a naive or UTC timestamp preserves the value.
 
 For a Date32 or Timestamp column `d`, `d.year()` returns the Gregorian year as Int64.
 `d.month()` (1–12) and `d.day()` (1–31) return Int32.
+Timestamp columns also support `hour()`, `minute()` and `second()`, all returning
+Int32. Use `date_trunc("year")`, `"month"` or `"day"` on either type. Timestamps
+also accept `"hour"`, `"minute"` and `"second"`. Truncation returns the start of
+that period in the input type and timezone. An unrepresentable start raises an overflow error.
 For Date32 columns, `d.date_add_days(n)` accepts signed Int32 or Int64 days
 and returns Date32.
 A result outside the signed 32-bit day range raises an overflow error.
@@ -77,7 +94,9 @@ and mixed scalar/reduction projections are errors.
 Equal keys keep incoming order. Nulls come last by default in either direction;
 use `nulls_first=True` to put them first. With a positive limit immediately
 after the sort, Quixote scans all rows but keeps only the best candidates and
-the batches they reference. Set a spill directory to sort inputs larger than the working budget.
+the batches they reference. With an offset, Quixote uses this bounded sort when
+the offset plus the requested rows is at most 2048. Larger offset pages use the full sort.
+Set a spill directory to sort inputs larger than the working budget.
 
 ## Window functions
 
@@ -142,6 +161,8 @@ are repeatable; an imported Arrow stream has one admitted execution. Failed
 admission does not consume that stream. After execution starts, failure or
 cancellation does not make it reusable.
 
+`limit(rows, offset=0)` skips the first `offset` rows and returns up to `rows`
+in input order. An offset at or beyond the end returns an empty result.
 `limit(0)` validates the plan/schema without pulling input. Other limits stop
 upstream work after the required rows, then drain already accepted work. Errors
 from accepted work still propagate. Foreign stream callbacks and blocking file

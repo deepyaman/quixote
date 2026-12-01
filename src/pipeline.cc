@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "shared_subplan.h"
 #include "window.h"
+#include "sort.h"
 #include "runtime_filter.h"
 #include "scan_predicate.h"
 #include "kernels_ext.h"
@@ -970,10 +971,21 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       auto batch = ordered_.Take();
       if (!batch || quota_met) continue;
       if (plan_->row_limit) {
-        const auto rows = std::min(batch->num_rows(), *plan_->row_limit - emitted_rows_);
-        if (rows != batch->num_rows())
-          batch = output_->internal_sink ? MakeSinkBatch(budget_, batch->schema(), rows, Columns(*batch))
-                                         : MakeBatch(budget_, batch->schema(), rows, Columns(*batch));
+        const auto skip = std::min(batch->num_rows(), plan_->row_offset - skipped_rows_);
+        skipped_rows_ += skip;
+        if (skip == batch->num_rows()) continue;
+        const auto rows = std::min(batch->num_rows() - skip, *plan_->row_limit - emitted_rows_);
+        if (rows != batch->num_rows()) {
+          auto columns = Columns(*batch);
+          std::pmr::vector<Column> sliced(resource_.get());
+          if (skip) {
+            sliced.assign(columns.begin(), columns.end());
+            for (auto& column : sliced) column.offset += skip;
+            columns = sliced;
+          }
+          batch = output_->internal_sink ? MakeSinkBatch(budget_, batch->schema(), rows, columns)
+                                         : MakeBatch(budget_, batch->schema(), rows, columns);
+        }
         emitted_rows_ += rows;
         if (emitted_rows_ == *plan_->row_limit) {
           eof_ = true;
@@ -1596,7 +1608,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   std::size_t finished_inputs_ = 0;
   uint64_t next_ordinal_ = 0;
   uint64_t position_ = 0;
-  uint64_t emitted_rows_ = 0;
+  uint64_t emitted_rows_ = 0, skipped_rows_ = 0;
   bool eof_ = false, reading_ = false, received_ready_ = false, finished_ = false;
 };
 struct LazyPipeline {
@@ -1914,7 +1926,10 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     const auto& first_plan = *plans.back();
     if (plans.size() > 1 && plans[plans.size() - 2]->row_limit && !first_plan.aggregate &&
         !first_plan.window && first_plan.order.empty() && !first_plan.row_limit) {
-      quota = plans[plans.size() - 2]->row_limit;
+      const auto& page = *plans[plans.size() - 2];
+      const auto rows = *page.row_limit;
+      if (!rows) quota = 0;
+      else if (page.row_offset <= UINT64_MAX - rows) quota = rows + page.row_offset;
       if (!IsIdentityProjection(first_plan, input->schema)) projection = plans.back();
       plans.pop_back();
     }
@@ -2004,9 +2019,13 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     auto stage = *it;
     const auto next = std::next(it);
     const auto k = next == plans.rend() ? 0 : (*next)->row_limit.value_or(0);
-    if (!stage->order.empty() && stage->distinct != BoundPlan::Distinct::Mark && k) {
+    const auto offset = next == plans.rend() ? 0 : (*next)->row_offset;
+    // Larger offset pages use a full sort followed by the streaming limit.
+    if (!stage->order.empty() && stage->distinct != BoundPlan::Distinct::Mark && k &&
+        (!offset || (k <= RowOrder::run_rows && offset <= RowOrder::run_rows - k))) {
       auto top = std::make_shared<BoundPlan>(*stage);
-      top->row_limit = k;
+      top->row_limit = k + offset;
+      top->row_offset = offset;
       stage = std::move(top);
       ++it;
     }

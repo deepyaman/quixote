@@ -117,9 +117,9 @@ Query Query::UnionAll(Query other) const {
                                                    data_, other.data_));
 }
 
-Query Query::Limit(uint64_t rows) const {
-  return Query(detail::QueryData::Derive(data_, [rows](const auto& plan) {
-    return detail::BindLimit(plan, rows);
+Query Query::Limit(uint64_t rows, uint64_t offset) const {
+  return Query(detail::QueryData::Derive(data_, [rows, offset](const auto& plan) {
+    return detail::BindLimit(plan, rows, offset);
   }));
 }
 Query Query::Window(std::vector<std::string> partition_by, std::vector<SortKey> order_by,
@@ -178,6 +178,7 @@ std::string ExplainPlan(const detail::Input& input, const detail::BoundPlan& pla
     }
     if (stage.row_limit) {
       result += " -> limit " + std::to_string(*stage.row_limit);
+      if (stage.row_offset) result += " offset " + std::to_string(stage.row_offset);
       continue;
     }
     if (!stage.predicates.empty()) result += " -> filter";

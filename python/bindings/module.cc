@@ -72,6 +72,16 @@ std::size_t Threads(nb::handle input) {
   if (!value) throw nb::value_error("thread count must be positive");
   return value;
 }
+uint64_t LimitCount(nb::handle input) {
+  if (!PyLong_Check(input.ptr()) || PyBool_Check(input.ptr()))
+    throw nb::type_error("limit rows and offset must be nonnegative integers");
+  auto value = PyLong_AsUnsignedLongLong(input.ptr());
+  if (PyErr_Occurred()) throw nb::python_error();
+  return value;
+}
+std::unique_ptr<PyQuery> Limit(const PyQuery& self, nb::handle rows, nb::handle offset) {
+  return std::make_unique<PyQuery>(self.value->Limit(LimitCount(rows), LimitCount(offset)), self.session);
+}
 uint32_t WriterRows(nb::handle input) {
   if (!PyLong_Check(input.ptr()) || PyBool_Check(input.ptr()))
     throw nb::type_error("writer row counts must be integers");
@@ -286,6 +296,24 @@ void Bind(nb::module_& module) {
     .def("__rtruediv__", [](const Expr& self, nb::handle other) { return Expression(other).Divide(self); }, nb::is_operator())
     .def("__neg__", &Expr::Negate, nb::is_operator())
     .def("cast", &Expr::Cast, "type"_a)
+    .def("abs", &Expr::Abs)
+    .def("floor", &Expr::Floor)
+    .def("ceil", &Expr::Ceil)
+    .def("round", [](const Expr& self, nb::handle digits) {
+      if (!PyLong_Check(digits.ptr()) || PyBool_Check(digits.ptr()))
+        throw nb::type_error("round digits must be a signed 32-bit integer");
+      const auto value = PyLong_AsLongLong(digits.ptr());
+      if (PyErr_Occurred()) throw nb::python_error();
+      if (value < INT32_MIN || value > INT32_MAX) {
+        PyErr_SetString(PyExc_OverflowError, "round digits exceeds int32");
+        throw nb::python_error();
+      }
+      return self.Round(static_cast<int32_t>(value));
+    }, "digits"_a = 0)
+    .def("hour", &Expr::Hour)
+    .def("minute", &Expr::Minute)
+    .def("second", &Expr::Second)
+    .def("date_trunc", &Expr::DateTrunc, "unit"_a)
     .def("year", &Expr::Year)
     .def("month", &Expr::Month)
     .def("day", &Expr::Day)
@@ -350,6 +378,12 @@ void Bind(nb::module_& module) {
       return e.Lead(offset, value.is_none() ? std::nullopt : std::optional(Literal(value)));
     }, "offset"_a = 1, "default"_a = nb::none())
     .def("alias", &Expr::Alias, "name"_a, "Name this output expression.");
+  module.def("coalesce", [](nb::args args) {
+    std::vector<Expr> expressions;
+    expressions.reserve(args.size());
+    for (auto arg : args) expressions.push_back(Expression(arg));
+    return Coalesce(std::move(expressions));
+  }, "Return the first non-null value from two or more arguments of identical type.");
   module.def("if_else", [](nb::handle cond, nb::handle then_expr, nb::handle else_expr) {
     return IfElse(Expression(cond), Expression(then_expr), Expression(else_expr));
   }, "cond"_a, "then_expr"_a, "else_expr"_a);
@@ -413,13 +447,9 @@ void Bind(nb::module_& module) {
           type, std::move(filter), std::move(suffix)), self.session);
     }, "other"_a, "on"_a = nb::none(), nb::kw_only(), "left_on"_a = nb::none(),
        "right_on"_a = nb::none(), "how"_a = "inner", "filter"_a = nb::none(), "suffix"_a = "_right")
-    .def("limit", [](const PyQuery& self, nb::handle rows) {
-      if (!PyLong_Check(rows.ptr()) || PyBool_Check(rows.ptr()))
-        throw nb::type_error("limit rows must be a nonnegative integer");
-      const auto count = PyLong_AsUnsignedLongLong(rows.ptr());
-      if (PyErr_Occurred()) throw nb::python_error();
-      return std::make_unique<PyQuery>(self.value->Limit(count), self.session);
-    }, "n"_a, "Keep the first n rows in source order; grouped order is unspecified.\nZero preserves the schema without pulling input. Earlier operators execute before the limit.")
+    .def("limit", &Limit, "rows"_a, "offset"_a = 0,
+         "Skip offset rows and keep at most rows in input order. Zero rows preserves the schema without pulling input.")
+    .def("limit", &Limit, nb::kw_only(), "n"_a, "offset"_a = 0)
     .def("window", [](const PyQuery& self, nb::args expressions, nb::object partition_by, nb::object order_by) {
       std::vector<Expr> functions;
       for (auto expr : expressions) functions.push_back(nb::cast<Expr>(expr));

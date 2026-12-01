@@ -42,6 +42,10 @@ Use `Col("shipped").DateDiffDays(Col("ordered"))` for elapsed days or
 `Month()` and `Day()` extract calendar parts. For text, use `Trim()`,
 `LTrim()`, `RTrim()`, `Lower()`, `Upper()` and `Concat(other)`.
 `Length()` counts code points and `ByteLength()` counts bytes.
+Use `query.Limit(rows, offset)` to page through a sorted query.
+`Coalesce({a, b})` picks the first non-null value. Numeric expressions support
+`Abs()`, `Floor()`, `Ceil()` and `Round(digits)`. Use
+`Col("time").DateTrunc("hour")` to group timestamps by hour.
 See [Behavior and limits](semantics.md) for case and whitespace rules.
 
 `Query::Join` takes the right query, two lists of key names, a `JoinType`, an
