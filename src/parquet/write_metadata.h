@@ -55,6 +55,7 @@ struct ColumnSummary {
   uint8_t encodings = Plain;
   int64_t dictionary_bytes = 0;
   int64_t null_count = 0;
+  int64_t byte_array_data_bytes = 0;
   std::pmr::string lower, upper;
 };
 void AppendDictionaryHeader(ByteBuffer&, int32_t entries, int32_t raw_size, int32_t encoded_size);

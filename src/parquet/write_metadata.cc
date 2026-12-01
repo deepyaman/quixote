@@ -195,6 +195,12 @@ void AppendFooter(ByteBuffer& bytes, const Schema& schema, ParquetCompression co
         }
         End(p);
       }
+      if (type.has_byte_offsets()) {
+        p.writeFieldBegin("size_statistics", T_STRUCT, 16);
+        p.writeStructBegin("SizeStatistics");
+        I64(p, 1, column.byte_array_data_bytes);
+        End(p);
+      }
       End(p);
       End(p);
     }

@@ -7,6 +7,7 @@
 #include "parquet/write.h"
 #include "parquet/write_metadata.h"
 #include "parquet/write_delta.h"
+#include "parquet/file.h"
 #include "runtime.h"
 #include "utf8.h"
 #include <arrow/api.h>
@@ -14,6 +15,7 @@
 #include <parquet/arrow/reader.h>
 #include <parquet/arrow/writer.h>
 #include <parquet/file_reader.h>
+#include <parquet/size_statistics.h>
 #include <parquet/encoding.h>
 #include <parquet/column_page.h>
 #include <parquet/column_reader.h>
@@ -208,6 +210,70 @@ void AdaptiveEncoding(const std::filesystem::path& dir) {
     }
   }
 }
+void ByteArraySizeStatistics(const std::filesystem::path& dir) {
+  const Schema schema{{{"text", Type::Utf8}, {"raw", Type::Binary()}, {"number", Type::Int64}}};
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 16 << 20);
+  const std::string wide(160, 'x'), other(160, 'y'), raw("\xff\0", 2);
+  constexpr size_t group_rows = 256, rows = 3 * group_rows + 1;
+  std::array<std::string, group_rows> labels, bytes;
+  for (size_t i = 0; i < group_rows; ++i) {
+    labels[i] = "étiquette " + std::to_string(1000 + i);
+    bytes[i] = {static_cast<char>(i), '\0'};
+  }
+  const auto text = MakeStrings(budget, rows, [&](size_t i) -> StringValue {
+    if (i < group_rows) return i % 4 == 0 ? StringValue{} : StringValue(i % 2 ? wide : other);
+    if (i < 2 * group_rows) return labels[i - group_rows];
+    return i == rows - 1 ? StringValue("end") : StringValue{};
+  });
+  const auto binary = MakeStrings(budget, rows, [&](size_t i) -> StringValue {
+    if (i < group_rows) return i % 2 ? StringValue(raw) : StringValue{};
+    if (i < 2 * group_rows) return bytes[i - group_rows];
+    return i == rows - 1 ? StringValue(raw) : StringValue("");
+  });
+  auto numbers = FixtureBatch(Schema{{schema.fields[2]}}, {std::vector<Cell>(rows, 42)});
+  const std::array<Column, 3> columns{text, binary, Columns(numbers)[0]};
+  auto table = Table::FromBatches(schema, {MakeBatch(budget, schema, rows, columns)});
+  auto runtime = MakeTestRuntime({4, 2, 128 << 20});
+  Session session(runtime, 64 << 20);
+  const ScanProjection projection{.outputs = {0, 1, 2}};
+  constexpr int64_t expected[][2] = {{192 * 160, 128 * 2}, {256 * 15, 256 * 2}, {0, 0}, {3, 2}};
+  for (auto codec : {ParquetCompression::Uncompressed, ParquetCompression::Snappy,
+                     ParquetCompression::Lz4Raw, ParquetCompression::Gzip, ParquetCompression::Zstd}) {
+    const auto path = (dir / "byte-array.parquet").string();
+    WriteParquet(session.FromTable(table), path,
+                 {.compression=codec, .row_group_rows=group_rows, .page_rows=64});
+    auto file = parquet::ParquetFileReader::OpenFile(path);
+    auto metadata = file->metadata();
+    CHECK(metadata->num_row_groups() == 4);
+    for (int r = 0; r < 4; ++r) {
+      auto group = metadata->RowGroup(r);
+      for (int c = 0; c < 2; ++c) {
+        auto stats = group->ColumnChunk(c)->size_statistics();
+        CHECK(stats && stats->unencoded_byte_array_data_bytes == expected[r][c]);
+      }
+      auto number_stats = group->ColumnChunk(2)->size_statistics();
+      CHECK(!number_stats || !number_stats->unencoded_byte_array_data_bytes);
+    }
+    if (codec == ParquetCompression::Uncompressed) {
+      const auto encoding = [&](int group, int column) {
+        auto pages = file->RowGroup(group)->GetColumnPageReader(column);
+        auto page = pages->NextPage();
+        if (page->type() == parquet::PageType::DICTIONARY_PAGE) page = pages->NextPage();
+        return static_cast<const parquet::DataPageV2&>(*page).encoding();
+      };
+      CHECK(encoding(0, 0) == parquet::Encoding::RLE_DICTIONARY);
+      CHECK(encoding(1, 0) == parquet::Encoding::DELTA_BYTE_ARRAY);
+      CHECK(encoding(1, 1) == parquet::Encoding::DELTA_LENGTH_BYTE_ARRAY);
+      CHECK(encoding(3, 1) == parquet::Encoding::PLAIN);
+    }
+    auto plan = parquet_scan::MakeScan(parquet_scan::OpenFile(path), std::make_shared<MemoryLedger>());
+    auto bound = plan->SinkBound(projection, 4, 2 * group_rows, 64 << 20);
+    CHECK(bound && bound->variable_bytes == 35333 && bound->rows == rows);
+    CHECK(!plan->SinkBound(projection, 4, 2 * group_rows, 32768));
+    std::filesystem::remove(path);
+  }
+}
+
 void RequiredPagesWithinBudget(const std::filesystem::path& dir) {
   if constexpr (std::endian::native != std::endian::little) return;
   for (auto type : {Type::Int64, Type::Date32}) {
@@ -869,6 +935,7 @@ int main() {
   char pattern[] = "quixote-parquet-write-XXXXXX"; CHECK(mkdtemp(pattern));
   const std::filesystem::path dir(pattern);
   struct Cleanup { std::filesystem::path p; ~Cleanup() { std::filesystem::remove_all(p); } } cleanup{dir};
+  ByteArraySizeStatistics(dir);
   FilteredSourceBackpressure(dir);
   EncodeAcrossBlockedWrite(dir);
   CompactDecimalTranscode(dir);

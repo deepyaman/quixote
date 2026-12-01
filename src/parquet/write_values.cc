@@ -41,7 +41,8 @@ void EncodeIds(std::span<const std::string_view> values, const WriteDictionary& 
 }
 }  // namespace
 ValueEncoding EncodePageValues(Type type, std::span<const std::string_view> values, bool first_page,
-                               WriteDictionary& dictionary, Bytes& dictionary_page, Bytes& output) {
+                               WriteDictionary& dictionary, Bytes& dictionary_page, Bytes& output,
+                               int64_t& byte_array_data_bytes) {
   auto* resource = output.get_allocator().resource();
   ValueEncoding best = Plain;
   output.clear();
@@ -74,6 +75,7 @@ ValueEncoding EncodePageValues(Type type, std::span<const std::string_view> valu
       previous = v;
     }
     const auto data_size = plain_size - 4 * values.size();
+    byte_array_data_bytes += data_size;
     EncodeDelta(std::as_bytes(std::span(lengths)), 32, output);
     size_t best_size = plain_size;
     if (output.size() + data_size < best_size) {

@@ -405,15 +405,19 @@ def test_row_group_order_all_types(tmp_path, codec):
     source = source.append_column("time", pa.array(
         [None if i % 13 == 0 else i for i in range(rows)], type=pa.timestamp("us")))
     path = tmp_path / "groups.parquet"
+    rewritten = tmp_path / "rewritten.parquet"
     with make_runtime(cpu_threads=8, io_threads=2) as rt, qe.Session(rt) as s:
         s.from_arrow(source).sink_parquet(path, compression=codec, row_group_rows=211, page_rows=73)
         assert pa.table(s.scan_parquet(path).collect()).equals(source)
+        s.scan_parquet(path).sink_parquet(rewritten, compression=codec, row_group_rows=127, page_rows=53)
     f = pq.ParquetFile(path)
     assert f.num_row_groups == 10
     for i in range(f.num_row_groups):
         assert f.read_row_group(i).equals(source.slice(i * 211, 211))
     with duckdb.connect(config={"threads": 1}) as db:
         assert db.read_parquet(str(path)).to_arrow_table().equals(source)
+        assert db.read_parquet(str(rewritten)).to_arrow_table().equals(source)
+    assert pq.read_table(rewritten).equals(source)
 
 
 @pytest.mark.parametrize("workers", [1, 8])

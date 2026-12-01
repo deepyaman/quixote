@@ -204,6 +204,7 @@ class ColumnEncoder {
     minimum.reset();
     maximum.reset();
     null_count = 0;
+    byte_array_data_bytes = 0;
     column_index = index; ready = false; uncompressed = 0; encodings = 0;
     column_rows_ = slice_index_ = slice_offset_ = 0;
   }
@@ -337,6 +338,7 @@ class ColumnEncoder {
   // Views borrow row-group slices until Write copies both bounds into the footer summary.
   std::optional<std::string_view> minimum, maximum;
   int64_t null_count = 0;
+  int64_t byte_array_data_bytes = 0;
 
  private:
   size_t StartLevels(size_t count, bool nullable) {
@@ -423,7 +425,8 @@ class ColumnEncoder {
       }
     }
     Bytes dictionary(raw_.get_allocator().resource());
-    auto encoding = EncodePageValues(field.type, values, !column_rows_, dictionary_, dictionary, raw_);
+    auto encoding = EncodePageValues(field.type, values, !column_rows_, dictionary_, dictionary, raw_,
+                                     byte_array_data_bytes);
     if (!dictionary.empty()) {
       std::span<const std::byte> payload = dictionary;
       if (options.compression != ParquetCompression::Uncompressed)
@@ -598,6 +601,7 @@ class Writer final : public QuerySink {
         if (found == encoders_.end()) return InvokeResult::Waiting;
         ColumnSummary summary{offset_, static_cast<int64_t>(found->chunk.size()),
                                     found->uncompressed, found->encodings, found->dictionary_bytes, found->null_count,
+                                    found->byte_array_data_bytes,
                                     std::pmr::string(resource_.get()), std::pmr::string(resource_.get())};
         if (found->minimum) {
           summary.lower.assign(*found->minimum);
