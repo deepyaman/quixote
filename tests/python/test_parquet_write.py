@@ -459,3 +459,17 @@ def test_wide_writer_tiny_session_grant(tmp_path):
                                           row_group_rows=1, page_rows=1)
         assert pq.read_table(path).equals(pa.Table.from_batches([source]))
         assert rt.stats()["peak_working_bytes"] <= 15 << 10
+
+
+def test_encoder_storage_fits_late_binary_groups(tmp_path):
+    import random
+
+    rng = random.Random(2385)
+    values = [rng.randbytes(8192) for _ in range(96)]
+    values.extend(rng.randbytes(256 * 1024) for _ in range(16))
+    source = pa.record_batch({"value": values})
+    path = tmp_path / "late.parquet"
+    with make_runtime(cpu_threads=8, io_threads=2) as rt, qe.Session(rt, query_memory_limit="12 MiB") as s:
+        s.from_arrow(source).sink_parquet(path, compression="zstd", row_group_rows=8, page_rows=8)
+        assert pq.read_table(path).equals(pa.Table.from_batches([source]))
+        assert rt.stats()["peak_working_bytes"] <= 12 << 20

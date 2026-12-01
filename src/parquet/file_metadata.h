@@ -14,6 +14,7 @@ struct ColumnRange {
   int64_t null_count = -1;
   std::optional<std::string> lower, upper;
   bool exact_bounds = false;
+  int64_t uncompressed_bytes = -1, logical_string_bytes = -1;
   void Validate(int64_t rows, int64_t footer_start) const;
 };
 struct RowGroup {

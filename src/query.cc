@@ -262,7 +262,8 @@ Collection QueryAccess::StartCollect(const Query& query, ExecutionOptions option
 }
 const Schema& QueryAccess::OutputSchema(const Query& query) { return query.data_->plan->schema; }
 
-SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, std::size_t preparations, ExecutionOptions options) {
+SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, std::size_t preparations, ExecutionOptions options,
+                                     SinkOverlap overlap) {
   const auto& data = *query.data_;
   const auto producers = InputContexts(data, options);
   const auto capacity = RuntimeAccess::CpuCapacity(data.binding);
@@ -275,14 +276,23 @@ SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, st
   execution->output = std::make_shared<OutputState>();
   execution->output->internal_sink = true;
   auto output = execution->output;
+  output->retained_rows = overlap.working_bytes ? overlap.retained_rows : 0;
   struct LazySink {
     std::mutex mutex;
     std::shared_ptr<QuerySink> value;
     bool cancelled = false;
   };
   auto lazy = std::make_shared<LazySink>();
-  auto pipeline = PrepareQuery(data, output, false, producers,
-                              RuntimeAccess::MemoryLimit(data.binding, options.memory_limit));
+  const auto limit = RuntimeAccess::MemoryLimit(data.binding, options.memory_limit);
+  auto pipeline = PrepareQuery(data, output, false, producers, limit);
+  if (output->producer_bound) {
+    const size_t count = std::min({overlap.preparations, capacity, options.max_contexts.value_or(capacity)});
+    if (count >= preparations && count < std::numeric_limits<size_t>::max() - producers &&
+        overlap.working_bytes(*output->producer_bound, count, limit) < limit - output->producer_bound->working_bytes)
+      preparations = count;
+    else
+      output->producer_bound.reset();
+  }
   auto cancel = [output, lazy, sources = std::move(pipeline.cancel_sources)] {
     output->Fail();
     std::shared_ptr<QuerySink> sink;

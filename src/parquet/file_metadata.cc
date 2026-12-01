@@ -397,8 +397,20 @@ FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std:
           });
       out.columns.push_back({offset, column.total_compressed_size, column.num_values, codec,
           !chunk.file_path.empty(), encrypted, supported});
-      if (encrypted || !column.__isset.statistics || column.num_values != group.num_rows) continue;
       auto& range = out.columns.back();
+      range.uncompressed_bytes = column.total_uncompressed_size;
+      if (column.__isset.size_statistics && column.size_statistics.__isset.unencoded_byte_array_data_bytes) {
+        range.logical_string_bytes = column.size_statistics.unencoded_byte_array_data_bytes;
+      } else if (column.type == format::Type::BYTE_ARRAY && !column.encodings.empty() &&
+                 std::ranges::all_of(column.encodings, [](auto e) {
+                   return e == format::Encoding::PLAIN || e == format::Encoding::RLE ||
+                          e == format::Encoding::BIT_PACKED || e == format::Encoding::DELTA_LENGTH_BYTE_ARRAY;
+                 })) {
+        // Literal and delta-length pages store every byte. Dictionary IDs and
+        // delta prefixes can expand beyond the uncompressed page size.
+        range.logical_string_bytes = column.total_uncompressed_size;
+      }
+      if (encrypted || !column.__isset.statistics || column.num_values != group.num_rows) continue;
       const auto& stats = column.statistics;
       if (stats.__isset.null_count && stats.null_count >= 0 && stats.null_count <= group.num_rows)
         range.null_count = stats.null_count;

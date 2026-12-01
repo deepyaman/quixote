@@ -14,6 +14,8 @@
 #include "pipeline.h"
 #include "query.h"
 #include "quixote/error.h"
+#define ZSTD_STATIC_LINKING_ONLY
+#include <zstd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -349,6 +351,56 @@ class Plan final : public ScanPlan {
     return observed;
   }
   const Schema& schema() const override { return metadata.schema; }
+  std::optional<SinkProducerBound> SinkBound(const ScanProjection& projection, size_t contexts,
+                                            uint64_t retained_rows, uint64_t cap) const override {
+    if (projection.filtering || coverage || reuse) return {};
+    uint64_t largest = 0, rows = 0, largest_pages = 0, smallest_group = UINT64_MAX;
+    WorkingBound variable(cap);
+    for (const auto& group : metadata.groups) {
+      if (!group.rows) continue;
+      rows += group.rows;
+      smallest_group = std::min<uint64_t>(smallest_group, group.rows);
+      WorkingBound bytes(cap), pages(cap);
+      for (size_t i : projection.outputs) {
+        const auto& column = group.columns[i];
+        if (column.external || column.encrypted || !column.supported_encoding ||
+            column.values != group.rows || column.length < 0 || column.uncompressed_bytes < 0 ||
+            column.codec == Codec::Unsupported) return {};
+        // A dictionary, current page, read-ahead window and pending replacement
+        // can coexist. A published batch can also lease its entire input page.
+        pages.Add(column.length, 4);
+        pages.Add(column.uncompressed_bytes, 4);
+        if (metadata.schema.fields[i].type.has_byte_offsets()) {
+          if (column.logical_string_bytes < 0) return {};
+          variable.Add(column.logical_string_bytes);
+          bytes.Add(column.logical_string_bytes, 3);
+          // Dictionary entries each occupy at least a four-byte PLAIN length.
+          bytes.Add(column.uncompressed_bytes / 4, 3 * sizeof(StringValue) + sizeof(int32_t));
+          bytes.Add(group.rows, sizeof(StringValue) + 6 * sizeof(int32_t) + 2);
+        } else {
+          // Two published/active batches and the decoder's replacement.
+          bytes.Add(std::min<int64_t>(32768, group.rows), 3 * (sizeof(Int128) + 1));
+        }
+        if (column.codec == Codec::Gzip) bytes.Add(2, sizeof(parquet_gzip::Decoder));
+        bytes.Add(3, sizeof(ColumnCursor) + 2 * sizeof(Column));
+      }
+      bytes.Add(pages.bytes());
+      largest = std::max(largest, bytes.bytes());
+      largest_pages = std::max(largest_pages, pages.bytes());
+      if (largest == cap || variable.bytes() == cap) return {};
+    }
+    WorkingBound total(cap);
+    // One decoder per context. Its scratch and level buffers survive group changes.
+    total.Add(contexts, ZSTD_estimateDCtxSize() + 32768 * (sizeof(int16_t) + 3 * sizeof(uint32_t)));
+    // A worker may have published an older group before opening its next one.
+    total.Add(contexts, largest);
+    total.Add(contexts + 1, largest);
+    // An ordered projection can straddle a partial group at either end.
+    // Count complete page backings even when the sink retains just one row.
+    total.Add(std::min<uint64_t>(metadata.groups.size(), retained_rows / smallest_group + 2), largest_pages);
+    if (total.bytes() == cap || variable.bytes() == cap) return {};
+    return SinkProducerBound{total.bytes(), rows, variable.bytes()};
+  }
   uint64_t ReductionWorkingBytes(const ScanProjection& projection, std::size_t contexts,
                                  uint64_t cap) const override {
     const auto& eager = projection.filtering ? projection.filters : projection.outputs;

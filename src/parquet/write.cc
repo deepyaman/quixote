@@ -466,6 +466,37 @@ class ColumnEncoder {
   std::size_t slice_index_ = 0;
 };
 
+uint64_t EncoderAllowance(const ParquetWriteOptions& options) {
+  // Per-page dictionary nodes, value views, levels and length streams plus
+  // the compressor workspace. Raw string bytes are counted from their spans.
+  return uint64_t(options.page_rows) * 160 + (1u << 20);
+}
+
+// Extra contexts and codec buffers can outlive the first group. Admit them
+// only if the grant covers the largest possible later group and the final
+// footer, even when the first projected batch contains only short values.
+uint64_t WriterWorkingBytes(const Schema& schema, const ParquetWriteOptions& options,
+                            const SinkProducerBound& input, size_t workers, uint64_t limit) {
+  const uint64_t rows = std::min<uint64_t>(input.rows, options.row_group_rows);
+  const uint64_t groups = input.rows ? (input.rows - 1) / options.row_group_rows + 1 : 0;
+  const uint64_t pages = (rows + options.page_rows - 1) / options.page_rows;
+  WorkingBound total(limit);
+  total.Add(workers, EncoderAllowance(options) + sizeof(ExecutionContext) + sizeof(ColumnEncoder));
+  total.Add(input.variable_bytes, 32); // payload trials, retained min/max and footer copies
+  total.Add(rows, 4 * sizeof(Slice));
+  for (const auto& field : schema.fields) {
+    const auto width = field.type.has_byte_offsets() ? sizeof(int32_t) : (ValueBitWidth(field.type) + 7) / 8;
+    total.Add(rows, 24 * width + 4 * sizeof(Column)); // two groups and their borrowed batch descriptors
+    total.Add(pages, 512);
+    WorkingBound footer(limit);
+    footer.Add(4, sizeof(ColumnSummary) + 256);
+    footer.Add(4, field.name.size());
+    total.Add(groups, footer.bytes());
+    total.Add(footer.bytes());
+  }
+  return total.bytes();
+}
+
 class Writer final : public QuerySink {
  public:
   Writer(std::shared_ptr<BudgetResource> resource, std::shared_ptr<BudgetState> budget, Schema schema,
@@ -474,7 +505,7 @@ class Writer final : public QuerySink {
         file_(std::move(file)), options_(options),
         groups_{Group(resource_.get()), Group(resource_.get())},
         group_rows_(resource_.get()), summaries_(resource_.get()),
-        encoders_(HasHeadroom(preparations) ? preparations : 1, resource_.get()) {}
+        encoders_(EncoderCount(preparations), resource_.get()) {}
 
   InvokeResult Prepare(QueryState& query, OutputState& output, std::size_t index) override {
     if (cancelled_) return InvokeResult::Cancelled;
@@ -486,32 +517,43 @@ class Writer final : public QuerySink {
     // every encoded column, including its borrowed statistics, has moved to I/O.
     if (!eof_ && sealed_ < 2 && (!sealed_ || groups_[front_].overlap)) {
       auto& group = groups_[(front_ + sealed_) % 2];
-      bool pulled = false;
-      if (!carry_) {
+      bool pulled = false, consumed = false;
+      {
         std::lock_guard output_lock(output.mutex);
-        if (output.batch) {
-          carry_ = std::move(output.batch);
-          output.batch.reset();
-          pulled = true;
+        const auto& batch = carry_ ? carry_ : output.batch;
+        if (batch) {
+          const auto begin = carry_ ? carry_offset_ : 0;
+          const auto count = std::min<uint64_t>(options_.row_group_rows - group.rows, batch->num_rows() - begin);
+          const auto bytes = output.producer_bound ? SliceBytes(*batch, begin, count) : 0;
+          // Clearing the slot lets every producer context run. Price both the
+          // waiting slice and future producer work before making that irreversible.
+          if (!sealed_ || CanOverlap(output.producer_bound->working_bytes, group, bytes)) {
+            if (!carry_) {
+              carry_ = std::move(output.batch);
+              output.batch.reset();
+              pulled = true;
+            }
+            consumed = true;
+            if (count) group.slices.push_back({*carry_, begin, count});
+            group.rows += count;
+            group.bytes += std::min(bytes, budget_->limit - group.bytes);
+            carry_offset_ = begin + count;
+            if (carry_offset_ == carry_->num_rows()) { carry_.reset(); carry_offset_ = 0; }
+          } else {
+            groups_[front_].overlap = false;
+          }
         } else eof_ = output.finished;
       }
-      const bool consumed = carry_.has_value();
-      if (consumed) {
-        const auto count = std::min<uint64_t>(options_.row_group_rows - group.rows,
-                                               carry_->num_rows() - carry_offset_);
-        if (count) group.slices.push_back({*carry_, carry_offset_, count});
-        group.rows += count;
-        carry_offset_ += count;
-        if (carry_offset_ == carry_->num_rows()) { carry_.reset(); carry_offset_ = 0; }
-      }
       if (group.rows == options_.row_group_rows || (eof_ && group.rows)) {
+        group.overlap = encoders_.size() > 1 && output.producer_bound &&
+                        CanOverlap(output.producer_bound->working_bytes, group, 0);
         ++sealed_;
-        group.overlap = encoders_.size() > 1 && HasHeadroom(encoders_.size(), &group);
         lock.unlock(); query.Wake(); return InvokeResult::Ready;
       }
       if (consumed || eof_) {
+        const bool wake = pulled || eof_;
         lock.unlock();
-        if (pulled || eof_) query.Wake();
+        if (wake) query.Wake();
         return InvokeResult::Ready;
       }
     }
@@ -573,7 +615,7 @@ class Writer final : public QuerySink {
           auto& group = groups_[front_];
           group_rows_.push_back(group.rows);
           group.slices.clear();
-          group.rows = group.claimed = next_write_ = 0;
+          group.rows = group.bytes = group.claimed = next_write_ = 0;
           --sealed_;
           if (groups_[1 - front_].rows) front_ = 1 - front_;
         }
@@ -593,38 +635,50 @@ class Writer final : public QuerySink {
   struct Group {
     explicit Group(std::pmr::memory_resource* resource) : slices(resource) {}
     std::pmr::vector<Slice> slices;
-    uint64_t rows = 0;
+    uint64_t rows = 0, bytes = 0;
     size_t claimed = 0;
     bool overlap = false;
   };
-  bool HasHeadroom(size_t preparations, const Group* group = nullptr) const {
+  size_t EncoderCount(size_t preparations) const {
+    std::lock_guard lock(budget_->ledger->mutex);
+    const auto remaining = budget_->reservation - budget_->used;
+    const auto affordable = remaining / EncoderAllowance(options_);
+    if (remaining / 3 >= budget_->used && affordable >= preparations) return preparations;
+    // Columns in one group can still encode in parallel at an intermediate grant.
+    return std::clamp<uint64_t>(affordable, 1, std::min(preparations, schema_.fields.size()));
+  }
+  uint64_t SliceBytes(const Batch& batch, uint64_t begin, uint64_t count) const {
+    if (!count) return 0;
     WorkingBound payload(budget_->limit);
-    if (group) {
-      for (size_t i = 0; i < schema_.fields.size(); ++i) {
-        const auto type = schema_.fields[i].type;
-        if (type.has_byte_offsets()) {
-          // Arrow input can be foreign to Q. Count the actual span, including
-          // large strings in a later group, before assigning speculative work.
-          for (const auto& slice : group->slices) {
-            const auto& column = Columns(slice.batch)[i];
-            const auto first = column.offset + slice.begin;
-            payload.Add(StringOffset(column.offsets, first + slice.count) - StringOffset(column.offsets, first));
-          }
-          payload.Add(group->rows, sizeof(int32_t));
-        } else {
-          payload.Add(group->rows, (ValueBitWidth(type) + 7) / 8);
-        }
+    for (size_t i = 0; i < schema_.fields.size(); ++i) {
+      const auto type = schema_.fields[i].type;
+      if (type.has_byte_offsets()) {
+        const auto& column = Columns(batch)[i];
+        const auto first = column.offset + begin;
+        payload.Add(StringOffset(column.offsets, first + count) - StringOffset(column.offsets, first));
+        payload.Add(count, sizeof(int32_t));
+      } else {
+        payload.Add(count, (ValueBitWidth(type) + 7) / 8);
       }
     }
+    return payload.bytes();
+  }
+  bool CanOverlap(uint64_t producer_bytes, const Group& group, uint64_t incoming) const {
+    WorkingBound need(budget_->limit);
+    need.Add(producer_bytes);
+    // Include concurrent replacements of raw, compressed, dictionary and
+    // completed chunks for both groups, plus the metadata and slice vectors.
+    need.Add(group.bytes, 12);
+    need.Add(incoming, 12);
+    if (sealed_ && &group != &groups_[front_]) need.Add(groups_[front_].bytes, 12);
+    need.Add(encoders_.size(), EncoderAllowance(options_));
+    const uint64_t pages = (uint64_t(options_.row_group_rows) + options_.page_rows - 1) / options_.page_rows;
+    need.Add(schema_.fields.size(), pages * 512 + 4 * sizeof(ColumnSummary));
+    need.Add(summaries_.size(), 2 * sizeof(ColumnSummary));
+    need.Add(group_rows_.size() + 2, 2 * sizeof(int64_t));
+    need.Add(group.slices.size() + 1, 2 * sizeof(Slice));
     std::lock_guard lock(budget_->ledger->mutex);
-    // Leave headroom for input read-ahead, codec scratch, and the chunks
-    // already in flight. Keep small grants on the single-group path.
-    const auto remaining = budget_->reservation - budget_->used;
-    const uint64_t scratch = uint64_t(options_.page_rows) * 64 + (1u << 20);
-    // During growth each group may hold raw, encoded and chunk buffers
-    // alongside the replacement allocation. Allow this for both groups.
-    return remaining / 8 >= payload.bytes() && remaining / 3 >= budget_->used &&
-           remaining / preparations >= scratch;
+    return need.bytes() < budget_->reservation - budget_->used;
   }
   std::shared_ptr<Chunk> TakeChunk(ByteBuffer& bytes, bool final) {
     if (bytes.size() > uint64_t(INT64_MAX - offset_))
@@ -665,7 +719,10 @@ SinkExecution StartWrite(const Query& query, std::shared_ptr<WriteFile> file,
   return QueryAccess::StartSink(query, [file = std::move(file), options](const Schema& schema, std::shared_ptr<QueryBudget> budget, std::size_t preparations) {
     auto resource = std::make_shared<BudgetResource>(budget);
     return std::allocate_shared<Writer>(ResourceAllocator<Writer>(resource), resource, budget->state(), schema, file, options, preparations);
-  }, schema.fields.size() * 2, execution);
+  }, schema.fields.size(), execution, {schema.fields.size() * 2, uint64_t(options.row_group_rows) * 2,
+      [&schema, options](const SinkProducerBound& input, size_t workers, uint64_t limit) {
+        return WriterWorkingBytes(schema, options, input, workers, limit);
+      }});
 }
 }  // namespace quixote::detail::parquet_write
 

@@ -74,6 +74,10 @@ class ScanState {
   virtual void EnableAdaptiveIO() {}
 #endif
 };
+struct SinkProducerBound {
+  uint64_t working_bytes = 0, rows = 0, variable_bytes = 0;
+};
+
 class ScanPlan {
  public:
   virtual ~ScanPlan() = default;
@@ -97,6 +101,12 @@ class ScanPlan {
   // to every delivered row for this binding. An exact bitmap can settle a
   // single-key semi join when the scan enforces it.
   virtual bool NeedsRuntimeFilter(size_t, const RuntimeFilter&) const { return false; }
+  // Bound all producer contexts, ordered output slots and pages leased by a
+  // contiguous sink window. Logical output sizes also cover later groups.
+  virtual std::optional<SinkProducerBound> SinkBound(const ScanProjection&, size_t, uint64_t retained_rows,
+                                                    uint64_t cap) const {
+    return {};
+  }
   // Complete charged scan storage, including Open. cap means no certificate.
   virtual uint64_t ReductionWorkingBytes(const ScanProjection&, std::size_t contexts,
                                          uint64_t cap) const { return cap; }
