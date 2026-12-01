@@ -1257,7 +1257,6 @@ void GroupState::MergePartials(const Batch& batch) {
   GroupState partial(resource_, plan, resource_);
   partial.accumulators_.resize(aggregate_count_);
   partial.decimal_sums_.resize(decimal_count_);
-  partial.extrema.resize(aggregate_count_);
   const StringColumnView records(Columns(batch)[0]);
   scratch.keys.resize(key_count_);
   scratch.valid.resize(key_count_);
@@ -1289,8 +1288,12 @@ void GroupState::MergePartials(const Batch& batch) {
       auto& acc = partial.accumulators_[c];
       acc = Take<Accumulator>(record);
       if (expr.type.has_byte_offsets() && acc.count) {
-        partial.extrema[c].assign(TakeText(record));
-        acc.sum = c;
+        // Compare the frame's bytes directly with the current winner. Only
+        // the winning value needs owned storage while the frame is live.
+        auto& target = accumulators_[id * aggregate_count_ + c];
+        AccumulateExtended(expr, Vector{.string_literal = TakeText(record)}, 0, target, nullptr, extrema);
+        target.count += acc.count - 1;
+        acc.count = 0;  // Already merged, including the other contributing rows.
       }
       if (WideAggregate(expr)) partial.Decimal(0, c) = Take<DecimalSum>(record);
     }

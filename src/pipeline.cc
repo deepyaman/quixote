@@ -79,10 +79,28 @@ uint64_t ReductionWorkingBytes(const BoundPlan& plan, uint64_t scan_bytes,
   return total.bytes();
 }
 
-// Interned keys live until their context is merged or published. Charge them
-// in chunks, while resizable group buffers release capacity as they grow.
+// Pool small interned strings and map nodes. An oversized key must not set
+// the arena's next chunk size when the map then allocates a small node.
+class GroupKeyStorage final : public std::pmr::memory_resource {
+ public:
+  explicit GroupKeyStorage(std::pmr::memory_resource* upstream) : arena_(upstream) {}
+
+ private:
+  std::pmr::memory_resource* ResourceFor(size_t bytes) {
+    return bytes >= 4096 ? arena_.upstream_resource() : &arena_;
+  }
+  void* do_allocate(size_t bytes, size_t alignment) override {
+    return ResourceFor(bytes)->allocate(bytes, alignment);
+  }
+  void do_deallocate(void* p, size_t bytes, size_t alignment) override {
+    ResourceFor(bytes)->deallocate(p, bytes, alignment);
+  }
+  bool do_is_equal(const memory_resource& other) const noexcept override { return this == &other; }
+  std::pmr::monotonic_buffer_resource arena_;
+};
+
 struct GroupContext {
-  std::optional<std::pmr::monotonic_buffer_resource> key_storage;
+  std::optional<GroupKeyStorage> key_storage;
   std::optional<GroupState> state;
   size_t readers = 0;
   bool last_slice_claimed = false;
@@ -1200,8 +1218,18 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         if (spill.splitting) {
           spill.Write(query, budget_, spill.partitions, frame, level, resource_.get());
         } else {
-          group.state->MergePartials(frame);
-          if (GroupMemoryPressure() && group.state->size() > 1) {
+          bool split;
+          const bool can_split = group.state->size() || frame.num_rows() > 1;
+          try {
+            group.state->MergePartials(frame);
+            split = GroupMemoryPressure() && group.state->size() > 1;
+          } catch (const EngineError& error) {
+            // An oversized row can exhaust the budget before the pressure
+            // check. A single row in an empty table cannot be split further.
+            if (error.code() != ErrorCode::ResourceLimit || !can_split || level >= 16) throw;
+            split = true;
+          }
+          if (split) {
             if (level >= 16)
               throw EngineError(ErrorCode::ResourceLimit, "group partition exceeds working memory");
             // Replay the parent from its first frame. This avoids serializing
