@@ -1475,7 +1475,7 @@ void SetOperationSpill() {
   const Schema schema{{{"x", Type::Int64, false}}};
   auto directory = (std::filesystem::temp_directory_path() / "quixote-set-test-XXXXXX").string();
   CHECK(mkdtemp(directory.data()));
-  auto runtime = MakeTestRuntime({1, 1, 16 << 20, directory});
+  auto runtime = MakeTestRuntime({1, 1, 16 << 20, std::filesystem::canonical(directory)});
   Session session(runtime, 4 << 20);
   std::vector<Cell> values(100000);
   for (size_t i = 0; i < values.size(); ++i) values[i] = i;
