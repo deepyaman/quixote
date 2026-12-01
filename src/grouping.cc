@@ -28,7 +28,7 @@ GroupState::GroupState(std::pmr::memory_resource* resource, const BoundPlan& pla
       accumulators_(resource),
       hashes_(resource),
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-      slots_(resource), distinct_bits_(resource), dense_counts_(resource), count_carries_(resource), packed_rows_(resource),
+      slots_(resource), distinct_bits_(resource), dense_counts_(resource), count_carries_(resource), packed_rows_(resource), ranges_(resource), intern_cache_(resource),
 #endif
       decimal_indices_(resource),
       decimal_sums_(resource) {
@@ -202,9 +202,15 @@ struct IntegerKeyLanes {
 
 // Work on a small tile of physical columns. A join often repeats a string
 // for several adjacent matches; its interned ID is reusable within the tile.
-template <size_t N, bool DeferDistinct = false>
+struct ProbeTuple {
+  uint32_t operator()(GroupState& group, std::span<const int64_t> key,
+                      std::span<const uint8_t> valid, uint64_t hash) const {
+    return group.FindOrInsert(key, valid, hash);
+  }
+};
+template <size_t N, bool DeferDistinct = false, typename MapTuple = ProbeTuple>
 bool MapColumnTuple(GroupState& group, std::span<const Column> input, uint64_t begin,
-                    uint64_t count, Selection selection, size_t row_limit = 0) {
+                    uint64_t count, Selection selection, size_t row_limit = 0, MapTuple map = {}) {
   const auto& exprs = group.plan.keys;
   for (const auto& key : exprs) {
     if (key->op != Op::Column || (!key->type.has_byte_offsets() && key->type != Type::Int32 &&
@@ -237,7 +243,7 @@ bool MapColumnTuple(GroupState& group, std::span<const Column> input, uint64_t b
           present = text.has_value();
           if (present) {
             if (text != previous) {
-              previous_id = group.strings.Intern(*text);
+              previous_id = group.InternKey(*text);
               previous = text;
             }
             value = previous_id;
@@ -274,7 +280,7 @@ bool MapColumnTuple(GroupState& group, std::span<const Column> input, uint64_t b
       for (size_t r = i; r < n; ++r) hashes[r] = hash_row(r);
     }
     for (; i < n; ++i) {
-      const auto id = group.FindOrInsert(keys[i], valid[i], hashes[i]);
+      const auto id = map(group, keys[i], valid[i], hashes[i]);
       if constexpr (!DeferDistinct) group.scratch.ids[first + i] = id;
     }
   }
@@ -364,10 +370,114 @@ bool GroupState::AccumulateDense(std::span<const Column> input, uint64_t begin, 
   return expr.type == Type::Int64 ? visit.template operator()<int64_t>() : visit.template operator()<int32_t>();
 }
 
+// Keep a bounded cache of dictionary IDs. Verify the bytes on every hit:
+// different values can select the same slot and the caller owns the input.
+int64_t GroupState::InternKey(std::string_view text) {
+  const auto hash = std::hash<std::string_view>{}(text);
+  if (!intern_cache_.empty()) {
+    const auto entry = intern_cache_[hash & (intern_cache_.size() - 1)];
+    if (entry && strings.Get(entry - 1) == text) return entry - 1;
+  }
+  const auto id = strings.Intern(text);
+  if (id >= 16 && size_t(id) >= intern_cache_.size() / 2 && intern_cache_.size() < 131072)
+    intern_cache_.resize(std::max<size_t>(64, intern_cache_.size() * 2));
+  if (!intern_cache_.empty() && id < UINT32_MAX)
+    intern_cache_[hash & (intern_cache_.size() - 1)] = static_cast<uint32_t>(id + 1);
+  return id;
+}
+
 bool GroupState::MapFixedKeys(std::span<const Column> input, uint64_t begin, uint64_t count,
                               Selection selection) {
-  if (key_count_ == 3) return MapColumnTuple<3>(*this, input, begin, count, selection);
-  if (key_count_ == 4) return MapColumnTuple<4>(*this, input, begin, count, selection);
+  if (key_count_ == 3 || key_count_ == 4) {
+    const auto before = size();
+    auto map = [&](auto probe) {
+      return key_count_ == 3 ? MapColumnTuple<3>(*this, input, begin, count, selection, 0, probe) :
+                               MapColumnTuple<4>(*this, input, begin, count, selection, 0, probe);
+    };
+    const auto& prefix = *plan.keys.front();
+    const auto rows = selection ? selection->size() : count;
+    // A stream of tiny independent morsels would spend more on descriptors
+    // than it saves in probes. Release them and keep using the normal index.
+    if (ranges_.size() > 16 + before / 64)
+      std::pmr::vector<KeyRange>(resource_).swap(ranges_);
+    const bool mixed = (!before || !ranges_.empty()) && prefix.op == Op::Column &&
+        (prefix.type == Type::Int32 || prefix.type == Type::Date32 || prefix.type == Type::Int64) &&
+        std::ranges::any_of(plan.keys, [](const auto& k) { return k->type.has_byte_offsets(); });
+    // A sorted morsel can append groups without building a hash table when
+    // its interior misses all previous ranges. At a shared endpoint, also
+    // check the other morsel's suffixes. A disorderly batch builds the usual
+    // lookup from canonical hashes already stored alongside the groups.
+    if (mixed && slots_.empty() && rows && !input[prefix.column].validity.size()) {
+      const auto& col = input[prefix.column];
+      const IntegerKeyLanes lanes{col.values.data(), reinterpret_cast<const uint8_t*>(col.validity.data()),
+                                  col.offset + begin, prefix.type == Type::Int64 ? 8u : 4u};
+      auto row_at = [&](size_t i) { return selection ? size_t((*selection)[i]) : i; };
+      auto read = [&](size_t r) { return lanes.width == 8 ? lanes.Read<int64_t>(r) : lanes.Read<int32_t>(r); };
+      const int64_t low = read(row_at(0)), high = read(row_at(rows - 1));
+      // Ranges are sorted by both endpoints. Single-prefix batches can
+      // sit between two wider ranges or add suffixes to an existing point.
+      auto first = std::lower_bound(ranges_.begin(), ranges_.end(), low,
+          [](const KeyRange& r, int64_t key) { return r.high < key; });
+      auto next = first;
+      std::array<uint32_t, 64> neighbors;
+      size_t neighbor_count = 0;
+      bool ordered = low <= high && ranges_.end() - first <= 64;
+      for (auto it = first; ordered && it != ranges_.end() && it->low <= high; ++it) {
+        const auto point = std::max(low, it->low);
+        if (point != std::min(high, it->high) || (point != low && point != high) ||
+            (point != it->low && point != it->high)) {
+          ordered = false;
+          break;
+        }
+        if (std::pair(it->low, it->high) <= std::pair(low, high)) next = std::next(it);
+        size_t id = point == it->low ? it->begin : it->end;
+        for (size_t n = 0; n < it->end - it->begin; ++n) {
+          const size_t row = point == it->low ? id++ : --id;
+          if (Key(row)[0] != point) break;
+          if (neighbor_count == neighbors.size()) { ordered = false; break; }
+          neighbors[neighbor_count++] = static_cast<uint32_t>(row);
+        }
+      }
+      int64_t previous = low;
+      size_t repeat = 0;
+      for (size_t i = 0; ordered && i < rows; ++i) {
+        const auto r = row_at(i);
+        const auto value = read(r);
+        repeat = value == previous ? repeat + 1 : 1;
+        ordered = value >= previous && repeat <= 32;
+        previous = value;
+      }
+      if (ordered) {
+        auto append = [&](GroupState&, auto key, auto valid, uint64_t hash) -> uint32_t {
+          auto matches = [&](size_t id) {
+            return hashes_[id] == hash && std::ranges::equal(key, Key(id)) && std::ranges::equal(valid, Valid(id));
+          };
+          for (size_t i = size(); i > before && Key(i - 1)[0] == key[0]; --i)
+            if (matches(i - 1)) return static_cast<uint32_t>(i - 1);
+          if (neighbor_count && (key[0] == low || key[0] == high))
+            for (size_t i = 0; i < neighbor_count; ++i)
+              if (matches(neighbors[i])) return neighbors[i];
+          return Append(key, valid, hash);
+        };
+        if (!map(append)) return false;
+        if (before < size()) ranges_.insert(next, {low, high, before, size()});
+        return true;
+      }
+    }
+    const bool mapped = map(ProbeTuple{});
+    if (mapped && mixed && before < size()) {
+      // The hash path still inserts dense groups in first-seen order.
+      // A descending prefix invalidates the ordered publication shortcut.
+      for (size_t i = before + 1; i < size(); ++i) {
+        if (Key(i)[0] < Key(i - 1)[0]) {
+          std::pmr::vector<KeyRange>(resource_).swap(ranges_);
+          return true;
+        }
+      }
+      ranges_.push_back({Key(before)[0], Key(size() - 1)[0], before, size()});
+    }
+    return mapped;
+  }
   if (key_count_ > 2) return false;
   std::array<IntegerKeyLanes, 2> lanes;
   for (size_t c = 0; c < key_count_; ++c) {
@@ -826,13 +936,19 @@ uint32_t GroupState::Insert(std::span<const int64_t> key, std::span<const uint8_
     slot = hash & (slots_.size() - 1);
     while (slots_[slot]) slot = (slot + 1) & (slots_.size() - 1);
   }
+  const auto id = Append(key, valid, hash);
+  slots_[slot] = id + 1;
+  return id;
+}
+
+uint32_t GroupState::Append(std::span<const int64_t> key, std::span<const uint8_t> valid, uint64_t hash) {
+  if (hashes_.size() == UINT32_MAX) throw EngineError(ErrorCode::ResourceLimit, "too many groups");
   const auto id = static_cast<uint32_t>(hashes_.size());
   keys_.insert(keys_.end(), key.begin(), key.end());
   valid_.insert(valid_.end(), valid.begin(), valid.end());
   if (aggregate_count_) accumulators_.resize(CheckedSize(std::size_t(id) + 1, aggregate_count_));
   if (decimal_count_) decimal_sums_.resize(CheckedSize(std::size_t(id) + 1, decimal_count_));
   hashes_.push_back(hash);
-  slots_[slot] = id + 1;
   return id;
 }
 #endif
@@ -939,6 +1055,13 @@ void GroupState::Partition(std::size_t begin, std::size_t count, Buckets& bucket
   std::array<uint32_t, 256> text_hashes;
   std::bitset<256> known;
   const auto width = prefix ? prefix : key_count_;
+  // A prefix count can have hundreds of destinations. Size each touched
+  // bucket once from the mean occupancy before appending its first row.
+  auto bucket_for = [&](uint32_t hash) -> auto& {
+    auto& bucket = buckets[hash % buckets.size()];
+    if (prefix && bucket.empty()) bucket.reserve(size() / buckets.size());
+    return bucket;
+  };
   auto partition_hash = [&](std::span<const int64_t> keys, std::span<const uint8_t> presence) {
     uint32_t hash = 0;
     for (size_t c = 0; c < width; ++c) {
@@ -967,7 +1090,7 @@ void GroupState::Partition(std::size_t begin, std::size_t count, Buckets& bucket
       // Keep nearby integer keys together for ordered inputs such as lineitem.
       hash = HashNumericGroupKey(Key(i)[0] >> 8, true);
     }
-    auto& bucket = buckets[hash % buckets.size()];
+    auto& bucket = bucket_for(hash);
     bucket.push_back(static_cast<uint32_t>(i));
     // Joined rows can have the same prefix and different distinct suffixes.
     // Source-local intern IDs are sufficient for this adjacent equality check.
@@ -989,7 +1112,7 @@ void GroupState::Partition(std::size_t begin, std::size_t count, Buckets& bucket
     for (size_t i = std::max(begin, hashes_.size()); i < begin + count;) {
       const auto word = packed_rows_[i - hashes_.size()];
       layout.Decode(word, std::span(keys).first(prefix), std::span(valid).first(prefix));
-      auto& bucket = buckets[partition_hash(keys, valid) % buckets.size()];
+      auto& bucket = bucket_for(partition_hash(keys, valid));
       do { bucket.push_back(static_cast<uint32_t>(i++)); }
       while (i < begin + count && (packed_rows_[i - hashes_.size()] >> suffix) == (word >> suffix));
     }
@@ -1373,6 +1496,8 @@ void GroupState::DropLookup() {
 #else
   std::pmr::vector<uint32_t>(resource_).swap(slots_);
   std::pmr::vector<uint64_t>(resource_).swap(distinct_bits_);
+  std::pmr::vector<KeyRange>(resource_).swap(ranges_);
+  std::pmr::vector<uint32_t>(resource_).swap(intern_cache_);
 #endif
   scratch = GroupScratch(resource_);
 }

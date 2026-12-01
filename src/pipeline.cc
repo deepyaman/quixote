@@ -289,9 +289,9 @@ struct ParallelGroupMerge {
   };
   struct Cursor { size_t source = 0, offset = 0; };
   ParallelGroupMerge(std::pmr::memory_resource* resource, const BoundPlan& plan,
-                     size_t inputs, size_t partitions, const BoundPlan* prefix)
+                     size_t inputs, size_t partitions, const BoundPlan* prefix, size_t packed_limit = 32768)
       : sources(resource), targets(partitions, resource), cursors(partitions, resource),
-        counts(resource), next_partition(inputs, resource) {
+        counts(resource), next_partition(inputs, resource), packed_limit(packed_limit) {
     std::iota(next_partition.begin(), next_partition.end(), size_t{0});
     sources.reserve(inputs);
     for (size_t i = 0; i < inputs; ++i) sources.emplace_back(resource, partitions);
@@ -326,7 +326,7 @@ struct ParallelGroupMerge {
     size_t remaining = 32768;
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
     if (!counts.empty() && cursor.source == 0 && cursor.offset == 0 &&
-        TryCountPacked(partition, groups, remaining)) cursor.source = groups.size();
+        TryCountPacked(partition, groups, packed_limit)) cursor.source = groups.size();
 #endif
     while (remaining && cursor.source < groups.size()) {
       const auto& rows = sources[cursor.source].buckets[partition];
@@ -363,6 +363,7 @@ struct ParallelGroupMerge {
   std::pmr::vector<Cursor> cursors;
   std::pmr::vector<GroupState> counts;
   std::pmr::vector<size_t> next_partition;
+  size_t packed_limit;
   size_t sources_done = 0, targets_done = 0;
 };
 
@@ -990,6 +991,69 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   };
 
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+  // Group IDs are dense in insertion order. A morsel whose integer prefix
+  // range misses every other morsel can publish its new groups directly.
+  // Reconcile the small overlapping portion through the ordinary tuple merge.
+  bool PrepareRangeGroups(size_t rows) {
+    if (std::ranges::any_of(plan_->values, [](const auto& value) {
+          return value->left && value->left->type == Type::Float64;
+        })) return false;
+    struct Range { GroupState::KeyRange keys; size_t source, begin, end; };
+    std::pmr::vector<Range> ranges(resource_.get());
+    for (size_t i = 0; i < groups_.size(); ++i) {
+      const auto& state = *groups_[i].state;
+      if (!state.size()) continue;
+      auto recorded = state.KeyRanges();
+      if (recorded.empty()) return false;
+      size_t covered = 0;
+      for (auto keys : recorded) {
+        covered += keys.end - keys.begin;
+        if (keys.end != keys.begin) ranges.push_back({keys, i, keys.begin, keys.end});
+      }
+      if (covered != state.size()) return false;
+    }
+    std::ranges::sort(ranges, {}, [](const Range& r) { return std::pair(r.keys.low, r.keys.high); });
+    // Check all intersections before modifying partials. Bound the synchronous
+    // boundary merge, including sequences of single-prefix morsels.
+    size_t contested = 0;
+    for (size_t i = 0; i < ranges.size(); ++i) {
+      auto& [keys, source, begin, end] = ranges[i];
+      if (i && ranges[i - 1].keys.high > keys.low) return false;
+      const auto& state = *groups_[source].state;
+      if (i && ranges[i - 1].keys.high == keys.low)
+        while (begin < end && state.Key(begin)[0] == keys.low) ++begin;
+      if (i + 1 < ranges.size() && ranges[i + 1].keys.low == keys.high)
+        while (end > begin && state.Key(end - 1)[0] == keys.high) --end;
+      contested += (begin - keys.begin) + (keys.end - end);
+      if (contested > std::min<size_t>(32768, rows / 32)) return false;
+    }
+    for (auto& source : groups_) source.state->DropLookup();
+    boundary_groups_ = std::allocate_shared<GroupContext>(ResourceAllocator<GroupContext>(resource_));
+    boundary_groups_->Init(resource_.get(), *plan_);
+    auto& boundary = *boundary_groups_->state;
+    size_t pending = 0;
+    for (size_t i = 0; i < ranges.size(); ++i) {
+      const auto& [keys, source, begin, end] = ranges[i];
+      const auto& state = *groups_[source].state;
+      const bool right = i + 1 < ranges.size() && ranges[i + 1].keys.low == keys.high;
+      boundary.Merge(state, keys.begin, begin - keys.begin);
+      if (i && ranges[i - 1].keys.high == keys.low && (!right || keys.low != keys.high)) {
+        if (pending < boundary.size()) group_slices_.push_back({groups_.size(), pending, boundary.size(), false});
+        pending = boundary.size();
+      }
+      if (begin < end) group_slices_.push_back({source, begin, end, false});
+      if (right) boundary.Merge(state, end, keys.end - end);
+    }
+    std::pmr::vector<uint8_t> seen(groups_.size() + 1, resource_.get());
+    for (auto it = group_slices_.rbegin(); it != group_slices_.rend(); ++it) {
+      it->last = !seen[it->source];
+      seen[it->source] = 1;
+    }
+    std::reverse(group_slices_.begin(), group_slices_.end());
+    parallel_output_ = merged_ = true;
+    return true;
+  }
+
   // Plan contiguous output slices without copying the group payloads. Abort
   // before combining any rows if interleaved ranges would make tiny batches.
   bool PrepareOrderedGroups(size_t to_merge) {
@@ -1073,13 +1137,17 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     }
     for (auto& group : groups_) group.state->MaterializeDistinct();
     if (!prefix_ && (to_merge == 0 || (to_merge >= 32768 && PrepareOrderedGroups(to_merge)))) return;
+    if (!prefix_ && to_merge >= 32768 && PrepareRangeGroups(to_merge + destination.size())) return;
     for (auto& group : groups_) group.state->ExpandOrderedSums();
 #endif
     if (prefix_) {
       const auto rows = to_merge + groups_[largest].state->size();
+      // Larger cache-resident sorts amortize per-partition dictionaries and
+      // output batches. Keep the smaller sort buffers for tight budgets.
+      const size_t target_rows = budget_->state()->limit / groups_.size() >= (64u << 20) ? 49152 : 16384;
       const auto partitions = std::max(std::min<size_t>({8, groups_.size(), 1 + to_merge / 4096}),
-                                       std::min<size_t>(2048, 1 + rows / 16384));
-      parallel_merge_.emplace(resource_.get(), *plan_, groups_.size(), partitions, prefix_.get());
+                                       std::min<size_t>(2048, 1 + rows / target_rows));
+      parallel_merge_.emplace(resource_.get(), *plan_, groups_.size(), partitions, prefix_.get(), 2 * target_rows);
     } else if (to_merge >= 32768) {
       // Size destinations independently of the 32K scheduling quantum. A
       // moderate merge can already keep several destination workers busy.
@@ -1143,7 +1211,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       return InvokeResult::Ready;
     }
     auto& slice = group_slices_.back();
-    auto& source = groups_[slice.source];
+    auto& source = slice.source == groups_.size() ? *boundary_groups_ : groups_[slice.source];
     const auto begin = slice.begin;
     const auto count = std::min<size_t>(32768, slice.end - begin);
     slice.begin += count;
@@ -1499,6 +1567,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   std::pmr::vector<Local> locals_;
   std::shared_ptr<GroupSpill> spill_;
   std::pmr::vector<GroupContext> groups_;
+  std::shared_ptr<GroupContext> boundary_groups_;
   std::pmr::vector<GroupSlice> group_slices_{resource_.get()};
   std::optional<std::size_t> merge_target_;
   std::size_t merge_source_ = 0, merge_offset_ = 0, group_output_ = 0;

@@ -123,6 +123,9 @@ class GroupState {
   Batch EmitDistinct(const std::shared_ptr<QueryBudget>&, size_t begin, size_t words) const;
   size_t DistinctWords() const { return distinct_bits_.size(); }
   void MergeDistinctWords(const GroupState&, size_t begin, size_t count);
+  int64_t InternKey(std::string_view text);
+  struct KeyRange { int64_t low, high; size_t begin, end; };
+  std::span<const KeyRange> KeyRanges() const { return ranges_; }
   bool MapFixedKeys(std::span<const Column>, uint64_t begin, uint64_t count, Selection);
   bool MapBytePairs(std::span<const Column>, uint64_t begin, uint64_t count, Selection);
 #endif
@@ -172,6 +175,7 @@ class GroupState {
   std::optional<Lookup> lookup_;
 #else
   uint32_t Insert(std::span<const int64_t>, std::span<const uint8_t>, uint64_t hash, std::size_t slot);
+  uint32_t Append(std::span<const int64_t>, std::span<const uint8_t>, uint64_t hash);
   void Grow();
 #endif
   std::pmr::memory_resource* resource_;
@@ -197,6 +201,8 @@ class GroupState {
   // Deferred distinct tuples follow the indexed rows in Partition and Merge.
   std::pmr::vector<uint64_t> packed_rows_;
   bool compact_sums_ = false;
+  std::pmr::vector<KeyRange> ranges_;
+  std::pmr::vector<uint32_t> intern_cache_;
 #endif
   std::pmr::vector<std::size_t> decimal_indices_;
   std::pmr::vector<DecimalSum> decimal_sums_;

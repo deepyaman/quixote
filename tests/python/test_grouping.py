@@ -868,3 +868,110 @@ def test_external_narrow_decimal_sums_merge_mixed_width_partials(tmp_path):
         assert stats["peak_working_bytes"] <= 4 * 2**20
         assert stats["spilled_bytes"] == 0 < stats["total_spilled_bytes"]
         assert list(runs.iterdir()) == []
+
+
+@pytest.mark.parametrize("limit", ["4 MiB", "14 MiB", "24 MiB", "128 MiB"])
+def test_mixed_group_ranges_merge_overlaps_and_spill(spill_path, limit):
+    batches = []
+    expected = Counter()
+    # Disjoint interiors, shared endpoints, a shuffled overlapping range and a
+    # null prefix. Different suffixes at the same endpoint are distinct groups.
+    for block in [*range(80), 17]:
+        keys = list(range(block * 1024, (block + 1) * 1024 + 1))
+        if block == 17:
+            keys = keys[::2] + keys[1::2]
+        tuples = [(key if key % 10007 else None, key % 31,
+                   [None, "", "duplicate", "duplicate", "x" + str(key % 500)][key % 5]) for key in keys]
+        expected.update(tuples)
+        batches.append(pa.record_batch(dict(zip(("k", "n", "s"), zip(*tuples)))))
+    with qe.Runtime(cpu_threads=4, spill_directory=spill_path) as runtime, qe.Session(runtime) as session:
+        source = session.from_arrow(pa.Table.from_batches(batches))
+        result = pa.table(source.group_by("k", "n", "s").agg(qe.count_rows().alias("cnt"))
+                          .collect(memory_limit=limit))
+        assert rows(result) == Counter((*key, count) for key, count in expected.items())
+        stats = runtime.stats()
+        assert stats["spilled_bytes"] == stats["working_live_bytes"] == 0
+        if limit == "4 MiB":
+            assert stats["total_spilled_bytes"] > 0
+        assert list(spill_path.iterdir()) == []
+
+
+def test_mixed_group_repeated_oversized_key(spill_path):
+    text = "q" * ((1 << 20) + 1)
+    data = pa.record_batch({"k": [1, 1, 1, 1, 1], "n": [0] * 5, "s": [text, text, None, "", ""]})
+    with qe.Runtime(cpu_threads=2, spill_directory=spill_path) as runtime, qe.Session(runtime) as session:
+        result = session.from_arrow(data).group_by("k", "n", "s").agg(qe.count_rows()).collect(memory_limit="14 MiB")
+        assert rows(pa.table(result)) == Counter([(1, 0, text, 2), (1, 0, None, 1), (1, 0, "", 2)])
+        assert runtime.stats()["spilled_bytes"] == 0
+        assert list(spill_path.iterdir()) == []
+
+
+def test_mixed_groups_keep_colliding_dictionary_values_distinct():
+    # More distinct strings than memo slots guarantees slot collisions. Each
+    # name also recurs with the same numeric keys in reverse insertion order.
+    names = [f"repeated-prefix-{i}" for i in range(140000)]
+    chunks = [pa.record_batch({"k": [7] * len(names), "n": [0] * len(names), "s": values})
+              for values in (names, names[::-1])]
+    with qe.Runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        source = session.from_arrow(pa.Table.from_batches(chunks))
+        result = pa.table(source.group_by("k", "n", "s").agg(qe.count_rows().alias("nrows")).collect())
+        assert result.num_rows == len(names)
+        assert dict(zip(result["s"].to_pylist(), result["nrows"].to_pylist(), strict=True)) == dict.fromkeys(names, 2)
+        assert runtime.stats()["working_live_bytes"] == 0
+
+
+def test_sorted_mixed_groups_meet_at_both_endpoints():
+    # The middle batch arrives last. Both endpoints have an existing suffix
+    # and a new suffix. The final unsorted batch needs all prior groups.
+    batches = []
+    expected = Counter()
+    for first, end, suffixes in [(0, 100, ["a"]), (200, 300, ["b"]), (100, 200, ["a", "b", None]),
+                                 (10, 205, ["a"])]:
+        keys = list(range(first, end + 1))
+        if first == 10:
+            keys.reverse()
+        triples = [(k, k % 2, s) for k in keys for s in suffixes]
+        expected.update(triples)
+        batches.append(pa.record_batch(dict(zip(("k", "n", "s"), zip(*triples)))))
+    with qe.Runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        data = session.from_arrow(pa.Table.from_batches(batches))
+        result = pa.table(data.group_by("k", "n", "s").agg(qe.count_rows()).collect())
+        assert rows(result) == Counter((*key, count) for key, count in expected.items())
+
+
+def test_parallel_mixed_groups_share_prefix_endpoints():
+    batches = []
+    expected = Counter()
+    # Interleave disjoint negative and positive blocks. Neighboring ranges
+    # share a prefix, while their null and empty suffixes sometimes differ.
+    for block in [*range(-40, 40, 2), *range(-39, 40, 2)]:
+        keys = list(range(block * 1024, (block + 1) * 1024 + 1))
+        names = [None if k % 3 == 0 else "" if k % 5 == 0 else f"s{k % 411}" for k in keys]
+        tuples = [(k, k % 37, name) for k, name in zip(keys, names, strict=True)]
+        tuples.append((keys[-1], -1, "other"))
+        expected.update(tuples)
+        batches.append(pa.record_batch(dict(zip(("k", "n", "s"), zip(*tuples)))))
+    with qe.Runtime(cpu_threads=4) as runtime, qe.Session(runtime) as session:
+        query = session.from_arrow(pa.Table.from_batches(batches)).group_by("k", "n", "s").agg(qe.count_rows())
+        with query.stream(max_contexts=4) as stream:
+            retained = pa.RecordBatchReader.from_stream(stream).read_all()
+        assert rows(retained) == Counter((*key, count) for key, count in expected.items())
+        assert runtime.stats()["working_live_bytes"] == 0
+
+
+def test_single_prefix_batches_merge_all_neighboring_suffixes():
+    batches = []
+    expected = Counter()
+    # Insert point ranges first, then the two wider ranges touching them.
+    for keys, names in [
+        ([5], ["same"]), ([5, 5], ["same", None]), ([5], [""]),
+        ([0, 4, 5, 5], ["left", "left", "", "new"]), ([5, 5, 6, 10], [None, "same", "right", "right"]),
+        ([5, 5, 5], ["new", "same", ""]), ([9, 3, 5], ["unsorted", "unsorted", None]),
+    ]:
+        triples = [(k, 11, name) for k, name in zip(keys, names, strict=True)]
+        expected.update(triples)
+        batches.append(pa.record_batch({"k": keys, "n": [11] * len(keys), "s": pa.array(names, type=pa.string())}))
+    with qe.Runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        data = session.from_arrow(pa.Table.from_batches(batches))
+        result = pa.table(data.group_by("k", "n", "s").agg(qe.count_rows()).collect())
+        assert rows(result) == Counter((*key, count) for key, count in expected.items())
