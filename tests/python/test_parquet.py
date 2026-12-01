@@ -1215,24 +1215,26 @@ def test_multi_file_schema_errors(tmp_path):
             session.scan_parquet([b, a])
 
 
-@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="uses Linux descriptor counts")
+@pytest.mark.skipif(not (os.path.isdir("/proc/self/fd") or os.path.isdir("/dev/fd")),
+                    reason="requires a file descriptor directory")
 def test_multi_file_descriptor_lifetime(tmp_path):
+    fd_dir = "/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"
     paths = [tmp_path / str(i) for i in range(96)]
     for i, path in enumerate(paths):
         pq.write_table(pa.table({"x": [i]}), path)
     with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
-        before = len(os.listdir("/proc/self/fd"))
+        before = len(os.listdir(fd_dir))
         query = session.scan_parquet(paths)
-        assert len(os.listdir("/proc/self/fd")) <= before + 2
+        assert len(os.listdir(fd_dir)) <= before + 2
         with query.stream(max_contexts=2) as stream:
             retained = next(stream)
-            assert len(os.listdir("/proc/self/fd")) <= before + 4
+            assert len(os.listdir(fd_dir)) <= before + 4
             session.cancel()
             with pytest.raises(qe.CancelledError):
                 list(stream)
         assert retained.num_rows > 0
         assert pa.table(query.collect()).column("x").to_pylist() == list(range(96))
-        assert len(os.listdir("/proc/self/fd")) <= before + 2
+        assert len(os.listdir(fd_dir)) <= before + 2
 
 
 def test_multi_file_skips_unreadable_pages(tmp_path):
