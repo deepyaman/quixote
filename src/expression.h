@@ -9,7 +9,7 @@
 namespace quixote::detail {
 enum class Op { Column, Literal, Add, Multiply, Less, Equal, Sum, Count, CountRows, Alias, LessEqual,
                 Divide, Negate, Cast, Avg, Min, Max, Subtract, NotEqual, And, Or, Not, IsNull, IsNotNull,
-                IfElse, Year, Month, Day, DateAddDays, DateDiffDays, IsIn, StartsWith, EndsWith, Contains, Like, Substr,
+                IfElse, Coalesce, Year, Month, Day, DateAddDays, DateDiffDays, IsIn, StartsWith, EndsWith, Contains, Like, Substr,
                 Length, ByteLength, Lower, Upper, Trim, LTrim, RTrim, Concat, TypedNull, RowNumber, Rank, DenseRank, Lag, Lead };
 
 inline bool OwnsStringBytes(Op op) {
@@ -34,6 +34,9 @@ struct ExprNode {
 };
 struct ExprAccess {
   static Expr Make(ExprNode node) { return Expr(std::make_shared<ExprNode>(std::move(node))); }
+  static Expr Coalesce(const Expr& first, const Expr& next, Type type) {
+    return Make({Op::Coalesce, {}, 0, type, first.node_, next.node_});
+  }
   static const ExprNode& Get(const Expr& expr) { return *expr.node_; }
 };
 struct BoundExpr {

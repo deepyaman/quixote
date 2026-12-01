@@ -24,11 +24,14 @@ Use non-recursive WITH clauses and FROM subqueries to name intermediate
 results. Qualify ambiguous columns with a table name or alias. Joins support
 inner, left, right, full, cross, left semi and left anti forms. Use equality
 between named columns for outer, semi and anti join keys. Add extra conditions
-to ON to test candidate matches.
+to ON to test candidate matches. In a comma-separated FROM list, each explicit
+JOIN applies within its own list item.
 
 GROUP BY accepts expressions and select-list positions. HAVING filters groups.
 Window functions support PARTITION BY and ORDER BY with the default SQL frame
-through the current peer group. ORDER BY accepts output aliases and positions,
+through the current peer group. LAG and LEAD accept a constant default. SQL
+converts it to the value column's type and uses it when the requested row
+falls outside the partition. ORDER BY accepts output aliases and positions,
 ASC or DESC, and NULLS FIRST or LAST. Finish with LIMIT to cap the output.
 
 Use numeric casts, ISO date literals, CASE, COALESCE, BETWEEN, IN lists,

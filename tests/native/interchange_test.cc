@@ -4,6 +4,7 @@
 #include "array_fixture.h"
 #include "c_producer.h"
 #include "failing_new.h"
+#include "retained_stream.h"
 #include <cerrno>
 #include <cstring>
 #include <iostream>
@@ -484,8 +485,36 @@ void SortReleasesForeignInputOutsidePublication() {
   }
 }
 
+void FailedExportRetention() {
+  Schema schema{{{"x", Type::Int64}}};
+  python::RetainedStream stream(schema);
+  auto batch = FixtureBatch(schema, {{1, 2}});
+  ExportTable(Table::FromBatches(schema, {batch, batch}), &stream.inner.value);
+  int delivered = 0;
+  auto retain = [&](ArrowArray* array) {
+    CHECK(array->length == 2);
+    ++delivered;
+    throw std::bad_alloc();
+  };
+  ArrowArray out{};
+  CHECK(stream.NextBatch(&out, retain) == ENOMEM);
+  CHECK(!out.release && !stream.inner.value.release);
+  FailNewAfter(0);
+  CHECK(stream.NextBatch(&out, retain) == ENOMEM);
+  CHECK(!out.release && delivered == 1);
+  ArrowSchema out_schema{};
+
+  CHECK(std::strstr(stream.LastError(), "out of memory") != nullptr);
+  FailNewAfter(-1);
+  CHECK(stream.GetSchema(&out_schema) == 0 && out_schema.release);
+  CHECK(!stream.LastError());
+  out_schema.release(&out_schema);
+  CHECK(stream.NextBatch(&out, retain) == ENOMEM && delivered == 1);
+  CHECK(std::strstr(stream.LastError(), "out of memory") != nullptr);
+}
+
 int main() {
-  try { ImportAndExport(); TimestampArrays(); DateArrays(); StringSlices(false); StringSlices(true); RejectedOwnership(); Streams(); PrimitiveAndEmpty();
+  try { FailedExportRetention(); ImportAndExport(); TimestampArrays(); DateArrays(); StringSlices(false); StringSlices(true); RejectedOwnership(); Streams(); PrimitiveAndEmpty();
         AliasesAndChildMove(); MetadataAndNames(); FailedStreamImportAndClose(); AllocationRollback(); ErrorMapping();
         CancelDuringForeignCall(); ThrowingReleaseIsContained(); PrivateSinkStorageDoesNotExport();
         SortReleasesForeignInputOutsidePublication(); }

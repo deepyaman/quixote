@@ -331,6 +331,40 @@ class Parser {
     if (s.alias.empty()) s.alias = s.name;
     return s;
   }
+  JoinedTable ParseJoinedTable(size_t depth, size_t& count) {
+    JoinedTable table{Relation(depth), {}};
+    for (;;) {
+      JoinType type = JoinType::Inner;
+      if (Eat("cross"))
+        type = JoinType::Cross;
+      else if (Eat("left")) {
+        if (Eat("semi"))
+          type = JoinType::LeftSemi;
+        else if (Eat("anti"))
+          type = JoinType::LeftAnti;
+        else {
+          Eat("outer");
+          type = JoinType::Left;
+        }
+      } else if (Eat("right")) {
+        Eat("outer");
+        type = JoinType::Right;
+      } else if (Eat("full")) {
+        Eat("outer");
+        type = JoinType::Full;
+      } else if (!Eat("inner") && !Is("join"))
+        break;
+      Need("join");
+      Join j{Relation(depth), type, {}};
+      if (type != JoinType::Cross) {
+        Need("on");
+        j.on = Expr(depth);
+      }
+      table.joins.push_back(std::move(j));
+      Depth(++count);
+    }
+    return table;
+  }
   Select Query(size_t depth) {
     Depth(depth);
     Select q{t_.pos};
@@ -349,37 +383,11 @@ class Parser {
       q.items.push_back({Expr(depth), Alias()});
     } while (Eat(","));
     if (Eat("from")) {
-      q.from = Relation(depth);
-      for (;;) {
-        JoinType type = JoinType::Inner;
-        bool comma = Eat(",");
-        if (comma || Eat("cross"))
-          type = JoinType::Cross;
-        else if (Eat("left")) {
-          if (Eat("semi"))
-            type = JoinType::LeftSemi;
-          else if (Eat("anti"))
-            type = JoinType::LeftAnti;
-          else {
-            Eat("outer");
-            type = JoinType::Left;
-          }
-        } else if (Eat("right")) {
-          Eat("outer");
-          type = JoinType::Right;
-        } else if (Eat("full")) {
-          Eat("outer");
-          type = JoinType::Full;
-        } else if (!Eat("inner") && !Is("join"))
-          break;
-        if (!comma) Need("join");
-        Join j{Relation(depth), type, comma, {}};
-        if (type != JoinType::Cross) {
-          Need("on");
-          j.on = Expr(depth);
-        }
-        q.joins.push_back(std::move(j));
-        Depth(q.joins.size());
+      size_t count = 0;
+      q.from.push_back(ParseJoinedTable(depth, count));
+      while (Eat(",")) {
+        Depth(++count);
+        q.from.push_back(ParseJoinedTable(depth, count));
       }
     }
     if (Eat("where")) q.where = Expr(depth);

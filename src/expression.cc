@@ -239,6 +239,16 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction) {
     result->nullable = true;
     return {result, {"NULL", node.type, true}};
   }
+  if (node.op == Op::Coalesce) {
+    auto right = Bind(*node.right, input, false);
+    if (left.field.type != right.field.type)
+      throw EngineError(ErrorCode::Type, "coalesce operands must have the same type");
+    result->left = left.expr;
+    result->right = right.expr;
+    result->type = left.field.type;
+    result->nullable = left.field.nullable && right.field.nullable;
+    return {result, {"coalesce", result->type, result->nullable}};
+  }
   if (node.op == Op::IfElse) {
     if (left.field.type != Type::Boolean)
       throw EngineError(ErrorCode::Type, "if_else condition must be boolean");

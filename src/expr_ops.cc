@@ -111,19 +111,20 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
     const auto row = selection ? (*selection)[j] : j;
     bool valid = Valid(left, row);
     bool failed = Failed(left, row);
-    if (expr.right && expr.op != Op::IfElse) {
+    if (expr.right && expr.op != Op::IfElse && expr.op != Op::Coalesce) {
       valid = valid && Valid(right, row);
       failed = valid && (failed || Failed(right, row));
     }
-    if (expr.op == Op::IfElse) {
-      const bool then_arm = !failed && valid && ReadLane(left, row);
-      const auto& arm = then_arm ? right : other;
+    if (expr.op == Op::Coalesce || expr.op == Op::IfElse) {
+      const bool coalesce = expr.op == Op::Coalesce;
+      const bool first = coalesce ? valid : (!failed && valid && ReadLane(left, row));
+      const auto& arm = coalesce ? (first ? left : right) : (first ? right : other);
       failed |= Failed(arm, row);
       valid = Valid(arm, row);
       if (valid && !failed) {
         if (string) out.strings[row] = *ReadString(arm, row);
         else if (decimal) {
-          const auto input_type = then_arm ? expr.right->type : expr.otherwise->type;
+          const auto input_type = coalesce ? expr.type : (first ? expr.right->type : expr.otherwise->type);
           const auto value = ReadLane(arm, row);
           if (value == 0 || input_type.scale() == expr.type.scale()) out.decimals[row] = value;
           else failed = !ConvertNumeric(value, input_type, expr.type, out.decimals[row]);

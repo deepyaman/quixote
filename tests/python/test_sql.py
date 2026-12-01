@@ -39,6 +39,9 @@ def tables():
 @pytest.mark.parametrize("sql", [
     "select * from t where id between 1 and 2 and v not in (3, 5) order by id, v limit 2",
     "select distinct t.id from t order by 1 desc",
+    "select coalesce(v>2,false) as b, coalesce(cast(v as decimal(8,2)),-1.25) as d, "
+    "coalesce(s, 'x') as label, coalesce(id,cast(2147483647+1 as bigint)) as n "
+    "from t order by id,v",
     "with x as (select id, v from t), y as (select * from x where v > 2) "
     "select id, sum(v * 2) / sum(id) as ratio from y group by 1 having count(*) > 0 order by id",
     "select case when s like 'A%' then lower(s) else coalesce(s, 'na') end as label, "
@@ -250,3 +253,48 @@ def test_closed_or_exported_cursor_releases_registered_source(close_cursor):
         del source, query
         gc.collect()
         assert ref() is None
+
+
+@pytest.mark.parametrize("empty", [True, False])
+def test_explicit_join_binds_before_comma(empty):
+    with make_runtime() as rt, qe.Session(rt) as session:
+        a = "select 7 as n" + (" where false" if empty else "")
+        result = pa.table(session.sql(
+            f"select a.n,b.id,c.id as k from ({a}) a, (select 1 as id) b "
+            "right join (select 2 as id) c on b.id=c.id"
+        ).collect())
+        assert result.to_pylist() == ([] if empty else [{"n": 7, "id": None, "k": 2}])
+        with pytest.raises(ValueError, match="unknown column"):
+            session.sql("select * from (select 1 as k) a, (select 2 as i) b "
+                        "join (select 3 as j) c on a.k=c.j")
+
+
+def test_anonymous_star_preserves_both_inputs():
+    with make_runtime() as rt, qe.Session(rt) as session:
+        q = session.sql("select * from (select 1 as x), (select 2 as x) order by 2")
+        assert pa.table(q.collect()).to_pylist() == [{"x": 1, "x_1": 2}]
+        with pytest.raises(ValueError, match="ambiguous"):
+            session.sql("select x from (select 1 as x), (select 2 as x)")
+
+
+def test_window_default_coercion(tables):
+    sql = """select lag(cast(v as double),1,0) over(order by id,v) as a,
+                    lead(cast(v as decimal(5,1)),1,-1.25) over(order by id,v) as b,
+                    lag(v,2,-3.5) over(order by id,v) as c,
+                    lead(v,1,1+2) over(order by id,v) as d
+             from t order by id,v"""
+    with duckdb.connect() as db, make_runtime() as rt, qe.Session(rt) as session:
+        db.register("t", tables["t"])
+        assert pa.table(session.sql(sql, tables=tables).collect()).equals(db.sql(sql).to_arrow_table())
+
+
+def test_nested_coalesce_and_concat(tables):
+    value, label = "v", "s"
+    for _ in range(28):
+        value = f"coalesce({value}, 0)"
+        label = f"concat({label}, '!')"
+    sql = f"select {value} as n, {label} as label from t order by id,v"
+    with make_runtime() as rt, qe.Session(rt) as session:
+        result = pa.table(session.sql(sql, tables=tables).collect())
+        assert result["n"].to_pylist() == [1, 3, 4, 0]
+        assert result["label"].to_pylist() == [s + "!" * 28 for s in ("A", "b", "", "z")]

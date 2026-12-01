@@ -33,6 +33,7 @@ struct Expression {
   std::shared_ptr<Window> window;
   std::string_view spelling;
   size_t height = 1;
+  std::string_view physical;  // Expanded stars refer to a column in the planner's FROM scope.
 };
 struct Order {
   Expression expr;
@@ -51,8 +52,11 @@ struct Source {
 struct Join {
   Source source;
   JoinType type;
-  bool comma;
   std::optional<Expression> on;
+};
+struct JoinedTable {
+  Source first;
+  std::vector<Join> joins;
 };
 struct Item {
   Expression expr;
@@ -63,8 +67,7 @@ struct Select {
   std::vector<std::pair<std::string, std::shared_ptr<Select>>> ctes;
   bool distinct = false;
   std::vector<Item> items;
-  std::optional<Source> from;
-  std::vector<Join> joins;
+  std::vector<JoinedTable> from;
   std::optional<Expression> where, having;
   std::vector<Expression> groups;
   std::vector<Order> order;

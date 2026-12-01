@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "bindings.h"
-#include "interchange/internal.h"
+#include "retained_stream.h"
 #include <cerrno>
 #include <exception>
 #include <nanobind/stl/unique_ptr.h>
@@ -153,26 +153,26 @@ class PythonSource final : public BatchSource {
 
 // An exported live cursor retains its Session. A foreign consumer can call us
 // with the GIL held: release it before native execution or cancellation drains.
-struct CursorOwner {
-  Owned<ArrowArrayStream> inner;
+struct CursorOwner : RetainedStream {
+  using RetainedStream::RetainedStream;
   std::shared_ptr<Session> session;
   std::shared_ptr<PythonOwner> sources;
   static CursorOwner& Get(ArrowArrayStream* stream) { return *static_cast<CursorOwner*>(stream->private_data); }
   static int Schema(ArrowArrayStream* stream, ArrowSchema* out) noexcept {
-    WithoutGil unlock; auto& inner = Get(stream).inner.value;
-    return inner.get_schema(&inner, out);
+    WithoutGil unlock;
+    return Get(stream).GetSchema(out);
   }
   static int Next(ArrowArrayStream* stream, ArrowArray* out) noexcept {
-    WithoutGil unlock; auto& inner = Get(stream).inner.value;
-    auto code = inner.get_next(&inner, out);
-    if (!code && out->release && Get(stream).sources) {
-      try { RetainExportSources(out, Get(stream).sources); }
-      catch (const std::bad_alloc&) { Release(out); return ENOMEM; }
-    }
+    WithoutGil unlock;
+    auto& state = Get(stream);
+    const auto code = state.NextBatch(out, [&](ArrowArray* array) {
+      if (state.sources) RetainExportSources(array, state.sources);
+    });
+    if (state.retention_failed) state.sources.reset();
     return code;
   }
   static const char* Error(ArrowArrayStream* stream) noexcept {
-    auto& inner = Get(stream).inner.value; return inner.get_last_error(&inner);
+    return Get(stream).LastError();
   }
   static void Free(ArrowArrayStream* stream) noexcept {
     stream->release = nullptr;
@@ -259,7 +259,7 @@ nb::object ExportResult(const PyResult& result, nb::handle requested_schema) {
   auto capsule = NewCapsule<ArrowArrayStream>();
   auto* out = OutputPointer<ArrowArrayStream>(capsule);
   if (result.sources.is_valid()) {
-    auto state = std::make_unique<CursorOwner>();
+    auto state = std::make_unique<CursorOwner>(result.value.schema());
     state->sources = std::make_shared<PythonOwner>(result.sources);
     ExportTable(result.value, &state->inner.value);
     PublishStream(out, std::move(state));
@@ -272,7 +272,7 @@ nb::object ExportCursor(PyStream& stream, nb::handle requested_schema) {
   CheckRequested(requested_schema);
   Busy busy(stream);
   auto capsule = NewCapsule<ArrowArrayStream>();
-  auto state = std::make_unique<CursorOwner>();
+  auto state = std::make_unique<CursorOwner>(stream.value->schema());
   state->session = stream.session;
   if (stream.sources.is_valid()) state->sources = std::make_shared<PythonOwner>(stream.sources);
   {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "sql_planner.h"
 #include "expression.h"
+#include "kernels_ext.h"
 #include "shared_subplan.h"
 #include "quixote/error.h"
 #include <algorithm>
@@ -20,6 +21,7 @@ struct Relation {
   Scope columns;
 };
 bool Matches(const E& e, const Column& c) {
+  if (!e.physical.empty()) return e.physical == c.physical;
   return Fold(e.text) == Fold(c.name) &&
          (e.qualifier.empty() || Fold(e.qualifier) == Fold(c.table));
 }
@@ -132,6 +134,33 @@ Expr Null(Type type) {
        type,
        std::make_shared<detail::ExprNode>(detail::ExprAccess::Get(seed))});
 }
+Expr SqlCast(Expr value, Type type) {
+  auto node = detail::ExprAccess::Get(value.Cast(type));
+  node.value = 1;  // SQL rounds numeric casts when reducing scale.
+  return detail::ExprAccess::Make(std::move(node));
+}
+
+std::optional<Expr> NavigationLiteral(Expr expr, Type type, const Session& session) {
+  const auto& node = detail::ExprAccess::Get(expr);
+  if (node.op == detail::Op::TypedNull) return {};
+  if (node.op == detail::Op::Literal && node.type == type) return expr;
+
+  // Fold one constant row using the execution kernels, including SQL cast rounding.
+  // Planning has its own bounded scratch and does not open a source or reserve workers.
+  auto plan = detail::BindSelect(detail::BindInput({}), {SqlCast(std::move(expr), type)});
+  auto limit = detail::RuntimeAccess::MemoryLimit(detail::RuntimeAccess::Bind(session), {});
+  auto budget = std::make_shared<detail::QueryBudget>(std::make_shared<detail::MemoryLedger>(), limit);
+  detail::BudgetResource resource(budget);
+  detail::KernelScratch scratch(&resource);
+  auto batch = detail::Project(budget, &resource, scratch, plan, {}, 0, 1, {});
+  auto value = detail::ColumnVector(type, detail::Columns(batch).front());
+  if (value.validity && !(value.validity[0] & 1)) return {};
+  detail::ExprNode literal{detail::Op::Literal, {}, 0, type};
+  if (type.has_byte_offsets()) literal.name = *detail::ReadString(value, 0);
+  else if (type.id() == TypeId::Decimal128) literal.decimal = detail::ReadLane(value, 0);
+  else literal.value = static_cast<int64_t>(detail::ReadLane(value, 0));
+  return detail::ExprAccess::Make(std::move(literal));
+}
 class Binder {
  public:
   Binder(const Scope& scope, const Schema& schema, const std::vector<Replacement>& replacements,
@@ -167,10 +196,7 @@ class Binder {
       case Kind::Cast: {
         auto type = CastType(e);
         if (type == Type::Date32 && e.args[0].kind == Kind::String) return Date(e.args[0]);
-        auto cast = Bind(e.args[0], type).Cast(type);
-        auto node = detail::ExprAccess::Get(cast);
-        node.value = 1;  // SQL rounds numeric casts when reducing scale.
-        return detail::ExprAccess::Make(std::move(node));
+        return SqlCast(Bind(e.args[0], type), type);
       }
       case Kind::Case: {
         std::optional<Type> common;
@@ -199,7 +225,7 @@ class Binder {
         return e.text == "-" ? x.Negate() : x;
       }
       case Kind::Call:
-        return Function(e, false);
+        return Function(e);
       case Kind::Binary:
         return Binary(e);
     }
@@ -207,6 +233,9 @@ class Binder {
   }
   Value Get(const E& e) const {
     auto expr = Bind(e);
+    // COALESCE already bound its operands to determine their common type.
+    const auto& node = detail::ExprAccess::Get(expr);
+    if (node.op == detail::Op::Coalesce) return {expr, node.type};
     try {
       auto field = detail::BindSelect(input_, {expr}).schema.fields.front();
       return {std::move(expr), field.type};
@@ -214,7 +243,7 @@ class Binder {
       Fail(e.pos, error.what());
     }
   }
-  Expr Function(const E& e, bool window) const {
+  Expr Function(const E& e, const Session* window = nullptr) const {
     const auto& f = e.text;
     if (window && (f == "row_number" || f == "rank" || f == "dense_rank")) {
       Arity(e, 0, 0);
@@ -223,17 +252,11 @@ class Binder {
     if (window && (f == "lag" || f == "lead")) {
       Arity(e, 1, 3);
       auto offset = e.args.size() > 1 ? Integer(e.args[1]) : 1;
-      auto value = Bind(e.args[0]);
+      auto value = Get(e.args[0]);
       std::optional<Expr> fallback;
-      if (e.args.size() == 3 && e.args[2].kind != Kind::Null) {
-        auto literal = Bind(e.args[2]);
-        auto& node = detail::ExprAccess::Get(literal);
-        fallback = node.op == detail::Op::Literal && node.type == Type::Int32 &&
-                           Get(e.args[0]).type == Type::Int64
-                       ? Lit(node.value)
-                       : literal;
-      }
-      return f == "lag" ? value.Lag(offset, fallback) : value.Lead(offset, fallback);
+      if (e.args.size() == 3)
+        fallback = NavigationLiteral(Binder({}, {}, {}).Bind(e.args[2], value.type), value.type, *window);
+      return f == "lag" ? value.expr.Lag(offset, fallback) : value.expr.Lead(offset, fallback);
     }
     if (f == "sum" || f == "count" || f == "avg" || f == "min" || f == "max") {
       Arity(e, 1, 1);
@@ -252,22 +275,27 @@ class Binder {
       return x.Max();
     }
     if (window) Fail(e.pos, "unknown window function " + f);
-    if (f == "coalesce" || f == "concat") {
+    if (f == "concat") {
+      Arity(e, 1, 64);
+      auto result = LitUtf8("");
+      for (const auto& a : e.args)
+        result = result.Concat(detail::ExprAccess::Coalesce(Bind(a, Type::Utf8), LitUtf8(""), Type::Utf8));
+      return result;
+    }
+    if (f == "coalesce") {
       Arity(e, 1, 64);
       std::optional<Type> common;
-      if (f == "coalesce")
-        for (const auto& a : e.args)
-          if (a.kind != Kind::Null) {
-            auto arg_type = Get(a).type;
-            common = common ? CommonType(*common, arg_type, a.pos) : arg_type;
-          }
-      auto type = common.value_or(Type::Int32);
-      auto result = f == "concat" ? LitUtf8("") : Bind(e.args.back(), type).Cast(type);
-      for (size_t i = e.args.size() - (f == "coalesce"); i > 0; --i) {
-        auto x = Bind(e.args[i - 1], f == "concat" ? Type::Utf8 : type);
-        result = f == "concat" ? IfElse(x.IsNull(), LitUtf8(""), x).Concat(result)
-                               : IfElse(x.IsNotNull(), x.Cast(type), result);
+      std::vector<Value> args;
+      for (const auto& a : e.args) {
+        if (a.kind == Kind::Null) continue;
+        auto arg = Get(a);
+        common = common ? CommonType(*common, arg.type, a.pos) : arg.type;
+        args.push_back(std::move(arg));
       }
+      if (!common) return Null(Type::Int32);
+      auto result = args.back().expr.Cast(*common);
+      for (size_t i = args.size() - 1; i > 0; --i)
+        result = detail::ExprAccess::Coalesce(args[i - 1].expr.Cast(*common), result, *common);
       return result;
     }
     if (f == "date_add_days" || f == "date_diff_days") {
@@ -482,21 +510,25 @@ struct Planner {
     return {query.Select(std::move(rename)), std::move(columns)};
   }
   Relation From(const Select& s, const SqlCatalog& catalog) {
-    if (!s.from) {
+    if (s.from.empty()) {
       auto one = session.FromTable(Table::FromBatches({}, {})).Select({CountRows().Alias(Fresh())});
       if (s.where) one = one.Filter(Binder({}, one.schema(), none).Bind(*s.where, Type::Boolean));
       return {one, {}};
     }
-    std::vector<Relation> inputs{SourcePlan(*s.from, catalog)};
-    std::set<std::string> aliases{Fold(s.from->alias)};
-    Scope all = inputs.front().columns;
-    for (auto& j : s.joins) {
-      if (!j.source.alias.empty() && !aliases.insert(Fold(j.source.alias)).second)
-        Fail(j.source.pos, "duplicate relation alias " + j.source.alias);
-      auto r = SourcePlan(j.source, catalog);
-      if (j.type != JoinType::LeftAnti && j.type != JoinType::LeftSemi)
-        all.insert(all.end(), r.columns.begin(), r.columns.end());
-      inputs.push_back(std::move(r));
+    std::vector<Relation> inputs;
+    std::set<std::string> aliases;
+    Scope all;
+    auto add_input = [&](const Source& source, bool visible) {
+      if (!source.alias.empty() && !aliases.insert(Fold(source.alias)).second)
+        Fail(source.pos, "duplicate relation alias " + source.alias);
+      inputs.push_back(SourcePlan(source, catalog));
+      const auto& columns = inputs.back().columns;
+      if (visible) all.insert(all.end(), columns.begin(), columns.end());
+    };
+    for (const auto& table : s.from) {
+      add_input(table.first, true);
+      for (const auto& j : table.joins)
+        add_input(j.source, j.type != JoinType::LeftAnti && j.type != JoinType::LeftSemi);
     }
     // Prune unused join payload columns before building either side of a join.
     std::set<std::string> needed;
@@ -511,13 +543,14 @@ struct Planner {
                e.args[0].kind == Kind::Star);
     };
     for (auto& i : s.items) Walk(i.expr, collect);
-    for (auto& j : s.joins)
-      if (j.on) Walk(*j.on, collect);
+    for (const auto& table : s.from)
+      for (const auto& j : table.joins)
+        if (j.on) Walk(*j.on, collect);
     if (s.where) Walk(*s.where, collect);
     if (s.having) Walk(*s.having, collect);
     for (auto& e : s.groups) Walk(e, collect);
     for (auto& o : s.order) Walk(o.expr, collect);
-    if (!s.joins.empty())
+    if (inputs.size() > 1)
       for (auto& r : inputs) {
         std::vector<Expr> keep;
         for (auto& c : r.columns)
@@ -527,7 +560,7 @@ struct Planner {
       }
     std::vector<const E*> where;
     if (s.where) SplitAnd(*s.where, where);
-    bool commas = std::ranges::all_of(s.joins, [](const auto& j) { return j.comma; });
+    bool commas = std::ranges::all_of(s.from, [](const auto& table) { return table.joins.empty(); });
     if (commas) {
       // Resolve against the whole FROM scope before pushing a predicate down.
       for (auto it = where.begin(); it != where.end();) {
@@ -551,18 +584,16 @@ struct Planner {
         it = where.erase(it);
       }
     }
-    auto left = std::move(inputs.front());
-    for (size_t i = 0; i < s.joins.size(); ++i) {
-      auto& j = s.joins[i];
-      auto& right = inputs[i + 1];
+    auto join = [&](Relation& left, Relation& right, JoinType type, const E* condition,
+                    Position pos, bool comma) {
       auto scope = left.columns;
       scope.insert(scope.end(), right.columns.begin(), right.columns.end());
       auto schema = left.query.schema();
       for (auto& field : right.query.schema().fields) schema.fields.push_back(field);
       Binder binder(scope, schema, none);
       std::vector<const E*> on;
-      if (j.on) SplitAnd(*j.on, on);
-      auto& candidates = j.comma && commas ? where : on;
+      if (condition) SplitAnd(*condition, on);
+      auto& candidates = comma && commas ? where : on;
       std::set<KeyPair> pairs;
       std::erase_if(candidates, [&](const E* term) {
         auto keys = JoinKeys(*term, left.columns, right.columns);
@@ -576,7 +607,7 @@ struct Planner {
           return std::ranges::find(relation.columns, name, &Column::physical)->type;
         };
         auto a = find_type(left, l), b = find_type(right, r);
-        Type type = CommonType(a, b, j.source.pos);
+        Type type = CommonType(a, b, pos);
         auto key = [&](Relation& relation, const std::string& name, Type actual) {
           if (actual == type) return name;
           auto field = Fresh();
@@ -594,18 +625,28 @@ struct Planner {
         auto p = binder.Bind(*term, Type::Boolean);
         residual = residual ? residual->And(p) : p;
       }
-      auto type = j.comma && !lk.empty() ? JoinType::Inner : j.type;
+      if (comma && !lk.empty()) type = JoinType::Inner;
       if (type == JoinType::Inner && lk.empty()) {
         left.query = left.query.Join(right.query, {}, {}, JoinType::Cross);
         if (residual) left.query = left.query.Filter(*residual);
       } else
         left.query = left.query.Join(right.query, lk, rk, type, residual);
       if (type != JoinType::LeftSemi && type != JoinType::LeftAnti) left.columns = std::move(scope);
+    };
+    size_t input_index = 0;
+    std::optional<Relation> result;
+    for (const auto& table : s.from) {
+      auto joined = std::move(inputs[input_index++]);
+      for (const auto& j : table.joins)
+        join(joined, inputs[input_index++], j.type, j.on ? &*j.on : nullptr, j.source.pos, false);
+      if (result) join(*result, joined, JoinType::Cross, nullptr, table.first.pos, true);
+      else result = std::move(joined);
     }
+    auto& left = *result;
     for (auto term : where)
       left.query = left.query.Filter(
           Binder(left.columns, left.query.schema(), none).Bind(*term, Type::Boolean));
-    return left;
+    return std::move(left);
   }
 
   Query Group(const Query& input, const std::vector<Expr>& keys, std::vector<Expr> aggregates) {
@@ -652,7 +693,8 @@ struct Planner {
       for (auto& c : scope)
         if (item.expr.qualifier.empty() || Fold(item.expr.qualifier) == Fold(c.table)) {
           E e{Kind::Column, c.name, item.expr.pos, {}, c.table};
-          items.push_back({e, c.name});
+          e.physical = c.physical;
+          items.push_back({std::move(e), c.name});
         }
       if (items.size() == start) Fail(item.expr.pos, "star matches no columns");
     }
@@ -685,7 +727,7 @@ struct Planner {
       for (auto& r : replacements)
         if (Same(scope, e, *r.expr)) return false;
       auto name = Fresh();
-      aggregates.push_back(source.Function(e, false).Alias(name));
+      aggregates.push_back(source.Function(e).Alias(name));
       replacements.push_back({&e, name});
       return false;
     };
@@ -729,7 +771,7 @@ struct Planner {
       for (auto& o : e->window->order)
         order.push_back({field(o.expr), o.descending, o.nulls_first});
       auto name = Fresh();
-      auto fn = binder.Function(*e, true).Alias(name);
+      auto fn = binder.Function(*e, &session).Alias(name);
       q = q.Select(project).Window(parts, order, {fn});
       replacements.push_back({e, name});
     }
