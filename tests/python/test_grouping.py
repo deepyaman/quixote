@@ -811,3 +811,47 @@ def test_parallel_fixed_key_flush_combines_sources(spill_path):
         assert stats["peak_working_bytes"] <= 16 * 2**20
         assert stats["spilled_bytes"] == 0 < stats["total_spilled_bytes"]
         assert list(spill_path.iterdir()) == []
+
+
+def test_external_counts_leave_room_for_accumulator_growth(spill_path):
+    n = 65_536
+    data = pa.table({"k": pa.array([i ^ 1 for i in range(n)], pa.int32())})
+    names = [f"count_{i}" for i in range(20)]
+    with qe.Runtime(cpu_threads=1, spill_directory=spill_path) as rt, qe.Session(rt) as session:
+        grouped = session.from_arrow(data).group_by("k").agg(*(qe.count_rows().alias(name) for name in names))
+        actual = pa.table(grouped.stream(memory_limit="24 MiB", max_contexts=1)).sort_by("k")
+        assert actual["k"].to_pylist() == list(range(n))
+        ones = [1] * n
+        for name in names:
+            assert actual[name].to_pylist() == ones
+        stats = rt.stats()
+        assert stats["peak_working_bytes"] <= 24 * 2**20
+        assert stats["spilled_bytes"] == 0 < stats["total_spilled_bytes"]
+        assert list(spill_path.iterdir()) == []
+
+
+@pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
+def test_external_narrow_decimal_sums_merge_mixed_width_partials(tmp_path):
+    from decimal import Decimal
+
+    lo, hi = -(2**31), 2**31 - 1
+    # The first ordered run spills before the five keys recur. Keys 1 and 2
+    # cross the compact sum bounds, while 3 and 4 sit exactly on them.
+    n = 160_000
+    keys = [0, 1, 1, 2, 2, 3, 4] + list(range(5, n)) + [0, 0, 1, 2, 3, 4]
+    values = [-13, hi, 1, lo, -1, lo, hi] + [0] * (n - 5) + [hi, 1, -8, 9, -2, 2]
+    path = tmp_path / "partials.parquet"
+    runs = tmp_path.resolve() / "runs"
+    runs.mkdir()
+    pq.write_table(pa.table({"k": pa.array(keys, pa.int32()), "v": pa.array(values, pa.decimal128(12, 0))}),
+                   path, row_group_size=8192, store_decimal_as_integer=True, write_statistics=False)
+    # The disk budget fits these partials with compact sums. Writing every
+    # one as a full decimal accumulator would exceed it before reduction.
+    with qe.Runtime(cpu_threads=1, spill_directory=runs, max_spill_bytes="8 MiB") as rt, qe.Session(rt) as session:
+        sums = session.scan_parquet(path).group_by("k").agg(qe.col("v").sum().alias("s"))
+        actual = pa.table(sums.filter(qe.col("s") != Decimal(0)).stream(memory_limit="4 MiB", max_contexts=1))
+        assert rows(actual) == Counter([(0, hi - 12), (1, hi - 7), (2, lo + 8), (3, lo - 2), (4, hi + 2)])
+        stats = rt.stats()
+        assert stats["peak_working_bytes"] <= 4 * 2**20
+        assert stats["spilled_bytes"] == 0 < stats["total_spilled_bytes"]
+        assert list(runs.iterdir()) == []
