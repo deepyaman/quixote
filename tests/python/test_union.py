@@ -1,6 +1,7 @@
 """Streaming concatenation through the public query API."""
 from decimal import Decimal
 import os
+from threading import Event
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -67,6 +68,29 @@ def test_union_composes_and_replays_shared_source():
         b = a.union_all(a.limit(1))
         joined = b.join(b, "v").select("v_right").sort("v_right")
         assert pa.table(joined.collect())[0].to_pylist() == [1, 1, 1, 1, 2]
+
+
+def test_join_streams_repeated_union_branch_before_source_eof():
+    batch = pa.record_batch({"v": [-1, 7]})
+    allow_eof = Event()
+
+    def batches():
+        yield batch
+        if not allow_eof.wait(timeout=10):
+            raise RuntimeError("first joined batch did not arrive before source EOF")
+
+    with make_runtime(cpu_threads=4) as runtime, qe.Session(runtime) as session:
+        reader = pa.RecordBatchReader.from_batches(batch.schema, batches())
+        q = session.from_arrow(reader).filter(qe.col("v") >= 0)
+        right = session.from_arrow(pa.record_batch({"v": [-1, 7], "label": ["skip", "hit"]}))
+        joined = q.union_all(q).join(right, "v")
+        expected = {"v": [7], "v_right": [7], "label": ["hit"]}
+        with joined.stream() as stream:
+            try:
+                assert pa.record_batch(next(stream)).to_pydict() == expected
+            finally:
+                allow_eof.set()
+            assert [pa.record_batch(b).to_pydict() for b in stream] == [expected]
 
 
 @pytest.mark.skipif(os.environ.get("QUIXOTE_TEST_PARQUET") != "1", reason="needs Parquet")

@@ -238,12 +238,17 @@ class SharedPlanner {
     for (auto it = order_.rbegin(); it != order_.rend(); ++it) {
       const auto& node = **it;
       auto& use = uses_.at(&node);
-      use.share = use.readers > 1 && !use.probe && use.needs_values && HasSharedWork(node);
+      use.share = use.readers > 1 && !use.probe && !use.streams_to_union && use.needs_values && HasSharedWork(node);
       for (const auto* input : {node.left.get(), node.right.get()}) {
         if (!input) continue;
         auto& upstream = uses_.at(input);
         upstream.readers = std::min(2, upstream.readers + (use.share ? 1 : use.readers));
         upstream.needs_values = upstream.needs_values || NeedsValues(node, *input);
+        // A union can emit a prefix before either branch finishes. Keep its
+        // inputs pull-based through unary stages and the probe side of joins.
+        // A join build still consumes its full input and can reuse a producer.
+        if ((node.right && node.input->union_all) || (use.streams_to_union && input == node.left.get()))
+          upstream.streams_to_union = true;
       }
     }
     for (const auto* node : order_) {
@@ -286,7 +291,7 @@ class SharedPlanner {
  private:
   struct Use {
     int readers = 0;
-    bool needs_values = false, share = false, probe = false;
+    bool needs_values = false, share = false, probe = false, streams_to_union = false;
     JoinChild result;
   };
   std::unordered_map<const QueryData*, Use> uses_;
