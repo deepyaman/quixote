@@ -1049,6 +1049,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       it->last = !seen[it->source];
       seen[it->source] = 1;
     }
+    // Boundary-only sources have no output reader to release their key storage.
+    for (size_t i = 0; i < groups_.size(); ++i)
+      if (!seen[i]) groups_[i].Reset();
     std::reverse(group_slices_.begin(), group_slices_.end());
     parallel_output_ = merged_ = true;
     return true;

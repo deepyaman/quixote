@@ -4,6 +4,7 @@ import os
 import struct
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import pytest
 import quixote as qe
@@ -975,3 +976,24 @@ def test_single_prefix_batches_merge_all_neighboring_suffixes():
         data = session.from_arrow(pa.Table.from_batches(batches))
         result = pa.table(data.group_by("k", "n", "s").agg(qe.count_rows()).collect())
         assert rows(result) == Counter((*key, count) for key, count in expected.items())
+
+
+def test_mixed_group_releases_point_range_before_output():
+    # Two full input slices meet at n - 1. The third context has only the
+    # point range, so its large key belongs entirely to the boundary output.
+    n = 32768
+    text = "p" * (16 << 20)
+    batch = pa.record_batch({
+        "k": [*range(n), *range(n - 1, 2 * n - 1), n - 1],
+        "n": [0] * (2 * n + 1),
+        "s": [""] * (2 * n) + [text],
+    })
+    # One worker takes turns across the three contexts. The budget fits the
+    # source and merged key, then the merged key and its published copy.
+    with qe.Runtime(cpu_threads=1) as rt, qe.Session(rt) as session:
+        query = session.from_arrow(batch).group_by("k", "n", "s").agg(qe.count_rows().alias("count"))
+        result = pa.table(query.stream(memory_limit="44 MiB", max_contexts=3))
+        assert result.num_rows == 2 * n
+        boundary = result.filter(pc.equal(result["k"], n - 1))
+        assert rows(boundary) == Counter([(n - 1, 0, "", 2), (n - 1, 0, text, 1)])
+        assert rt.stats()["working_live_bytes"] == 0
