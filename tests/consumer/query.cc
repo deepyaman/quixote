@@ -50,6 +50,12 @@ void AggregateStages() {
     auto input = ImportArray(&schema, &array);
     auto runtime = MakeConsumerRuntime({1, 1, 512 << 10});
     Session session(runtime, 128 << 10);
+    auto rows = session.FromTable(Table::FromBatches(input.schema(), {input}));
+    auto doubled = rows.UnionAll(rows).Select({Col("x").Sum()}).Collect();
+    ArrowSchema sum_schema{}; ArrowArray sum_array{};
+    ExportArray(doubled.batches()[0], &sum_schema, &sum_array);
+    CHECK(*static_cast<const int64_t*>(sum_array.children[0]->buffers[1]) == 12);
+    sum_array.release(&sum_array); sum_schema.release(&sum_schema);
     auto ranked = session.FromTable(Table::FromBatches(input.schema(), {input}))
         .Window({}, {{"x", true}}, {RowNumber().Alias("position")})
         .Filter(Col("position").Equal(Lit(int64_t{1}))).Collect();

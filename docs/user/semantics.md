@@ -96,6 +96,19 @@ partition. Integer window sums use Decimal128(38, 0). Windows consume their
 input before emitting batches of up to 4,096 rows. The sort, retained input and
 window state must fit the query budget.
 
+## Appending queries
+
+Use `left.union_all(right)`, C++ `left.UnionAll(right)`, or
+`qe.union_all(queries)` for a nonempty iterable. Rows arrive in input order,
+including duplicates. All inputs must belong to the same session. Fields match
+by position and must have identical types, including decimal precision, scale,
+and timestamp timezone. The first input supplies field names and metadata.
+A field is nullable if any input allows nulls there.
+
+Independent inputs stream in sequence. When branches read the same one-shot
+source, they share one cursor on the source. The query budget must cover the
+batches that later branches still need to read.
+
 ## Joining queries
 
 Both inputs must come from the same session. Use `left.join(right, on="id")`

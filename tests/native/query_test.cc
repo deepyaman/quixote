@@ -633,6 +633,44 @@ class Source : public BatchSource {
   std::atomic<bool> released_{false};
 };
 
+void UnionSourceLifetime() {
+  const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
+  auto batch = FixtureBatch(schema, {{2, 3}});
+  auto runtime = MakeTestRuntime({4, 2, 4 << 20});
+  Session session(runtime, 1 << 20);
+  auto first = session.FromTable(Table::FromBatches(schema, {batch}));
+  auto source = std::make_shared<Source>(batch);
+  auto tail = session.FromSource(source);
+  CHECK(first.UnionAll(tail).Limit(0).Collect().num_rows() == 0);
+  CHECK(Values(first.UnionAll(tail).Limit(2).Collect()) == (std::vector<Cell>{2, 3}));
+  CHECK(source->calls == 0);
+  CHECK(Values(tail.Filter(Col("x").Less(Lit(int64_t{3}))).UnionAll(tail).Collect())
+        == (std::vector<Cell>{2, 2, 3}));
+  CHECK(source->calls == 2);
+  auto broken = std::make_shared<Source>(batch, false, true);
+  try {
+    (void)first.UnionAll(session.FromSource(broken)).Collect();
+    CHECK(false);
+  } catch (const EngineError& error) {
+    CHECK(error.code() == ErrorCode::IO);
+  }
+  CHECK(runtime->stats().active_reserved_bytes == 0);
+  auto blocked = std::make_shared<Source>(batch, true);
+  auto next = std::make_shared<Source>(batch);
+  auto shared = session.FromSource(blocked);
+  auto stream = shared.UnionAll(shared).UnionAll(session.FromSource(next)).Stream();
+  blocked->entered.wait();
+  session.Cancel();
+  try {
+    (void)stream.Next();
+    CHECK(false);
+  } catch (const EngineError& error) {
+    CHECK(error.code() == ErrorCode::Cancelled);
+  }
+  CHECK(blocked->cancel_calls == 1 && next->calls == 0 && next->cancel_calls == 0);
+  CHECK(runtime->stats().active_reserved_bytes == 0);
+}
+
 void SchemaInspectionDoesNotConsumeSource() {
   const Schema schema{{{"x", Type::Int64, true, {{"unit", "items"}}}},
                       {{"source", std::string("a\0b", 3)}}};
@@ -1295,6 +1333,7 @@ int main() {
     SelectionAcrossBatches();
     SelectionGrowthBudget();
     ExpressionScratchBudget();
+    UnionSourceLifetime();
     SchemaInspectionDoesNotConsumeSource();
     SourcesBackpressureAndFailure();
     FailedCollectionIsConsumed();

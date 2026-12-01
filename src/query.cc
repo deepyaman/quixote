@@ -93,6 +93,27 @@ Query Query::Join(Query right, std::vector<std::string> left_keys, std::vector<s
   auto plan = std::make_shared<detail::BoundPlan>(detail::BindInput(join->schema));
   return Query(std::make_shared<detail::QueryData>(data_->binding, std::move(input), std::move(plan), data_, right.data_));
 }
+Query Query::UnionAll(Query other) const {
+  if (data_->binding.session != other.data_->binding.session)
+    throw EngineError(ErrorCode::Invalid, "union inputs must belong to the same session");
+  auto schema = this->schema();
+  const auto& fields = other.schema().fields;
+  if (schema.fields.size() != fields.size())
+    throw EngineError(ErrorCode::Invalid, "union inputs must have the same column count");
+  for (size_t i = 0; i < fields.size(); ++i) {
+    auto& field = schema.fields[i];
+    if (field.type != fields[i].type)
+      throw EngineError(ErrorCode::Invalid, "union column type mismatch at " + field.name);
+    field.nullable |= fields[i].nullable;
+  }
+  auto branches = std::make_shared<detail::UnionPlan>(
+      detail::JoinChild{data_->input, data_->plan}, detail::JoinChild{other.data_->input, other.data_->plan});
+  auto plan = std::make_shared<detail::BoundPlan>(detail::BindInput(schema));
+  auto input = std::make_shared<detail::Input>(std::move(schema), std::move(branches));
+  return Query(std::make_shared<detail::QueryData>(data_->binding, std::move(input), std::move(plan),
+                                                   data_, other.data_));
+}
+
 Query Query::Limit(uint64_t rows) const {
   return Query(detail::QueryData::Derive(data_, [rows](const auto& plan) {
     return detail::BindLimit(plan, rows);
@@ -115,7 +136,11 @@ const Schema& Query::schema() const noexcept { return data_->plan->schema; }
 namespace {
 std::string ExplainPlan(const detail::Input& input, const detail::BoundPlan& plan) {
   std::string result;
-  if (input.join) {
+  if (input.union_all) {
+    const auto& [left, right] = *input.union_all;
+    result = "union all (" + ExplainPlan(*left.input, *left.plan) + ", " +
+             ExplainPlan(*right.input, *right.plan) + ")";
+  } else if (input.join) {
     const auto& join = *input.join;
     constexpr std::string_view kinds[] = {"inner", "left", "semi", "anti", "cross", "right", "full"};
     result = std::string(kinds[static_cast<unsigned>(join.type)]) + " join (";

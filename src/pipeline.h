@@ -11,6 +11,8 @@
 
 namespace quixote::detail {
 struct JoinPlan;
+struct UnionPlan;
+struct SourceReplay;
 struct OutputState;
 struct SharedResult;
 struct Input {
@@ -23,6 +25,8 @@ struct Input {
       : schema(std::move(value)), join(std::move(plan)) {}
   Input(Schema value, std::shared_ptr<SharedResult> replay)
       : schema(std::move(value)), shared(std::move(replay)) {}
+  Input(Schema value, std::shared_ptr<const UnionPlan> plan)
+      : schema(std::move(value)), union_all(std::move(plan)) {}
   std::shared_ptr<SharedResult> shared;
   std::shared_ptr<const JoinPlan> join;
   bool ClaimSource() { return !source->used_.exchange(true); }
@@ -31,6 +35,9 @@ struct Input {
   std::shared_ptr<BatchSource> source;
   std::shared_ptr<ScanPlan> scan;
   std::shared_ptr<OutputState> channel;
+  std::shared_ptr<const UnionPlan> union_all;
+  std::shared_ptr<SourceReplay> source_replay;
+  size_t replay_reader = 0;
 };
 struct OutputState {
   void Fail() noexcept;
@@ -54,7 +61,7 @@ struct SharedResult {
   std::atomic<bool> requested{false};
   size_t readers = 0;
 };
-Batch OwnSharedBuffers(const std::shared_ptr<QueryBudget>&, BudgetResource*, Batch);
+Batch OwnSharedBuffers(const std::shared_ptr<QueryBudget>&, BudgetResource*, Batch, bool copy_all = false);
 struct SharedProducer {
   std::shared_ptr<Input> input;
   std::shared_ptr<const BoundPlan> plan;

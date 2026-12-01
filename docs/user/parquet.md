@@ -5,8 +5,8 @@ In C++, link `Quixote::parquet` and include `<quixote/parquet.h>`.
 
 ## Read, query and write
 
-Run `examples/parquet_roundtrip.py` to write a file, filter out null values and
-save the matching rows. It reads back IDs 1 and 3 with values 10 and 30.
+Run `examples/parquet_roundtrip.py` to filter a file, append new rows from
+memory with `union_all`, and write the combined rows to Parquet.
 
 ```python
 --8<-- "examples/parquet_roundtrip.py"

@@ -1,8 +1,41 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include <deque>
 #include "join.h"
 
 namespace quixote::detail {
+struct UnionPlan {
+  JoinChild left, right;
+};
+
+// Independent cursors over one physical BatchSource in this execution.
+struct SourceReplay {
+  size_t AddReader(std::shared_ptr<OutputState> output);
+  void Claim(Input& input, const std::shared_ptr<QueryBudget>& budget);
+  bool Pull(QueryState& query, size_t context, const std::shared_ptr<Input>& input,
+            std::optional<Batch>& batch);
+  void Cancel(BatchSource& source);
+  void StopReader(BatchSource& source);
+
+ private:
+  struct Reader {
+    std::shared_ptr<OutputState> output;
+    size_t position = 0;
+  };
+  bool Stopped() const;
+  bool Consumed(size_t ordinal) const;
+  void DropConsumed();
+  std::mutex mutex_;
+  std::vector<Reader> readers_;
+  std::shared_ptr<BudgetResource> resource_;
+  std::optional<std::pmr::deque<Batch>> batches_;
+  std::optional<Batch> pending_;
+  uint64_t offset_ = 0;
+  size_t begin_ = 0;
+  bool reading_ = false, eof_ = false;
+  std::atomic<bool> claimed_{false}, cancelled_{false};
+};
+
 // Keep logical parents as well as the eagerly bound, fused physical plan.
 // A unary operator only needs rebinding when its input becomes a replay.
 struct QueryData {

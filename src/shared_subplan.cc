@@ -12,7 +12,8 @@ std::shared_ptr<QueryData> QueryData::Derive(std::shared_ptr<const QueryData> pa
                                      parent, nullptr, std::move(bind));
 }
 
-Batch OwnSharedBuffers(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource, Batch batch) {
+Batch OwnSharedBuffers(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource, Batch batch,
+                       bool copy_all) {
   // A projected column can still borrow an arbitrarily large caller buffer.
   // Retain only the visible rows and charge those bytes to this query.
   const auto columns = Columns(batch);
@@ -20,7 +21,7 @@ Batch OwnSharedBuffers(const std::shared_ptr<QueryBudget>& budget, BudgetResourc
   std::pmr::vector<uint32_t> rows(resource);
   for (size_t i = 0; i < columns.size(); ++i) {
     const auto& c = columns[i];
-    if (c.values.ChargedTo(*budget) && c.validity.ChargedTo(*budget) && c.offsets.ChargedTo(*budget)) continue;
+    if (!copy_all && c.values.ChargedTo(*budget) && c.validity.ChargedTo(*budget) && c.offsets.ChargedTo(*budget)) continue;
     if (owned.empty()) {
       owned.assign(columns.begin(), columns.end());
       rows.resize(batch.num_rows());
@@ -30,6 +31,115 @@ Batch OwnSharedBuffers(const std::shared_ptr<QueryBudget>& budget, BudgetResourc
   }
   if (owned.empty()) return batch;
   return MakeSinkBatch(budget, batch.schema(), batch.num_rows(), owned);
+}
+
+size_t SourceReplay::AddReader(std::shared_ptr<OutputState> output) {
+  readers_.push_back({std::move(output)});
+  return readers_.size() - 1;
+}
+
+void SourceReplay::Claim(Input& input, const std::shared_ptr<QueryBudget>& budget) {
+  std::lock_guard lock(mutex_);
+  if (claimed_) return;
+  resource_ = std::make_shared<BudgetResource>(budget);
+  batches_.emplace(resource_.get());
+  if (!input.ClaimSource()) throw EngineError(ErrorCode::Invalid, "stream input has already been executed");
+  claimed_ = true;
+}
+
+bool SourceReplay::Stopped() const {
+  return std::ranges::all_of(readers_, [](const Reader& r) { return r.output->stopped.load(); });
+}
+
+void SourceReplay::Cancel(BatchSource& source) {
+  if (claimed_ && !cancelled_.exchange(true)) source.RequestCancel();
+}
+
+void SourceReplay::StopReader(BatchSource& source) {
+  if (Stopped()) Cancel(source);
+  std::lock_guard lock(mutex_);
+  if (batches_) DropConsumed();
+  if (Stopped()) pending_.reset();
+}
+
+bool SourceReplay::Consumed(size_t ordinal) const {
+  return std::ranges::all_of(readers_, [ordinal](const Reader& r) {
+    return r.output->stopped || r.position > ordinal;
+  });
+}
+
+void SourceReplay::DropConsumed() {
+  while (!batches_->empty() && Consumed(begin_)) {
+    batches_->pop_front();
+    ++begin_;
+  }
+}
+
+bool SourceReplay::Pull(QueryState& query, size_t context, const std::shared_ptr<Input>& input,
+                        std::optional<Batch>& batch) {
+  std::unique_lock lock(mutex_);
+  auto& reader = readers_[input->replay_reader];
+  if (reader.output->stopped) return false;
+  const auto ordinal = reader.position;
+  if (ordinal - begin_ < batches_->size()) {
+    batch = (*batches_)[ordinal - begin_];
+    ++reader.position;
+    // A public handoff can transfer every referenced buffer to held bytes.
+    // Keep a separately charged copy until the last reader takes this slice.
+    if (!Consumed(ordinal))
+      batch = OwnSharedBuffers(query.budget(), resource_.get(), *batch, true);
+    DropConsumed();
+    return true;
+  }
+  if (pending_) {
+    // A source can hand over an arbitrarily large foreign array. Copy only
+    // one execution batch into the replay cache when a reader asks for it.
+    const auto budget = query.budget();
+    const auto count = std::min<uint64_t>(32768, pending_->num_rows() - offset_);
+    const auto source = Columns(*pending_);
+    std::pmr::vector<Column> columns(source.begin(), source.end(), resource_.get());
+    for (auto& column : columns) column.offset += offset_;
+    batch = MakeBatch(budget, pending_->schema(), count, columns);
+    offset_ += count;
+    if (offset_ == pending_->num_rows()) {
+      pending_.reset();
+      offset_ = 0;
+    }
+    ++reader.position;
+    if (Consumed(ordinal)) {
+      batches_->clear();
+      begin_ = reader.position;
+    } else {
+      batches_->push_back(OwnSharedBuffers(budget, resource_.get(), *batch, true));
+    }
+    lock.unlock();
+    query.Wake();
+    return true;
+  }
+  if (eof_) return true;
+  if (reading_) return false;
+  reading_ = true;
+  lock.unlock();
+  query.StartIO(context, [this, input, &query] {
+    std::optional<Batch> next;
+    try { next = input->source->Next(); }
+    catch (const EngineError& error) {
+      if (error.code() != ErrorCode::Cancelled || !Stopped()) throw;
+    }
+    if (next) {
+      if (next->schema() != input->schema)
+        throw EngineError(ErrorCode::Type, "source batch schema changed");
+      next = ImportBatch(query.budget(), resource_.get(), *next);
+    }
+    {
+      std::lock_guard guard(mutex_);
+      if (!Stopped()) pending_ = std::move(next);
+      eof_ = !pending_;
+      reading_ = false;
+    }
+    query.Wake();
+  });
+  return false;
 }
 
 namespace {
@@ -60,7 +170,7 @@ std::shared_ptr<Input> ReuseGroupedProbePages(const std::shared_ptr<Input>& inpu
 }
 
 bool HasSharedWork(const QueryData& node) {
-  if (node.input->join) return true;
+  if (node.input->join || node.input->union_all) return true;
   for (auto stage = node.plan.get(); stage; stage = stage->upstream.get()) {
     if (stage->window || stage->aggregate || !stage->predicates.empty() || !stage->order.empty() ||
         std::ranges::any_of(stage->values, [](const auto& e) { return e->op != Op::Column; }))
@@ -106,7 +216,7 @@ class SharedPlanner {
       streaming_limit = true;
     if (node.left) Visit(*node.left);
     if (node.right) Visit(*node.right);
-    if (node.right && node.left->input->scan && !node.left->plan->upstream &&
+    if (node.input->join && node.right && node.left->input->scan && !node.left->plan->upstream &&
         !node.left->plan->aggregate && (node.input->join->type == JoinType::Inner ||
         node.input->join->type == JoinType::LeftSemi)) {
       // A keyed probe may use a different filter in each branch. Preserve
@@ -139,10 +249,15 @@ class SharedPlanner {
         auto left = uses_.at(node->left.get()).result;
         auto right = uses_.at(node->right.get()).result;
         if (left.input != node->left->input || right.input != node->right->input) {
-          auto join = std::make_shared<JoinPlan>(*node->input->join);
-          join->left = std::move(left);
-          join->right = std::move(right);
-          result.input = std::make_shared<Input>(join->schema, std::move(join));
+          if (node->input->union_all) {
+            auto branches = std::make_shared<UnionPlan>(std::move(left), std::move(right));
+            result.input = std::make_shared<Input>(node->input->schema, std::move(branches));
+          } else {
+            auto join = std::make_shared<JoinPlan>(*node->input->join);
+            join->left = std::move(left);
+            join->right = std::move(right);
+            result.input = std::make_shared<Input>(join->schema, std::move(join));
+          }
         }
       } else if (node->left) {
         const auto& parent = uses_.at(node->left.get()).result;
@@ -177,6 +292,8 @@ class SharedPlanner {
 
 PreparedPipeline PrepareQuery(const QueryData& data, std::shared_ptr<OutputState> output,
                               bool collect, size_t contexts, uint64_t limit) {
+  // A union drives one branch at a time. Its repeated one-shot inputs replay
+  // on demand, including when the first branch is an unbounded stream.
   if (data.input->join) {
     SharedPlanner planner;
     planner.Visit(data);

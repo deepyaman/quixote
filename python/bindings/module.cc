@@ -373,6 +373,9 @@ void Bind(nb::module_& module) {
         keys.push_back(PyUnicode_Check(key.ptr()) ? Col(nb::cast<std::string>(key)) : Expression(key));
       return std::make_unique<PyGroupedQuery>(*self.value, self.session, std::move(keys));
     }, "Group by integer, Float64, UTF-8, boolean or Date32 expressions, then call agg.\nNull keys group together; output order is unspecified. Group state must fit the query budget.")
+    .def("union_all", [](const PyQuery& self, const PyQuery& other) {
+      return std::make_unique<PyQuery>(self.value->UnionAll(*other.value), self.session);
+    }, "other"_a, "Append the rows of another query from the same session in input order.")
     .def("join", [](const PyQuery& self, const PyQuery& other, nb::object on, nb::object left_on,
                     nb::object right_on, std::string how, std::optional<Expr> filter, std::string suffix) {
       if (!on.is_none() && (!left_on.is_none() || !right_on.is_none()))

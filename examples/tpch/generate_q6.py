@@ -32,9 +32,9 @@ def generate(directory, scale):
             db.install_extension("tpch")
             db.load_extension("tpch")
             db.execute("CALL dbgen(sf=?)", [float(scale)])
-            reference = db.execute(SQL).fetchone()[0]
+            reference = db.execute(SQL).fetchall()[0][0]
             schema = db.execute("DESCRIBE lineitem").fetchall()
-            rows = db.execute("SELECT count(*) FROM lineitem").fetchone()[0]
+            rows = db.execute("SELECT count(*) FROM lineitem").fetchall()[0][0]
             db.execute("COPY lineitem TO ? (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 8192)", [str(path)])
             with path.open("rb") as data:
                 digest = hashlib.file_digest(data, "sha256").hexdigest()
