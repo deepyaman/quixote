@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "masked_projection.h"
+#include "profile.h"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -144,17 +145,23 @@ bool SupportsMaskedProjection(const BoundPlan& plan) noexcept {
       v.left->type == Type::Int64 && v.right->type == Type::Int64;
 }
 
-std::optional<Batch> ProjectMasked(const std::shared_ptr<QueryBudget>& budget,
-    const BoundPlan& plan, std::span<const Column> input, uint64_t begin, uint64_t count,
-    std::pmr::vector<uint64_t>& masks) {
-  if (!count) return {};
+uint64_t SelectProjectionMasks(const BoundPlan& plan, std::span<const Column> input,
+    uint64_t begin, uint64_t count, std::pmr::vector<uint64_t>& masks, ProfileSlot* filter) {
+  ProfileScope predicate_scope(filter);
+  if (!count) return 0;
   const auto words = count / 64 + (count % 64 != 0);
   if (masks.capacity() < words) { masks.clear(); masks.reserve(words); }
   masks.resize(words);
   const auto& p = *plan.predicates[0];
   const auto& predicate = input[p.left->column];
-  const auto selected = SelectInt64Masks(predicate.values.data() + (predicate.offset + begin) * 8,
+  return SelectInt64Masks(predicate.values.data() + (predicate.offset + begin) * 8,
       count, p.right->value, p.op == Op::Less, masks.data());
+}
+
+std::optional<Batch> ProjectMasked(const std::shared_ptr<QueryBudget>& budget,
+    const BoundPlan& plan, std::span<const Column> input, uint64_t begin, uint64_t count,
+    std::pmr::vector<uint64_t>& masks, ProfileSlot* filter) {
+  const auto selected = SelectProjectionMasks(plan, input, begin, count, masks, filter);
   if (!selected) return {};
   auto values = MutableBuffer::Allocate(budget, CheckedSize(selected, 8));
   const auto& expr = *plan.values[0];

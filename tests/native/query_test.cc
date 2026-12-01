@@ -1659,6 +1659,37 @@ void FusedIntegerProfile() {
   }));
 }
 
+void MaskedProjectionProfile() {
+  constexpr size_t rows = 32768;
+  const Schema schema{{{"p", Type::Int64, false, {}}, {"a", Type::Int64, false, {}},
+                       {"b", Type::Int64, false, {}}}, {}};
+  std::vector<Cell> p, a;
+  for (size_t i = 0; i < rows; ++i) {
+    p.emplace_back(i % 2 ? 3 : 1);
+    a.emplace_back(i);
+  }
+  auto runtime = MakeTestRuntime({1, 1, 4 << 20});
+  Session session(runtime, 1 << 20);
+  auto input = session.FromTable(Table::FromBatches(schema,
+      {FixtureBatch(schema, {p, a, std::vector<Cell>(rows, 7)})}));
+  auto result = input.Filter(Col("p").Less(Lit(int64_t{2})))
+      .Select({Col("a").Add(Col("b"))}).Collect({.profile = true});
+  const auto values = Values(result);
+  CHECK(values.size() == rows / 2);
+  for (size_t i = 0; i < values.size(); ++i) CHECK(values[i] == int64_t(2 * i + 7));
+
+  const auto profile = result.profile();
+  auto filter = std::ranges::find(profile->operators, "Filter", &OperatorProfile::name);
+  CHECK(filter != profile->operators.end() && filter->rows_in == rows && filter->rows_out == values.size());
+  CHECK(filter->wall_ns > 0 && filter->cpu_ns > 0 && filter->parent_id);
+  const auto& project = profile->operators.at(*filter->parent_id);
+  CHECK(project.name == "Project" && project.rows_in == values.size() && project.rows_out == values.size());
+  CHECK(project.wall_ns > 0 && project.cpu_ns > 0);
+  // The filter needs a bitmap. The projected values alone occupy 128 KiB.
+  const auto output_bytes = values.size() * sizeof(int64_t);
+  CHECK(filter->peak_working_bytes < output_bytes && project.peak_working_bytes >= output_bytes);
+}
+
 void ProfileStorageLifetime() {
   const uint64_t limit = 1 << 20;
   auto runtime = MakeTestRuntime({1, 1, limit});
@@ -1776,6 +1807,7 @@ int main() {
   try {
     TraceIdIgnoresHostLocale();
     FusedIntegerProfile();
+    MaskedProjectionProfile();
     ProfileStorageLifetime();
     BoundedProfileSpans();
     ProfileSnapshotUnderPressure();

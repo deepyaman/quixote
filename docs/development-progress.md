@@ -7,7 +7,7 @@ Frozen source/binary manifests identify tested revisions. The
 **Opt-in query profiles on Linux x86-64.** C++ and Python report operator
 counters and a bounded timeline for collection, streaming and Parquet writes.
 A fused filter and partial sum reports both its elapsed time and the number
-of surviving rows. In one SF1 Q09 execution, the lineitem scan read 57.81 MiB
+of surviving rows. In an SF1 Q09 execution on `11c7691`, the lineitem scan read 57.81 MiB
 and returned 319,404 of 6,001,215 rows. Its workers used 219.21 ms of CPU
 within a 73.32 ms query.
 
@@ -16,8 +16,13 @@ on `a536c10` to 416 bytes. The same unprofiled query requested 1,216 bytes
 in total on both builds. A 1 MiB query can drop phase spans under pressure
 and return its operator counters. Retained snapshots count toward held bytes.
 
-Five alternating TPC-H blocks at eight CPU threads and two I/O threads
-matched all 110 DuckDB results per mode at each scale. The table gives
+In a 32,768-row masked projection, the filter’s allocation saw a 5,913-byte
+working peak. The projection’s peak reached 137,129 bytes while producing
+16,384 results. A required Int64 Parquet predicate also reports filter time
+when dictionary payloads require a separate selection or no rows survive.
+
+Five alternating TPC-H blocks on `11c7691` at eight CPU threads and two I/O
+threads matched all 110 DuckDB results per mode at each scale. The table gives
 median paired changes in the sum of all 22 query times on Linux at `-O2`.
 
 | Scale | Off vs. `be28bbc` wall | Off vs. baseline CPU | On vs. off wall | On vs. off CPU |

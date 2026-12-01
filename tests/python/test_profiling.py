@@ -38,7 +38,10 @@ def test_operator_counts_and_exports():
     assert sum(op["parent_id"] is None for op in prof.operators) == 1
     assert all(op["parent_id"] in ids for op in prof.operators if op["parent_id"] is not None)
     assert any(key in op["detail"] for op in prof.operators)
-    assert "HashJoin" in prof.summary()
+    summary = prof.summary()
+    assert "HashJoin" in summary
+    header = summary.splitlines()[1]
+    assert "Row groups skipped/total" in header and "Pages skipped/total" in header
     spans = json.loads(prof.to_otel_json())["resourceSpans"][0]["scopeSpans"][0]["spans"]
     span_ids = {s["spanId"] for s in spans}
     assert len(span_ids) == len(spans)

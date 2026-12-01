@@ -1,5 +1,6 @@
 arrow-v1-plain-fallback values
 arrow-v2-zstd values
+arrow-required-dictionary-payload values
 duckdb-uncompressed values
 duckdb-zstd values
 duckdb-v2-delta values

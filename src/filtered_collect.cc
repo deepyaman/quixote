@@ -107,8 +107,7 @@ class FilteredCollect {
     } else {
       std::optional<Batch> result;
       if (masked_) {
-        ProfileScope fused(output_->filter_op);
-        result = ProjectMasked(budget_, *plan_, columns, local.begin, count, local.masks);
+        result = ProjectMasked(budget_, *plan_, columns, local.begin, count, local.masks, output_->filter_op);
       } else {
         const auto selection = [&] {
           ProfileScope filter(output_->filter_op);
@@ -155,17 +154,7 @@ class FilteredCollect {
   }
 
   void ProjectCoalesced(Local& local, std::span<const Column> input, uint64_t count) {
-    const auto words = (count + 63) / 64;
-    if (local.masks.capacity() < words) { local.masks.clear(); local.masks.reserve(words); }
-    local.masks.resize(words);
-    const auto& predicate = *plan_->predicates[0];
-    const auto& column = input[predicate.left->column];
-    const auto selected = [&] {
-      ProfileScope filter(output_->filter_op);
-      return SelectInt64Masks(
-        column.values.data() + (column.offset + local.begin) * 8,
-        count, predicate.right->value, predicate.op == Op::Less, local.masks.data());
-    }();
+    const auto selected = SelectProjectionMasks(*plan_, input, local.begin, count, local.masks, output_->filter_op);
     if (!selected) return;
     if (output_->op) {
       output_->filter_op->Output(selected);

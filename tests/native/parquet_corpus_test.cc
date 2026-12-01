@@ -113,6 +113,34 @@ struct CountingFile : VectoredFile {
   }
 };
 
+void DictionaryPayloadFilterProfile(const std::filesystem::path& path) {
+  auto runtime = MakeTestRuntime({1, 1, 8 << 20});
+  Session session(runtime, 2 << 20);
+  auto input = ScanParquet(session, path.string());
+  auto result = input.Filter(Col("p").Less(Lit(int64_t{2})))
+      .Select({Col("a").Add(Col("b")).Sum()}).Collect({.profile = true});
+  CHECK(Values(result) == (std::vector<Cell>{40}));
+  const auto profile = result.profile();
+  auto filter = std::ranges::find(profile->operators, "Filter", &OperatorProfile::name);
+  CHECK(filter != profile->operators.end() && filter->rows_in == 4 && filter->rows_out == 2);
+  CHECK(filter->wall_ns > 0 && filter->cpu_ns > 0);
+  // Decoding the dictionary payload requires a selection vector for the survivors.
+  CHECK(filter->peak_working_bytes > 0);
+  CHECK(filter->parent_id);
+  const auto& sum = profile->operators.at(*filter->parent_id);
+  CHECK(sum.name == "GroupBy" && sum.rows_in == 2 && sum.rows_out == 1);
+
+  // The predicate column has no statistics. Finding no match scans its values
+  // without decoding either payload or materializing a selection vector.
+  auto empty = input.Filter(Col("p").Less(Lit(int64_t{0})))
+      .Select({Col("a").Add(Col("b")).Sum()}).Collect({.profile = true});
+  CHECK(Values(empty) == (std::vector<Cell>{std::nullopt}));
+  auto miss = empty.profile();
+  auto skipped = std::ranges::find(miss->operators, "Filter", &OperatorProfile::name);
+  CHECK(skipped != miss->operators.end() && skipped->rows_in == 4 && skipped->rows_out == 0);
+  CHECK(skipped->wall_ns > 0 && skipped->cpu_ns > 0);
+}
+
 void FusedDecimalProfile() {
   char dir[] = "quixote-fused-decimal-XXXXXX";
   CHECK(mkdtemp(dir));
@@ -706,6 +734,7 @@ int main(int argc, char** argv) {
                       .GroupBy({Col("l_returnflag"), Col("l_linestatus")}, {CountRows()}).Collect();
     CHECK(Values(result, 2) == (std::vector<Cell>{11}));
   }
+  DictionaryPayloadFilterProfile(root / "arrow-required-dictionary-payload.parquet");
   FusedDecimalProfile();
   IndexedPageReads();
   FilteredReadPairs();

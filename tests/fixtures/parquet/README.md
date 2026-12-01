@@ -1,6 +1,6 @@
 # Offline Parquet reader corpus
 
-`cases.txt` drives native and Python query tests. Ten valid files check ordered
+`cases.txt` drives native and Python query tests. Eleven valid files check ordered
 values/nulls against literal CSV goldens, sparse filtering, collect, retained
 stream output and cleanup. Two malformed files check Invalid/ValueError.
 Stream failures also run through
@@ -10,8 +10,10 @@ Generated numeric data have 4,097 rows, three row groups, `x=0..4096`, and
 `y=null` every seventh row, otherwise `i%11-5`. Arrow 26.0.0 writes V1 dictionary
 fallback and V2 ZSTD. DuckDB 1.4.4 writes V1 PLAIN/dictionary with both codecs;
 Polars 2.0.0 uses its native Rust writer with both codecs. The additional DuckDB
-V2 delta fixture contains one column with 100 rows (`x=0..99`). Versions
-are fixture-generation tools, not Quixote dependencies.
+V2 delta fixture contains one column with 100 rows (`x=0..99`). The four-row
+Arrow fixture has a plain predicate column without statistics and two
+dictionary-encoded aggregate inputs. All three columns are required Int64.
+These versions identify the tools used to generate the fixtures.
 
 The Apache corpus is pinned to
 [`56653c437c8092f704a092d0d1d4e600124cd49f`](https://github.com/apache/parquet-testing/tree/56653c437c8092f704a092d0d1d4e600124cd49f).

@@ -4,6 +4,7 @@
 #include <iomanip>
 #include <locale>
 #include <sstream>
+#include <string_view>
 
 namespace quixote {
 namespace {
@@ -154,10 +155,12 @@ std::string QueryProfile::Summary() const {
     for (auto child : children[i]) pending.emplace_back(child, depth + 1);
   }
   const int width = static_cast<int>(name_width);
+  constexpr std::string_view row_groups = "Row groups skipped/total", pages = "Pages skipped/total";
+  constexpr int group_width = row_groups.size() + 2, page_width = pages.size() + 2;
   s << std::left << std::setw(width) << "Operator" << std::right
     << std::setw(10) << "Wall ms" << std::setw(11) << "CPU ms" << std::setw(8) << "CPU %"
     << std::setw(11) << "Rows in" << std::setw(11) << "Rows out" << std::setw(11) << "I/O MiB"
-    << std::setw(14) << "RG prune/all" << std::setw(18) << "Pages prune/all" << std::setw(12) << "Spill MiB" << '\n';
+    << std::setw(group_width) << row_groups << std::setw(page_width) << pages << std::setw(12) << "Spill MiB" << '\n';
   auto pruning = [](uint64_t pruned, uint64_t total) {
     return total ? std::to_string(pruned) + "/" + std::to_string(total) : "-";
   };
@@ -167,8 +170,8 @@ std::string QueryProfile::Summary() const {
       << std::right << std::setw(10) << op.wall_ns / 1e6 << std::setw(11) << op.cpu_ns / 1e6
       << std::setw(8) << (op.wall_ns ? 100. * op.cpu_ns / op.wall_ns : 0.)
       << std::setw(11) << op.rows_in << std::setw(11) << op.rows_out << std::setw(11) << op.io_bytes / 1048576.
-      << std::setw(14) << pruning(op.row_groups_pruned, op.row_groups_total)
-      << std::setw(18) << pruning(op.pages_pruned, op.pages_total)
+      << std::setw(group_width) << pruning(op.row_groups_pruned, op.row_groups_total)
+      << std::setw(page_width) << pruning(op.pages_pruned, op.pages_total)
       << std::setw(12) << op.spill_bytes_written / 1048576. << '\n';
   }
   return s.str();

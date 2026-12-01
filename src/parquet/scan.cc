@@ -708,7 +708,9 @@ void State::StartRead(QueryState& query, std::size_t index) {
 
 // A fused reduction consumes source-positioned columns. Find the first
 // surviving row without expanding the whole mask to a selection vector.
-std::optional<uint32_t> FirstRangeMatch(const BoundPlan& plan, std::span<const Column> input, uint32_t count) {
+std::optional<uint32_t> FirstRangeMatch(const ScanWork& work, std::span<const Column> input, uint32_t count) {
+  ProfileScope filter(work.filter_profile);
+  const auto& plan = *work.filter_plan;
   auto ranges = BindRanges(plan, input, 0);
   if (ranges.predicates != plan.predicates.size()) {
     const auto& e = *plan.predicates.front();
@@ -951,7 +953,7 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
               context.row == count, context.row == group.rows};
     }
     if (work.fused_reduction && !context.dictionary_filter)
-      first_match = FirstRangeMatch(*work.filter_plan, context.filters, count);
+      first_match = FirstRangeMatch(work, context.filters, count);
     context.fused = first_match.has_value();
     context.matches = {};
     if (!context.fused) {
@@ -971,7 +973,7 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
   uint32_t count = std::min<uint64_t>(context.filter_rows, max_rows);
   const auto ordinal = group.ordinal + context.row;
   if (context.fused && !first_match)
-    first_match = FirstRangeMatch(*work.filter_plan, context.filters, count);
+    first_match = FirstRangeMatch(work, context.filters, count);
   auto first = context.fused ? *first_match :
       context.matches.empty() ? count : context.matches.front() - context.filter_offset;
   bool matched = first < count;
@@ -1006,6 +1008,7 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
       return {ScanStatus::Ready, context.filters, count, ordinal};
     // Encoded payloads cost work per row. Hydrate just the survivors even
     // when the aggregate could consume a fully decoded pair of columns.
+    ProfileScope filter(work.filter_profile);
     auto survivors = SelectRows(*work.scratch, *work.filter_plan, context.filters, 0, count, *work.selection);
     return {ScanStatus::Ready, context.filters, count, ordinal, survivors};
   }

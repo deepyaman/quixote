@@ -19,6 +19,12 @@
       "writer": "parquet-cpp-arrow version 26.0.0"
     },
     {
+      "name": "arrow-required-dictionary-payload",
+      "outcome": "values",
+      "sha256": "fc9ff2a080d01495a7d5b7bdfe4245ac201ff1e794b3a241c47ca0fa63f8c8c7",
+      "writer": "parquet-cpp-arrow version 26.0.0"
+    },
+    {
       "name": "duckdb-uncompressed",
       "outcome": "values",
       "sha256": "dfc166abda867ff972a72422357b1ea4a7ef3be2788e5029be7ff46811398724",

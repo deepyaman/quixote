@@ -69,6 +69,13 @@ for version, codec in (("1.0", "NONE"), ("2.0", "zstd")):
                    dictionary_pagesize_limit=128, write_batch_size=128)
     record(name, expected=expected)
 
+payloads = {"p": [3, 0, 2, 1], "a": [5, 7, 5, 7], "b": [11, 13, 11, 13]}
+required = pa.schema([pa.field(key, pa.int64(), nullable=False) for key in payloads])
+name = "arrow-required-dictionary-payload"
+pq.write_table(pa.table(payloads, schema=required), out / (name + ".parquet"),
+               use_dictionary=["a", "b"], write_statistics=["a", "b"], compression="NONE")
+record(name, expected=payloads)
+
 with duckdb.connect(":memory:") as db:
     for codec in ("UNCOMPRESSED", "ZSTD"):
         name = "duckdb-" + codec.lower()
