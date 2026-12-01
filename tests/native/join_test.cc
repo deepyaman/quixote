@@ -331,7 +331,7 @@ void SpillSkewedFullJoin() {
   auto directory = (std::filesystem::temp_directory_path() / "quixote-join-XXXXXX").string();
   CHECK(mkdtemp(directory.data()));
   const Schema schema{{{"k", Type::Int64, true, {}}}, {}};
-  auto runtime = MakeTestRuntime({1, 1, 32 << 20, directory});
+  auto runtime = MakeTestRuntime({1, 1, 32 << 20, std::filesystem::canonical(directory)});
   Session session(runtime, 4 << 20);
   auto batch = FixtureBatch(schema, {std::vector<Cell>(8192, 1)});
   auto build = session.FromTable(Table::FromBatches(schema, std::vector<Batch>(16, batch)));

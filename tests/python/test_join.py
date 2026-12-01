@@ -583,7 +583,7 @@ def test_partitioned_join_matches_duckdb(tmp_path, workers, how, residual):
         expected = db.sql(f"SELECT {cols} FROM p {how} JOIN r ON p.k=r.k AND p.b=r.b{cond} "
                           f"ORDER BY {cols}").to_arrow_table()
 
-    for directory, limit in [(None, "64 MiB"), (tmp_path, "4 MiB")]:
+    for directory, limit in [(None, "64 MiB"), (tmp_path.resolve(), "4 MiB")]:
         with make_runtime(cpu_threads=workers, spill_directory=directory) as rt, qe.Session(rt) as s:
             q = s.from_arrow(probe).join(s.from_arrow(build), on=["k", "b"], how=how,
                                          filter=qe.col("u") == qe.col("v") if residual else None)
@@ -623,7 +623,7 @@ def test_spilled_composite_key_types(tmp_path):
     batch = pa.record_batch({k: pa.array([b if k == "double" else a] * 1024, t)
                              for k, (t, a, b) in cases.items()})
     build = pa.Table.from_batches([batch] * 64)
-    with make_runtime(cpu_threads=8, spill_directory=tmp_path) as rt, qe.Session(rt) as s:
+    with make_runtime(cpu_threads=8, spill_directory=tmp_path.resolve()) as rt, qe.Session(rt) as s:
         count = s.from_arrow(probe).join(s.from_arrow(build), on=keys).select(qe.count_rows())
         assert pa.table(count.collect(memory_limit="8 MiB"))[0][0].as_py() == build.num_rows
         assert rt.stats()["total_spilled_bytes"] > 0
@@ -632,7 +632,7 @@ def test_spilled_composite_key_types(tmp_path):
 
 def test_join_spill_quota_and_small_build(tmp_path):
     data = pa.table({"k": range(100_000)})
-    with make_runtime(cpu_threads=1, spill_directory=tmp_path, max_spill_bytes="4 KiB") as rt, qe.Session(rt) as s:
+    with make_runtime(cpu_threads=1, spill_directory=tmp_path.resolve(), max_spill_bytes="4 KiB") as rt, qe.Session(rt) as s:
         left = s.from_arrow(pa.record_batch({"k": range(10)}))
         assert left.join(left, on="k").collect().num_rows == 10
         assert left.join(left.limit(0), on="k", how="full").collect().num_rows == 10
@@ -650,7 +650,7 @@ def test_cancel_spilled_join(tmp_path, phase):
     entered, release = threading.Event(), threading.Event()
     batch = pa.record_batch({"k": range(4096)})
     data = pa.Table.from_batches([batch] * 64)
-    with make_runtime(cpu_threads=8, io_threads=2, spill_directory=tmp_path) as rt, qe.Session(rt) as s:
+    with make_runtime(cpu_threads=8, io_threads=2, spill_directory=tmp_path.resolve()) as rt, qe.Session(rt) as s:
         def batches():
             for _ in range(64):
                 yield batch
@@ -689,7 +689,7 @@ def test_spilled_join_with_parquet_probe(tmp_path, how):
     path = tmp_path / "probe.parquet"
     keys = [None, 11, 201, 299_999, 300_000]
     pq.write_table(pa.table({"k": keys}), path, compression="NONE")
-    directory = tmp_path / "spill"
+    directory = tmp_path.resolve() / "spill"
     with make_runtime(cpu_threads=2, spill_directory=directory) as rt, qe.Session(rt) as s:
         build = s.from_arrow(pa.record_batch({"k": range(300_000)}))
         query = s.scan_parquet(path).join(build, on="k", how=how).select("k")
@@ -712,7 +712,7 @@ def test_spilled_single_key_against_duckdb(tmp_path, kind):
         db.register("p", probe)
         db.register("r", build)
         expected = db.sql("SELECT u,v FROM p FULL JOIN r ON p.k=r.k AND u=v ORDER BY u,v").to_arrow_table()
-    with make_runtime(cpu_threads=2, spill_directory=tmp_path) as rt, qe.Session(rt) as s:
+    with make_runtime(cpu_threads=2, spill_directory=tmp_path.resolve()) as rt, qe.Session(rt) as s:
         joined = s.from_arrow(probe).join(s.from_arrow(build), "k", how="full", filter=qe.col("u") == qe.col("v"))
         got = pa.table(joined.select("u", "v").stream(memory_limit="4 MiB"))
         assert got.sort_by([("u", "ascending"), ("v", "ascending")]).equals(expected)
@@ -723,7 +723,7 @@ def test_spilled_single_key_against_duckdb(tmp_path, kind):
 def test_spilled_join_preserves_source_error(tmp_path, side):
     batch = pa.record_batch({"k": range(4096)})
     table = pa.Table.from_batches([batch] * 32)
-    with make_runtime(cpu_threads=2, spill_directory=tmp_path) as rt, qe.Session(rt) as session:
+    with make_runtime(cpu_threads=2, spill_directory=tmp_path.resolve()) as rt, qe.Session(rt) as session:
         def fail_after_spill():
             for _ in range(64):
                 yield batch
