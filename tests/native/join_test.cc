@@ -107,10 +107,10 @@ void SharedInput(size_t threads) {
     }
     void RequestCancel() noexcept override {}
     Batch batch;
-    size_t reads = 0;
+    std::atomic<size_t> reads{0};
     bool fail = false;
   };
-  auto runtime = MakeTestRuntime({threads, 1, 64 << 20});
+  auto runtime = MakeTestRuntime({threads, 2, 64 << 20});
   Session session(runtime, 32 << 20);
   const auto batch = FixtureBatch(schema, {std::vector<Cell>(512, 2)});
   auto make_query = [&](const auto& source) {
@@ -124,6 +124,18 @@ void SharedInput(size_t threads) {
     CHECK(result.num_rows() == 32768 && source->reads == 65);
     for (auto value : Values(result, 1)) CHECK(value == 65536);
   }
+  // Independent build branches can pull concurrently. Each FromSource wraps
+  // the same one-shot producer, and each limit stops a different reader.
+  auto builds = std::make_shared<Source>(batch);
+  auto probe = session.FromTable(Table::FromBatches(schema, {batch}));
+  auto nested = probe.Join(session.FromSource(builds).Limit(1), {"k"}, {"k"}, JoinType::LeftSemi)
+                     .Join(session.FromSource(builds).Limit(1025), {"k"}, {"k"}, JoinType::LeftSemi);
+  CHECK(nested.Limit(0).Collect().num_rows() == 0 && builds->reads == 0);
+  CHECK(nested.Collect().num_rows() == 512 && builds->reads == 3);
+  bool already_used = false;
+  try { nested.Collect(); }
+  catch (const EngineError& e) { already_used = e.code() == ErrorCode::Invalid; }
+  CHECK(already_used && builds->reads == 3);
   for (bool fail : {false, true}) {
     auto failing = std::make_shared<Source>(batch);
     failing->fail = fail;
@@ -140,6 +152,13 @@ void SharedInput(size_t threads) {
   auto shared = session.FromSource(blocked).Filter(Col("k").Greater(Lit(int64_t{0})));
   auto stream = shared.Join(shared, {"k"}, {"k"}).Stream();
   CHECK(blocked->entered.get_future().wait_for(2s) == std::future_status::ready);
+  // A failed claim by another execution must leave the owner in control.
+  Session rival(runtime, 8 << 20);
+  auto same = rival.FromSource(blocked);
+  already_used = false;
+  try { same.Join(same, {"k"}, {"k"}).Collect(); }
+  catch (const EngineError& e) { already_used = e.code() == ErrorCode::Invalid; }
+  CHECK(already_used && !blocked->stopped);
   session.Cancel();
   bool cancelled = false;
   try { (void)stream.Next(); }

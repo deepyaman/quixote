@@ -401,7 +401,8 @@ def test_shared_one_shot_stream(cte, limit):
         assert reads == [1]
 
 
-def test_shared_stream_with_bounded_readers():
+@pytest.mark.parametrize("filtered", [False, True])
+def test_shared_stream_with_bounded_readers(filtered):
     schema = pa.schema([("v", pa.int64())])
     reads = []
 
@@ -413,18 +414,20 @@ def test_shared_stream_with_bounded_readers():
     with make_runtime(cpu_threads=1) as rt, qe.Session(rt) as session:
         reader = pa.RecordBatchReader.from_batches(schema, batches())
         session.register("t", session.from_arrow(reader))
-        result = pa.table(session.sql(
-            "select a.v,b.v as r from (select v from t limit 2) a "
-            "join (select v from t limit 3) b on a.v=b.v order by a.v"
-        ).collect())
-        assert result.to_pydict() == {"v": [0, 1], "r": [0, 1]}
-        assert len(reads) < 100
+        cte = "with x as (select v from t) "
+        where = "where v + 1 >= 11" if filtered else ""
+        sql = (cte + f"select a.v,b.v as r from (select v from x {where} limit 2) a "
+               f"join (select v from x {where} limit 3) b on a.v=b.v order by a.v")
+        result = pa.table(session.sql(sql).collect())
+        expected = [10, 11] if filtered else [0, 1]
+        assert result.to_pydict() == {"v": expected, "r": expected}
+        assert reads == list(range(expected[0] + 3))
 
 
 def test_shared_stream_window_needs_whole_partition():
     data = pa.table({"v": [1, 2, 3, 4]})
     with make_runtime() as rt, qe.Session(rt) as session:
-        session.register("t", session.from_arrow(data.to_reader()))
+        session.register("t", session.from_arrow(data.to_reader(max_chunksize=1)))
         q = session.sql(
             "select a.v, a.total from (select v, sum(v) over () as total from t limit 2) a "
             "join (select v from t limit 3) b on a.v=b.v order by a.v"

@@ -405,6 +405,35 @@ def test_shared_filtered_stream_reads_largest_output_prefix(predicate):
         assert reads == list(range(13))
 
 
+@pytest.mark.parametrize("workers", [1, 4])
+@pytest.mark.parametrize("projected", [False, True])
+def test_limited_branches_pull_only_needed_stream_batches(workers, projected):
+    from decimal import Decimal
+
+    schema = pa.schema([("v", pa.int64())])
+    reads = []
+
+    def batches():
+        for i in range(13):
+            reads.append(i)
+            yield pa.record_batch([[i]], schema=schema)
+        raise RuntimeError("read beyond the third match")
+
+    with make_runtime(cpu_threads=workers) as rt, qe.Session(rt) as session:
+        source = session.from_arrow(pa.RecordBatchReader.from_batches(schema, batches()))
+        predicate = qe.col("v") + 1 >= 11
+        if projected:
+            overflow = qe.lit(Decimal("9" * 38)) + Decimal("1")
+            q = source.filter(predicate).select("v", overflow.alias("unused"))
+            left, right = q.select("v"), q.select("v")
+        else:
+            left, right = source.filter(predicate), source.filter(predicate)
+        q = left.limit(2).join(right.limit(3), "v")
+        assert pa.table(q.collect()).to_pydict() == {"v": [10, 11], "v_right": [10, 11]}
+        assert reads == list(range(13))
+        assert rt.stats()["working_live_bytes"] == 0
+
+
 def test_shared_projection_preserves_validity_only_count():
     from decimal import Decimal
 

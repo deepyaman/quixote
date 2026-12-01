@@ -69,20 +69,6 @@ bool HasSharedWork(const QueryData& node) {
   return false;
 }
 
-uint64_t InputRowsNeeded(const QueryData& node, uint64_t output_rows) {
-  if (node.right || !node.left) return UINT64_MAX;
-  if (node.plan->row_limit) return std::min(output_rows, *node.plan->row_limit);
-  if (output_rows == UINT64_MAX) return UINT64_MAX;
-  // Bind just this operator to its parent's output schema. The fused plan
-  // can contain a copy of the parent's filter, sort or reduction as well.
-  const auto local = node.bind(BindInput(node.left->plan->schema));
-  for (auto stage = &local; stage; stage = stage->upstream.get()) {
-    if (!stage->predicates.empty() || stage->aggregate || !stage->order.empty() || stage->window)
-      return UINT64_MAX;
-  }
-  return output_rows;
-}
-
 // An unfused consumer needs every value. A fused aggregate may require
 // computed values too, e.g. SUM(price * quantity). Do not evaluate a
 // throwing expression that both branches pruned or guarded by a filter.
@@ -135,23 +121,15 @@ class SharedPlanner {
     // Visit consumers first. A materialized producer reads each input once,
     // while a fused node passes all of its readers through to its inputs.
     uses_.at(order_.back()).readers = 1;
-    uses_.at(order_.back()).rows_needed = UINT64_MAX;
     for (auto it = order_.rbegin(); it != order_.rend(); ++it) {
       const auto& node = **it;
       auto& use = uses_.at(&node);
-      // A stream admits only one reader. Replay its common projection when safe,
-      // or the source itself when consumers have pruned different expressions.
-      const bool replay_stream = node.input->source && (!node.left || use.needs_values);
-      const bool reuse_work = !streaming_limit && !use.probe && use.needs_values && HasSharedWork(node);
-      use.share = use.readers > 1 && (replay_stream || reuse_work);
+      use.share = use.readers > 1 && !node.input->source && !streaming_limit &&
+                  !use.probe && use.needs_values && HasSharedWork(node);
       if (!use.readers || node.plan->row_limit == 0) continue;
-      // Projections preserve row counts. If every reader stops after a prefix,
-      // replay only the largest requested prefix, even for an unbounded stream.
-      const auto input_rows = InputRowsNeeded(node, use.rows_needed);
       for (const auto* input : {node.left.get(), node.right.get()}) {
         if (!input) continue;
         auto& upstream = uses_.at(input);
-        upstream.rows_needed = std::max(upstream.rows_needed, input_rows);
         upstream.readers = std::min(2, upstream.readers + (use.share ? 1 : use.readers));
         upstream.needs_values = upstream.needs_values || NeedsValues(node, *input);
       }
@@ -178,8 +156,6 @@ class SharedPlanner {
       if (use.share) {
         auto shared = std::make_shared<SharedResult>();
         shared->output->internal_sink = true;
-        if (use.rows_needed < plan.row_limit.value_or(UINT64_MAX))
-          result.plan = std::make_shared<BoundPlan>(BindLimit(*result.plan, use.rows_needed));
         producers.push_back({result.input, result.plan, shared});
         result = {std::make_shared<Input>(plan.schema, shared),
                   std::make_shared<BoundPlan>(BindInput(plan.schema))};
@@ -193,27 +169,161 @@ class SharedPlanner {
  private:
   struct Use {
     int readers = 0;
-    uint64_t rows_needed = 0;
     bool needs_values = false, share = false, probe = false;
     JoinChild result;
   };
   std::unordered_map<const QueryData*, Use> uses_;
   std::vector<const QueryData*> order_;
 };
+
+// Readers share a prefix of sealed batches. Release the mutex during a foreign
+// pull so a sibling can consume cached batches and cancellation can interrupt I/O.
+class ReplaySource {
+ public:
+  ReplaySource(std::shared_ptr<BatchSource> source, size_t readers)
+      : input(std::move(source)), readers_(readers) {}
+  ~ReplaySource() { Cancel(); }
+
+  struct Cache {
+    explicit Cache(std::shared_ptr<QueryBudget> b)
+        : budget(std::move(b)), resource(budget), batches(&resource) {}
+    std::shared_ptr<QueryBudget> budget;
+    BudgetResource resource;
+    std::pmr::vector<Batch> batches;
+  };
+  std::optional<Batch> Next(size_t& cursor, const bool& stopped) {
+    std::unique_lock lock(mutex_);
+    ready_.wait(lock, [&] { return stopped || cancelled_ || cursor < cache->batches.size() || !pulling_; });
+    if (stopped || cancelled_) return {};
+    if (cursor < cache->batches.size()) return cache->batches[cursor++];
+    if (error_) std::rethrow_exception(error_);
+    if (eof_) return {};
+    try {
+      if (!claimed_) {
+        claimed_ = input.ClaimSource();
+        if (!claimed_) throw EngineError(ErrorCode::Invalid, "stream input has already been executed");
+      }
+      pulling_ = true;
+      lock.unlock();
+      auto next = input.source->Next();
+      if (next) {
+        if (next->schema() != input.schema) throw EngineError(ErrorCode::Type, "source batch schema changed");
+        auto imported = ImportBatch(cache->budget, &cache->resource, *next);
+        next = OwnSharedBuffers(cache->budget, &cache->resource, std::move(imported));
+      }
+      lock.lock();
+      if (next) cache->batches.push_back(*next);
+      else eof_ = true;
+      if (next) ++cursor;
+      pulling_ = false;
+      ready_.notify_all();
+      return next;
+    } catch (...) {
+      if (!lock.owns_lock()) lock.lock();
+      error_ = std::current_exception();
+      pulling_ = false;
+      ready_.notify_all();
+      throw;
+    }
+  }
+
+  void StopReader(bool& stopped) noexcept {
+    {
+      std::lock_guard lock(mutex_);
+      if (stopped) return;
+      stopped = true;
+      ready_.notify_all();
+      if (--readers_) return;
+    }
+    Cancel();
+  }
+  void Cancel() noexcept {
+    {
+      std::lock_guard lock(mutex_);
+      if (cancelled_) return;
+      cancelled_ = true;
+      ready_.notify_all();
+      if (!claimed_ || eof_) return;
+    }
+    input.source->RequestCancel();
+  }
+  Input input;
+  std::optional<Cache> cache;
+ private:
+  std::mutex mutex_;
+  std::condition_variable ready_;
+  size_t readers_;
+  bool claimed_ = false, cancelled_ = false, pulling_ = false, eof_ = false;
+  std::exception_ptr error_;
+};
+
+class ReplayReader final : public BatchSource {
+ public:
+  explicit ReplayReader(std::shared_ptr<ReplaySource> source) : source_(std::move(source)) {}
+  const Schema& schema() const override { return source_->input.schema; }
+  std::optional<Batch> Next() override { return source_->Next(cursor_, stopped_); }
+  void RequestCancel() noexcept override { source_->StopReader(stopped_); }
+ private:
+  std::shared_ptr<ReplaySource> source_;
+  size_t cursor_ = 0;
+  bool stopped_ = false;
+};
+
+// Keep one physical Input per occurrence of a stream. A shared JoinPlan can
+// appear more than once, with different readers at its leaves each time.
+using StreamScans = std::unordered_map<BatchSource*, std::vector<std::shared_ptr<Input>>>;
+std::shared_ptr<Input> CollectStreams(const std::shared_ptr<Input>& input, StreamScans& scans) {
+  if (input->source) {
+    auto scan = std::make_shared<Input>(input->source);
+    scans[input->source.get()].push_back(scan);
+    return scan;
+  }
+  if (!input->join) return input;
+  const auto& join = *input->join;
+  auto left = CollectStreams(join.left.input, scans);
+  auto right = CollectStreams(join.right.input, scans);
+  if (left == join.left.input && right == join.right.input) return input;
+  auto copy = std::make_shared<JoinPlan>(join);
+  copy->left.input = std::move(left);
+  copy->right.input = std::move(right);
+  return std::make_shared<Input>(input->schema, std::move(copy));
+}
 }  // namespace
+
+bool IsReplayReader(const BatchSource* source) { return dynamic_cast<const ReplayReader*>(source) != nullptr; }
 
 PreparedPipeline PrepareQuery(const QueryData& data, std::shared_ptr<OutputState> output,
                               bool collect, size_t contexts, uint64_t limit) {
-  if (data.input->join) {
-    SharedPlanner planner;
-    planner.Visit(data);
-    if (planner.has_repeated_node) {
-      auto root = planner.Build();
-      if (!planner.producers.empty())
-        return MakePipeline(ReuseGroupedProbePages(root.input), root.plan, std::move(output), collect, contexts, limit,
-                            planner.producers);
-    }
+  if (!data.input->join) return MakePipeline(data.input, data.plan, std::move(output), collect, contexts, limit);
+
+  SharedPlanner planner;
+  planner.Visit(data);
+  auto root = planner.has_repeated_node ? planner.Build() : JoinChild{data.input, data.plan};
+  StreamScans scans;
+  root.input = CollectStreams(root.input, scans);
+  for (auto& producer : planner.producers) producer.input = CollectStreams(producer.input, scans);
+
+  std::vector<std::shared_ptr<ReplaySource>> sources;
+  for (const auto& [_, readers] : scans) {
+    if (readers.size() < 2) continue;
+    auto state = std::make_shared<ReplaySource>(readers.front()->source, readers.size());
+    for (const auto& reader : readers) reader->source = std::make_shared<ReplayReader>(state);
+    sources.push_back(std::move(state));
   }
-  return MakePipeline(ReuseGroupedProbePages(data.input), data.plan, std::move(output), collect, contexts, limit);
+  auto pipeline = MakePipeline(ReuseGroupedProbePages(root.input), root.plan, std::move(output),
+                               collect, contexts, limit, planner.producers);
+  if (sources.empty()) return pipeline;
+  auto init = std::make_shared<std::once_flag>();
+  pipeline.invoke = [invoke = std::move(pipeline.invoke), sources, init](QueryState& query, size_t index) {
+    std::call_once(*init, [&] {
+      for (const auto& source : sources) source->cache.emplace(query.budget());
+    });
+    return invoke(query, index);
+  };
+  pipeline.cancel_sources = [cancel = std::move(pipeline.cancel_sources), sources = std::move(sources)] {
+    for (const auto& source : sources) source->Cancel();
+    cancel();
+  };
+  return pipeline;
 }
 }  // namespace quixote::detail

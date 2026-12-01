@@ -17,6 +17,8 @@
 #include "quixote/error.h"
 
 namespace quixote::detail {
+bool IsReplayReader(const BatchSource* source);
+
 void OutputState::Fail() noexcept {
   std::optional<Batch> discard_batch;
   std::optional<Table> discard_table;
@@ -359,6 +361,10 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         // A later row group may finish its first page before the preceding
         // group. Allow one more filtered batch per context in a staged scan.
         if (scan_ahead_ && !ordered_.available(slot)) slot += locals_.size();
+        // A limited stream must account for the previous batch's matching rows
+        // before starting another potentially blocking read.
+        if (replay_reader_ && plan_->row_limit && (!ordered_.empty() || output_->batch))
+          return output_->batch ? InvokeResult::OutputBlocked : InvokeResult::Waiting;
         if (!ordered_.available(slot) || ordered_.full(output_->batch ? 1 : 0))
           return output_->batch ? InvokeResult::OutputBlocked : InvokeResult::Waiting;
       }
@@ -656,9 +662,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         received_ready_ = false;
         eof_ = !current_;
       }
-      // A private channel already owns sealed storage on this query's budget;
-      // importing it would reject narrow decimals and duplicate descriptors.
-      if (current_ && !input_->channel) current_ = ImportBatch(budget_, resource_.get(), *current_);
+      // Channels and replay readers deliver batches already on this query's budget.
+      if (current_ && !input_->channel && !replay_reader_)
+        current_ = ImportBatch(budget_, resource_.get(), *current_);
     }
     if (eof_) return {};
     const auto count = std::min<uint64_t>(32768, current_->num_rows() - position_);
@@ -989,6 +995,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   std::shared_ptr<BudgetResource> resource_;
   std::shared_ptr<QueryBudget> budget_;
   std::shared_ptr<Input> input_;
+  const bool replay_reader_ = IsReplayReader(input_->source.get());
   std::shared_ptr<const BoundPlan> plan_;
   std::shared_ptr<OutputState> output_;
   bool collect_;
@@ -1224,7 +1231,11 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     auto stage = *it;
     const auto next = std::next(it);
     const auto k = next == plans.rend() ? 0 : (*next)->row_limit.value_or(0);
-    if (!stage->order.empty() && k) {
+    // Apply an adjacent LIMIT in the replay reader's projection/filter stage.
+    // Its own emitted row count then controls pulls, even with several workers.
+    const bool limit_replay = input->source && k && IsReplayReader(input->source.get()) &&
+                              !stage->aggregate && !stage->window && !stage->row_limit;
+    if ((!stage->order.empty() || limit_replay) && k) {
       auto top = std::make_shared<BoundPlan>(*stage);
       top->row_limit = k;
       stage = std::move(top);
@@ -1237,8 +1248,12 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     }
     const bool last = *it == plan;
     auto destination = last ? output : Channel();
-    if ((*it)->row_limit == 0)
-      for (auto j = begin; j < stages.size(); ++j) stages[j].output->stopped = true;
+    if ((*it)->row_limit == 0) {
+      for (auto j = begin; j < stages.size(); ++j) {
+        stages[j].output->stopped = true;
+        if (IsReplayReader(stages[j].source.get())) stages[j].source->RequestCancel();
+      }
+    }
     if (input->shared) ++input->shared->readers;
     auto prepared = MakeStagePipeline(input, stage, destination, last && collect,
                                       contexts, limit, false, filters,
@@ -1296,6 +1311,7 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
         }
       }
       if (stage.output->limit_reached.exchange(false)) {
+        if (IsReplayReader(stage.source.get())) stage.source->RequestCancel();
         for (auto j = stage.begin; j < i; ++j) {
           auto& previous = (*stages)[j];
           previous.output->stopped = true;
@@ -1306,7 +1322,8 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
             finished = previous.output->finished;
             discard.swap(previous.output->batch);
           }
-          if (previous.source && previous.output->source_claimed && !finished)
+          if (previous.source && !finished &&
+              (previous.output->source_claimed || IsReplayReader(previous.source.get())))
             previous.source->RequestCancel();
         }
         query.Wake();
