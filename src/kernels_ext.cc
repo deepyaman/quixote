@@ -6,12 +6,6 @@
 
 namespace quixote::detail {
 namespace {
-template <class T>
-T Load(const Vector& v, uint64_t i) {
-  T value;
-  std::memcpy(&value, v.values + (v.offset + i) * sizeof(T), sizeof(T));
-  return value;
-}
 double Number(Int128 v, Type t) {
   if (t == Type::Float64) return std::bit_cast<double>(static_cast<int64_t>(v));
   return static_cast<double>(v) / static_cast<double>(DecimalPower(t.scale()));
@@ -107,23 +101,6 @@ void AddDouble(Accumulator& a, double value) {
   a.sum = std::bit_cast<uint64_t>(std::bit_cast<double>(a.sum) + value);
 }
 }  // namespace
-Int128 ReadLane(const Vector& v, uint64_t i) {
-  switch (v.kind) {
-    case Vector::Scalar:
-      return v.scalar;
-    case Vector::DecimalScalar:
-      return v.decimal;
-    case Vector::Bitmap:
-      return bits::GetBit(reinterpret_cast<const uint8_t*>(v.values), v.offset + i);
-    case Vector::Integers32:
-    case Vector::Decimal32:
-      return Load<int32_t>(v, i);
-    case Vector::Decimal128:
-      return Load<Int128>(v, i);
-    default:
-      return Load<int64_t>(v, i);
-  }
-}
 bool ExtendedOp(const BoundExpr& e) {
   return e.op == Op::Cast || e.op == Op::Divide || e.op == Op::Negate ||
          (e.right &&

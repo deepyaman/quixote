@@ -2,8 +2,11 @@
 #pragma once
 #include "kernels.h"
 #include "utf8.h"
+#include "vendor/arrow/bit_util.h"
+#include <bit>
 #include <cmath>
-#include <map>
+#include <cstring>
+#include <limits>
 
 namespace quixote::detail {
 // Views refer to the invocation's columns, literal nodes, or kernel scratch.
@@ -36,7 +39,30 @@ bool TryDecimal64(const BoundExpr&, const Vector&, const Vector&, size_t, Kernel
 bool ExtendedOp(const BoundExpr&);
 void EvaluateExtended(const BoundExpr&, const Vector&, const Vector&, uint64_t, Selection,
                       KernelScratch::Slot&, uint8_t* validity, uint8_t* errors, bool& failed);
-Int128 ReadLane(const Vector&, uint64_t);
+template <class T>
+T LoadLane(const Vector& v, uint64_t i) {
+  T value;
+  std::memcpy(&value, v.values + (v.offset + i) * sizeof(T), sizeof(T));
+  return value;
+}
+
+inline Int128 ReadLane(const Vector& v, uint64_t i) {
+  switch (v.kind) {
+    case Vector::Scalar:
+      return v.scalar;
+    case Vector::DecimalScalar:
+      return v.decimal;
+    case Vector::Bitmap:
+      return bits::GetBit(reinterpret_cast<const uint8_t*>(v.values), v.offset + i);
+    case Vector::Integers32:
+    case Vector::Decimal32:
+      return LoadLane<int32_t>(v, i);
+    case Vector::Decimal128:
+      return LoadLane<Int128>(v, i);
+    default:
+      return LoadLane<int64_t>(v, i);
+  }
+}
 inline StringValue ReadString(const Vector& v, uint64_t i) {
   if (v.strings) return v.strings[i];
   return v.string_column ? StringAt(*v.string_column, v.offset - v.string_column->offset + i) :
