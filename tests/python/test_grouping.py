@@ -378,3 +378,90 @@ def test_parallel_numeric_merge_combines_partial_sums():
     with make_runtime(cpu_threads=8) as rt, qe.Session(rt) as session:
         query = session.from_arrow(table).group_by("k").agg(qe.col("v").sum().alias("total"))
         assert rows(pa.table(query.collect(max_contexts=8))) == Counter((k, Decimal(16)) for k in keys)
+
+
+@pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
+def test_ordered_decimal_runs_fit_budget(tmp_path):
+    from decimal import Decimal
+
+    n = 600_000
+    path = tmp_path / "runs.parquet"
+    pq.write_table(pa.table({"k": pa.array(range(n), pa.int32()),
+                             "v": pa.array([1] * n, pa.decimal128(15, 0))}),
+                   path, store_decimal_as_integer=True, row_group_size=32768)
+    with make_runtime(cpu_threads=1) as rt, qe.Session(rt) as session:
+        grouped = session.scan_parquet(path).group_by("k").agg(qe.col("v").sum().alias("s"))
+        result = pa.table(grouped.filter(qe.col("s") > Decimal(1)).collect(memory_limit="36 MiB"))
+        assert result.num_rows == 0
+        assert rt.stats()["working_live_bytes"] == 0
+
+
+@pytest.mark.parametrize("contexts", [1, 4])
+def test_dense_counts_include_null_only_groups_and_wide_tail(contexts):
+    # Each batch covers the same compact domain. The last introduces a null
+    # key and an integer well outside the domain.
+    keys = [i % 4001 - 8500 for i in range(32768)]
+    vals = [None if k % 3 == 0 else 7 for k in keys]
+    batch = pa.record_batch({"k": keys, "v": vals})
+    tail = pa.record_batch({"k": [None, 2**60, -8500], "v": [1, None, 2]})
+    with make_runtime(cpu_threads=contexts) as rt, qe.Session(rt) as s:
+        for batches in ([batch.slice(0, 0)], [batch] * 8, [batch] * 8 + [tail]):
+            table = pa.Table.from_batches(batches)
+            expected = dict.fromkeys(table["k"].to_pylist(), 0)
+            for k, v in zip(table["k"].to_pylist(), table["v"].to_pylist()):
+                expected[k] += v is not None
+            result = s.from_arrow(table).group_by("k").agg(qe.col("v").count().alias("n")).collect()
+            assert rows(pa.table(result)) == Counter(expected.items())
+            assert rt.stats()["working_live_bytes"] == 0
+
+
+@pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
+def test_filtered_narrow_sums_promote_without_losing_rows(tmp_path):
+    from decimal import Decimal
+
+    large = 10**18 - 1
+    n = 32768
+    keys = list(range(n)) + [n] * 12 + [n + 1, 1, 2, None]
+    amounts = [1] * n + [large] * 11 + [-large, -4, 7, None, 6]
+    path = tmp_path / "wider.parquet"
+    pq.write_table(pa.table({"k": pa.array(keys, pa.int32()),
+                             "v": pa.array(amounts, pa.decimal128(18, 0))}),
+                   path, store_decimal_as_integer=True, row_group_size=n)
+    with make_runtime(cpu_threads=4) as rt, qe.Session(rt) as s:
+        totals = s.scan_parquet(path).group_by("k").agg(qe.col("v").sum().alias("s"))
+        for contexts in (1, 4):
+            sparse = totals.filter(qe.col("s") > Decimal(5)).collect(max_contexts=contexts)
+            assert rows(pa.table(sparse)) == Counter([(1, 8), (n, 10 * large), (None, 6)])
+            dense = totals.filter(qe.col("s") >= Decimal(1)).collect(max_contexts=contexts)
+            values = dict(zip(pa.table(dense)["k"].to_pylist(), pa.table(dense)["s"].to_pylist()))
+            assert len(values) == n + 2
+            assert values[1] == 8 and values[2] == 1 and values[n] == 10 * large
+            assert values[None] == 6
+
+
+def test_skewed_prefix_merges_packed_and_wide_suffixes():
+    # One partition receives more tuples than fit in a bounded sort. Include
+    # null, the largest packable suffix, and integers that need the full key.
+    suffixes = list(range(70001)) + [None, 2**32 - 2, 2**32 - 1, -17]
+    batch = pa.record_batch({"a": ["same"] * len(suffixes), "b": [9] * len(suffixes),
+                             "c": suffixes})
+    data = pa.Table.from_batches([batch, batch, batch])
+    with make_runtime(cpu_threads=4) as rt, qe.Session(rt) as s:
+        full = s.from_arrow(data).group_by("a", "b", "c").agg()
+        query = full.group_by("a", "b").agg(qe.count_rows().alias("n"))
+        assert pa.table(query.collect(max_contexts=4)).to_pylist() == [
+            {"a": "same", "b": 9, "n": 70005}]
+        assert rt.stats()["working_live_bytes"] == rt.stats()["active_reserved_bytes"] == 0
+
+
+def test_count_distinct_prefixes_with_constant_and_varying_bytes():
+    # Three suffix bytes vary. Prefixes exercise the high lanes and null marker.
+    tuples = [(None if i % 19 == 0 else i % 509, (i % 41) * 257,
+               (i * 65537) % (2**32 - 1)) for i in range(15000)]
+    a, b, c = zip(*(tuples + tuples[::3]))
+    data = pa.table({"a": a, "b": b, "c": c})
+    expected = Counter((a, b) for a, b, _ in set(tuples))
+    with make_runtime(cpu_threads=1) as rt, qe.Session(rt) as s:
+        distinct = s.from_arrow(data).group_by("a", "b", "c").agg()
+        result = distinct.group_by("a", "b").agg(qe.count_rows().alias("n")).collect()
+        assert rows(pa.table(result)) == Counter((*k, n) for k, n in expected.items())

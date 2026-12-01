@@ -112,6 +112,41 @@ void SingleKeyGroupingFitsSmallBudget() {
   CHECK(runtime->stats().working_live_bytes == 0);
 }
 
+void DenseDistinctAcrossWideBatches() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
+  std::vector<Batch> batches;
+  std::vector<Cell> keys(32768);
+  for (size_t batch = 0; batch < 16; ++batch) {
+    for (size_t i = 0; i < keys.size(); ++i)
+      keys[i] = int64_t((i * 47 + batch) % 131071) * 11 - 770000;
+    auto fixture = FixtureBatch(schema, {keys});
+    auto column = Columns(fixture).front();
+    column.validity = {};
+    auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+    batches.push_back(MakeBatch(budget, schema, keys.size(), {&column, 1}));
+  }
+  auto runtime = MakeTestRuntime({4, 1, 32 << 20});
+  Session session(runtime, 12 << 20);
+  const auto query = session.FromTable(Table::FromBatches(schema, batches)).GroupBy({Col("k")}, {});
+  {
+    auto stream = query.Stream({.max_contexts = 4});
+    const auto first = stream.Next();
+    CHECK(first && first->num_rows() > 0 && first->num_rows() <= 32768);
+  }
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+  auto actual = Values(query.Collect({.max_contexts = 4}));
+  std::sort(actual.begin(), actual.end());
+  std::vector<Cell> expected;
+  for (const auto& batch : batches) {
+    const auto values = Values(Table::FromBatches(schema, {batch}));
+    expected.insert(expected.end(), values.begin(), values.end());
+  }
+  std::sort(expected.begin(), expected.end());
+  expected.erase(std::unique(expected.begin(), expected.end()), expected.end());
+  CHECK(actual == expected);
+}
+
 void GrowthStreamingAndBudget() {
   const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
   std::vector<Batch> input;
@@ -417,6 +452,9 @@ int main() {
     NarrowDecimalBoundaries();
     NullableTuplesAndExpressions(); NullEmptyOverflowAndBinding();
     FilteredMinibatchTail(); SingleKeyGroupingFitsSmallBudget();
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+    DenseDistinctAcrossWideBatches();
+#endif
     GrowthStreamingAndBudget(); FailureAndCancellation();
     MergeYieldsAndCancels(false); MergeYieldsAndCancels(true);
     IdleMergeContextSleeps();

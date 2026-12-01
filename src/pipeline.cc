@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <numeric>
 #include "batch.h"
 #include "quixote/error.h"
 
@@ -124,7 +125,8 @@ struct ParallelGroupMerge {
   ParallelGroupMerge(std::pmr::memory_resource* resource, const BoundPlan& plan,
                      size_t inputs, size_t partitions, const BoundPlan* prefix)
       : sources(resource), targets(partitions, resource), cursors(partitions, resource),
-        counts(resource) {
+        counts(resource), next_partition(inputs, resource) {
+    std::iota(next_partition.begin(), next_partition.end(), size_t{0});
     sources.reserve(inputs);
     for (size_t i = 0; i < inputs; ++i) sources.emplace_back(resource, partitions);
     if (prefix) counts.reserve(partitions);
@@ -194,6 +196,7 @@ struct ParallelGroupMerge {
   std::pmr::vector<GroupContext> targets;
   std::pmr::vector<Cursor> cursors;
   std::pmr::vector<GroupState> counts;
+  std::pmr::vector<size_t> next_partition;
   size_t sources_done = 0, targets_done = 0;
 };
 
@@ -481,8 +484,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       if (!groups_.empty()) {
         auto& group = *groups_[index].state;
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-        if (!(prefix_ && group.BufferDistinct(columns, begin, count, selection)) &&
-            (selection || !group.AccumulateNarrowSum(columns, begin, count)))
+        if (!group.AccumulateDense(columns, begin, count, selection, budget_->state()->limit / groups_.size() / 8) &&
+            !(prefix_ && group.BufferDistinct(columns, begin, count, selection)) &&
+            (selection || !group.AccumulateNarrowSum(columns, begin, count, sum_filter_.has_value())))
 #endif
           AccumulateGroups(local.scratch, *plan_, columns, begin, count, selection, group);
       } else if (plan_->aggregate) {
@@ -765,15 +769,20 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     size_t to_merge = 0;
     for (size_t i = 0; i < groups_.size(); ++i)
       if (i != largest) to_merge += groups_[i].state->size();
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+    const auto& destination = *groups_[largest].state;
+    if (!prefix_ && std::ranges::all_of(groups_, [&](const auto& g) { return destination.CoversDistinct(*g.state); }))
+      return;
+    for (auto& group : groups_) group.state->MaterializeDistinct();
+    if (!prefix_ && (to_merge == 0 || (to_merge >= 32768 && PrepareOrderedGroups(to_merge)))) return;
+    for (auto& group : groups_) group.state->ExpandOrderedSums();
+#endif
     if (prefix_) {
-      const auto partitions = std::min<size_t>({8, groups_.size(), 1 + to_merge / 4096});
+      const auto rows = to_merge + groups_[largest].state->size();
+      const auto partitions = std::max(std::min<size_t>({8, groups_.size(), 1 + to_merge / 4096}),
+                                       std::min<size_t>(128, 1 + rows / 16384));
       parallel_merge_.emplace(resource_.get(), *plan_, groups_.size(), partitions, prefix_.get());
     } else if (to_merge >= 32768) {
-#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-      const auto& target = *groups_[largest].state;
-      if (std::ranges::all_of(groups_, [&](const auto& g) { return target.CoversDistinct(*g.state); }) ||
-          PrepareOrderedGroups(to_merge)) return;
-#endif
       // Size destinations independently of the 32K scheduling quantum. A
       // moderate merge can already keep several destination workers busy.
       const auto partitions = std::min<size_t>({8, groups_.size(), 1 + to_merge / 8192});
@@ -798,12 +807,14 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       }
       return InvokeResult::Ready;
     }
-    if (index >= merge.targets.size() || merge.cursors[index].source == groups_.size())
-      return InvokeResult::Waiting;
+    const auto partition = merge.next_partition[index];
+    if (partition >= merge.targets.size()) return InvokeResult::Waiting;
     lock.unlock();
-    merge.Merge(index, groups_);
+    merge.Merge(partition, groups_);
     lock.lock();
-    if (merge.cursors[index].source == groups_.size() && ++merge.targets_done == merge.targets.size()) {
+    if (merge.cursors[partition].source != groups_.size()) return InvokeResult::Ready;
+    merge.next_partition[index] += groups_.size();
+    if (++merge.targets_done == merge.targets.size()) {
       groups_.swap(merge.targets);
       parallel_merge_.reset();
       merge_target_ = 0;
@@ -889,16 +900,31 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         }
       }
       if (merge_source_ < groups_.size()) return InvokeResult::Ready;
-      target.DropLookup();
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+      if (!target.DistinctWords())
+#endif
+        target.DropLookup();
       merged_ = true;
       return InvokeResult::Ready;
     }
     std::lock_guard output_lock(output_->mutex);
     if (output_->failed) return InvokeResult::Cancelled;
     if (output_->batch) return InvokeResult::OutputBlocked;
-    const size_t end = target.size();
-    const auto count = std::min<std::size_t>(32768, end - group_output_);
-    if (count) {
+    size_t end = target.size();
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+    if (target.DistinctWords()) {
+      end = target.DistinctWords();
+      const auto words = std::min<size_t>(512, end - group_output_);
+      auto batch = target.EmitDistinct(budget_, group_output_, words);
+      group_output_ += words;
+      if (batch.num_rows()) {
+        if (collect_) collected_.push_back(std::move(batch));
+        else output_->batch.emplace(std::move(batch));
+      }
+    } else
+#endif
+    if (group_output_ < end) {
+      const auto count = std::min<size_t>(32768, end - group_output_);
       auto batch = sum_filter_ ? sum_filter_->Reduce(budget_, resource_.get(), target, group_output_, count) :
           std::optional(ReduceGroups(budget_, resource_.get(), target.plan, target, group_output_, count));
       group_output_ += count;
