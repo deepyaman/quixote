@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "profile.h"
 #include "file_metadata.h"
 #include "integer.h"
 #include "file.h"
@@ -489,6 +490,7 @@ void SelectPages(const File& file, const FileLayout& layout, const RowGroup& gro
   // Evaluate the same expression on intervals delimited by every indexed
   // filter column. A null count is exact on a subinterval only for all/none.
   const auto stats_at = [&](size_t slot) -> const PageStats& { return filters[slot].segment; };
+  uint64_t runtime_pruned = 0;
   for (int64_t start = 0; start < group.rows;) {
     int64_t end = group.rows;
     for (size_t i = 0; i < eager; ++i) {
@@ -516,6 +518,7 @@ void SelectPages(const File& file, const FileLayout& layout, const RowGroup& gro
       if (!result) break;
       if (!*result) { match = false; break; }
     }
+    const bool static_match = match;
     for (const auto& key : keys) {
       const auto c = selected[key.column];
       const auto& s = stats_at(key.column);
@@ -525,6 +528,7 @@ void SelectPages(const File& file, const FileLayout& layout, const RowGroup& gro
       const auto low = DecodeBound(*s.lower, false), high = DecodeBound(*s.upper, false);
       if (low <= high && (low > key.filter->high || high < key.filter->low)) match = false;
     }
+    if (static_match && !match) runtime_pruned += rows;
     if (match) {
       if (!out.ranges.empty() && out.ranges.back().second == start) out.ranges.back().second = end;
       else out.ranges.emplace_back(start, end);
@@ -536,10 +540,24 @@ void SelectPages(const File& file, const FileLayout& layout, const RowGroup& gro
     out.locations.clear();
     return;
   }
-  if (out.ranges.empty()) return;
   for (size_t i = 0; i < selected.size(); ++i)
-    if (out.locations[i].empty())
+    if (!out.ranges.empty() && out.locations[i].empty())
       ReadLocations(file, group.columns[selected[i]], group.indexes[selected[i]], layout.footer_start, group.rows, out.locations[i]);
+  if (auto* op = ProfileScope::Current()) {
+    ProfileSlot::Add(op->op.runtime_filter_rows_in, runtime_pruned);
+    ProfileSlot::Add(op->op.runtime_filter_rows_pruned, runtime_pruned);
+    uint64_t pages = 0, pruned = 0;
+    for (const auto& column : out.locations) {
+      auto range = out.ranges.begin();
+      for (const auto& page : column) {
+        while (range != out.ranges.end() && range->second <= page.first_row) ++range;
+        ++pages;
+        pruned += range == out.ranges.end() || range->first >= page.first_row + page.rows;
+      }
+    }
+    ProfileSlot::Add(op->op.pages_total, pages);
+    ProfileSlot::Add(op->op.pages_pruned, pruned);
+  }
 }
 
 bool ContradictoryRanges(const ScanProjection& projection) {

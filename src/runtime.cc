@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "runtime.h"
+#include "profile.h"
 #include "spill.h"
 
 #include <condition_variable>
@@ -149,7 +150,7 @@ struct RuntimeState : MemoryObserver {
         if (CheckedSize(query->context_count_, sizeof(ExecutionContext)) > query->limit_) {
           throw EngineError(ErrorCode::ResourceLimit, "context storage exceeds query budget");
         }
-        query->budget_ = std::make_shared<QueryBudget>(ledger, query->limit_, query->reservation_);
+        query->budget_ = std::make_shared<QueryBudget>(ledger, query->limit_, query->reservation_, query->profiler.get());
         query->context_resource_ = std::make_shared<BudgetResource>(query->budget_);
         query->contexts_.emplace(query->context_resource_.get());
         query->contexts_->reserve(query->context_count_);
@@ -175,7 +176,13 @@ struct RuntimeState : MemoryObserver {
     bool cpu_task;
     InvokeResult result = InvokeResult::Cancelled;
     std::exception_ptr error;
-    ~Completion() { query->runtime_->Complete(query, context, cpu_task, result, error); }
+    uint64_t cpu_start = query->profiler ? QueryProfiler::ThreadCpu() : 0;
+    ~Completion() {
+      if (query->profiler) {
+        query->profiler->task_cpu.fetch_add(QueryProfiler::ThreadCpu() - cpu_start, std::memory_order_relaxed);
+      }
+      query->runtime_->Complete(query, context, cpu_task, result, error);
+    }
   };
 
   void LaunchLocked(const std::shared_ptr<QueryState>& query, std::size_t index, bool cpu_task,
@@ -218,7 +225,10 @@ struct RuntimeState : MemoryObserver {
           }
           QUIXOTE_TRACE(task_trace::InvokeScope trace_invoke;)
           if (cpu_task) completion.result = (*query->contexts_)[index].invoke(*query, index);
-          else io_body();
+          else {
+            ProfileScope io((*query->contexts_)[index].io_profile);
+            io_body();
+          }
         } catch (...) {
           completion.error = std::current_exception();
         }
@@ -543,6 +553,7 @@ void QueryState::StartIO(std::size_t index, std::function<void()> body) {
     if (!body || context.phase != ExecutionContext::Phase::Running || context.io_pending || context.io_running) {
       throw EngineError(ErrorCode::Invalid, "query cannot start another I/O operation");
     }
+    if (profiler) context.io_profile = ProfileScope::Current();
     context.io = std::move(body);
     context.io_pending = true;
     ++io_ready_;
@@ -639,6 +650,10 @@ void QueryState::TransferOutput(const Table& table) {
   ExportTableBuffers(table);
 }
 
+std::size_t RuntimeAccess::IoCapacity(const SessionBinding& binding) {
+  return binding.runtime->state_->options.io_threads;
+}
+
 std::size_t RuntimeAccess::CpuCapacity(const SessionBinding& binding) {
   return binding.runtime->state_->options.cpu_threads;
 }
@@ -666,7 +681,7 @@ std::shared_ptr<QueryState> RuntimeAccess::Start(Session& session, Invocation in
 
 std::shared_ptr<QueryState> RuntimeAccess::Start(const SessionBinding& binding, Invocation invoke,
     std::optional<uint64_t> memory_limit, std::function<void()> cancel_hook, std::size_t contexts,
-    std::optional<uint64_t> reservation, bool serial_start) {
+    std::optional<uint64_t> reservation, bool serial_start, std::shared_ptr<QueryProfiler> profiler) {
   const auto limit = MemoryLimit(binding, memory_limit);
   const auto grant = reservation.value_or(limit);
   if (!invoke || limit == 0 || contexts == 0 || grant == 0 || grant > limit)
@@ -674,6 +689,7 @@ std::shared_ptr<QueryState> RuntimeAccess::Start(const SessionBinding& binding, 
   auto runtime = binding.runtime->state_;
   auto query = std::make_shared<QueryState>(runtime, binding.session, limit, grant,
                                            std::move(invoke), std::move(cancel_hook), contexts, serial_start);
+  query->profiler = std::move(profiler);
   {
     std::lock_guard lock(runtime->mutex);
     if (runtime->closed || binding.session->closed) {

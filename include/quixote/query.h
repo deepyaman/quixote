@@ -26,6 +26,7 @@ class QUIXOTE_EXPORT BatchSource {
 struct ExecutionOptions {
   std::optional<uint64_t> memory_limit;
   std::optional<std::size_t> max_contexts;
+  bool profile = false;
 };
 enum class JoinType : uint8_t { Inner, Left, LeftSemi, LeftAnti, Cross, Right, Full };
 struct SortKey {
@@ -46,8 +47,10 @@ class QUIXOTE_EXPORT ResultStream {
   std::optional<Batch> Next();
   bool WaitFor(std::chrono::milliseconds duration);
   void Close();
+  std::optional<QueryProfile> profile() const;
  private:
   friend class Query;
+  friend struct detail::QueryAccess;
   explicit ResultStream(std::unique_ptr<detail::StreamData> data);
   std::unique_ptr<detail::StreamData> data_;
 };

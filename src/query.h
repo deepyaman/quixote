@@ -20,7 +20,9 @@ class Collection {
   explicit Collection(std::unique_ptr<StreamData> data);
   std::unique_ptr<StreamData> data_;
 };
+using ProfileCompletion = std::atomic<std::shared_ptr<const QueryProfile>>;
 struct QueryAccess {
+  static std::shared_ptr<ProfileCompletion> Completion(const ResultStream&);
   static Query SetOperation(const Query& left, const Query& right, SetKind);
   static Query Make(const Session&, std::shared_ptr<Input>);
   static Collection StartCollect(const Query&, ExecutionOptions = {});

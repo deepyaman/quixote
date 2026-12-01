@@ -4,6 +4,7 @@
 #include <condition_variable>
 #include <mutex>
 #include "expression.h"
+#include "profile.h"
 #include "kernels.h"
 #include "runtime.h"
 #include "scan.h"
@@ -41,6 +42,11 @@ struct Input {
   size_t replay_reader = 0;
 };
 struct OutputState {
+  QueryProfiler* profiler = nullptr;
+  ProfileSlot* op = nullptr;
+  ProfileSlot* scan_op = nullptr;
+  ProfileSlot* filter_op = nullptr;
+  void CountOutput(uint64_t rows) { if (op) op->Output(rows); }
   void Fail() noexcept;
   void Notify() noexcept { sink_wake = true; changed.notify_all(); }
   std::mutex mutex;

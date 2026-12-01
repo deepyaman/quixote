@@ -32,6 +32,7 @@ class SpillFile {
   void Discard() noexcept;
   std::shared_ptr<MemoryLedger> ledger_;
   int fd_;
+  struct ProfileSlot* profile_;
   uint64_t size_ = 0;
 };
 

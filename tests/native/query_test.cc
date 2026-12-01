@@ -1598,7 +1598,7 @@ void SetOperationSpill() {
   CHECK(runtime->stats().total_spilled_bytes > 0);
   {
     auto paused = std::make_shared<Source>(FixtureBatch(schema, {{1}}), true);
-    auto stream = rows.Intersect(session.FromSource(paused), true).Stream();
+    auto stream = rows.Intersect(session.FromSource(paused), true).Stream({.profile = true});
     paused->entered.wait();
     const auto live = runtime->stats().spilled_bytes;
     session.Cancel();
@@ -1607,14 +1607,48 @@ void SetOperationSpill() {
     catch (const EngineError& error) { cancelled = error.code() == ErrorCode::Cancelled; }
     stream.Close();
     CHECK(live > 0 && cancelled);
+    CHECK(stream.profile() && stream.profile()->total_spilled_bytes >= live);
   }
   CHECK(runtime->stats().spilled_bytes == 0);
   CHECK(std::filesystem::is_empty(directory));
   CHECK(std::filesystem::remove(directory));
 }
 
+void BoundedProfileSpans() {
+  quixote::detail::QueryProfiler profiler(1, 1);
+  auto* op = profiler.Operator("TableScan");
+  for (size_t i = 0; i < 66000; ++i) {
+    op->Output(1);
+    profiler.Span("scan", op->op.id, 1, 2, 1, 1, 0);
+  }
+  auto result = profiler.Finish();
+  CHECK(result.spans.size() == 65537 && result.spans_dropped == 464);
+  CHECK(result.operators.front().rows_out == 66000);
+}
+
+void QueryProfiling() {
+  const Schema schema{{{"x", Type::Int64, true, {}}}, {}};
+  auto runtime = MakeTestRuntime({2, 1, 4 << 20});
+  Session session(runtime, 1 << 20);
+  auto input = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {{3, 1, 2}})}));
+  auto query = input.Filter(Col("x").Less(Lit(int64_t{3}))).Select({Col("x").Alias("out")});
+  CHECK(!query.Collect().profile());
+  auto result = query.Collect({.profile = true});
+  const auto profile = result.profile();
+  CHECK(profile && profile->total_wall_ns && profile->total_cpu_ns);
+  auto filter = std::ranges::find(profile->operators, "Filter", &OperatorProfile::name);
+  CHECK(filter != profile->operators.end() && filter->rows_in == 3 && filter->rows_out == 2);
+  auto stream = query.Stream({.profile = true});
+  CHECK(!stream.profile());
+  CHECK(stream.Next()->num_rows() == 2);
+  stream.Close();
+  CHECK(stream.profile()->total_wall_ns > 0);
+}
+
 int main() {
   try {
+    BoundedProfileSpans();
+    QueryProfiling();
     SetOperations();
     SetCountGroupOffsetLimits();
     SetOperationOffsetLimits();

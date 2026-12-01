@@ -237,6 +237,7 @@ def _execute_query(
     query_memory_limit: str,
     spill_dir: Path | None = None,
     max_spill_bytes: str | int = 0,
+    profile: bool = False,
 ) -> tuple[pa.Table, QuerySample]:
     with (
         qe.Runtime(
@@ -253,7 +254,7 @@ def _execute_query(
         c0 = time.process_time()
         handle = builder(audited, tables_dir)
         inner = resolve_query(handle)
-        result = inner.collect()
+        result = inner.collect(profile=True) if profile else inner.collect()
         table = pa.table(result)
         cpu_ms = (time.process_time() - c0) * 1000.0
         wall_ms = (time.perf_counter() - t0) * 1000.0
@@ -282,6 +283,7 @@ def run_eval(
     query_memory_limit: str = "1 GiB",
     spill_dir: Path | None = None,
     max_spill_bytes: str | int = 0,
+    profile: bool = False,
     build_dir: Path | None = None,
     skip_hash_check: bool = False,
 ) -> dict:
@@ -317,6 +319,7 @@ def run_eval(
                 query_memory_limit=query_memory_limit,
                 spill_dir=spill_dir,
                 max_spill_bytes=max_spill_bytes,
+                profile=profile,
             )
             cmp_res = compare_tables(table, golden_table, spec)
             del table
@@ -344,6 +347,7 @@ def run_eval(
                     query_memory_limit=query_memory_limit,
                     spill_dir=spill_dir,
                     max_spill_bytes=max_spill_bytes,
+                    profile=profile,
                 )
                 cmp_1t = compare_tables(table_1t, golden_table, spec)
                 del table_1t
@@ -374,6 +378,7 @@ def run_eval(
                         query_memory_limit=query_memory_limit,
                         spill_dir=spill_dir,
                         max_spill_bytes=max_spill_bytes,
+                        profile=profile,
                     )
                     c_chk = compare_tables(t_res, golden_table, spec)
                     del t_res
@@ -436,6 +441,7 @@ def run_eval(
     return {
         "scale": manifest["scale"],
         "mode": mode,
+        "profile": profile,
         "memory_limit": memory_limit,
         "query_memory_limit": query_memory_limit,
         "spill_dir": str(spill_dir) if spill_dir is not None else None,
@@ -507,6 +513,7 @@ def main() -> None:
     parser.add_argument("--query-memory-limit", default="1 GiB", help="Working memory budget per query")
     parser.add_argument("--spill-dir", type=Path, help="Directory for temporary files")
     parser.add_argument("--max-spill-bytes", help="Maximum live spill size, e.g. 16 GiB")
+    parser.add_argument("--profile", action="store_true", help="Collect an operator profile during each query")
     parser.add_argument("--build-dir", type=Path, default=None)
     parser.add_argument("--skip-hash-check", action="store_true")
     parser.add_argument("--json-out", type=Path, default=None)
@@ -525,6 +532,7 @@ def main() -> None:
         memory_limit=args.memory_limit,
         query_memory_limit=args.query_memory_limit,
         build_dir=args.build_dir,
+        profile=args.profile,
         spill_dir=args.spill_dir,
         max_spill_bytes=int(spill_limit) if spill_limit.isdecimal() else spill_limit,
         skip_hash_check=args.skip_hash_check,

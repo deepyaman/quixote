@@ -512,7 +512,10 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         plan_->keys.front()->op == Op::Column)
       prune_ranges_ = input_->scan->HasDisjointKeyInteriors(projection.outputs[plan_->keys.front()->column]);
 #endif
-    if (input_->scan && !eof_) scan_ = input_->scan->Open(budget_, projection, contexts, runtime_filters_);
+    if (input_->scan && !eof_) {
+      ProfileScope open(output_->scan_op);
+      scan_ = input_->scan->Open(budget_, projection, contexts, runtime_filters_);
+    }
     decimal_product_ = BindDecimalProduct(*plan_);
     masked_reduction_ = SupportsMaskedReduction(*plan_);
     if (plan_->row_limit == 0) eof_ = true;
@@ -551,6 +554,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     const uint64_t quantum = spillable ? spill_->input_rows : 32768;
     uint64_t remaining = quantum;
     ScanWork scan_work;
+    scan_work.filter_profile = output_->filter_op;
+    scan_work.scan_profile = output_->scan_op;
     InvokeResult result;
     do {
       result = InvokeBatch<spillable>(query, index, remaining, scan_work);
@@ -589,6 +594,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
           if (index != 0) return InvokeResult::Waiting;
           spill_->coordinating = true;
           lock.unlock();
+          ProfileScope phase(output_->op, "GroupBy.Spill");
           const auto result = SpillStep(query);
           lock.lock();
           spill_->coordinating = false;
@@ -597,6 +603,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         }
       }
       if (!finished_ && eof_ && !active_ && !groups_.empty() && !merge_target_) {
+        ProfileScope phase(output_->op);
         PrepareMerge<spillable>();
         if (spillable && spill_->phase == GroupSpill::Phase::Flush) {
           query.Wake();
@@ -611,6 +618,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       if (!finished_ && eof_ && active_ == 0 && ordered_.empty()) {
         if (!groups_.empty()) {
           if (!parallel_merge_ && index != 0) return InvokeResult::Waiting;
+          ProfileScope merge(output_->op, "GroupBy.Merge", ProfilePhase::Probe);
           const auto result = parallel_merge_ ? MergePartition(query, index, lock) : FinishGroups();
           // Only progress consumes the invocation and wakes the scan contexts.
           if (result == InvokeResult::Ready) remaining = 0;
@@ -641,6 +649,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       } else if (replay_ && !spillable) {
         replay = replay_;
       } else {
+        ProfileScope acquire(output_->scan_op);
         work = Acquire<spillable>(query, index, remaining);
         if (!work) return eof_ && active_ == 0 ? InvokeResult::Ready : InvokeResult::Waiting;
         if (!plan_->aggregate) ordered_.Reserve(slot, next_ordinal_++, 1);
@@ -648,6 +657,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       ++active_;
     }
 
+    std::optional<ProfileScope> work_phase;
+    if (output_->op && (!scan_ || (spillable && spill_->tails[index].rows)))
+      work_phase.emplace(output_->op);
     if (replay) {
       // Each consumer has its own cursor. Workers claim sealed batches
       // independently and publish projections in original batch order.
@@ -673,6 +685,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
 
     auto& local = locals_[index];
     bool reduced = false;
+    uint64_t reduction_rows = 0;
+    uint64_t filter_input = 0;
     if (scan_ && spillable && spill_->tails[index].rows) {
       const auto tail = std::exchange(spill_->tails[index], {});
       columns = tail.columns;
@@ -688,8 +702,16 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         scan_work.scratch = &local.scratch;
         scan_work.selection = &local.selection;
       }
-      auto next = scan_->Next(query, index, remaining, scan_work);
+      auto next = [&] {
+        ProfileScope scan(output_->scan_op);
+        return scan_->Next(query, index, remaining, scan_work);
+      }();
+      if (auto* scan = output_->scan_op; scan && (next.status == ScanStatus::Ready || next.status == ScanStatus::Skipped)) {
+        scan->Input(next.rows);
+        if (output_->filter_op) scan->Output(next.rows);
+      }
       if (next.status == ScanStatus::Skipped) {
+        if (output_->filter_op) output_->filter_op->Input(next.rows);
         std::lock_guard lock(mutex_);
         if (!plan_->aggregate) {
           ordered_.Reserve(slot, next.ordinal, next.rows);
@@ -718,13 +740,14 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         }
         return InvokeResult::Waiting;
       }
+      if (output_->op) work_phase.emplace(output_->op);
       if (!next.rows || next.rows > remaining)
         throw EngineError(ErrorCode::Internal, "scan batch exceeds invocation row budget or is empty");
       if (prune_ranges_) {
         if (next.first_in_group) groups_[index].range_begin = groups_[index].state->size();
         end_of_range = next.last_in_group;
       }
-      count = next.rows;
+      count = filter_input = next.rows;
       columns = next.columns;
       if (!plan_->aggregate) {
         std::lock_guard lock(mutex_);
@@ -733,12 +756,12 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       remaining -= count;
       bool borrowed_output = false;
       if (!next.selection && decimal_product_) {
-        reduced = ReduceDecimal(local, columns, 0, count, index);
+        reduced = ReduceDecimal(local, columns, 0, count, index, reduction_rows);
       } else if (!next.selection && masked_reduction_) {
         if (auto borrowed = scan_->BorrowOutput(index, count)) {
           const auto filters = columns;
           columns = *borrowed;
-          reduced = ReduceMasked(local, filters, columns, 0, count);
+          reduced = ReduceMasked(local, filters, columns, 0, count, reduction_rows);
           if (!reduced)
             selection = SelectRows(local.scratch, *plan_, filters, 0, count, local.selection);
           borrowed_output = true;
@@ -747,13 +770,29 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       if (!reduced && !borrowed_output && (next.selection || !plan_->predicates.empty())) {
         const auto selected = next.selection ? *next.selection :
             SelectRows(local.scratch, *plan_, columns, 0, count, local.selection);
-        const auto hydrated = scan_->Hydrate(index, count, selected);
+        const auto hydrated = [&] {
+          ProfileScope scan(output_->scan_op);
+          return scan_->Hydrate(index, count, selected);
+        }();
         columns = hydrated.columns;
         if (hydrated.compacted) count = selected.size();
         else selection = selected;
-        if (!payload_filters_.empty())
+        if (!payload_filters_.empty()) {
+          const auto tested = selection ? selection->size() : count;
           selection = SelectPayload(columns, count, selection, local.payload_rows);
+          if (auto* scan = output_->scan_op) {
+            ProfileSlot::Add(scan->op.runtime_filter_rows_in, tested);
+            ProfileSlot::Add(scan->op.runtime_filter_rows_pruned, tested - selection->size());
+          }
+        }
       }
+    }
+    if (filter_input && scan_ && output_->scan_op) {
+      const auto survivors = reduced ? reduction_rows : selection ? selection->size() : count;
+      if (output_->filter_op) {
+        output_->filter_op->Input(filter_input);
+        if (survivors) output_->filter_op->Output(survivors);
+      } else if (survivors) output_->scan_op->Output(survivors);
     }
     if (scan_ && spillable) {
       const auto n = spill_->BoundRows(columns, begin, count, selection);
@@ -775,18 +814,32 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     if (!scan_) {
       columns = Columns(work->input);
       begin = work->begin;
-      count = work->count;
+      count = filter_input = work->count;
+      if (output_->scan_op) {
+        output_->scan_op->Input(count);
+        output_->scan_op->Output(count);
+      }
       remaining -= count;
-      if (decimal_product_) reduced = ReduceDecimal(local, columns, begin, count, index);
-      else if (masked_reduction_) reduced = ReduceMasked(local, columns, columns, begin, count);
+      if (decimal_product_) reduced = ReduceDecimal(local, columns, begin, count, index, reduction_rows);
+      else if (masked_reduction_) reduced = ReduceMasked(local, columns, columns, begin, count, reduction_rows);
       if (!reduced) {
+        ProfileScope filter(output_->filter_op);
         const auto selected = SelectRows(local.scratch, *plan_, columns, begin, count, local.selection);
         if (!plan_->predicates.empty()) selection = selected;
       }
     }
+    if (output_->op) {
+      const auto n = reduced ? reduction_rows : selection ? selection->size() : count;
+      if (!scan_ && output_->filter_op && filter_input) {
+        output_->filter_op->Input(filter_input);
+        if (n) output_->filter_op->Output(n);
+      }
+      if (n) output_->op->Input(n);
+    }
     std::optional<Batch> result;
     if (!reduced) {
       if (!groups_.empty()) {
+        ProfileScope build(output_->op, "GroupBy.Build", ProfilePhase::Build);
         auto& group = *groups_[index].state;
         if (spillable && &group.plan != plan_.get()) {
           spill_->AccumulateFloatingRows(group, local.scratch, columns, begin, count, selection);
@@ -891,7 +944,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     return output;
   }
   bool ReduceDecimal(Local& local, std::span<const Column> columns, uint64_t begin,
-                     uint64_t count, std::size_t context) {
+                     uint64_t count, std::size_t context, uint64_t& matched) {
     if (!count) return true;
     const auto& product = *decimal_product_;
     if (!scan_ && (!columns[product.left_column].value_width || !columns[product.right_column].value_width))
@@ -905,13 +958,21 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       if (!factors) return false;
       columns = *factors;
     }
+    if (output_->op) {
+      for (uint64_t row = 0; row < count; row += 64) {
+        const auto n = static_cast<unsigned>(std::min<uint64_t>(64, count - row));
+        auto mask = RangeMask(ranges.columns[0], row, n);
+        for (size_t c = 1; c < ranges.size && mask; ++c) mask &= RangeMask(ranges.columns[c], row, n);
+        matched += std::popcount(mask);
+      }
+    }
     product.Accumulate(ranges, columns[product.left_column], columns[product.right_column],
                        begin, count, local.decimals[0], local.accumulators[0]);
     return true;
   }
 
   bool ReduceMasked(Local& local, std::span<const Column> filters,
-                    std::span<const Column> output, uint64_t begin, uint64_t count) {
+                    std::span<const Column> output, uint64_t begin, uint64_t count, uint64_t& matched) {
     if (!count) return true;
     // The pruned filter and output column indices occupy separate spaces.
     const auto& predicate = *plan_->predicates[0];
@@ -926,6 +987,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         left.values.data() + (left.offset + begin) * 8,
         right.values.data() + (right.offset + begin) * 8,
         count, predicate.right->value, predicate.op == Op::Less);
+    matched = result.count;
     local.accumulators[0].sum += result.sum;
     local.accumulators[0].count += result.count;
     return true;
@@ -1011,6 +1073,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       std::lock_guard output_lock(output_->mutex);
       const bool quota_met = plan_->row_limit && emitted_rows_ == *plan_->row_limit;
       if (output_->failed || (output_->batch && !quota_met)) return;
+      ProfileScope publish(output_->op);
       auto batch = ordered_.Take();
       if (!batch || quota_met) continue;
       if (plan_->row_limit) {
@@ -1037,6 +1100,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
           output_->limit_reached = true;
         }
       }
+      output_->CountOutput(batch->num_rows());
       if (collect_) collected_.push_back(std::move(*batch));
       else {
         output_->batch.emplace(std::move(*batch));
@@ -1266,6 +1330,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   // Claim disjoint ranges of the finalized groups. OrderedBatches bounds
   // speculative output to one batch per context and retains slice order.
   InvokeResult PublishGroupSlice(QueryState& query, size_t index, std::unique_lock<std::mutex>& lock) {
+    ProfileScope phase(output_->op);
     if (group_slices_.empty() || !ordered_.available(index)) {
       {
         std::lock_guard output_lock(output_->mutex);
@@ -1333,6 +1398,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   }
 
   InvokeResult FlushContext(QueryState& query, size_t index, std::unique_lock<std::mutex>& lock) {
+    ProfileScope phase(output_->op, "GroupBy.Spill");
     auto& spill = *spill_;
     auto& position = spill.flush_offsets[index];
     if (position == SIZE_MAX) return InvokeResult::Waiting;
@@ -1498,6 +1564,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
           std::optional(ReduceGroups(budget_, resource_.get(), plan, target, position, n));
       position += n;
       if (batch) {
+        output_->CountOutput(batch->num_rows());
         if (collect_) collected_.push_back(std::move(*batch));
         else output_->batch.emplace(std::move(*batch));
         output_->Notify();
@@ -1554,6 +1621,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       auto batch = target.EmitDistinct(budget_, group_output_, words);
       group_output_ += words;
       if (batch.num_rows()) {
+        output_->CountOutput(batch.num_rows());
         if (collect_) collected_.push_back(std::move(batch));
         else output_->batch.emplace(std::move(batch));
       }
@@ -1565,6 +1633,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
           std::optional(ReduceGroups(budget_, resource_.get(), target.plan, target, group_output_, count));
       group_output_ += count;
       if (batch) {
+        output_->CountOutput(batch->num_rows());
         if (collect_) collected_.push_back(std::move(*batch));
         else output_->batch.emplace(std::move(*batch));
       }
@@ -1582,6 +1651,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   }
 
   void Finish() {
+    ProfileScope phase(output_->op);
     std::lock_guard output_lock(output_->mutex);
     if (output_->batch || output_->failed) return;
     if (plan_->aggregate) {
@@ -1611,6 +1681,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       // partials are merged, their scratch and accumulators can be released.
       locals_.clear();
       auto batch = Reduce(budget_, resource_.get(), *plan_, merged, decimals, aggregate_storage);
+      output_->CountOutput(batch.num_rows());
       if (collect_) collected_.push_back(std::move(batch));
       else output_->batch.emplace(std::move(batch));
     }
@@ -1691,12 +1762,15 @@ static Invocation MarkDistinct(std::shared_ptr<Input> input, std::shared_ptr<con
         return InvokeResult::Finished;
       }
     }
+    ProfileScope phase(output->op);
     const size_t rows = batch->num_rows();
+    if (output->op) output->op->Input(rows);
     if (!rows) return InvokeResult::Ready;
     const auto budget = query.budget();
     BudgetResource resource(budget);
     const auto source = Columns(*batch);
     std::pmr::vector<Column> columns(source.begin(), source.end(), &resource);
+    output->CountOutput(rows);
     columns[plan->order.back().column] = MarkDistinctRuns(budget, *batch, previous, plan->order);
     output->batch = MakeSinkBatch(budget, plan->schema, rows, columns);
     previous = std::move(batch);
@@ -1705,17 +1779,25 @@ static Invocation MarkDistinct(std::shared_ptr<Input> input, std::shared_ptr<con
   };
 }
 
-static PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
+static Invocation Timed(ProfileSlot* slot, Invocation invoke) {
+  if (!slot) return invoke;
+  return [slot, invoke = std::move(invoke)](QueryState& state, size_t index) {
+    ProfileScope scope(slot);
+    return invoke(state, index);
+  };
+}
+static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,
     bool restrict_memory, std::shared_ptr<JoinFilters> filters = {}, std::optional<SumFilter> sum_filter = {},
     std::shared_ptr<const BoundPlan> prefix = {}) {
+  auto* op = output->op;
   if (plan->distinct == BoundPlan::Distinct::Mark) return {MarkDistinct(input, plan, output), limit};
   if (plan->window) return {MakeWindowPipeline(input, plan, output), limit};
   if (!plan->order.empty())
     return {MakeSortPipeline(std::move(input), std::move(plan), std::move(output), collect), limit};
   if (collect && !output->internal_sink && input->table && !plan->predicates.empty() &&
       !plan->aggregate && plan->keys.empty())
-    return {MakeFilteredCollect(std::move(input), std::move(plan), std::move(output), contexts), limit, true};
+    return {Timed(op, MakeFilteredCollect(std::move(input), std::move(plan), std::move(output), contexts)), limit, true};
   auto lazy = std::make_shared<LazyPipeline>();
   if (input->scan) {
     auto bound = std::make_shared<BoundPlan>(*plan);
@@ -1792,6 +1874,7 @@ static PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::sha
           }
           replay = shared->output->table;
         }
+        ProfileScope init(output->op);
         auto budget = query.budget();
         auto resource = std::make_shared<BudgetResource>(budget);
         auto created = std::allocate_shared<Pipeline>(
@@ -1823,6 +1906,40 @@ static PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::sha
 }
 
 namespace {
+void Connect(ProfileSlot* child, ProfileSlot* parent) {
+  if (child) child->Parent(parent);
+}
+PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
+    std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,
+    bool restrict_memory, std::shared_ptr<JoinFilters> filters = {}, std::optional<SumFilter> sum_filter = {},
+    std::shared_ptr<const BoundPlan> prefix = {}) {
+  if (auto* profiler = output->profiler) {
+    ProfileSlot* previous = nullptr;
+    if (input->channel) previous = input->channel->op;
+    else if (input->shared) previous = input->shared->output->op;
+    else {
+      previous = output->scan_op = profiler->Operator(input->scan ? "ParquetScan" :
+                                                     input->table ? "TableScan" : "StreamScan");
+    }
+    if (!plan->predicates.empty()) {
+      output->filter_op = profiler->Operator("Filter");
+      Connect(previous, output->filter_op);
+      previous = output->filter_op;
+    }
+    const char* name = plan->window ? "Window" : plan->distinct != BoundPlan::Distinct::None ? "Distinct" :
+        !plan->order.empty() ? (plan->row_limit ? "TopK" : "Sort") : plan->row_limit ? "Limit" :
+        plan->aggregate ? "GroupBy" : "Project";
+    std::string detail;
+    for (const auto& field : plan->schema.fields) {
+      if (!detail.empty()) detail += ", ";
+      detail += field.name;
+    }
+    output->op = profiler->Operator(name, std::move(detail));
+    Connect(previous, output->op);
+  }
+  return PrepareStage(std::move(input), std::move(plan), std::move(output), collect, contexts, limit,
+                      restrict_memory, std::move(filters), sum_filter, std::move(prefix));
+}
 struct UnionWork {
   std::vector<Invocation> invocations;
   std::function<void()> on_retire;
@@ -1846,8 +1963,9 @@ struct Stage {
   std::vector<std::weak_ptr<UnionWork>> branches;  // innermost first
   size_t branch_offset = 0;
 };
-std::shared_ptr<OutputState> Channel() {
+std::shared_ptr<OutputState> Channel(QueryProfiler* profiler) {
   auto channel = std::make_shared<OutputState>();
+  channel->profiler = profiler;
   channel->internal_sink = true;
   return channel;
 }
@@ -1909,7 +2027,8 @@ void UnionLeaves(const JoinChild& child, std::vector<JoinChild>& leaves) {
 }
 
 struct UnionBranch {
-  std::shared_ptr<OutputState> channel = Channel();
+  explicit UnionBranch(QueryProfiler* profiler) : channel(Channel(profiler)) {}
+  std::shared_ptr<OutputState> channel;
   std::shared_ptr<std::atomic<bool>> open = std::make_shared<std::atomic<bool>>(false);
   // Invocations in flight own their reference until they return. At EOF the
   // union drops this branch's execution state before opening its successor.
@@ -1936,6 +2055,7 @@ Invocation Concatenate(std::vector<UnionBranch> branches,
         output->batch = MakeSinkBatch(query.budget(), schema, batch->num_rows(), Columns(*batch));
         batch.reset();
       }
+      if (output->op) { output->op->Input(output->batch->num_rows()); output->op->Output(output->batch->num_rows()); }
       if (quota) *quota -= std::min(*quota, output->batch->num_rows());
     } else if (branch.channel->finished) {
       *branch.open = false;
@@ -1968,10 +2088,14 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
   const auto begin = stages.size();
   if (input->set_op && input->set_op->kind != SetKind::UnionAll) {
     auto counts = CountSetInputs(*input->set_op, input->schema);
-    auto groups = Channel(), rows = Channel();
+    auto groups = Channel(output->profiler), rows = Channel(output->profiler);
     groups->set_counts = true;
     AppendStages(stages, counts.input, counts.plan, groups, false, contexts, limit);
-    stages.push_back({EmitSetRows(input->set_op->kind, input->schema, groups, rows), rows, begin});
+    if (output->profiler) {
+      rows->op = output->profiler->Operator(input->set_op->kind == SetKind::Except || input->set_op->kind == SetKind::ExceptAll ? "Except" : "Intersect");
+      Connect(groups->op, rows->op);
+    }
+    stages.push_back({Timed(rows->op, EmitSetRows(input->set_op->kind, input->schema, groups, rows)), rows, begin});
     input = std::make_shared<Input>(input->schema, rows);
   } else if (input->set_op) {
     std::vector<JoinChild> leaves;
@@ -1994,9 +2118,9 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     std::vector<UnionBranch> branches;
     branches.reserve(leaves.size());
     for (const auto& leaf : leaves) {
-      auto& branch = branches.emplace_back();
+      auto& branch = branches.emplace_back(output->profiler);
       const auto first = stages.size();
-      auto child = projection ? Channel() : branch.channel;
+      auto child = projection ? Channel(output->profiler) : branch.channel;
       AppendStages(stages, leaf.input, leaf.plan, child, false, contexts, limit);
       if (projection) {
         auto rows = std::make_shared<Input>(leaf.plan->schema, child);
@@ -2016,13 +2140,17 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     }
     *branches.front().open = true;
     const auto& schema = projection ? projection->schema : input->schema;
-    auto channel = Channel();
-    stages.push_back({Concatenate(std::move(branches), schema, channel, quota), channel, begin});
+    auto channel = Channel(output->profiler);
+    if (output->profiler) {
+      channel->op = output->profiler->Operator("UnionAll");
+      for (const auto& branch : branches) Connect(branch.channel->op, channel->op);
+    }
+    stages.push_back({Timed(channel->op, Concatenate(std::move(branches), schema, channel, quota)), channel, begin});
     input = std::make_shared<Input>(schema, channel);
   } else if (auto join = input->join) {
     // Internal identity projections can forward the join's own private batch.
     const bool forward = output->internal_sink && !collect && IsIdentityProjection(*plan, join->schema);
-    auto left = Channel(), right = Channel(), joined = forward ? output : Channel();
+    auto left = Channel(output->profiler), right = Channel(output->profiler), joined = forward ? output : Channel(output->profiler);
     auto built = std::make_shared<std::atomic<bool>>(false);
     auto probe_filters = BindRuntimeFilters(*join);
     if (probe_filters) probe_filters->downstream = filters;
@@ -2069,6 +2197,12 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
         plans.back() = std::move(consumer);
       }
     }
+    if (output->profiler) {
+      constexpr const char* kinds[] = {"inner", "left", "semi", "anti", "cross", "right", "full"};
+      joined->op = output->profiler->Operator("HashJoin", kinds[static_cast<unsigned>(join->type)]);
+      Connect(left->op, joined->op);
+      Connect(right->op, joined->op);
+    }
     stages.push_back({MakeJoinPipeline(join, left, right, joined, built, contexts, std::move(probe_filters)), joined, begin});
     if (forward) return;
     input = std::make_shared<Input>(join->schema, joined);
@@ -2093,7 +2227,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       ++it;
     }
     const bool last = *it == plan;
-    auto destination = last ? output : Channel();
+    auto destination = last ? output : Channel(output->profiler);
     if ((*it)->row_limit == 0)
       for (auto j = begin; j < stages.size(); ++j) stages[j].output->stopped = true;
     if (input->shared) ++input->shared->readers;
@@ -2120,6 +2254,7 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
   }
   auto stages = std::make_shared<std::vector<Stage>>();
   for (const auto& producer : producers) {
+    producer.result->output->profiler = output->profiler;
     AppendStages(*stages, producer.input, producer.plan, producer.result->output, true, contexts, limit);
     stages->back().producer = producer.result;
   }

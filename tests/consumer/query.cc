@@ -21,7 +21,9 @@ void DateQuery() {
     auto result = session.FromTable(Table::FromBatches(input.schema(), {input}))
         .Filter(Lit(sys_days{year{1994}/1/1}).LessEqual(Col("day")))
         .Filter(Col("day").Less(Lit(sys_days{year{1995}/1/1})))
-        .Select({Col("day"), Col("day").DateAddDays(Lit(int64_t{31})).Month()}).Collect();
+        .Select({Col("day"), Col("day").DateAddDays(Lit(int64_t{31})).Month()}).Collect(ExecutionOptions{.profile = true});
+    auto profile = result.profile();
+    CHECK(profile && !profile->Summary().empty() && !profile->ToOtelJson().empty() && !profile->ToChromeTraceJson().empty());
     CHECK(result.num_rows() == 1);
     ExportArray(result.batches()[0], &out_schema, &out);
     session.Close(); runtime->Close();

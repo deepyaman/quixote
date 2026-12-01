@@ -1133,6 +1133,7 @@ class GraceJoin {
     {
       std::lock_guard lock(right.mutex);
       batch.swap(right.batch);
+      if (auto* op = ProfileScope::Current(); op && batch) op->BuildInput(batch->num_rows());
       if (!batch && !right.finished) return InvokeResult::Waiting;
     }
     if (batch && batch->num_rows()) {
@@ -1183,6 +1184,7 @@ class GraceJoin {
         std::lock_guard lock(out.mutex);
         if (out.batch) return InvokeResult::OutputBlocked;
         out.batch.swap(p.pending);
+        out.CountOutput(out.batch->num_rows());
         out.Notify();
       }
       q.Wake();
@@ -1194,6 +1196,7 @@ class GraceJoin {
       {
         std::lock_guard lock(left.mutex);
         batch.swap(left.batch);
+        if (auto* op = ProfileScope::Current(); op && batch) op->ProbeInput(batch->num_rows());
         if (!batch && !left.finished) return InvokeResult::Waiting;
       }
       if (!batch) probe_eof_ = true;
@@ -1588,6 +1591,7 @@ class GraceJoin {
         std::lock_guard output(out.mutex);
         if (out.batch) return InvokeResult::OutputBlocked;
         out.batch.swap(p.pending);
+        out.CountOutput(out.batch->num_rows());
         out.Notify();
       }
       if (p.lane == p.count) {
@@ -1716,7 +1720,12 @@ class JoinState {
           batch.swap(right.batch);
           if (!batch && !right.finished) return InvokeResult::Waiting;
         }
+        ProfileScope phase(output.op, "HashJoin.Build", ProfilePhase::Build);
         if (batch) {
+          if (output.op) {
+            phase.rows = batch->num_rows();
+            output.op->BuildInput(phase.rows);
+          }
           store_->Append(std::move(*batch), Local(0).lookup, query);
           received_build_batch_.store(true, std::memory_order_relaxed);
         } else {
@@ -1737,6 +1746,7 @@ class JoinState {
         auto task = next_partition_.load();
         while (task < partitions && !next_partition_.compare_exchange_weak(task, task + 1)) {}
         if (task >= partitions) return InvokeResult::Waiting;
+        ProfileScope phase(output.op, "HashJoin.Build", ProfilePhase::Build);
         store_->Build(task, Local(index).lookup, query);
         if (++completed_ == partitions) publish();
       }
@@ -1747,7 +1757,13 @@ class JoinState {
       std::scoped_lock lock(left.mutex, output.mutex);
       if (output.batch) return InvokeResult::OutputBlocked;
       if (left.batch) {
+        ProfileScope phase(output.op, "HashJoin.Probe", ProfilePhase::Probe);
         output.batch.swap(left.batch);
+        output.CountOutput(output.batch->num_rows());
+        if (output.op) {
+          phase.rows = output.batch->num_rows();
+          output.op->ProbeInput(phase.rows);
+        }
         output.Notify();
         query.Wake();
         return InvokeResult::Ready;
@@ -1769,12 +1785,14 @@ class JoinState {
         if (local.pending) {
           std::lock_guard out(output.mutex);
           if (output.batch) return InvokeResult::OutputBlocked;
+          ProfileScope phase(output.op, "HashJoin.Probe", ProfilePhase::Probe);
           // Publication is serialized, and the residual has already selected the pairs.
           if (!matched_build_.empty()) {
             for (const auto pair : local.result)
               if (pair.right != missing) matched_build_[pair.right] = true;
           }
           output.batch.swap(local.pending);
+          output.CountOutput(output.batch->num_rows());
           output.Notify();
         }
         if (local.lane == local.count) { local.left.reset(); ++publish_; }
@@ -1787,6 +1805,7 @@ class JoinState {
           {
             std::lock_guard in(left.mutex);
             current_.swap(left.batch);
+            if (output.op && current_) output.op->ProbeInput(current_->num_rows());
             if (!current_ && (!left.finished || publish_ != assigned_)) return InvokeResult::Waiting;
           }
           if (!current_) return FinishProbe(query, local, output);
@@ -1808,6 +1827,8 @@ class JoinState {
     // An assigned range keeps its context alive until its output is published.
     lock.unlock();
     if (consumed) query.Wake();
+    ProfileScope phase(output.op, "HashJoin.Probe", ProfilePhase::Probe);
+    if (output.op) phase.rows = local.count - local.lane;
     if (!plan_.filter) {
       ExpandUnfiltered(local);
       return InvokeResult::Ready;
@@ -1825,6 +1846,7 @@ class JoinState {
   // Called with mutex_ held after all probe output has been published.
   InvokeResult FinishProbe(QueryState& query, ProbeContext& local, OutputState& output) {
     std::lock_guard lock(output.mutex);
+    ProfileScope phase(output.op, "HashJoin.Probe", ProfilePhase::Probe);
     if (tail_position_ == matched_build_.size()) {
       // All assigned probe ranges and the unmatched tail have published
       // their own buffers. Downstream joins can reuse the index and scratch.
@@ -1836,7 +1858,7 @@ class JoinState {
     }
     if (output.batch) return InvokeResult::OutputBlocked;
     output.batch = store_->GatherUnmatched(budget_, matched_build_, tail_position_, local.selection);
-    if (output.batch) output.Notify();
+    if (output.batch) { output.CountOutput(output.batch->num_rows()); output.Notify(); }
     query.Wake();
     return InvokeResult::Ready;
   }
@@ -1982,7 +2004,11 @@ class SpillableJoinState final : public JoinState {
     else if (!lock.try_lock()) return InvokeResult::Waiting;
     if (in_memory_) return InvokeResult::Ready;
     auto local = [this](size_t i) -> ProbeContext& { return Local(i); };
-    if (built) return grace_.Probe(query, index, left, output, local, lock);
+    if (built) {
+      ProfileScope phase(output.op, "HashJoin.Probe", ProfilePhase::Probe);
+      return grace_.Probe(query, index, left, output, local, lock);
+    }
+    ProfileScope phase(output.op, "HashJoin.Build", ProfilePhase::Build);
     const bool spilling = grace_.spilled();
     if (auto step = grace_.BuildInput(query, index, right, *store_, local)) {
       if (!spilling && grace_.spilled() && filters) grace_.StartScanFilter(*filters, resource_);

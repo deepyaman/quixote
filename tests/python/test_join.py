@@ -632,7 +632,13 @@ def test_spilled_composite_key_types(tmp_path):
     build = pa.Table.from_batches([batch] * 64)
     with make_runtime(cpu_threads=8, spill_directory=tmp_path.resolve()) as rt, qe.Session(rt) as s:
         count = s.from_arrow(probe).join(s.from_arrow(build), on=keys).select(qe.count_rows())
-        assert pa.table(count.collect(memory_limit="8 MiB"))[0][0].as_py() == build.num_rows
+        result = count.collect(memory_limit="8 MiB", profile=True)
+        assert pa.table(result)[0][0].as_py() == build.num_rows
+        profile = result.profile
+        op = next(o for o in profile.operators if o["name"] == "HashJoin")
+        assert op["spill_bytes_written"] == profile.total_spilled_bytes == rt.stats()["total_spilled_bytes"]
+        assert op["spill_bytes_read"] > 0 and op["spill_ns"] > 0
+        assert profile.peak_spilled_bytes == rt.stats()["peak_spilled_bytes"]
         assert rt.stats()["total_spilled_bytes"] > 0
         assert rt.stats()["spilled_bytes"] == 0
 

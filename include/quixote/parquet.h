@@ -22,4 +22,6 @@ struct ParquetWriteOptions {
 };
 QUIXOTE_EXPORT void WriteParquet(const Query&, const std::string& path,
     ParquetWriteOptions = {}, ExecutionOptions = {});
+QUIXOTE_EXPORT QueryProfile WriteParquetWithProfile(const Query&, const std::string& path,
+    ParquetWriteOptions = {}, ExecutionOptions = {});
 }  // namespace quixote

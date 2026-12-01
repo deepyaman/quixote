@@ -147,8 +147,9 @@ Expr Literal(nb::handle input) {
 Expr Expression(nb::handle input) {
   return nb::isinstance<Expr>(input) ? nb::cast<Expr>(input) : Literal(input);
 }
-ExecutionOptions Options(nb::handle memory, nb::handle contexts) {
+ExecutionOptions Options(nb::handle memory, nb::handle contexts, bool profile) {
   ExecutionOptions options;
+  options.profile = profile;
   if (!memory.is_none()) options.memory_limit = Bytes(memory);
   if (!contexts.is_none()) options.max_contexts = Threads(contexts);
   return options;
@@ -525,10 +526,10 @@ void Bind(nb::module_& module) {
          "Describe the bound plan without pulling source batches.")
     .def("sink_parquet", [](const PyQuery& self, nb::handle path,
                             const std::string& compression, nb::typed<nb::handle, int> row_group_rows,
-                            nb::typed<nb::handle, int> page_rows, bool overwrite, nb::handle memory, nb::handle contexts) {
+                            nb::typed<nb::handle, int> page_rows, bool overwrite, nb::handle memory, nb::handle contexts, bool profile) -> std::optional<QueryProfile> {
 #ifdef QUIXOTE_WITH_PARQUET
       const auto native_path = FilePath(path);
-      CheckSignals(); const auto execution = Options(memory, contexts);
+      CheckSignals(); const auto execution = Options(memory, contexts, profile);
       ParquetWriteOptions options{.row_group_rows = WriterRows(row_group_rows),
                                  .page_rows = WriterRows(page_rows), .overwrite = overwrite};
       if (compression == "uncompressed") options.compression = ParquetCompression::Uncompressed;
@@ -541,24 +542,24 @@ void Bind(nb::module_& module) {
         using namespace detail::parquet_write;
         return StartWrite(*self.value, OpenWriteFile(native_path, overwrite), options, execution);
       }();
-      Wait(operation, [&] { operation.Finish(); return 0; });
+      return Wait(operation, [&] { return operation.Finish(); });
 #else
       throw EngineError(ErrorCode::NotImplemented, "Quixote was built without Parquet support");
 #endif
     }, "path"_a, nb::kw_only(), "compression"_a = "zstd", "row_group_rows"_a = 131072,
-       "page_rows"_a = 8192, "overwrite"_a = false, "memory_limit"_a = nb::none(), "max_contexts"_a = nb::none(),
+       "page_rows"_a = 8192, "overwrite"_a = false, "memory_limit"_a = nb::none(), "max_contexts"_a = nb::none(), "profile"_a = false,
        "Execute a bounded local Parquet write. compression is zstd, snappy, lz4, gzip or uncompressed.\nPaths accept str/PathLike[str]; overwrite is explicit. Waits for footer/close\nand removes a newly created partial output on failure.")
-    .def("collect", [](const PyQuery& self, nb::handle memory, nb::handle contexts) {
-      CheckSignals(); const auto options = Options(memory, contexts);
+    .def("collect", [](const PyQuery& self, nb::handle memory, nb::handle contexts, bool profile) {
+      CheckSignals(); const auto options = Options(memory, contexts, profile);
       auto collection = [&] { WithoutGil unlock; return detail::QueryAccess::StartCollect(*self.value, options); }();
       return Wait(collection, [&] { return collection.Finish(); });
-    }, nb::kw_only(), "memory_limit"_a = nb::none(), "max_contexts"_a = nb::none(),
+    }, nb::kw_only(), "memory_limit"_a = nb::none(), "max_contexts"_a = nb::none(), "profile"_a = false,
        "Execute and retain a Result. Complete output must fit the query working budget.\nmemory_limit overrides the session default; max_contexts is a positive CPU-context cap.\nUse stream() when the output would not fit. Python waits are interruptible.")
-    .def("stream", [](const PyQuery& self, nb::handle memory, nb::handle contexts) {
-      CheckSignals(); const auto options = Options(memory, contexts);
+    .def("stream", [](const PyQuery& self, nb::handle memory, nb::handle contexts, bool profile) {
+      CheckSignals(); const auto options = Options(memory, contexts, profile);
       WithoutGil unlock;
       return std::make_unique<PyStream>(self.value->Stream(options), self.session);
-    }, nb::kw_only(), "memory_limit"_a = nb::none(), "max_contexts"_a = nb::none(),
+    }, nb::kw_only(), "memory_limit"_a = nb::none(), "max_contexts"_a = nb::none(), "profile"_a = false,
        "Start bounded batch production. Iterate the single cursor or export it through Arrow.\nRetaining delivered batches does not block later pulls. Close or use a with block.\nmemory_limit and max_contexts have the same meaning as in collect().");
   auto query_type = module.attr("Query");
   query_type.attr("write_parquet") = query_type.attr("sink_parquet");
@@ -568,7 +569,25 @@ void Bind(nb::module_& module) {
       for (nb::handle expression : expressions) aggregates.push_back(Expression(expression));
       return std::make_unique<PyQuery>(self.query.value->GroupBy(self.keys, std::move(aggregates)), self.query.session);
     }, "Aggregate sum/count/count_rows expressions. No arguments returns distinct keys.");
+  auto dict = [](const QueryProfile& p) { return nb::module_::import_("json").attr("loads")(p.ToJson()); };
+  nb::class_<QueryProfile>(module, "QueryProfile")
+    .def("summary", &QueryProfile::Summary)
+    .def("to_dict", dict)
+    .def("to_json", &QueryProfile::ToJson)
+    .def("to_otel_json", &QueryProfile::ToOtelJson)
+    .def("to_chrome_trace_json", &QueryProfile::ToChromeTraceJson)
+    .def_prop_ro("total_wall_ms", [](const QueryProfile& p) { return p.total_wall_ns / 1e6; })
+    .def_prop_ro("total_cpu_ms", [](const QueryProfile& p) { return p.total_cpu_ns / 1e6; })
+    .def_prop_ro("operators", [dict](const QueryProfile& p) { return nb::object(dict(p)["operators"]); })
+    .def_prop_ro("spans", [dict](const QueryProfile& p) { return nb::object(dict(p)["spans"]); })
+    .def_ro("peak_working_bytes", &QueryProfile::peak_working_bytes)
+    .def_ro("peak_spilled_bytes", &QueryProfile::peak_spilled_bytes)
+    .def_ro("total_spilled_bytes", &QueryProfile::total_spilled_bytes)
+    .def_ro("cpu_threads", &QueryProfile::cpu_threads)
+    .def_ro("io_threads", &QueryProfile::io_threads)
+    .def_ro("spans_dropped", &QueryProfile::spans_dropped);
   nb::class_<Table>(module, "Result", "Immutable retained table. Batch iterators and Arrow stream exports are independent and repeatable.\nThe result and its batches remain usable after session/runtime close.")
+    .def_prop_ro("profile", &Table::profile)
     .def_prop_ro("num_rows", &Table::num_rows)
     .def_prop_ro("schema", &Table::schema, nb::rv_policy::copy)
     .def("iter_batches", [](const Table& self) {
@@ -582,6 +601,10 @@ void Bind(nb::module_& module) {
     .def_prop_ro("schema", &Batch::schema, nb::rv_policy::copy)
     .def("__arrow_c_array__", ExportBatch, "requested_schema"_a = nb::none());
   nb::class_<PyStream>(module, "Stream", "Single-consumer batch cursor. Close or use a with block to cancel/drain unfinished work.\nArrow stream export transfers the cursor; retained batches remain valid.")
+    .def_prop_ro("profile", [](PyStream& self) -> std::optional<QueryProfile> {
+      if (self.completion) if (auto p = self.completion->load()) return *p;
+      return {};
+    })
     .def_prop_ro("schema", [](PyStream& self) -> Schema {
       Busy busy(self);
       return self.value->schema();

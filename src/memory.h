@@ -20,13 +20,14 @@ struct MemoryObserver {
 };
 
 // Output retains accounting, but only a weak reference to an admission observer.
+struct ProfileSlot;
 class SpillDirectory;
 struct MemoryLedger {
   std::shared_ptr<SpillDirectory> spill;
   uint64_t max_spill_bytes = 0, reserved_spill_bytes = 0;
   void ReserveSpill(uint64_t bytes);
-  void FinishWrite(uint64_t reserved, uint64_t written) noexcept;
-  void ReleaseSpill(uint64_t bytes) noexcept;
+  void FinishWrite(uint64_t reserved, uint64_t written, ProfileSlot* op = nullptr) noexcept;
+  void ReleaseSpill(uint64_t bytes, ProfileSlot* op = nullptr) noexcept;
   MemoryStats stats() const;
   void NotifyRelease() noexcept;
   mutable std::mutex mutex;
@@ -45,7 +46,10 @@ class MetadataCharge {
   uint64_t bytes_;
 };
 
+class QueryProfiler;
 struct BudgetState {
+  virtual ~BudgetState() = default;
+  virtual void ReserveLocked(uint64_t bytes);
   BudgetState(std::shared_ptr<MemoryLedger> ledger, uint64_t limit, uint64_t reservation);
   std::shared_ptr<MemoryLedger> ledger;
   const uint64_t limit;
@@ -58,7 +62,7 @@ struct BudgetState {
 class QueryBudget {
  public:
   QueryBudget(std::shared_ptr<MemoryLedger> ledger, uint64_t limit,
-              std::optional<uint64_t> reservation = {});
+              std::optional<uint64_t> reservation = {}, QueryProfiler* profiler = nullptr);
   ~QueryBudget();
   QueryBudget(const QueryBudget&) = delete;
   QueryBudget& operator=(const QueryBudget&) = delete;

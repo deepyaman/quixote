@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "quixote/export.h"
+#include "quixote/profile.h"
 
 namespace quixote {
 using Metadata = std::vector<std::pair<std::string, std::string>>;
@@ -97,6 +98,7 @@ class QUIXOTE_EXPORT Table {
   static Table FromBatches(Schema schema, std::vector<Batch> batches);
   uint64_t num_rows() const noexcept;
   const Schema& schema() const noexcept;
+  std::optional<QueryProfile> profile() const;
   std::span<const Batch> batches() const noexcept;
  private:
   friend struct detail::TableAccess;

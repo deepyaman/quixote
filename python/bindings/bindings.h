@@ -34,9 +34,10 @@ struct PyQuery {
 struct PyStream {
   std::optional<ResultStream> value;
   std::shared_ptr<Session> session;
+  std::shared_ptr<detail::ProfileCompletion> completion;
   bool busy = false;
   PyStream(ResultStream stream, std::shared_ptr<Session> owner)
-      : value(std::move(stream)), session(std::move(owner)) {}
+      : value(std::move(stream)), session(std::move(owner)), completion(detail::QueryAccess::Completion(*value)) {}
   ~PyStream() { WithoutGil unlock; value.reset(); session.reset(); }
 };
 struct PyGroupedQuery {

@@ -101,6 +101,7 @@ Invocation EmitSetRows(SetKind kind, Schema schema, std::shared_ptr<OutputState>
         output->Notify();
         return InvokeResult::Finished;
       }
+      if (output->op) output->op->Input(batch->num_rows());
       cursor = {};
     }
 
@@ -115,6 +116,7 @@ Invocation EmitSetRows(SetKind kind, Schema schema, std::shared_ptr<OutputState>
       result.reserve(width);
       for (size_t c = 0; c < width; ++c)
         result.push_back(GatherColumn(budget, schema.fields[c], columns[c], rows));
+      output->CountOutput(rows.size());
       output->batch = MakeBatch(budget, schema, rows.size(), result);
     }
     if (finished) batch.reset();

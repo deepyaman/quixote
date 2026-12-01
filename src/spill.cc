@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "spill.h"
+#include "profile.h"
 #include "utf8.h"
 
 #include <algorithm>
@@ -82,45 +83,52 @@ int SpillDirectory::Create() const {
 }
 
 SpillFile::SpillFile(std::shared_ptr<MemoryLedger> ledger)
-    : ledger_(std::move(ledger)), fd_(ledger_->spill->Create()) {}
+    : ledger_(std::move(ledger)), fd_(ledger_->spill->Create()), profile_(ProfileScope::Current()) {}
 SpillFile::SpillFile(SpillFile&& other) noexcept
-    : ledger_(std::move(other.ledger_)), fd_(std::exchange(other.fd_, -1)), size_(std::exchange(other.size_, 0)) {}
+    : ledger_(std::move(other.ledger_)), fd_(std::exchange(other.fd_, -1)), profile_(other.profile_), size_(std::exchange(other.size_, 0)) {}
 SpillFile::~SpillFile() { Discard(); }
 void SpillFile::Discard() noexcept {
   if (fd_ >= 0) {
     close(std::exchange(fd_, -1));
-    ledger_->ReleaseSpill(std::exchange(size_, 0));
+    ledger_->ReleaseSpill(std::exchange(size_, 0), profile_);
   }
 }
 
 void SpillFile::Append(std::span<const std::byte> bytes) {
   if (bytes.empty()) return;
+  ProfileScope io(profile_, nullptr, ProfilePhase::Spill);
   const auto reserved = bytes.size();
   ledger_->ReserveSpill(reserved);
   while (!bytes.empty()) {
     const auto n = write(fd_, bytes.data(), bytes.size());
     if (n < 0 && errno == EINTR) continue;
     if (n <= 0) {
-      ledger_->FinishWrite(reserved, reserved - bytes.size());
+      ledger_->FinishWrite(reserved, reserved - bytes.size(), profile_);
       IoError("write");
     }
     size_ += n;
     bytes = bytes.subspan(n);
   }
-  ledger_->FinishWrite(reserved, reserved);
+  ledger_->FinishWrite(reserved, reserved, profile_);
 }
 
 void SpillFile::Read(uint64_t offset, std::span<std::byte> bytes) const {
+  ProfileScope io(profile_, nullptr, ProfilePhase::Spill);
+  const auto requested = bytes.size();
   if (offset > size_ || bytes.size() > size_ - offset)
     throw EngineError(ErrorCode::IO, "truncated spill frame");
   while (!bytes.empty()) {
     const auto n = pread(fd_, bytes.data(), bytes.size(), offset);
     if (n < 0 && errno == EINTR) continue;
-    if (n < 0) IoError("read");
-    if (!n) throw EngineError(ErrorCode::IO, "truncated spill file");
+    if (n <= 0) {
+      if (profile_) ProfileSlot::Add(profile_->op.spill_bytes_read, requested - bytes.size());
+      if (n < 0) IoError("read");
+      throw EngineError(ErrorCode::IO, "truncated spill file");
+    }
     offset += n;
     bytes = bytes.subspan(n);
   }
+  if (profile_) ProfileSlot::Add(profile_->op.spill_bytes_read, requested);
 }
 
 void SpillWriter::Write(SpillFile& file, const Batch& batch, const std::shared_ptr<QueryBudget>& budget) try {

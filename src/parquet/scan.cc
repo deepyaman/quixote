@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "profile.h"
 #include "quixote/parquet.h"
 #include "batch.h"
 #include "file.h"
@@ -73,12 +74,14 @@ class LocalFile final : public VectoredFile {
   std::size_t ReadAvailable(int64_t offset, std::span<std::byte> bytes) const override {
 #if defined(__linux__)
     iovec range{bytes.data(), bytes.size()};
+    ProfileScope io(ProfileScope::Current(), "ParquetScan.IO", ProfilePhase::Read);
     const auto got = ::preadv2(fd_, &range, 1, offset, RWF_NOWAIT);
     if (got < 0) {
       if (errno == EAGAIN || errno == EINTR || errno == EOPNOTSUPP) return 0;
       IOError();
     }
     if (got == 0) throw EngineError(ErrorCode::IO, "Parquet file truncated during read");
+    io.bytes = got;
     return static_cast<std::size_t>(got);
 #else
     return 0;
@@ -86,9 +89,11 @@ class LocalFile final : public VectoredFile {
   }
   void Read(int64_t offset, std::span<std::byte> bytes) const override {
     while (!bytes.empty()) {
+      ProfileScope io(ProfileScope::Current(), "ParquetScan.IO", ProfilePhase::Read);
       const auto got = ::pread(fd_, bytes.data(), bytes.size(), offset);
       if (got < 0) { if (errno == EINTR) continue; IOError(); }
       if (got == 0) throw EngineError(ErrorCode::IO, "Parquet file truncated during read");
+      io.bytes = got;
       offset += got;
       bytes = bytes.subspan(got);
     }
@@ -99,7 +104,12 @@ class LocalFile final : public VectoredFile {
     // bytes in the second destination before either page becomes visible.
     std::array<iovec, 3> ranges{{{first.data(), first.size()}, {second.data(), gap},
                                 {second.data(), second.size()}}};
-    const auto got = ::preadv(fd_, ranges.data(), ranges.size(), offset);
+    const auto got = [&] {
+      ProfileScope io(ProfileScope::Current(), "ParquetScan.IO", ProfilePhase::Read);
+      auto got = ::preadv(fd_, ranges.data(), ranges.size(), offset);
+      if (got > 0) io.bytes = got;
+      return got;
+    }();
     if (got < 0 && errno != EINTR) IOError();
     const size_t read = got < 0 ? 0 : static_cast<size_t>(got);
     if (read < first.size()) Read(offset + read, first.subspan(read));
@@ -171,6 +181,7 @@ struct Context {
   size_t slice = 0, saved_offset = 0;
   std::optional<PageSelection> selection;
   size_t interval = 0;
+  uint64_t profile_start = 0;
   bool observe_keys = false;
   bool dictionary_filter = false, fused = false;
   bool pair_filters = false, allow_chunk_read = false;
@@ -571,6 +582,10 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
   };
   search_page_bounds_ = std::ranges::any_of(predicates_, [&](const auto& e) { return uses_bounds(uses_bounds, *e); });
   if (ContradictoryRanges(projection)) next_group_ = plan.metadata.groups.size();
+  if (auto* op = ProfileScope::Current()) {
+    ProfileSlot::Add(op->op.row_groups_total, plan.metadata.groups.size());
+    ProfileSlot::Add(op->op.row_groups_pruned, next_group_.load());
+  }
   contexts_.reserve(contexts);
   const auto* vectored = dynamic_cast<const VectoredFile*>(plan.file.get());
   for (std::size_t i = 0; i < contexts; ++i) {
@@ -729,6 +744,8 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
   if (context.active && context.row == plan_.metadata.groups[context.group].rows) {
     context.columns.clear();
     context.selection.reset();
+    if (auto* op = ProfileScope::Current())
+      op->owner.Span("ParquetScan.RowGroup", op->op.id, context.profile_start, op->owner.Now(), 0, context.row, 0);
     context.active = false;
   }
   if (!context.active) {
@@ -738,15 +755,24 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
     } while (plan_.metadata.groups[context.group].rows == 0);
     const auto& group = plan_.metadata.groups[context.group];
     const auto& layout = plan_.Layout(group);
-    if (!MayMatch(layout, group, selected_, predicates_))
+    if (auto* op = ProfileScope::Current()) context.profile_start = op->owner.Now();
+    if (!MayMatch(layout, group, selected_, predicates_)) {
+      if (auto* op = ProfileScope::Current()) ProfileSlot::Add(op->op.row_groups_pruned, 1);
       return {ScanStatus::Skipped, {}, static_cast<uint64_t>(group.rows), group.ordinal};
+    }
     for (const auto& binding : work.runtime_filters) {
       const auto c = selected_[binding.column];
       const auto& stats = group.columns[c];
       const auto bounds = IntegerBounds(stats, layout.encodings[c]);
       if (stats.null_count == group.rows || (bounds && (bounds->second < binding.filter->low ||
-                                                        bounds->first > binding.filter->high)))
+                                                        bounds->first > binding.filter->high))) {
+        if (auto* op = ProfileScope::Current()) {
+          ProfileSlot::Add(op->op.row_groups_pruned, 1);
+          ProfileSlot::Add(op->op.runtime_filter_rows_in, group.rows);
+          ProfileSlot::Add(op->op.runtime_filter_rows_pruned, group.rows);
+        }
         return {ScanStatus::Skipped, {}, static_cast<uint64_t>(group.rows), group.ordinal};
+      }
     }
     // Each active context holds at most one partition descriptor. Pruned groups
     // and metadata-only projections need no page reads.
@@ -909,13 +935,16 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
     if (context.dictionary_filter) context.mask.assign((count + 63) / 64, UINT64_MAX);
     for (size_t i = 0; i < filters.size(); ++i) {
       auto& reader = filters[i].reader;
-      if (context.dictionary_filter && EncodedFilter(context, i))
+      if (context.dictionary_filter && EncodedFilter(context, i)) {
+        ProfileScope filter(work.filter_profile);
         context.filters.push_back(reader.FilterDictionary(count, column_terms_[i], context.levels, context.mask));
-      else context.filters.push_back(reader.Read(count, context.levels));
+      } else context.filters.push_back(reader.Read(count, context.levels));
     }
     if (context.dictionary_filter || !work.runtime_filters.empty() ||
-        (deferred && integer_membership_ && dictionary_filters_.empty()))
+        (deferred && integer_membership_ && dictionary_filters_.empty())) {
+      ProfileScope filter(work.filter_profile);
       prefix = SelectScanRows(context, count, work);
+    }
     if (!deferred) {
       context.row += count;
       return {ScanStatus::Ready, context.filters, count, group.ordinal + context.row - count, {},
@@ -926,6 +955,7 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
     context.fused = first_match.has_value();
     context.matches = {};
     if (!context.fused) {
+      ProfileScope filter(work.filter_profile);
       const auto matches = prefix && prefix->predicates == work.filter_plan->predicates.size()
           ? prefix->rows : SelectRows(*work.scratch, *work.filter_plan, context.filters, 0, count,
                                       *work.selection, prefix).size();
@@ -1028,51 +1058,62 @@ SelectedPrefix State::SelectScanRows(Context& context, uint32_t count, ScanWork&
     }
   }
   size_t matches = 0;
-  for (uint32_t start = 0; start < count; start += 64) {
-    const auto lanes = std::min(64u, count - start);
-    auto word = context.dictionary_filter ? context.mask[start / 64] : UINT64_MAX >> (64 - lanes);
-    for (const auto& range : ranges.view()) word &= RangeMask(range, start, lanes);
-    auto intersect = [&](size_t c, const RuntimeFilter& filter) {
-      const auto& column = context.filters[c];
-      const auto bytes = context.layout->encodings[selected_[c]].bytes;
-      const auto offset = column.offset + start;
-      const auto* values = column.values.data() + bytes * offset;
-      if (std::popcount(word) <= 8) {
-        // Earlier predicates already rejected most lanes. Probe only the
-        // surviving keys instead of gathering a bitmap word for every lane.
-        auto remaining = word;
-        while (remaining) {
-          const auto lane = std::countr_zero(remaining);
-          int64_t value;
-          if (bytes == 8) {
-            std::memcpy(&value, values + bytes * lane, sizeof(value));
-          } else {
-            int32_t narrow;
-            std::memcpy(&narrow, values + bytes * lane, sizeof(narrow));
-            value = narrow;
+  auto select = [&]<bool measure>(ProfileSlot* op) {
+    uint64_t tested = 0, retained = 0;
+    for (uint32_t start = 0; start < count; start += 64) {
+      const auto lanes = std::min(64u, count - start);
+      auto word = context.dictionary_filter ? context.mask[start / 64] : UINT64_MAX >> (64 - lanes);
+      for (const auto& range : ranges.view()) word &= RangeMask(range, start, lanes);
+      auto intersect = [&](size_t c, const RuntimeFilter& filter) {
+        const auto& column = context.filters[c];
+        const auto bytes = context.layout->encodings[selected_[c]].bytes;
+        const auto offset = column.offset + start;
+        const auto* values = column.values.data() + bytes * offset;
+        if (std::popcount(word) <= 8) {
+          // Earlier predicates already rejected most lanes. Probe only the
+          // surviving keys instead of gathering a bitmap word for every lane.
+          auto remaining = word;
+          while (remaining) {
+            const auto lane = std::countr_zero(remaining);
+            int64_t value;
+            if (bytes == 8) {
+              std::memcpy(&value, values + bytes * lane, sizeof(value));
+            } else {
+              int32_t narrow;
+              std::memcpy(&narrow, values + bytes * lane, sizeof(narrow));
+              value = narrow;
+            }
+            if (!filter.Contains(value)) word &= ~(uint64_t{1} << lane);
+            remaining &= remaining - 1;
           }
-          if (!filter.Contains(value)) word &= ~(uint64_t{1} << lane);
-          remaining &= remaining - 1;
+        } else {
+          word &= filter.Mask(values, bytes, lanes);
         }
-      } else {
-        word &= filter.Mask(values, bytes, lanes);
+        if (column.validity.size())
+          word &= ValidityMask(reinterpret_cast<const uint8_t*>(column.validity.data()), offset, lanes);
+      };
+      if (word && membership) intersect(membership_column_, *integer_membership_);
+      if constexpr (measure) tested += std::popcount(word);
+      for (const auto& binding : work.runtime_filters) {
+        if (!word) break;
+        intersect(binding.column, *binding.filter);
       }
-      if (column.validity.size())
-        word &= ValidityMask(reinterpret_cast<const uint8_t*>(column.validity.data()), offset, lanes);
-    };
-    if (word && membership) intersect(membership_column_, *integer_membership_);
-    for (const auto& binding : work.runtime_filters) {
-      if (!word) break;
-      intersect(binding.column, *binding.filter);
+      if constexpr (measure) retained += std::popcount(word);
+      if (word && left)
+        word &= PairMask(left + start * sizeof(int32_t), right + start * sizeof(int32_t),
+                         sizeof(int32_t), lanes, true);
+      while (word) {
+        selection[matches++] = start + std::countr_zero(word);
+        word &= word - 1;
+      }
     }
-    if (word && left)
-      word &= PairMask(left + start * sizeof(int32_t), right + start * sizeof(int32_t),
-                       sizeof(int32_t), lanes, true);
-    while (word) {
-      selection[matches++] = start + std::countr_zero(word);
-      word &= word - 1;
+    if constexpr (measure) {
+      ProfileSlot::Add(op->op.runtime_filter_rows_in, tested);
+      ProfileSlot::Add(op->op.runtime_filter_rows_pruned, tested - retained);
     }
-  }
+  };
+  if (auto* op = work.scan_profile; op && !work.runtime_filters.empty()) select.template operator()<true>(op);
+  else select.template operator()<false>(nullptr);
   return {prefix, matches};
 }
 

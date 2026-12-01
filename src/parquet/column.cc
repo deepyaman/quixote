@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "profile.h"
 // Flat level/dictionary initialization adapted from Apache Arrow column_reader.cc,
 // pin 9b34c4a6a8856212b885f6a1e934795af04f3192. See docs/provenance.md.
 #include "column.h"
@@ -166,8 +167,14 @@ bool ColumnReader::Prepare(PageInput& input, std::size_t& decode_bytes, uint64_t
     borrowed_ = false;
     if (!input.Prepare(skip_rows)) return false;
     page_offset_ = input.page_offset();
+    const bool indexed = input.has_locations();
     auto page = input.Take();
     skipped_page_ = page.skipped;
+    if (auto* op = ProfileScope::Current(); op && !indexed &&
+        (page.skipped || page.type == format::PageType::DATA_PAGE || page.type == format::PageType::DATA_PAGE_V2)) {
+      ProfileSlot::Add(op->op.pages_total, 1);
+      if (page.skipped) ProfileSlot::Add(op->op.pages_pruned, 1);
+    }
     if (skipped_page_) {
       if (page.num_values > rows_left_) Invalid("Parquet page exceeds its declared row count");
       seen_data_ = true;

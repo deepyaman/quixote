@@ -544,3 +544,39 @@ def test_retime_dataset_rejects_corrupt_and_escaping_tables(tmp_path: Path):
     manifest_path.write_text(json.dumps(manifest))
     with pytest.raises(ValueError, match="escapes dataset dir"):
         retime_dataset(tmp_path, threads=2, timing_runs=1)
+
+@pytest.mark.parametrize("qid, joins, sort", [(1, 0, "Sort"), (3, 2, "TopK"), (9, 5, "Sort")])
+def test_tpch_profiles(tmp_path, qid, joins, sort):
+    import os
+    if not os.getenv("QUIXOTE_TEST_PARQUET"):
+        pytest.skip("requires Parquet")
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import quixote as qe
+    from benchmarks.tpch.queries import TPCH_QUERIES
+
+    tables = {
+        "part": {"p_partkey": [1], "p_name": ["green"]},
+        "supplier": {"s_suppkey": [1], "s_nationkey": [1]},
+        "nation": {"n_nationkey": [1], "n_name": ["CANADA"]},
+        "partsupp": {"ps_partkey": [1], "ps_suppkey": [1], "ps_supplycost": [Decimal("2.00")]},
+        "customer": {"c_custkey": [1], "c_mktsegment": ["BUILDING"]},
+        "orders": {"o_orderkey": [1], "o_orderdate": [dt.date(1995, 1, 1)], "o_custkey": [1], "o_shippriority": [0]},
+        "lineitem": {"l_orderkey": [1], "l_partkey": [1], "l_suppkey": [1], "l_shipdate": [dt.date(1995, 4, 1)],
+                     "l_returnflag": ["R"], "l_linestatus": ["O"], "l_quantity": [Decimal("2.00")],
+                     "l_extendedprice": [Decimal("20.00")], "l_discount": [Decimal("0.10")], "l_tax": [Decimal("0.00")]},
+    }
+    for name, columns in tables.items():
+        pq.write_table(pa.table(columns), tmp_path / f"{name}.parquet")
+    with qe.Runtime(cpu_threads=2) as rt, qe.Session(rt) as session:
+        result = TPCH_QUERIES[qid](session, tmp_path).collect(profile=True)
+        ops = result.profile.operators
+        assert result.num_rows == 1
+        assert sum(op["name"] == "HashJoin" for op in ops) == joins
+        for op in ops:
+            if op["name"] in ("HashJoin", "GroupBy", sort):
+                assert op["rows_out"] == 1
+                assert op["rows_in"] == (2 if op["name"] == "HashJoin" else 1)
+            if op["name"] == "HashJoin":
+                assert sum(child["parent_id"] == op["id"] for child in ops) == 2
+        assert sum(op["parent_id"] is None for op in ops) == 1

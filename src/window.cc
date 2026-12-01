@@ -99,6 +99,8 @@ class WindowState {
         eof = channel.finished;
       }
       if (batch) {
+        ProfileScope append(output.op);
+        if (output.op) output.op->Input(batch->num_rows());
         if (batch->num_rows()) Append(query, std::move(*batch));
         query.Wake();
         return InvokeResult::Ready;
@@ -121,10 +123,12 @@ class WindowState {
       query.Wake();
       return InvokeResult::Finished;
     }
+    ProfileScope emit(output.op);
     auto batch = Emit();
     if (!batch) return InvokeResult::Ready;
     std::lock_guard lock(output.mutex);
     if (output.failed) return InvokeResult::Cancelled;
+    output.CountOutput(batch->num_rows());
     output.batch = std::move(batch);
     output.Notify();
     return InvokeResult::Ready;
@@ -304,6 +308,7 @@ Invocation MakeWindowPipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
     if (index) return InvokeResult::Waiting;
     if (query.IsTerminal()) return InvokeResult::Cancelled;
     if (!state) {
+      ProfileScope init(output->op);
       auto resource = std::make_shared<BudgetResource>(query.budget());
       state = std::allocate_shared<WindowState>(ResourceAllocator<WindowState>(resource),
           resource, query.budget(), *input, *plan);

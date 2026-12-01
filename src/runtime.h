@@ -16,6 +16,7 @@ namespace quixote {
 class Batch;
 namespace detail {
 enum class InvokeResult { Ready, Waiting, OutputBlocked, Finished, Cancelled };
+class QueryProfiler;
 class QueryState;
 struct QueryQueueLink {
   QueryState* previous = nullptr;
@@ -28,6 +29,7 @@ struct ExecutionContext {
   enum class Phase { Ready, Running, Waiting, Finished };
   Invocation invoke;
   std::function<void()> io;
+  ProfileSlot* io_profile = nullptr;
   Phase phase = Phase::Ready;
   bool wake_pending = false, io_pending = false, io_running = false;
 };
@@ -37,6 +39,7 @@ class QueryState {
   QueryState(std::shared_ptr<RuntimeState> runtime, std::shared_ptr<SessionState> session,
              uint64_t limit, uint64_t reservation, Invocation invoke,
              std::function<void()> cancel_hook, std::size_t contexts, bool serial_start);
+  std::shared_ptr<QueryProfiler> profiler;
   std::shared_ptr<QueryBudget> budget() const;
   bool IsTerminal() const noexcept;
   // A different query currently has runnable CPU work without an I/O dependency.
@@ -92,6 +95,7 @@ struct RuntimeAccess {
       std::unique_ptr<Executor> (*make_cpu)(std::size_t));
   static SessionBinding Bind(const Session& session);
   static void CheckExternal(const SessionBinding& binding);
+  static std::size_t IoCapacity(const SessionBinding&);
   static std::size_t CpuCapacity(const SessionBinding& binding);
   static uint64_t MemoryLimit(const SessionBinding&, std::optional<uint64_t> override);
   static std::shared_ptr<QueryState> Start(Session& session, Invocation invoke,
@@ -99,7 +103,8 @@ struct RuntimeAccess {
       std::size_t contexts = 1);
   static std::shared_ptr<QueryState> Start(const SessionBinding& binding, Invocation invoke,
       std::optional<uint64_t> memory_limit = {}, std::function<void()> cancel_hook = {},
-      std::size_t contexts = 1, std::optional<uint64_t> reservation = {}, bool serial_start = false);
+      std::size_t contexts = 1, std::optional<uint64_t> reservation = {}, bool serial_start = false,
+      std::shared_ptr<QueryProfiler> profiler = {});
 };
 }  // namespace detail
 }  // namespace quixote

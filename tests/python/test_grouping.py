@@ -824,7 +824,13 @@ def test_external_distinct_leaves_room_for_hash_table_growth(spill_path):
     keys = pa.array([(i ^ 1) << 32 for i in range(n)], pa.int64())
     with qe.Runtime(cpu_threads=1, spill_directory=spill_path) as rt, qe.Session(rt) as session:
         distinct = session.from_arrow(pa.table({"k": keys})).group_by("k").agg()
-        actual = pa.table(distinct.stream(memory_limit="14 MiB", max_contexts=1)).sort_by("k")
+        stream = distinct.stream(memory_limit="14 MiB", max_contexts=1, profile=True)
+        actual = pa.table(stream).sort_by("k")
+        profile = stream.profile
+        op = next(o for o in profile.operators if o["name"] == "GroupBy")
+        assert op["spill_bytes_written"] == profile.total_spilled_bytes == rt.stats()["total_spilled_bytes"]
+        assert op["spill_bytes_read"] > 0 and op["spill_ns"] > 0
+        assert profile.peak_spilled_bytes == rt.stats()["peak_spilled_bytes"]
         assert actual["k"].to_pylist() == [i << 32 for i in range(n)]
         stats = rt.stats()
         assert stats["peak_working_bytes"] <= 14 * 2**20

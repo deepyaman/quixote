@@ -238,6 +238,7 @@ class SortState {
         std::pmr::vector<Batch>(resource_.get()).swap(buffered_);
     }
     if (pending_ && (!external_ || !external_->flush)) {
+      ProfileScope phase(output_->op);
       KeepBest();
       MaybeFlush();
       return InvokeResult::Ready;
@@ -250,9 +251,11 @@ class SortState {
         auto& source = *input_->channel;
         std::lock_guard lock(source.mutex);
         batch.swap(source.batch);
+        if (batch && output_->op) output_->op->Input(batch->num_rows());
         eof = source.finished;
       }
       if (batch) {
+        ProfileScope phase(output_->op);
         if (external_ && !heap_ && batch->num_rows()) {
           // Leave room for the merge scratch index, output frame, and upstream.
           const auto max_rows = std::max<uint64_t>(1, budget_->state()->limit / (8 * sizeof(SortRow)));
@@ -304,6 +307,7 @@ class SortState {
         return InvokeResult::Ready;
       }
       if (!eof) return InvokeResult::Waiting;
+      ProfileScope phase(output_->op);
       input_finished_ = true;
       if (external_ && !external_->runs.empty() && order_.rows.empty()) {
         ScheduleMerge();
@@ -314,6 +318,7 @@ class SortState {
       return InvokeResult::Ready;
     }
     if (!sorted_) {
+      ProfileScope phase(output_->op, heap_ ? "TopK.Order" : "Sort.Order");
       if (heap_) {
         const auto before = [this](SortRow a, SortRow b) { return BeforeWinner(a, b); };
         const size_t stop = heap_size_ - std::min(heap_size_, RowOrder::run_rows);
@@ -357,6 +362,7 @@ class SortState {
       if (output_->failed) return InvokeResult::Cancelled;
       if (output_->batch) return InvokeResult::OutputBlocked;
     }
+    ProfileScope publish(output_->op);
     const size_t output_rows = std::min<uint64_t>(plan_->row_limit.value_or(UINT64_MAX), order_.rows.size());
     if (position_ < output_rows) {
       const auto chunk = external_ ? external_->output_chunk_rows : 32768;
@@ -405,6 +411,7 @@ class SortState {
   InvokeResult Publish(Batch batch) {
     std::lock_guard lock(output_->mutex);
     if (output_->failed) return InvokeResult::Cancelled;
+    output_->CountOutput(batch.num_rows());
     if (collect_) collected_.push_back(std::move(batch));
     else output_->batch.emplace(std::move(batch));
     output_->Notify();
@@ -471,6 +478,7 @@ class SortState {
   }
 
   InvokeResult WriteRun(QueryState& query) {
+    ProfileScope phase(output_->op, "Sort.SpillRun");
     auto& ext = *external_;
     const auto end = std::min<uint64_t>(order_.rows.size(), plan_->row_limit.value_or(UINT64_MAX));
     if (ext.run_position < end) {
@@ -513,6 +521,7 @@ class SortState {
   }
 
   InvokeResult MergeStep(QueryState& query) {
+    ProfileScope phase(output_->op, "Sort.Merge");
     auto& ext = *external_;
     const auto first = ext.runs.size() - ext.merge_count;
     auto runs = std::span(ext.runs).subspan(first);
@@ -776,6 +785,7 @@ Invocation MakeSortPipeline(std::shared_ptr<Input> input, std::shared_ptr<const 
     // Only context zero accesses sort state; other contexts still run upstream work.
     if (index) return InvokeResult::Waiting;
     if (!state) {
+      ProfileScope init(output->op);
       auto resource = std::make_shared<BudgetResource>(query.budget());
       state = std::allocate_shared<SortState>(ResourceAllocator<SortState>(resource),
           resource, query.budget(), input, plan, output, collect);

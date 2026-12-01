@@ -13,6 +13,19 @@ Query QueryAccess::Make(const Session& session, std::shared_ptr<Input> input) {
 }
 
 struct StreamData {
+  std::shared_ptr<QueryProfiler> profiler;
+  std::shared_ptr<ProfileCompletion> completion;
+  void StartProfile(const SessionBinding& binding) {
+    profiler = std::make_shared<QueryProfiler>(RuntimeAccess::CpuCapacity(binding), RuntimeAccess::IoCapacity(binding));
+    completion = std::make_shared<ProfileCompletion>();
+    output->profiler = profiler.get();
+  }
+  void FinishProfile() {
+    if (profiler) {
+      completion->store(std::make_shared<QueryProfile>(profiler->Finish()));
+      profiler.reset();
+    }
+  }
   ~StreamData() { try { Close(); } catch (...) {} }
   void Close() {
     if (closed || !query) return;
@@ -21,6 +34,7 @@ struct StreamData {
     if (eof) return;
     query->Cancel();
     try { query->Wait(); } catch (...) {}
+    FinishProfile();
   }
   std::shared_ptr<Runtime> runtime;
   std::shared_ptr<QueryState> query;
@@ -45,6 +59,7 @@ std::unique_ptr<StreamData> StartExecution(const QueryData& data, ExecutionOptio
   execution->runtime = data.binding.runtime;
   execution->output = std::make_shared<OutputState>();
   if (!collect) execution->schema = data.plan->schema;
+  if (options.profile) execution->StartProfile(data.binding);
   auto output = execution->output;
   auto pipeline = PrepareQuery(data, output, collect, contexts,
                               RuntimeAccess::MemoryLimit(data.binding, options.memory_limit));
@@ -53,7 +68,7 @@ std::unique_ptr<StreamData> StartExecution(const QueryData& data, ExecutionOptio
     if (sources) sources();
   };
   execution->query = RuntimeAccess::Start(data.binding, std::move(pipeline.invoke),
-      options.memory_limit, std::move(cancel), contexts, pipeline.reservation, pipeline.serial_start);
+      options.memory_limit, std::move(cancel), contexts, pipeline.reservation, pipeline.serial_start, execution->profiler);
   return execution;
 }
 }  // namespace quixote::detail
@@ -258,13 +273,21 @@ std::optional<Batch> ResultStream::Next() {
       }
     }
     if (result) data_->query->Wake();
-    else { data_->query->Wait(); data_->eof = true; }
+    else { data_->query->Wait(); data_->eof = true; data_->FinishProfile(); }
   } catch (...) {
     data_->query->Fail(std::current_exception());
     data_->query->Wait();
     throw;
   }
   return result;
+}
+std::optional<QueryProfile> ResultStream::profile() const {
+  if (auto completion = detail::QueryAccess::Completion(*this))
+    if (auto result = completion->load()) return *result;
+  return {};
+}
+std::shared_ptr<detail::ProfileCompletion> detail::QueryAccess::Completion(const ResultStream& stream) {
+  return stream.data_ ? stream.data_->completion : nullptr;
 }
 void ResultStream::Close() { if (data_) data_->Close(); }
 }  // namespace quixote
@@ -289,6 +312,7 @@ SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, st
   execution->runtime = data.binding.runtime;
   execution->output = std::make_shared<OutputState>();
   execution->output->internal_sink = true;
+  if (options.profile) execution->StartProfile(data.binding);
   auto output = execution->output;
   output->retained_rows = overlap.working_bytes ? overlap.retained_rows : 0;
   struct LazySink {
@@ -299,6 +323,11 @@ SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, st
   auto lazy = std::make_shared<LazySink>();
   const auto limit = RuntimeAccess::MemoryLimit(data.binding, options.memory_limit);
   auto pipeline = PrepareQuery(data, output, false, producers, limit);
+  ProfileSlot* writer = nullptr;
+  if (execution->profiler) {
+    writer = execution->profiler->Operator("ParquetWrite", overlap.profile_detail);
+    output->op->Parent(writer);
+  }
   if (output->producer_bound) {
     const size_t count = std::min({overlap.preparations, capacity, options.max_contexts.value_or(capacity)});
     if (count >= preparations && count < std::numeric_limits<size_t>::max() - producers &&
@@ -320,7 +349,7 @@ SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, st
   };
   execution->query = RuntimeAccess::Start(data.binding,
       [pipeline = std::move(pipeline.invoke), output, lazy, producers, preparations, schema = data.plan->schema,
-       factory = std::move(factory)](QueryState& state, std::size_t index) {
+       writer, factory = std::move(factory)](QueryState& state, std::size_t index) {
         if (index < producers) {
           const auto result = pipeline(state, index);
           if (output->sink_wake.exchange(false)) state.Wake();
@@ -334,8 +363,9 @@ SinkExecution QueryAccess::StartSink(const Query& query, SinkFactory factory, st
           sink = lazy->value;
         }
         if (!sink) throw EngineError(ErrorCode::Internal, "missing query sink");
+        ProfileScope activity(writer);
         return index < producers + preparations ? sink->Prepare(state, *output, index - producers) : sink->Write(state, index);
-      }, options.memory_limit, std::move(cancel), producers + preparations + 1);
+      }, options.memory_limit, std::move(cancel), producers + preparations + 1, {}, false, execution->profiler);
   return SinkExecution(std::move(execution));
 }
 
@@ -347,10 +377,13 @@ void SinkExecution::Close() { if (data_) data_->Close(); }
 bool SinkExecution::WaitFor(std::chrono::milliseconds duration) {
   return !data_ || data_->closed || data_->eof || data_->query->WaitFor(duration);
 }
-void SinkExecution::Finish() {
+std::optional<QueryProfile> SinkExecution::Finish() {
   if (!data_ || data_->closed || data_->eof) throw EngineError(ErrorCode::Invalid, "sink is closed or consumed");
   data_->query->Wait();
   data_->eof = true;
+  data_->FinishProfile();
+  if (data_->completion) return *data_->completion->load();
+  return {};
 }
 
 Collection::Collection(std::unique_ptr<StreamData> data) : data_(std::move(data)) {}
@@ -397,6 +430,8 @@ Table Collection::Finish() {
   data_->eof = true;
   data_->query->Wait();
   if (!result) throw EngineError(ErrorCode::Internal, "query finished without a collected result");
+  data_->FinishProfile();
+  if (data_->completion) AttachProfile(*result, data_->completion->load());
   return *result;
 }
 

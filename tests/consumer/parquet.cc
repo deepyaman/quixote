@@ -3,6 +3,7 @@
 #include <quixote/interchange.h>
 #include "check.h"
 #include "runtime_factory.h"
+#include <algorithm>
 #include <cstring>
 #include <chrono>
 #include <filesystem>
@@ -30,6 +31,11 @@ int main(int argc, char** argv) {
     struct Cleanup { std::filesystem::path path; ~Cleanup() { std::filesystem::remove_all(path); } } cleanup{directory};
     const auto written = (directory / "output.parquet").string();
     quixote::WriteParquet(query, written);
+    auto profile = quixote::WriteParquetWithProfile(query, written, {.overwrite=true});
+    auto writer = std::ranges::find(profile.operators, "ParquetWrite", &quixote::OperatorProfile::name);
+    CHECK(writer != profile.operators.end() && !writer->parent_id);
+    CHECK(writer->rows_in == 2 && writer->rows_out == 2);
+    CHECK(writer->io_bytes == std::filesystem::file_size(written));
 #ifdef QUIXOTE_CONSUMER_HOST_PARQUET
     CHECK(parquet::ParquetFileReader::OpenFile(written)->metadata()->num_rows() == 2);
 #endif

@@ -143,6 +143,7 @@ struct TableData {
     if (this->resource) metadata.emplace(this->resource->ledger(),
                                          Add(sizeof(TableData), SchemaBytes(this->schema)));
   }
+  mutable std::shared_ptr<const QueryProfile> profile;
   // The resource outlives the collected descriptor vector, including after handoff.
   std::shared_ptr<BudgetResource> resource;
   Schema schema;
@@ -155,6 +156,11 @@ struct TableAccess {
   static Table Make(std::shared_ptr<const TableData> data) { return Table(std::move(data)); }
   static const TableData& Get(const Table& table) { return *table.data_; }
 };
+
+void AttachProfile(Table& result, std::shared_ptr<const QueryProfile> profile) {
+  // The collecting sink has drained and has exclusive access until handoff.
+  TableAccess::Get(result).profile = std::move(profile);
+}
 
 Table MakeTable(Schema schema, std::shared_ptr<BudgetResource> resource,
                 std::pmr::vector<Batch> batches) {
@@ -272,6 +278,10 @@ Table Table::FromBatches(Schema schema, std::vector<Batch> batches) {
       std::pmr::vector<Batch>(batches.begin(), batches.end(), std::pmr::new_delete_resource()));
 }
 
+std::optional<QueryProfile> Table::profile() const {
+  if (data_->profile) return *data_->profile;
+  return {};
+}
 uint64_t Table::num_rows() const noexcept { return data_->rows; }
 const Schema& Table::schema() const noexcept { return data_->schema; }
 std::span<const Batch> Table::batches() const noexcept { return data_->batches; }

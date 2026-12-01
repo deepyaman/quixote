@@ -19,6 +19,7 @@ struct SinkOverlap {
   size_t preparations = 0;
   uint64_t retained_rows = 0;
   std::function<uint64_t(const SinkProducerBound&, size_t, uint64_t)> working_bytes;
+  const char* profile_detail = "";
 };
 using SinkFactory = std::function<std::shared_ptr<QuerySink>(const Schema&, std::shared_ptr<QueryBudget>, std::size_t preparations)>;
 
@@ -28,7 +29,7 @@ class SinkExecution {
   SinkExecution(SinkExecution&&) noexcept;
   SinkExecution& operator=(SinkExecution&&) noexcept;
   bool WaitFor(std::chrono::milliseconds);
-  void Finish();
+  std::optional<QueryProfile> Finish();
   void Close();
  private:
   friend struct QueryAccess;

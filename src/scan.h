@@ -13,6 +13,7 @@ struct ScanKeyFilter {
   const RuntimeFilter* filter;
 };
 struct KernelScratch;
+struct ProfileSlot;
 struct ScanWork {
   // The pipeline owns these per-context filter buffers across I/O suspension.
   const BoundPlan* filter_plan = nullptr;
@@ -23,6 +24,8 @@ struct ScanWork {
   static constexpr std::size_t decode_quantum_bytes = 128U << 10;
   std::size_t read_bytes = 512U << 10;
   std::size_t decode_bytes = decode_quantum_bytes;
+  ProfileSlot* filter_profile = nullptr;
+  ProfileSlot* scan_profile = nullptr;
 };
 struct ScanResult {
   ScanStatus status;

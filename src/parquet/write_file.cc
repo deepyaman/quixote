@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "profile.h"
 #include "write_file.h"
 #include "quixote/error.h"
 #include <array>
@@ -27,12 +28,14 @@ class LocalWriteFile final : public WriteFile {
     if (!temporary_.empty()) ::unlink(temporary_.c_str());
   }
   void Write(std::span<const std::byte> bytes) override {
+    ProfileScope io(ProfileScope::Current(), "ParquetWrite.IO", ProfilePhase::Write);
     Open();
     while (!bytes.empty()) {
       CheckCancelled();
       const auto written = ::write(fd_, bytes.data(), bytes.size());
       if (written < 0) { if (errno == EINTR) continue; IOError("write Parquet file"); }
       if (!written) throw EngineError(ErrorCode::IO, "Parquet write made no progress");
+      io.bytes += written;
       bytes = bytes.subspan(written);
     }
     CheckCancelled();

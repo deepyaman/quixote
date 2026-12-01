@@ -213,7 +213,13 @@ def test_external_sort_stable_multipass_and_cleanup(tmp_path, workers):
             next(session.from_arrow(table).sort("key").stream(memory_limit="4 MiB"))
     directory = tmp_path / "runs"
     with qe.Runtime(cpu_threads=workers, spill_directory=directory) as runtime, qe.Session(runtime) as session:
-        result = pa.table(session.from_arrow(table).sort("key").stream(memory_limit="4 MiB"))
+        stream = session.from_arrow(table).sort("key").stream(memory_limit="4 MiB", profile=True)
+        result = pa.table(stream)
+        profile = stream.profile
+        op = next(o for o in profile.operators if o["name"] == "Sort")
+        assert op["spill_bytes_written"] == profile.total_spilled_bytes == runtime.stats()["total_spilled_bytes"]
+        assert op["spill_bytes_read"] > 0 and op["spill_ns"] > 0
+        assert profile.peak_spilled_bytes == runtime.stats()["peak_spilled_bytes"]
         assert result.equals(table.sort_by([("key", "ascending"), ("id", "ascending")]))
         stats = runtime.stats()
         assert stats["peak_working_bytes"] <= 4 * 1024**2

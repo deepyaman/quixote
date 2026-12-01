@@ -48,6 +48,7 @@ class PageInput {
   PageInput(std::shared_ptr<QueryBudget> budget, int64_t offset, Buffer column)
       : PageInput(std::move(budget), offset, column.size()) { window_ = std::move(column); }
 #endif
+  bool has_locations() const { return !locations_.empty(); }
   void UseLocations(std::span<const PageLocation> pages) { locations_ = pages; }
   bool Prepare(uint64_t skip_rows = 0);
   Page Take();

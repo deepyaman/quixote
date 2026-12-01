@@ -45,6 +45,8 @@ def inspect_query(input: object, output: Path) -> None:
             assert_type(selected.schema.fields[0].type.id, qe.TypeId)
             result = selected.collect(max_contexts=1)
             assert_type(result, qe.Result)
+            assert_type(result.profile, qe.QueryProfile | None)
+            assert_type(selected.sink_parquet(output.with_suffix('.profile.parquet'), profile=True), qe.QueryProfile)
             for batch in result.iter_batches():
                 assert_type(batch, qe.Batch)
                 assert_type(batch.num_rows, int)

@@ -663,9 +663,11 @@ class Writer final : public QuerySink {
             if (!carry_) {
               carry_ = std::move(output.batch);
               output.batch.reset();
+              if (auto* op = ProfileScope::Current()) op->Input(carry_->num_rows());
               pulled = true;
             }
             consumed = true;
+            if (!group.rows) if (auto* op = ProfileScope::Current()) group.profile_start = op->owner.Now();
             if (count) group.slices.push_back({*carry_, begin, count});
             group.rows += count;
             group.bytes += std::min(bytes, budget_->limit - group.bytes);
@@ -763,6 +765,12 @@ class Writer final : public QuerySink {
         summaries_.push_back(std::move(summary)); found->column_index.reset(); found->ready = false;
         if (++next_write_ == schema_.fields.size()) {
           auto& group = groups_[front_];
+          if (auto* op = ProfileScope::Current()) {
+            chunk->group_start = group.profile_start;
+            chunk->group_rows = group.rows;
+            op->Output(group.rows);
+            ProfileSlot::Add(op->op.row_groups_total, 1);
+          }
           group_rows_.push_back(group.rows);
           group.slices.clear();
           group.rows = group.bytes = group.claimed = next_write_ = 0;
@@ -776,6 +784,8 @@ class Writer final : public QuerySink {
       if (chunk->final) spool_.CopyTo(*file_);
       else spool_.Append(chunk->indexes.view());
       file_->Write(chunk->bytes.view());
+      if (chunk->group_rows) if (auto* op = ProfileScope::Current())
+        op->owner.Span("ParquetWrite.RowGroup", op->op.id, chunk->group_start, op->owner.Now(), 0, chunk->group_rows, 0);
       if (chunk->final) { file_->Finish(); written_ = true; }
       chunk.reset();
       {
@@ -789,6 +799,7 @@ class Writer final : public QuerySink {
   void RequestCancel() noexcept override { cancelled_ = true; file_->RequestCancel(); }
  private:
   struct Chunk {
+    uint64_t group_start = 0, group_rows = 0;
     ByteBuffer bytes, indexes;
     bool final;
     Chunk(ByteBuffer value, bool last, std::pmr::memory_resource* resource)
@@ -798,6 +809,7 @@ class Writer final : public QuerySink {
   IndexSpool spool_;
   int64_t index_bytes_ = 0;
   struct Group {
+    uint64_t profile_start = 0;
     explicit Group(std::pmr::memory_resource* resource) : slices(resource) {}
     std::pmr::vector<Slice> slices;
     uint64_t rows = 0, bytes = 0;
@@ -881,13 +893,14 @@ SinkExecution StartWrite(const Query& query, std::shared_ptr<WriteFile> file,
        options.compression != ParquetCompression::Lz4Raw && options.compression != ParquetCompression::Gzip &&
        options.compression != ParquetCompression::Uncompressed))
     throw EngineError(ErrorCode::Invalid, "invalid Parquet writer options or schema");
+  constexpr const char* codecs[] = {"uncompressed", "zstd", "snappy", "lz4_raw", "gzip"};
   return QueryAccess::StartSink(query, [file = std::move(file), options](const Schema& schema, std::shared_ptr<QueryBudget> budget, std::size_t preparations) {
     auto resource = std::make_shared<BudgetResource>(budget);
     return std::allocate_shared<Writer>(ResourceAllocator<Writer>(resource), resource, budget->state(), schema, file, options, preparations);
   }, schema.fields.size(), execution, {schema.fields.size() * 2, uint64_t(options.row_group_rows) * 2,
       [&schema, options](const SinkProducerBound& input, size_t workers, uint64_t limit) {
         return WriterWorkingBytes(schema, options, input, workers, limit);
-      }});
+      }, codecs[static_cast<size_t>(options.compression)]});
 }
 }  // namespace quixote::detail::parquet_write
 
@@ -895,5 +908,11 @@ namespace quixote {
 void WriteParquet(const Query& query, const std::string& path, ParquetWriteOptions options, ExecutionOptions execution) {
   using namespace detail::parquet_write;
   StartWrite(query, OpenWriteFile(path, options.overwrite), options, execution).Finish();
+}
+QueryProfile WriteParquetWithProfile(const Query& query, const std::string& path,
+                                     ParquetWriteOptions options, ExecutionOptions execution) {
+  using namespace detail::parquet_write;
+  execution.profile = true;
+  return StartWrite(query, OpenWriteFile(path, options.overwrite), options, execution).Finish().value();
 }
 }  // namespace quixote

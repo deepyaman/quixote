@@ -66,6 +66,13 @@ Use `query.Sort({{"key"}, {"total", true}})` to sort by ascending key and then
 descending total. Call `Collect()` for a table or `Stream()` for a move-only
 cursor. Both accept `ExecutionOptions` with `memory_limit` and `max_contexts`.
 
+Use `auto profile = query.Collect({.profile = true}).profile();` to capture one
+execution. Print `profile->Summary()` for operator timings and row counts.
+`ToJson()` returns the counters, `ToOtelJson()` returns OTLP/JSON, and
+`ToChromeTraceJson()` returns a trace you can open in Perfetto. A profiled
+stream exposes its profile after EOF or `Close()`. Use `WriteParquetWithProfile`
+to include writing in the profile.
+
 Read `Runtime::stats()` after a query finishes. In the returned `MemoryStats`,
 `peak_working_bytes` is the most working memory in use at once,
 `peak_reserved_bytes` is the largest total of active query reservations, and
