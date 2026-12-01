@@ -340,9 +340,13 @@ void Bind(nb::module_& module) {
         else if (PyBytes_Check(item.ptr())) values.emplace_back(BinaryValue{std::string(BytesView(item))});
         else if (PyUnicode_Check(item.ptr())) values.emplace_back(nb::cast<std::string>(item));
         else if (PyLong_Check(item.ptr()) && !PyBool_Check(item.ptr())) {
-          auto n = PyLong_AsLongLong(item.ptr());
-          if (PyErr_Occurred()) throw nb::python_error();
-          values.emplace_back(static_cast<int64_t>(n));
+          int overflow = 0;
+          auto n = PyLong_AsLongLongAndOverflow(item.ptr(), &overflow);
+          if (overflow) {
+            auto u = PyLong_AsUnsignedLongLong(item.ptr());
+            if (PyErr_Occurred()) throw nb::python_error();
+            values.emplace_back(static_cast<uint64_t>(u));
+          } else values.emplace_back(static_cast<int64_t>(n));
         } else if (nb::isinstance(item, nb::module_::import_("datetime").attr("datetime")))
           values.emplace_back(TimestampLiteral(item));
         else throw nb::type_error("is_in expects integers, strings, bytes, datetimes or None");
@@ -388,6 +392,12 @@ void Bind(nb::module_& module) {
     return IfElse(Expression(cond), Expression(then_expr), Expression(else_expr));
   }, "cond"_a, "then_expr"_a, "else_expr"_a);
   module.def("col", Col, "name"_a, "Reference an input column by its exact name; binding validates it.");
+  module.def("lit_int8", &LitInt8, "value"_a);
+  module.def("lit_int16", &LitInt16, "value"_a);
+  module.def("lit_uint8", &LitUInt8, "value"_a);
+  module.def("lit_uint16", &LitUInt16, "value"_a);
+  module.def("lit_uint32", &LitUInt32, "value"_a);
+  module.def("lit_uint64", &LitUInt64, "value"_a);
   module.def("lit_float32", &LitFloat32, "value"_a, "Create a single-precision floating-point literal.");
   module.def("lit", Literal, "value"_a, "Create a scalar literal. Use bytes for binary and a naive or UTC datetime for timestamps.");
   module.def("row_number", RowNumber);

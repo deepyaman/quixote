@@ -52,6 +52,18 @@ constexpr uint32_t kLookup = 1024;
 constexpr uint32_t kPairs = 4096;
 constexpr size_t kPrefetchRows = 1u << 20;
 constexpr uint32_t missing = UINT32_MAX;
+template <class F>
+void VisitPayloadWidth(size_t width, F visit) {
+  switch (width) {
+    case 0: visit.template operator()<0>(); break;
+    case 1: visit.template operator()<1>(); break;
+    case 2: visit.template operator()<2>(); break;
+    case 4: visit.template operator()<4>(); break;
+    case 8: visit.template operator()<8>(); break;
+    case 16: visit.template operator()<16>(); break;
+    default: throw EngineError(ErrorCode::Internal, "unsupported join payload width");
+  }
+}
 bool Valid(const Column& col, uint32_t row) {
   return !col.validity.size() || bits::GetBit(
       reinterpret_cast<const uint8_t*>(col.validity.data()), col.offset + row);
@@ -70,6 +82,12 @@ Int128 KeyValue(Type type, const Column& col, uint32_t row) {
     case TypeId::Utf8: break;  // Compared directly in the retained batch.
     case TypeId::Float32: return FloatKey(Read<float>(col, row));
     case TypeId::Float64: return FloatKey(Read<double>(col, row));
+    case TypeId::Int8: return Read<int8_t>(col, row);
+    case TypeId::Int16: return Read<int16_t>(col, row);
+    case TypeId::UInt8: return Read<uint8_t>(col, row);
+    case TypeId::UInt16: return Read<uint16_t>(col, row);
+    case TypeId::UInt32: return Read<uint32_t>(col, row);
+    case TypeId::UInt64: return Read<uint64_t>(col, row);
     case TypeId::Int32:
     case TypeId::Date32: return Read<int32_t>(col, row);
     case TypeId::Timestamp:
@@ -980,13 +998,7 @@ class BuildStore {
           }
         }
       };
-      switch (width) {
-        case 0: copy.template operator()<0>(); break;
-        case 4: copy.template operator()<4>(); break;
-        case 8: copy.template operator()<8>(); break;
-        case 16: copy.template operator()<16>(); break;
-        default: throw EngineError(ErrorCode::Internal, "unsupported join payload width");
-      }
+      VisitPayloadWidth(width, copy);
       columns.push_back({std::move(values).Freeze(), std::move(validity).Freeze()});
     }
     return MakeSinkBatch(budget, schema, pairs.size(), columns);
@@ -1464,12 +1476,12 @@ class GraceJoin {
         out += N;
       }
     };
-    if (!bytes) fill_bits(values, [](const Column& col, uint32_t i) {
-      return bits::GetBit(reinterpret_cast<const uint8_t*>(col.values.data()), col.offset + i);
+    VisitPayloadWidth(bytes, [&]<size_t N>() {
+      if constexpr (N == 0) fill_bits(values, [](const Column& col, uint32_t i) {
+        return bits::GetBit(reinterpret_cast<const uint8_t*>(col.values.data()), col.offset + i);
+      });
+      else gather.template operator()<N>();
     });
-    else if (bytes == 4) gather.template operator()<4>();
-    else if (bytes == 8) gather.template operator()<8>();
-    else gather.template operator()<16>();
     return {std::move(values).Freeze(), std::move(validity).Freeze(), 0, width};
   }
 

@@ -11,14 +11,25 @@
 
 namespace quixote {
 using Metadata = std::vector<std::pair<std::string, std::string>>;
-enum class TypeId : uint8_t { Int64, Boolean, Date32, Decimal128, Int32, Float64, Utf8, Timestamp, Binary, Float32 };
+enum class TypeId : uint8_t { Int64, Boolean, Date32, Decimal128, Int32, Float64, Utf8, Timestamp, Binary, Float32,
+                              Int8, Int16, UInt8, UInt16, UInt32, UInt64 };
 class QUIXOTE_EXPORT Type {
  public:
   constexpr Type() = default;
-  static const Type Int64, Boolean, Date32, Int32, Float32, Float64, Utf8;
+  static const Type Int64, Boolean, Date32, Int8, Int16, UInt8, UInt16, UInt32, UInt64, Int32, Float32, Float64, Utf8;
   static constexpr Type Binary() { return Type(TypeId::Binary); }
   static constexpr Type TimestampUs() { return Type(TypeId::Timestamp); }
   static constexpr Type TimestampUtc() { return Type(TypeId::Timestamp, 0, 0, true); }
+  constexpr bool is_unsigned_integer() const { return id_ >= TypeId::UInt8 && id_ <= TypeId::UInt64; }
+  constexpr int integer_bits() const {
+    switch (id_) {
+      case TypeId::Int8: case TypeId::UInt8: return 8;
+      case TypeId::Int16: case TypeId::UInt16: return 16;
+      case TypeId::Int32: case TypeId::UInt32: return 32;
+      case TypeId::Int64: case TypeId::UInt64: return 64;
+      default: return 0;
+    }
+  }
   constexpr bool is_floating() const { return id_ == TypeId::Float32 || id_ == TypeId::Float64; }
   constexpr bool has_byte_offsets() const { return id_ == TypeId::Utf8 || id_ == TypeId::Binary; }
   static Type Decimal128(int precision, int scale);
@@ -36,6 +47,12 @@ class QUIXOTE_EXPORT Type {
 inline constexpr Type Type::Int64{TypeId::Int64};
 inline constexpr Type Type::Boolean{TypeId::Boolean};
 inline constexpr Type Type::Date32{TypeId::Date32};
+inline constexpr Type Type::Int8{TypeId::Int8};
+inline constexpr Type Type::Int16{TypeId::Int16};
+inline constexpr Type Type::UInt8{TypeId::UInt8};
+inline constexpr Type Type::UInt16{TypeId::UInt16};
+inline constexpr Type Type::UInt32{TypeId::UInt32};
+inline constexpr Type Type::UInt64{TypeId::UInt64};
 inline constexpr Type Type::Int32{TypeId::Int32};
 inline constexpr Type Type::Float32{TypeId::Float32};
 inline constexpr Type Type::Float64{TypeId::Float64};

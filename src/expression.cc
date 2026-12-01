@@ -15,6 +15,24 @@ Expr Lit(int64_t value) { return detail::ExprAccess::Make({detail::Op::Literal, 
 Expr Lit(double value) {
   return detail::ExprAccess::Make({detail::Op::Literal, {}, std::bit_cast<int64_t>(value), Type::Float64});
 }
+Expr LitInt8(int8_t value) {
+  return detail::ExprAccess::Make({detail::Op::Literal, {}, static_cast<int64_t>(value), Type::Int8});
+}
+Expr LitInt16(int16_t value) {
+  return detail::ExprAccess::Make({detail::Op::Literal, {}, static_cast<int64_t>(value), Type::Int16});
+}
+Expr LitUInt8(uint8_t value) {
+  return detail::ExprAccess::Make({detail::Op::Literal, {}, static_cast<int64_t>(value), Type::UInt8});
+}
+Expr LitUInt16(uint16_t value) {
+  return detail::ExprAccess::Make({detail::Op::Literal, {}, static_cast<int64_t>(value), Type::UInt16});
+}
+Expr LitUInt32(uint32_t value) {
+  return detail::ExprAccess::Make({detail::Op::Literal, {}, static_cast<int64_t>(value), Type::UInt32});
+}
+Expr LitUInt64(uint64_t value) {
+  return detail::ExprAccess::Make({detail::Op::Literal, {}, static_cast<int64_t>(value), Type::UInt64});
+}
 Expr LitFloat32(float value) {
   return detail::ExprAccess::Make({detail::Op::Literal, {}, std::bit_cast<int32_t>(value), Type::Float32});
 }
@@ -160,6 +178,9 @@ Expr Expr::IsIn(std::vector<InValue> values) const {
     if (auto n = std::get_if<int64_t>(&value)) {
       type = Type::Int64;
       list->integers.push_back(*n);
+    } else if (auto u = std::get_if<uint64_t>(&value)) {
+      type = Type::Int64;
+      list->integers.push_back(*u);
     } else if (auto text = std::get_if<std::string>(&value)) {
       type = Type::Utf8;
       list->strings.push_back(std::move(*text));
@@ -216,31 +237,48 @@ namespace {
 struct Binding { std::shared_ptr<const BoundExpr> expr; Field field; bool aggregate = false; };
 
 bool Numeric(Type t) {
-  return t == Type::Int32 || t == Type::Int64 || t.is_floating() || t.id() == TypeId::Decimal128;
+  return t.integer_bits() || t.is_floating() || t.id() == TypeId::Decimal128;
 }
 
-void WidenToFloat64(Binding& operand) {
-  if (operand.field.type == Type::Float64) return;
+void Widen(Binding& operand, Type target) {
+  if (operand.field.type == target) return;
   auto cast = std::make_shared<BoundExpr>(BoundExpr{
-      Op::Cast, Type::Float64, operand.field.nullable, 0, 0, operand.expr});
+      Op::Cast, target, operand.field.nullable, 0, 0, operand.expr});
   if (operand.expr->op == Op::Literal) {
-    Int128 input = operand.field.type.id() == TypeId::Decimal128 ? operand.expr->decimal : operand.expr->value;
+    const auto input = LiteralNumber(*operand.expr);
     Int128 lane;
-    ConvertNumeric(input, operand.field.type, Type::Float64, lane);
+    if (!ConvertNumeric(input, operand.field.type, target, lane))
+      throw EngineError(ErrorCode::Type, "literal exceeds promoted type");
+    cast->decimal = lane;
     cast->op = Op::Literal;
     cast->value = static_cast<int64_t>(lane);
     cast->left.reset();
   }
-  operand.field.type = Type::Float64;
+  operand.field.type = target;
   operand.expr = std::move(cast);
 }
 
-void PromoteFloat32(Binding& left, Binding& right) {
-  if (left.field.type == right.field.type ||
-      (left.field.type != Type::Float32 && right.field.type != Type::Float32) ||
-      !Numeric(left.field.type) || !Numeric(right.field.type)) return;
-  WidenToFloat64(left);
-  WidenToFloat64(right);
+Type CommonInteger(Type a, Type b, bool comparison = false) {
+  if (a.is_unsigned_integer() == b.is_unsigned_integer())
+    return a.integer_bits() >= b.integer_bits() ? a : b;
+  if (a.is_unsigned_integer()) std::swap(a, b);
+  for (Type t : {Type::Int8, Type::Int16, Type::Int32, Type::Int64})
+    if (t.integer_bits() >= a.integer_bits() && t.integer_bits() > b.integer_bits()) return t;
+  if (comparison) return Type::Decimal128(20, 0);
+  throw EngineError(ErrorCode::Type, "UInt64 and signed integers require an explicit cast");
+}
+
+void Promote(Binding& left, Binding& right, bool comparison = false) {
+  const auto a = left.field.type, b = right.field.type;
+  if (a == b || !Numeric(a) || !Numeric(b)) return;
+  Type target;
+  if (a.integer_bits() && b.integer_bits()) target = CommonInteger(a, b, comparison);
+  else if (a == Type::Float32 || b == Type::Float32 ||
+           (a.is_floating() && b.integer_bits()) || (b.is_floating() && a.integer_bits()))
+    target = Type::Float64;
+  else return;
+  Widen(left, target);
+  Widen(right, target);
 }
 
 bool IsAggregate(Op op) {
@@ -278,6 +316,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     result->type = node.type;
     binding.field.type = node.type;
     binding.field.name = node.type == Type::Boolean ? (node.value ? "true" : "false") : std::to_string(node.value);
+    if (node.type == Type::UInt64) binding.field.name = std::to_string(static_cast<uint64_t>(node.value));
     if (node.type == Type::Utf8) binding.field.name = result->text = node.name;
     if (node.type == Type::Binary()) {
       result->text = node.name;
@@ -300,6 +339,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       }
       if (node.op == Op::Sum && child.field.type.id() == TypeId::Decimal128)
         result->type = binding.field.type = Type::Decimal128(38, child.field.type.scale());
+      if (node.op == Op::Sum && child.field.type.is_unsigned_integer()) result->type = binding.field.type = Type::UInt64;
       if (node.op == Op::Avg || (node.op == Op::Sum && child.field.type.is_floating()))
         result->type = binding.field.type = Type::Float64;
       if (node.op == Op::Min || node.op == Op::Max) result->type = binding.field.type = child.field.type;
@@ -315,14 +355,14 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     if (left.field.type != Type::Boolean)
       throw EngineError(ErrorCode::Type, "if_else condition must be boolean");
     auto yes = Bind(*node.right, input, false, extract), no = Bind(*node.otherwise, input, false, extract);
-    PromoteFloat32(yes, no);
+    Promote(yes, no);
     auto a = yes.field.type, b = no.field.type;
     auto type = a;
     if (a != b) {
       auto decimal_type = [](const Binding& arm) {
         if (arm.field.type.id() == TypeId::Decimal128) return arm.field.type;
-        if (arm.field.type == Type::Int64 && arm.expr->op == Op::Literal)
-          return ParseDecimal(std::to_string(arm.expr->value)).type;
+        if (arm.field.type.integer_bits() && arm.expr->op == Op::Literal)
+          return ParseDecimal(DecimalString(LiteralNumber(*arm.expr), 0)).type;
         throw EngineError(ErrorCode::Type, "if_else requires compatible branch types");
       };
       if (a.id() == TypeId::Decimal128 || b.id() == TypeId::Decimal128) {
@@ -330,8 +370,6 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         int scale = std::max(x.scale(), y.scale());
         int precision = std::max(x.precision() - x.scale(), y.precision() - y.scale()) + scale;
         type = Type::Decimal128(std::min(38, precision), scale);
-      } else if ((a == Type::Int64 && b == Type::Int32) || (a == Type::Int32 && b == Type::Int64)) {
-        type = Type::Int64;
       } else throw EngineError(ErrorCode::Type, "if_else requires compatible branch types");
     }
     result->left = left.expr;
@@ -389,7 +427,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       case Op::Concat: name = "concat"; break;
       case Op::IsIn: {
         const auto& list = *node.membership;
-        const Type expected = type == Type::Int32 ? Type::Int64 : type;
+        const Type expected = type.integer_bits() ? Type::Int64 : type;
         if ((!expected.has_byte_offsets() && expected != Type::Int64 && expected.id() != TypeId::Timestamp) ||
             (list.element_type && *list.element_type != expected))
           throw EngineError(ErrorCode::Type, "is_in requires matching literal types");
@@ -435,16 +473,18 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     return {result, {name + "(" + arguments + ")", result->type, result->nullable}};
   }
   if (node.op == Op::Negate || node.op == Op::Cast) {
+    if (node.op == Op::Negate && left.field.type.is_unsigned_integer())
+      throw EngineError(ErrorCode::Type, "cannot negate an unsigned integer");
     if (node.op == Op::Cast && left.field.type == node.type) return left;
     const auto time_storage = [](Type t) { return t == Type::Int64 || t.id() == TypeId::Timestamp; };
     const bool timestamp_cast = node.op == Op::Cast && time_storage(left.field.type) && time_storage(node.type);
-    const auto float_cast = [](Type a, Type b) {
-      return a == Type::Float32 && (b == Type::Boolean || b == Type::Utf8);
+    const auto text_or_bool_cast = [](Type a, Type b) {
+      return (a == Type::Float32 || a.integer_bits()) && (b == Type::Boolean || b == Type::Utf8);
     };
     const bool scalar_cast = node.op == Op::Cast &&
-        (float_cast(left.field.type, node.type) || float_cast(node.type, left.field.type));
-    if (scalar_cast && node.type == Type::Utf8) result->op = Op::FormatFloat32;
-    if (scalar_cast && left.field.type == Type::Utf8) result->op = Op::ParseFloat32;
+        (text_or_bool_cast(left.field.type, node.type) || text_or_bool_cast(node.type, left.field.type));
+    if (scalar_cast && node.type == Type::Utf8) result->op = left.field.type.integer_bits() ? Op::FormatInteger : Op::FormatFloat32;
+    if (scalar_cast && left.field.type == Type::Utf8) result->op = node.type.integer_bits() ? Op::ParseInteger : Op::ParseFloat32;
     if (!scalar_cast && !timestamp_cast && (!Numeric(left.field.type) || (node.op == Op::Cast && !Numeric(node.type))))
       throw EngineError(ErrorCode::Type, "numeric operand required");
     result->left = left.expr;
@@ -475,7 +515,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     return binding;
   }
   const bool arithmetic = node.op == Op::Divide || node.op == Op::Add || node.op == Op::Subtract || node.op == Op::Multiply;
-  PromoteFloat32(left, right);
+  Promote(left, right, !arithmetic);
   const bool decimals = left.field.type.id() == TypeId::Decimal128 && right.field.type.id() == TypeId::Decimal128;
   if (!decimals && (left.field.type != right.field.type ||
       (arithmetic && !Numeric(left.field.type)) ||
@@ -518,11 +558,15 @@ Binding BindCoalesce(const ExprNode& root, const BoundPlan& input, const BindRed
   collect(collect, root);
   auto type = terms.front().field.type;
   if (!std::ranges::all_of(terms, [type](const Binding& term) { return term.field.type == type; })) {
-    if (!std::ranges::any_of(terms, [](const Binding& term) { return term.field.type == Type::Float32; }) ||
-        !std::ranges::all_of(terms, [](const Binding& term) { return Numeric(term.field.type); }))
-      throw EngineError(ErrorCode::Type, "coalesce requires identical argument types");
-    type = Type::Float64;
-    for (auto& term : terms) WidenToFloat64(term);
+    const auto all = [&](auto pred) { return std::ranges::all_of(terms, [&](const Binding& b) { return pred(b.field.type); }); };
+    if (all([](Type t) { return t.integer_bits(); })) {
+      for (const auto& term : terms) type = CommonInteger(type, term.field.type);
+    } else if (all(Numeric) &&
+               (std::ranges::any_of(terms, [](const Binding& b) { return b.field.type == Type::Float32; }) ||
+                all([](Type t) { return t.integer_bits() || t.is_floating(); }))) {
+      type = Type::Float64;
+    } else throw EngineError(ErrorCode::Type, "coalesce requires compatible argument types");
+    for (auto& term : terms) Widen(term, type);
   }
   auto next = terms.begin();
   auto combine = [&](auto& self, const ExprNode& node) -> Binding {
@@ -754,15 +798,14 @@ std::shared_ptr<const BoundExpr> NavigationDefault(const ExprNode& node, const B
   if (from == type) return literal;
   auto adjusted = std::make_shared<BoundExpr>(*literal);
   adjusted->type = type;
-  if (type == Type::Float32 && (from == Type::Float64 || from == Type::Int64)) {
+  if ((type.integer_bits() && from.integer_bits()) ||
+      (type == Type::Float32 && (from == Type::Float64 || from.integer_bits()))) {
     Int128 lane;
-    if (ConvertNumeric(literal->value, from, type, lane)) {
+    if (ConvertNumeric(LiteralNumber(*literal), from, type, lane)) {
       adjusted->value = static_cast<int64_t>(lane);
       return adjusted;
     }
   }
-  if (from == Type::Int64 && type == Type::Int32 &&
-      literal->value >= INT32_MIN && literal->value <= INT32_MAX) return adjusted;
   if (from.id() == TypeId::Decimal128 && type.id() == TypeId::Decimal128) {
     // DuckDB casts a decimal default to the value column's scale, rounding
     // halves away from zero. Round the remainder to avoid intermediate overflow.
@@ -822,7 +865,7 @@ BoundPlan BindWindow(const BoundPlan& input, const std::vector<std::string>& par
         auto aggregate = Bind(node, source, true);
         field.type = aggregate.field.type;
         field.nullable = aggregate.field.nullable;
-        if (node.op == Op::Sum && field.type == Type::Int64) field.type = Type::Decimal128(38, 0);
+        if (node.op == Op::Sum && field.type.integer_bits()) field.type = Type::Decimal128(38, 0);
         fn.aggregate = std::move(aggregate.expr);
       }
     } else if (node.op != Op::Rank && node.op != Op::DenseRank && node.op != Op::RowNumber &&

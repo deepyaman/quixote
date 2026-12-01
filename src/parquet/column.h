@@ -82,6 +82,7 @@ class ColumnReader {
                                          ReadBuffers& buffers);
   template <class Word> Column ReadSelectedTyped(uint32_t count, std::span<const uint32_t> selection,
       std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices);
+  Column PackNarrow(Column physical, size_t rows) const;
   Column ReadBooleans(uint32_t count, std::pmr::vector<int16_t>& levels,
                       std::optional<std::span<const uint32_t>> selection = {});
   bool boolean_rle_ = false;

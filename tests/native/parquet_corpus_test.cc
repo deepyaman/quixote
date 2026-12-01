@@ -392,6 +392,46 @@ void CheckStatisticsOrdering(const std::filesystem::path& path) {
     CHECK(Values(result) == std::vector<Cell>{empty ? 0 : 11});
     CHECK((file->reads == 0) == empty);
   }
+  // Reinterpret the existing positive keys using the legacy UInt64 annotation.
+  // Legacy signed bounds and unordered modern bounds cannot exclude a match.
+  for (bool ordered : {false, true}) {
+    auto footer = original;
+    for (auto& field : footer.schema) {
+      if (field.name != "l_orderkey") continue;
+      field.__isset.logicalType = false;
+      field.__set_converted_type(parquet_format::ConvertedType::UINT_64);
+    }
+    footer.column_orders.resize(footer.schema.size() - 1);
+    for (auto& order : footer.column_orders) order.__set_TYPE_ORDER({});
+    footer.__isset.column_orders = ordered;
+    for (auto& group : footer.row_groups) for (auto& chunk : group.columns) {
+      if (chunk.meta_data.path_in_schema.front() != "l_orderkey") continue;
+      parquet_format::Statistics stats;
+      stats.__set_min(std::string(8, char(0xff)));
+      if (!ordered) stats.__set_min_value(std::string(8, char(0xff)));
+      chunk.meta_data.__set_statistics(stats);
+    }
+    replace_footer(footer);
+    auto plan = parquet_scan::MakeScan(file, RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), {{"l_orderkey"}});
+    auto q = QueryAccess::Make(session, std::make_shared<Input>(plan));
+    CHECK(q.schema().fields[0].type == Type::UInt64);
+    file->reads = 0;
+    CHECK(Values(q.Filter(Col("l_orderkey").Less(LitUInt64(UINT64_MAX))).Select({CountRows()}).Collect())
+          == std::vector<Cell>{original.num_rows});
+    CHECK(file->reads > 0);
+  }
+  auto narrow = original;
+  for (auto& field : narrow.schema) {
+    if (field.name != "l_shipdate") continue;
+    field.__isset.logicalType = false;
+    field.__set_converted_type(parquet_format::ConvertedType::INT_8);
+  }
+  replace_footer(narrow);
+  auto narrow_plan = parquet_scan::MakeScan(file, RuntimeAccess::Ledger(RuntimeAccess::Bind(session)), {{"l_shipdate"}});
+  auto dates = QueryAccess::Make(session, std::make_shared<Input>(narrow_plan));
+  CHECK(dates.schema().fields[0].type == Type::Int8);
+  try { (void)dates.Collect(); CHECK(false); }
+  catch (const EngineError& e) { CHECK(e.code() == ErrorCode::Invalid); }
   auto legacy = original;
   for (auto& field : legacy.schema) {
     if (field.name != "l_orderkey") continue;

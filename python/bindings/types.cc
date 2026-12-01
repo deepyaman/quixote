@@ -36,6 +36,12 @@ std::string TypeName(Type type) {
   switch (type.id()) {
     case TypeId::Timestamp: return type == Type::TimestampUtc() ? "timestamp(us, UTC)" : "timestamp(us)";
     case TypeId::Binary: return "binary";
+    case TypeId::Int8: return "int8";
+    case TypeId::Int16: return "int16";
+    case TypeId::UInt8: return "uint8";
+    case TypeId::UInt16: return "uint16";
+    case TypeId::UInt32: return "uint32";
+    case TypeId::UInt64: return "uint64";
     case TypeId::Int32: return "int32";
     case TypeId::Float32: return "float32";
     case TypeId::Float64: return "float64";
@@ -59,6 +65,12 @@ std::string FieldName(const Field& field) {
 
 void BindTypes(nb::module_& module) {
   nb::enum_<TypeId>(module, "TypeId", "Supported scalar type kinds; decimal parameters belong to Type.")
+    .value("Int8", TypeId::Int8)
+    .value("Int16", TypeId::Int16)
+    .value("UInt8", TypeId::UInt8)
+    .value("UInt16", TypeId::UInt16)
+    .value("UInt32", TypeId::UInt32)
+    .value("UInt64", TypeId::UInt64)
     .value("Int32", TypeId::Int32)
     .value("Float32", TypeId::Float32)
     .value("Float64", TypeId::Float64)
@@ -69,7 +81,7 @@ void BindTypes(nb::module_& module) {
     .value("Boolean", TypeId::Boolean)
     .value("Date32", TypeId::Date32)
     .value("Decimal128", TypeId::Decimal128);
-  nb::class_<Type>(module, "Type", "Read-only type descriptor. Compare by value; descriptors are unhashable.\nUse int32, int64, float32, float64, utf8, boolean, date32 or decimal128(precision, scale). Use binary() for bytes and timestamp('us', tz=None) for microseconds.")
+  nb::class_<Type>(module, "Type", "Read-only type descriptor. Compare by value; descriptors are unhashable.\nUse fixed-width integers, float32, float64, utf8, boolean, date32 or decimal128(precision, scale). Use binary() for bytes and timestamp('us', tz=None) for microseconds.")
     .def_static("binary", &Type::Binary)
     .def_static("timestamp", [](const std::string& unit, nb::object tz) {
       if (unit != "us") throw nb::value_error("timestamp requires microseconds (us)");
@@ -79,6 +91,12 @@ void BindTypes(nb::module_& module) {
       if (zone != "UTC") throw nb::value_error("timestamp timezone must be UTC or naive");
       return Type::TimestampUtc();
     }, "unit"_a, "tz"_a = nb::none())
+    .def_prop_ro_static("int8", [](nb::handle) { return Type::Int8; })
+    .def_prop_ro_static("int16", [](nb::handle) { return Type::Int16; })
+    .def_prop_ro_static("uint8", [](nb::handle) { return Type::UInt8; })
+    .def_prop_ro_static("uint16", [](nb::handle) { return Type::UInt16; })
+    .def_prop_ro_static("uint32", [](nb::handle) { return Type::UInt32; })
+    .def_prop_ro_static("uint64", [](nb::handle) { return Type::UInt64; })
     .def_prop_ro_static("int32", [](nb::handle) { return Type::Int32; })
     .def_prop_ro_static("float32", [](nb::handle) { return Type::Float32; })
     .def_prop_ro_static("float64", [](nb::handle) { return Type::Float64; })

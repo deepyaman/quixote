@@ -53,6 +53,8 @@ void VisitValues(const Vector& vector, Fn fn) {
 template <class Fn>
 void VisitTypedValues(Type type, const Vector& vector, Fn fn) {
   if (type.id() == TypeId::Decimal128) VisitDecimals(vector, fn);
+  else if (vector.kind >= Vector::Int8 || vector.kind == Vector::DecimalScalar)
+    fn([&](uint64_t row) { return static_cast<int64_t>(ReadLane(vector, row)); });
   else VisitValues(vector, fn);
 }
 

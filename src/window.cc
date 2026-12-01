@@ -64,6 +64,8 @@ Column Pack(const std::shared_ptr<QueryBudget>& budget, Type type, std::span<con
     if (width == 16) store(cell.value);
     else if (width == 8) store(static_cast<int64_t>(cell.value));
     else if (width == 4) store(static_cast<int32_t>(cell.value));
+    else if (width == 2) store(static_cast<uint16_t>(cell.value));
+    else if (width == 1) store(static_cast<uint8_t>(cell.value));
     else if (cell.value) values.data()[i / 8] |= std::byte(1 << (i % 8));
   }
   return {std::move(values).Freeze(), std::move(validity).Freeze()};
@@ -171,7 +173,7 @@ class WindowState {
     if (fn.offset > (lag ? row - start : end - 1 - row)) {
       if (!fn.fallback) return {.valid = false};
       const auto& v = *fn.fallback;
-      return {type.id() == TypeId::Decimal128 ? v.decimal : v.value, v.text};
+      return {LiteralNumber(v), v.text};
     }
     const size_t target = lag ? row - fn.offset : row + fn.offset;
     const auto b = RangeIndex(starts_, target);

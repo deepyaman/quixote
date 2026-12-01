@@ -24,6 +24,12 @@ class TypeId(_Enum):
     Date32 = 2
     Decimal128 = 3
     Timestamp = 7
+    Int8 = 10
+    Int16 = 11
+    UInt8 = 12
+    UInt16 = 13
+    UInt32 = 14
+    UInt64 = 15
     Float32 = 9
     Binary = 8
     Utf8 = 6
@@ -31,6 +37,12 @@ class TypeId(_Enum):
     Int32 = 4
 
 class Type:
+    int8: Final[Type]
+    int16: Final[Type]
+    uint8: Final[Type]
+    uint16: Final[Type]
+    uint32: Final[Type]
+    uint64: Final[Type]
     int32: Final[Type]
     float32: Final[Type]
     float64: Final[Type]
@@ -52,6 +64,19 @@ class Type:
     def decimal128(precision: int, scale: int) -> Type: ...
     def __eq__(self, other: object, /) -> bool: ...
     __hash__: None
+
+int8: Final[Type]
+def lit_int8(value: int) -> Expr: ...
+int16: Final[Type]
+def lit_int16(value: int) -> Expr: ...
+uint8: Final[Type]
+def lit_uint8(value: int) -> Expr: ...
+uint16: Final[Type]
+def lit_uint16(value: int) -> Expr: ...
+uint32: Final[Type]
+def lit_uint32(value: int) -> Expr: ...
+uint64: Final[Type]
+def lit_uint64(value: int) -> Expr: ...
 
 float32: Final[Type]
 def lit_float32(value: float) -> Expr: ...

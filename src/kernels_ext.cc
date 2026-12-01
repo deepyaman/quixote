@@ -82,7 +82,7 @@ bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result) {
     result = std::bit_cast<int32_t>(value);
     return true;
   }
-  if (to == Type::Boolean) { result = Float32Value(input) != 0.f; return true; }
+  if (to == Type::Boolean) { result = from.is_floating() ? FloatValue(input, from) != 0. : input != 0; return true; }
   if (to == Type::Float64) {
     result = std::bit_cast<int64_t>(Number(input, from));
     return true;
@@ -99,7 +99,7 @@ bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result) {
     return false;
   }
   if (to.id() == TypeId::Decimal128) return FitsDecimal(result, to);
-  if (to == Type::Int32) return result >= INT32_MIN && result <= INT32_MAX;
+  if (to.integer_bits()) return FitsInteger(result, to);
   return result >= INT64_MIN && result <= INT64_MAX;
 }
 
@@ -117,6 +117,7 @@ bool Extreme(const BoundExpr& e, Int128 candidate, Int128 current) {
   return e.op == Op::Min ? cmp < 0 : cmp > 0;
 }
 Int128 Stored(const BoundExpr& e, const Accumulator& a, const DecimalSum* d) {
+  if (e.type == Type::UInt64) return a.sum;
   return e.type.id() == TypeId::Decimal128 ? std::bit_cast<Int128>(d->low)
                                            : std::bit_cast<int64_t>(a.sum);
 }
@@ -143,7 +144,7 @@ void AddDouble(Accumulator& a, double value) {
 bool ExtendedOp(const BoundExpr& e) {
   return e.op == Op::Cast || e.op == Op::Divide || e.op == Op::Negate ||
          (e.right &&
-          (e.left->type.has_byte_offsets() || e.left->type.is_floating() || e.left->type == Type::Int32));
+          (e.left->type.has_byte_offsets() || e.left->type.is_floating() || (e.left->type.integer_bits() && e.left->type != Type::Int64)));
 }
 void EvaluateExtended(const BoundExpr& e, const Vector& left, const Vector& right, uint64_t count,
                       Selection selected, KernelScratch::Slot& out, uint8_t* validity, uint8_t* errors,
@@ -192,7 +193,11 @@ void EvaluateExtended(const BoundExpr& e, const Vector& left, const Vector& righ
                         : e.op == Op::Add      ? x + y
                         : e.op == Op::Subtract ? x - y
                                                : x * y;
-      v = type == Type::Int32 ? static_cast<int32_t>(word) : static_cast<int64_t>(word);
+      const int width = type.integer_bits();
+      const uint64_t mask = UINT64_MAX >> (64 - width);
+      const uint64_t low = static_cast<uint64_t>(word) & mask;
+      v = low;
+      if (!type.is_unsigned_integer() && (low >> (width - 1))) v -= Int128{1} << width;
     }
     if (!ok) {
       failed = true;

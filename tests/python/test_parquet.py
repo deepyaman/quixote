@@ -150,11 +150,11 @@ def test_projection_from_wide_flat_schema(tmp_path):
         assert pa.table(count_only.select(qe.count_rows().alias("rows")).collect()).to_pydict() == {"rows": [5]}
         assert pa.table(session.scan_parquet(path, columns=["flag"]).collect())["flag"].to_pylist() == [
             True, False, None, True, False]
-        for columns in (["note"], ["price"], ["narrow"]):
+        for columns in (["note"], ["price"]):
             with pytest.raises(NotImplementedError):
                 session.scan_parquet(str(path), columns=columns).collect()
         with pytest.raises(NotImplementedError):
-            session.scan_parquet(str(path))
+            session.scan_parquet(str(path)).collect()
         for columns in (["missing"], ["value", "value"]):
             with pytest.raises(ValueError):
                 session.scan_parquet(str(path), columns=columns)
@@ -340,7 +340,7 @@ def test_errors_and_budget(tmp_path):
             pq.write_table(pa.table({"x": pa.array([0], type=pa.timestamp("ns"))}), bad, compression="zstd")
             with pytest.raises(NotImplementedError):
                 session.scan_parquet(str(bad))
-            pq.write_table(pa.table({"x": pa.array([8766], type=pa.uint32())}), bad)
+            pq.write_table(pa.table({"x": pa.array([8766], type=pa.time32("ms"))}), bad)
             with pytest.raises(NotImplementedError):
                 session.scan_parquet(str(bad))
             pq.write_table(pa.table({"x": range(262144)}), bad, compression="NONE", use_dictionary=False)
@@ -1266,3 +1266,60 @@ def test_multi_file_decimal_storage(tmp_path):
     with make_runtime() as runtime, qe.Session(runtime) as session:
         scan = session.scan_parquet(paths).filter(qe.col("x") < Decimal("0"))
         assert pa.table(scan.collect()).to_pydict() == {"x": values[:1] * 2}
+
+
+@pytest.mark.parametrize("codec", ["uncompressed", "snappy", "zstd", "gzip", "lz4"])
+@pytest.mark.parametrize("encoding", ["PLAIN", "RLE_DICTIONARY", "DELTA_BINARY_PACKED"])
+def test_fixed_width_integer_pages(tmp_path, codec, encoding):
+    import duckdb
+    from test_integers import TYPES, bounds
+    data = {}
+    for t in TYPES:
+        lo, hi = bounds(t)
+        data[str(t)] = pa.array([hi, hi // 2 + 1, None, lo] * 16 + list(range(hi - 63, hi + 1)), t)
+    table = pa.table(data)
+    src, dst = tmp_path / "in.parquet", tmp_path / "out.parquet"
+    opts = ({"use_dictionary": True} if encoding == "RLE_DICTIONARY" else
+            {"use_dictionary": False, "column_encoding": encoding})
+    pq.write_table(table, src, row_group_size=64, compression="none" if codec == "uncompressed" else codec,
+                   data_page_size=64, write_batch_size=8, **opts)
+    with make_runtime(cpu_threads=2) as rt, qe.Session(rt) as s:
+        q = s.scan_parquet(src)
+        assert pa.table(q.collect()).equals(table)
+        q.sink_parquet(dst, compression=codec, row_group_rows=64, page_rows=16)
+        assert pa.table(s.scan_parquet(dst).collect()).equals(table)
+    assert pq.read_table(dst).equals(table)
+    with duckdb.connect(config={"threads": 1}) as db:
+        assert db.read_parquet(str(dst)).to_arrow_table().equals(table)
+    footer = pq.read_metadata(dst)
+    assert footer.num_row_groups == 2
+    for i, t in enumerate(TYPES):
+        lo, hi = bounds(t)
+        chunk = footer.row_group(0).column(i)
+        assert chunk.physical_type == ("INT64" if t.bit_width == 64 else "INT32")
+        assert (chunk.statistics.min, chunk.statistics.max, chunk.statistics.null_count) == (lo, hi, 16)
+        assert chunk.has_dictionary_page
+        plain = footer.row_group(1).column(i)
+        assert not plain.has_dictionary_page and "PLAIN" in plain.encodings
+
+
+@pytest.mark.parametrize("bits", [8, 16, 32, 64])
+def test_unsigned_pruning_crosses_sign_bit(tmp_path, bits):
+    t = getattr(pa, f"uint{bits}")()
+    lit = getattr(qe, f"lit_uint{bits}")
+    middle = 1 << (bits-1)
+    values = [0, middle-1, middle, 2*middle-1]
+    path = tmp_path / "ordered.parquet"
+    pq.write_table(pa.table({"n": pa.array(values, t)}), path, row_group_size=1, use_dictionary=False)
+    footer = pq.read_metadata(path)
+    # Only the matching groups may read data pages.
+    with path.open("r+b") as f:
+        for i in (0, 3):
+            f.seek(footer.row_group(i).column(0).data_page_offset)
+            f.write(b"\xff" * 8)
+    with make_runtime() as rt, qe.Session(rt) as s:
+        q = s.scan_parquet(path)
+        x = qe.col("n")
+        out = q.filter((x >= lit(middle-1)) & (x <= lit(middle)))
+        assert pa.table(out.collect())[0].to_pylist() == values[1:3]
+        assert pa.table(q.filter(x.is_in(values[1:3])).collect())[0].to_pylist() == values[1:3]

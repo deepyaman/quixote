@@ -24,7 +24,7 @@ def test_binding_errors():
         with pytest.raises(TypeError):
             q.select(qe.col("x") + qe.col("b"))
         with pytest.raises(NotImplementedError):
-            session.from_arrow(pa.array([1], type=pa.uint32()))
+            session.from_arrow(pa.array([1], type=pa.duration("ms")))
 
 
 def test_real_pmr_upstream_failure():

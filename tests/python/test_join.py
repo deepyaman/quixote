@@ -603,6 +603,12 @@ def spill_key_cases():
 
     return {
         "bool": (pa.bool_(), True, False),
+        "int8": (pa.int8(), -128, 127),
+        "int16": (pa.int16(), -32768, 32767),
+        "uint8": (pa.uint8(), 255, 128),
+        "uint16": (pa.uint16(), 65535, 32768),
+        "uint32": (pa.uint32(), 2**32-1, 2**31),
+        "uint64": (pa.uint64(), 2**64-1, 2**63),
         "int32": (pa.int32(), -8, 4),
         "int64": (pa.int64(), 2**54, -2**54),
         "float": (pa.float32(), float("nan"), -0.0),
@@ -649,7 +655,7 @@ def test_cancel_spilled_join(tmp_path, phase):
     import threading
 
     entered, release = threading.Event(), threading.Event()
-    batch = pa.record_batch({"k": range(4096)})
+    batch = pa.record_batch({"k": pa.array(range(2**63, 2**63 + 4096), pa.uint64())})
     data = pa.Table.from_batches([batch] * 64)
     with make_runtime(cpu_threads=8, io_threads=2, spill_directory=tmp_path.resolve()) as rt, qe.Session(rt) as s:
         def batches():
@@ -700,8 +706,7 @@ def test_spilled_join_with_parquet_probe(tmp_path, how):
         assert list(directory.iterdir()) == []
 
 
-@pytest.mark.parametrize("kind", ["bool", "int32", "int64", "float", "double", "date", "timestamp",
-                                  "utc", "decimal", "utf8", "binary"])
+@pytest.mark.parametrize("kind", list(spill_key_cases()))
 def test_spilled_single_key_against_duckdb(tmp_path, kind):
     duckdb = pytest.importorskip("duckdb")
     dtype, a, b = spill_key_cases()[kind]

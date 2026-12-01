@@ -40,7 +40,14 @@ void Write(OutputColumn& output, Type type, uint64_t rows,
     for (uint64_t row = 0; row < rows; ++row) {
       bits::SetBitTo(reinterpret_cast<uint8_t*>(values), row, get(index(row)) != 0);
     }
-  } else if (type == Type::Date32 || type == Type::Int32 || type == Type::Float32) {
+  } else if (type.integer_bits() == 8) {
+    for (uint64_t row = 0; row < rows; ++row) values[row] = std::byte(static_cast<uint8_t>(get(index(row))));
+  } else if (type.integer_bits() == 16) {
+    for (uint64_t row = 0; row < rows; ++row) {
+      const uint16_t value = get(index(row));
+      std::memcpy(values + row * 2, &value, 2);
+    }
+  } else if (type == Type::UInt32 || type == Type::Date32 || type == Type::Int32 || type == Type::Float32) {
     for (uint64_t row = 0; row < rows; ++row) {
       const int32_t value = get(index(row));
       std::memcpy(values + row * 4, &value, 4);

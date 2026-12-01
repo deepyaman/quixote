@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include <chrono>
+#include <concepts>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -14,7 +15,13 @@ namespace detail { struct ExprNode; struct ExprAccess; }
 // std::monostate denotes SQL NULL in a membership list.
 struct BinaryValue { std::string bytes; };
 struct TimestampValue { int64_t micros; bool utc = false; };
-using InValue = std::variant<std::monostate, int64_t, std::string, BinaryValue, TimestampValue>;
+struct InValue : std::variant<std::monostate, int64_t, uint64_t, std::string, BinaryValue, TimestampValue> {
+  using variant::variant;
+  // A narrow unsigned integer fits both 64-bit alternatives.
+  template <std::unsigned_integral T>
+    requires (sizeof(T) < sizeof(uint64_t))
+  InValue(T value) : variant(std::in_place_type<uint64_t>, value) {}
+};
 class QUIXOTE_EXPORT Expr {
  public:
   Expr Add(Expr other) const;
@@ -80,6 +87,12 @@ class QUIXOTE_EXPORT Expr {
 QUIXOTE_EXPORT Expr Col(std::string name);
 QUIXOTE_EXPORT Expr Lit(int64_t value);
 QUIXOTE_EXPORT Expr Lit(double value);
+QUIXOTE_EXPORT Expr LitInt8(int8_t value);
+QUIXOTE_EXPORT Expr LitInt16(int16_t value);
+QUIXOTE_EXPORT Expr LitUInt8(uint8_t value);
+QUIXOTE_EXPORT Expr LitUInt16(uint16_t value);
+QUIXOTE_EXPORT Expr LitUInt32(uint32_t value);
+QUIXOTE_EXPORT Expr LitUInt64(uint64_t value);
 QUIXOTE_EXPORT Expr LitFloat32(float value);
 QUIXOTE_EXPORT Expr LitBinary(std::string_view bytes);
 QUIXOTE_EXPORT Expr LitTimestamp(TimestampValue value);

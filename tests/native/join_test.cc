@@ -340,7 +340,7 @@ void DuplicateChainBeforeLeftEOF(std::size_t workers, std::size_t contexts,
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
-void SpillSmallBatchesWithinQuota() {
+void SpillSmallBatchesWithinQuota(bool narrow) {
   auto directory = (std::filesystem::temp_directory_path() / "quixote-join-small-XXXXXX").string();
   CHECK(mkdtemp(directory.data()));
   const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
@@ -351,6 +351,11 @@ void SpillSmallBatchesWithinQuota() {
   auto batch = FixtureBatch(schema, {keys});
   auto build = session.FromTable(Table::FromBatches(schema, std::vector<Batch>(512, batch)));
   auto probe = session.FromTable(Table::FromBatches(schema, {batch}));
+  if (narrow) {
+    auto keys = std::vector<Expr>{Col("k").Cast(Type::Int8).Alias("k"), Col("k").Cast(Type::UInt16).Alias("v")};
+    build = build.Select(keys);
+    probe = probe.Select(keys);
+  }
   auto stream = probe.Join(build, {"k"}, {"k"}).Stream();
   size_t rows = 0;
   while (auto next = stream.Next()) rows += next->num_rows();
@@ -432,7 +437,8 @@ int main() {
   DuplicateChainBeforeLeftEOF(1, 2, 65536, 8);
   DuplicateChainBeforeLeftEOF(2, 2, 65536, 8);
   DuplicateChainAcrossBatches();
-  SpillSmallBatchesWithinQuota();
+  SpillSmallBatchesWithinQuota(false);
+  SpillSmallBatchesWithinQuota(true);
   SpillSkewedFullJoin();
   const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, false, {}}}, {}};
   for (std::size_t workers : {1, 8}) {

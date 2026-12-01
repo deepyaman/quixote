@@ -404,6 +404,10 @@ def test_row_group_order_all_types(tmp_path, codec):
         [None if i % 7 == 0 else i.to_bytes(2, "big") for i in range(rows)]))
     source = source.append_column("time", pa.array(
         [None if i % 13 == 0 else i for i in range(rows)], type=pa.timestamp("us")))
+    for t in (pa.int8(), pa.int16(), pa.uint8(), pa.uint16(), pa.uint32(), pa.uint64()):
+        high = 2 ** (t.bit_width - int(pa.types.is_signed_integer(t))) - 1
+        source = source.append_column(str(t), pa.array(
+            [None if i % 17 == 0 else high - i % 128 for i in range(rows)], t))
     path = tmp_path / "groups.parquet"
     rewritten = tmp_path / "rewritten.parquet"
     with make_runtime(cpu_threads=8, io_threads=2) as rt, qe.Session(rt) as s:

@@ -5,12 +5,37 @@
 
 namespace quixote::detail::parquet_write {
 namespace {
+template <typename T>
+T LoadInteger(std::string_view value) {
+  T n;
+  std::memcpy(&n, value.data(), sizeof(n));
+  return n;
+}
+}
+Int128 IntegerValue(Type type, std::string_view value) {
+  switch (type.id()) {
+    case TypeId::Int8: return LoadInteger<int8_t>(value);
+    case TypeId::UInt8: return LoadInteger<uint8_t>(value);
+    case TypeId::Int16: return LoadInteger<int16_t>(value);
+    case TypeId::UInt16: return LoadInteger<uint16_t>(value);
+    case TypeId::Int32: return LoadInteger<int32_t>(value);
+    case TypeId::UInt32: return LoadInteger<uint32_t>(value);
+    case TypeId::UInt64: return LoadInteger<uint64_t>(value);
+    default: return LoadInteger<int64_t>(value);
+  }
+}
+namespace {
 void AppendValue(Type type, std::string_view value, Bytes& out) {
   if (value.size() + 4 > size_t(INT32_MAX) - out.size())
     throw EngineError(ErrorCode::ResourceLimit, "Parquet page exceeds format limit");
   if (type.has_byte_offsets()) {
     uint32_t size = value.size();
     for (unsigned shift = 0; shift < 32; shift += 8) out.push_back(std::byte(size >> shift));
+  }
+  int32_t physical;
+  if (type.integer_bits() && type.integer_bits() < 32) {
+    physical = static_cast<int32_t>(IntegerValue(type, value));
+    value = {reinterpret_cast<const char*>(&physical), sizeof(physical)};
   }
   auto bytes = std::as_bytes(std::span(value));
   out.insert(out.end(), bytes.begin(), bytes.end());
@@ -117,7 +142,8 @@ ValueEncoding EncodePageValues(Type type, std::span<const std::string_view> valu
     // Keys borrow the input. A losing dictionary needs no payload buffer.
     for (auto v : values) {
       if (dictionary.try_emplace(v, dictionary.size()).second)
-        dictionary_bytes += v.size() + (type.has_byte_offsets() ? 4 : 0);
+        dictionary_bytes += type.integer_bits() ? std::max<size_t>(4, v.size())
+                                                : v.size() + (type.has_byte_offsets() ? 4 : 0);
       if (dictionary_bytes >= output.size()) {
         dictionary.clear();
         return best;

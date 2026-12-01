@@ -221,7 +221,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
     result.values = reinterpret_cast<const std::byte*>(out.decimals.data());
   } else {
     out.values.resize(count);
-    result.kind = Vector::Integers;
+    result.kind = expr.type == Type::UInt64 ? Vector::UInt64 : Vector::Integers;
     result.values = reinterpret_cast<const std::byte*>(out.values.data());
   }
   if (expr.nullable) {
@@ -229,7 +229,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
     result.validity = out.validity.data();
   }
   if (expr.op == Op::ParseFloat32) out.owned_strings.resize(1);
-  if (decimal || expr.op == Op::ParseFloat32 || expr.op == Op::DateAddDays || expr.op == Op::DateTrunc || expr.op == Op::Abs ||
+  if (decimal || expr.op == Op::ParseInteger || expr.op == Op::ParseFloat32 || expr.op == Op::DateAddDays || expr.op == Op::DateTrunc || expr.op == Op::Abs ||
       left.errors || right.errors || other.errors)
     out.errors.assign((count + 7) / 8, 0);
   // Borrow physical string buffers once. Arrow inputs can have unaligned
@@ -276,6 +276,31 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
       }
     } else if (valid && !failed) {
       switch (expr.op) {
+        case Op::FormatInteger: {
+          char buf[32];
+          const auto value = ReadLane(left, row);
+          auto end = expr.left->type.is_unsigned_integer()
+              ? std::to_chars(buf, std::end(buf), static_cast<uint64_t>(value)).ptr
+              : std::to_chars(buf, std::end(buf), static_cast<int64_t>(value)).ptr;
+          out.owned_strings[j].assign(buf, end);
+          out.strings[row] = out.owned_strings[j];
+          break;
+        }
+        case Op::ParseInteger: {
+          auto text = TrimSpaces(text_at(row), true, true);
+          const bool minus = text.starts_with('-');
+          if (minus || text.starts_with('+')) text.remove_prefix(1);
+          uint64_t magnitude = 0;
+          failed = text.empty();
+          if (!failed) {
+            const auto end = text.data() + text.size();
+            const auto parsed = std::from_chars(text.data(), end, magnitude);
+            const Int128 n = minus ? -Int128(magnitude) : Int128(magnitude);
+            failed = parsed.ec != std::errc{} || parsed.ptr != end || !FitsInteger(n, expr.type);
+            if (!failed) out.values[row] = static_cast<int64_t>(n);
+          }
+          break;
+        }
         case Op::FormatFloat32: {
           char text[48];
           auto end = std::to_chars(text, std::end(text), Float32Value(ReadLane(left, row))).ptr;
@@ -315,7 +340,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
             const auto x = std::bit_cast<double>(static_cast<int64_t>(value));
             out.values[row] = std::bit_cast<int64_t>(FloatMath(expr.op, x, expr.value, factor));
           } else if (expr.op == Op::Abs && value < 0) {
-            failed = value == (expr.type == Type::Int32 ? INT32_MIN : INT64_MIN);
+            failed = value == IntegerMinimum(expr.type);
             if (!failed) out.values[row] = -value;
           } else out.values[row] = value;
           break;
@@ -368,7 +393,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
             match = short_set.lengths[0] ? short_set.Contains(text)
                                          : std::ranges::binary_search(list.strings, text);
           } else {
-            match = std::ranges::binary_search(list.integers, static_cast<int64_t>(ReadLane(left, row)));
+            match = std::ranges::binary_search(list.integers, ReadLane(left, row));
           }
           out.values[row] = match;
           valid = match || !list.has_null;

@@ -137,7 +137,7 @@ ColumnReader::ColumnReader(std::shared_ptr<QueryBudget> budget, ZstdDecoder& dec
       nullable_(nullable) {
   if (type == Type::Boolean && encoding.bytes == 1) return;
   if (type.has_byte_offsets() && !encoding.bytes) return;
-  if ((type != Type::Int32 && !type.is_floating() && type != Type::Int64 && type.id() != TypeId::Timestamp && type != Type::Date32 &&
+  if ((!type.integer_bits() && !type.is_floating() && type.id() != TypeId::Timestamp && type != Type::Date32 &&
        type.id() != TypeId::Decimal128) ||
       !encoding.bytes || encoding.bytes > 16 ||
       (!encoding.big_endian && encoding.bytes != 4 && encoding.bytes != 8))
@@ -438,7 +438,8 @@ int ColumnReader::ReadLevels(int count, std::pmr::vector<int16_t>& levels) {
 }
 
 bool ColumnReader::CanBorrow(uint32_t count) const {
-  if (!borrowed_ || count > page_left_) return false;
+  if (!borrowed_ || count > page_left_ || (type_.integer_bits() && type_.integer_bits() < 32))
+    return false;
   if (!nullable_) return true;
   auto levels = definitions_;
   return !legacy_levels_ && levels.ConsumeRepeated(1, count);
@@ -480,10 +481,32 @@ Column ColumnReader::Read(uint32_t count, std::pmr::vector<int16_t>& levels, Rea
   if (type_ == Type::Boolean) return ReadBooleans(count, levels);
   if (type_.has_byte_offsets()) return ReadStrings(count, levels);
   switch (StorageWidth()) {
-    case 4: return ReadTyped<int32_t>(count, levels, buffers);
+    case 4: {
+      auto result = ReadTyped<int32_t>(count, levels, buffers);
+      if (type_.integer_bits() && type_.integer_bits() < 32) return PackNarrow(std::move(result), count);
+      return result;
+    }
     case 8: return ReadTyped<int64_t>(count, levels, buffers);
     default: return ReadTyped<Int128>(count, levels, buffers);
   }
+}
+
+Column ColumnReader::PackNarrow(Column physical, size_t rows) const {
+  const int bits = type_.integer_bits();
+  const int minimum = type_.is_unsigned_integer() ? 0 : -(1 << (bits - 1));
+  const int maximum = minimum + (1 << bits) - 1;
+  auto values = MutableBuffer::Allocate(budget_, rows * (bits / 8));
+  for (size_t i = 0; i < rows; ++i) {
+    int32_t v;
+    std::memcpy(&v, physical.values.data() + 4 * i, 4);
+    if (v < minimum || v > maximum) Invalid("Parquet integer exceeds annotated width");
+    if (bits == 8) values.data()[i] = std::byte(static_cast<uint8_t>(v));
+    else {
+      const auto narrow = static_cast<uint16_t>(v);
+      std::memcpy(values.data() + 2 * i, &narrow, 2);
+    }
+  }
+  return {std::move(values).Freeze(), std::move(physical.validity)};
 }
 
 Column ColumnReader::ReadBooleans(uint32_t count, std::pmr::vector<int16_t>& levels,
@@ -600,7 +623,11 @@ Column ColumnReader::ReadSelected(uint32_t count, std::span<const uint32_t> sele
   if (type_.has_byte_offsets())
     return ReadStrings(count, levels, selection);
   switch (StorageWidth()) {
-    case 4: return ReadSelectedTyped<int32_t>(count, selection, levels, indices);
+    case 4: {
+      auto result = ReadSelectedTyped<int32_t>(count, selection, levels, indices);
+      if (type_.integer_bits() && type_.integer_bits() < 32) return PackNarrow(std::move(result), selection.size());
+      return result;
+    }
     case 8: return ReadSelectedTyped<int64_t>(count, selection, levels, indices);
     default: return ReadSelectedTyped<Int128>(count, selection, levels, indices);
   }

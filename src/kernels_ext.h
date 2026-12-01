@@ -11,7 +11,8 @@
 namespace quixote::detail {
 // Views refer to the invocation's columns, literal nodes, or kernel scratch.
 struct Vector {
-  enum Kind { Scalar, Integers, Bitmap, Integers32, DecimalScalar, Decimal32, Decimal64, Decimal128 } kind = Scalar;
+  enum Kind { Scalar, Integers, Bitmap, Integers32, DecimalScalar, Decimal32, Decimal64, Decimal128,
+              Int8, Int16, UInt8, UInt16, UInt32, UInt64 } kind = Scalar;
   const std::byte* values = nullptr;
   const uint8_t* validity = nullptr;
   uint64_t offset = 0;
@@ -39,6 +40,13 @@ inline int FloatCompare(double a, double b) {
   if (std::isnan(a) || std::isnan(b)) return int(std::isnan(a)) - int(std::isnan(b));
   return (a > b) - (a < b);
 }
+inline Int128 IntegerMinimum(Type type) {
+  return type.is_unsigned_integer() ? 0 : -(Int128{1} << (type.integer_bits() - 1));
+}
+inline bool FitsInteger(Int128 value, Type type) {
+  const auto minimum = IntegerMinimum(type);
+  return value >= minimum && value <= minimum + (Int128{1} << type.integer_bits()) - 1;
+}
 bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result);
 Column GatherStrings(const std::shared_ptr<QueryBudget>&, const Column&, std::span<const uint32_t>);
 bool TryDecimal64(const BoundExpr&, const Vector&, const Vector&, size_t, KernelScratch::Slot&);
@@ -58,6 +66,12 @@ inline Int128 ReadLane(const Vector& v, uint64_t i) {
       return v.scalar;
     case Vector::DecimalScalar:
       return v.decimal;
+    case Vector::Int8: return LoadLane<int8_t>(v, i);
+    case Vector::Int16: return LoadLane<int16_t>(v, i);
+    case Vector::UInt8: return LoadLane<uint8_t>(v, i);
+    case Vector::UInt16: return LoadLane<uint16_t>(v, i);
+    case Vector::UInt32: return LoadLane<uint32_t>(v, i);
+    case Vector::UInt64: return LoadLane<uint64_t>(v, i);
     case Vector::Bitmap:
       return bits::GetBit(reinterpret_cast<const uint8_t*>(v.values), v.offset + i);
     case Vector::Integers32:

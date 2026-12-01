@@ -73,6 +73,14 @@ void AggregateStages() {
     CHECK(std::strcmp(float_schema.children[0]->format, "f") == 0);
     CHECK(static_cast<const float*>(float_array.children[0]->buffers[1])[1] == 2.5f);
     float_array.release(&float_array); float_schema.release(&float_schema);
+    auto ints = rows.Select({Col("x").Cast(Type::UInt16), LitUInt64(UINT64_MAX)}).Collect();
+    ArrowSchema int_schema{}; ArrowArray int_array{};
+    ExportArray(ints.batches()[0], &int_schema, &int_array);
+    CHECK(std::strcmp(int_schema.children[0]->format, "S") == 0);
+    CHECK(std::strcmp(int_schema.children[1]->format, "L") == 0);
+    CHECK(static_cast<const uint16_t*>(int_array.children[0]->buffers[1])[1] == 2);
+    CHECK(static_cast<const uint64_t*>(int_array.children[1]->buffers[1])[1] == UINT64_MAX);
+    int_array.release(&int_array); int_schema.release(&int_schema);
     auto unique = rows.UnionAll(rows).Distinct();
     CHECK(unique.Collect().num_rows() == 3);
     auto counts = unique.GroupBy({}, {Col("x").CountDistinct()}).Collect();

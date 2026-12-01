@@ -41,6 +41,9 @@ the amount, then skip the first row in sort order.
   `qe.lit()` for Binary. A naive or UTC `datetime.datetime` creates a microsecond
   timestamp. Use `qe.float32` in casts and `qe.lit_float32(1.5)` for a
   single-precision literal. A Python float passed to `qe.lit` uses Float64.
+  A Python integer passed to `qe.lit` uses Int64. Use typed literals such as
+  `qe.lit_int8(-128)` and `qe.lit_uint64(2**64 - 1)`. Cast with descriptors
+  such as `qe.uint16`. Integer membership lists accept the full UInt64 range.
   Use `qe.Type.binary()`, `qe.Type.timestamp("us")` or
   `qe.Type.timestamp("us", tz="UTC")` to compare schema descriptors.
 - Use `qe.col("ordered").date_add_days(7)` to add a week and

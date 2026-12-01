@@ -545,7 +545,7 @@ def test_external_distinct_typed_keys_and_prefix(spill_path):
     assert list(spill_path.iterdir()) == []
 
 
-@pytest.mark.parametrize("key_type", [pa.int64(), pa.float32()])
+@pytest.mark.parametrize("key_type", [pa.int64(), pa.float32(), pa.uint64()])
 def test_external_groups_quota_and_cancel_during_output(spill_path, key_type):
     data = pa.table({"k": pa.array(range(120_000), key_type)})
     for quota in (1024, 0):
@@ -1004,12 +1004,21 @@ def test_mixed_group_releases_point_range_before_output():
         assert rt.stats()["working_live_bytes"] == 0
 
 
-@pytest.mark.parametrize("id_type", [pa.int64(), pa.float32()])
-def test_external_groups_mixed_key_widths(spill_path, id_type):
+@pytest.mark.parametrize(("id_type", "number_type"), [
+    (pa.int64(), pa.int64()), (pa.float32(), pa.int64()),
+    (pa.int16(), pa.int8()), (pa.uint16(), pa.uint8()),
+    (pa.uint32(), pa.int64()), (pa.uint64(), pa.int64()),
+])
+def test_external_groups_mixed_key_widths(spill_path, id_type, number_type):
     n = 30_000
-    numbers = [None, -(2**63), -2**31, -1, 0, 255, 256, 2**31, 2**63 - 1]
+    numbers = {
+        pa.int8(): [None, -128, -1, 0, 127],
+        pa.uint8(): [None, 0, 127, 128, 255],
+        pa.int64(): [None, -(2**63), -2**31, -1, 0, 255, 256, 2**31, 2**63 - 1],
+    }[number_type]
     labels = [None, "", "é" * 128, "a\x00b"]
-    batch = pa.record_batch({"id": pa.array(range(n), id_type), "number": [numbers[i % len(numbers)] for i in range(n)],
+    batch = pa.record_batch({"id": pa.array(range(n), id_type),
+                             "number": pa.array([numbers[i % len(numbers)] for i in range(n)], number_type),
                              "label": [labels[i % len(labels)] for i in range(n)]})
     data = pa.Table.from_batches([batch, batch])
     with qe.Runtime(cpu_threads=1, spill_directory=spill_path) as rt, qe.Session(rt) as session:

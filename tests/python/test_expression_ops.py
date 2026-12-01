@@ -178,8 +178,9 @@ def test_coalesce_rejects_mixed_types_and_ignores_unused_errors():
         for args in [(), (x,)]:
             with pytest.raises(ValueError):
                 qe.coalesce(*args)
-        for expr in [qe.coalesce(x, x.cast(qe.Type.int32)), qe.coalesce(x, 1.0),
-                     qe.coalesce(Decimal("1.10"), Decimal("1.1")),
+        assert pa.table(q.select(qe.coalesce(x, x.cast(qe.Type.int32))).collect())[0].type == pa.int64()
+        assert pa.table(q.select(qe.coalesce(x, 1.0)).collect())[0].type == pa.float64()
+        for expr in [qe.coalesce(Decimal("1.10"), Decimal("1.1")),
                      qe.coalesce(x.cast(qe.Type.timestamp("us")), x.cast(qe.Type.timestamp("us", tz="UTC")))]:
             with pytest.raises(TypeError):
                 q.select(expr)

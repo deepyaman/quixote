@@ -4,6 +4,32 @@ Updated 2026-12-01. Development uses feature branches and PRs against `main`.
 Frozen source/binary manifests identify tested revisions. The
 [development goal](development-goal.md) remains active as `quixote#hmn6`.
 
+**Fixed-width integers on Linux x86-64.** C++ and Python now support signed
+and unsigned 8-, 16-, 32- and 64-bit integers. PyArrow 26.0.0 and DuckDB
+2.0.1 read back all six added types, including the maximum UInt64, across
+five Parquet codecs. A rewrite of 1,048,576 rows qualified all 32 row groups
+for concurrent encoding. In 31 cases the next group was ready before the
+previous group finished. All 45 standard native tests, 1,198 installed
+Python tests and 319 tooling tests passed. Three native tests exercised
+the new integer paths under GCC ASan and UBSan. All 16 relocated SDK
+consumer tests passed.
+
+On 1,048,576 rows with 128 groups, the same three columns occupied
+12,597,487 bytes as Int8, UInt16 and UInt32 in uncompressed PLAIN Parquet,
+and 25,186,167 bytes as Int64. The scan with two grouped sums peaked at
+3,536,896 and 5,002,048 working bytes, respectively. Median wall time was
+3.53 ms for the compact schema and 2.40 ms for Int64 over five pairs.
+
+All 22 SF 1 TPC-H queries matched their goldens in each of five pairs
+against `87075e3` with eight CPU and two I/O threads. The median paired
+change in total query time was −2.035 ms (−0.29%) with one run per query
+and −2.705 ms (−0.43%) with seven. Individual queries varied. Q14 was
+4.47 ms slower in the single-run series and 0.74 ms faster in the longer
+series. Q09 went from 0.49 ms faster to 4.92 ms slower. In a further
+five-pair check of six queries with 19 runs each, Q09 was 3.32 ms faster
+and Q20 had the largest positive paired median at 0.52 ms. These samples
+leave small per-query regressions unresolved.
+
 **Float32 on Linux x86-64.** Arrow and Parquet keep four-byte values through
 scans, joins, grouping, sorting, windows and spill. On 2,097,152 rows with
 256 keys, plain uncompressed Parquet used 16,798,986 bytes with Float32 and

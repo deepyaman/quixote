@@ -13,6 +13,7 @@ def inspect_query(input: object, output: Path) -> None:
             assert_type((True | qe.col("flag")) & ~qe.col("flag"), qe.Expr)
             assert_type(qe.col("x").is_null(), qe.Expr)
             assert_type((-qe.col("f") / 2.5).avg(), qe.Expr)
+            assert_type(qe.lit_uint64(2**64 - 1) + qe.col("i").cast(qe.uint64), qe.Expr)
             assert_type(qe.lit_float32(1.5) + qe.col("i").cast(qe.float32), qe.Expr)
             assert_type(qe.col("i").cast(qe.Type.float64).min(), qe.Expr)
             assert_type(qe.lit("text").max(), qe.Expr)

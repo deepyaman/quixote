@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "file_metadata.h"
+#include "integer.h"
 #include "file.h"
 #include "scan_predicate.h"
 #include "quixote/error.h"
@@ -95,13 +96,23 @@ Type ReadType(const format::SchemaElement& field, ValueEncoding& encoding) {
   }
   if (field.type != format::Type::INT64 && field.type != format::Type::INT32)
     Unsupported("unsupported Parquet scalar type");
+  if (!field.__isset.logicalType && !field.__isset.converted_type) {
+    const bool wide = field.type == format::Type::INT64;
+    encoding = {uint8_t(wide ? 8 : 4), false};
+    return wide ? Type::Int64 : Type::Int32;
+  }
+  for (const auto& [type, converted] : parquet_integers) {
+    const bool logical_integer = set.INTEGER && logical.INTEGER.bitWidth == type.integer_bits() &&
+                                 logical.INTEGER.isSigned != type.is_unsigned_integer();
+    const bool legacy_integer = field.__isset.converted_type && field.converted_type == converted;
+    if (!logical_integer && !legacy_integer) continue;
+    if ((field.__isset.logicalType && !logical_integer) || (field.__isset.converted_type && !legacy_integer) ||
+        (field.type == format::Type::INT64) != (type.integer_bits() == 64))
+      Invalid("inconsistent Parquet integer annotations or physical type");
+    encoding = {uint8_t(type.integer_bits() == 64 ? 8 : 4), false};
+    return type;
+  }
   if (field.type == format::Type::INT32) {
-    if ((!field.__isset.converted_type || field.converted_type == format::ConvertedType::INT_32) &&
-        (!field.__isset.logicalType ||
-         (set.INTEGER && logical.INTEGER.isSigned && logical.INTEGER.bitWidth == 32))) {
-      encoding = {4, false};
-      return Type::Int32;
-    }
     const bool date = (field.__isset.converted_type && field.converted_type == format::ConvertedType::DATE) ||
                       (field.__isset.logicalType && set.DATE);
     if (!date || (field.__isset.converted_type && field.converted_type != format::ConvertedType::DATE) ||
@@ -121,11 +132,7 @@ Type ReadType(const format::SchemaElement& field, ValueEncoding& encoding) {
     encoding = {8, false};
     return !set.TIMESTAMP || stamp.isAdjustedToUTC ? Type::TimestampUtc() : Type::TimestampUs();
   }
-  if ((field.__isset.converted_type && field.converted_type != format::ConvertedType::INT_64) ||
-      (field.__isset.logicalType && (!set.INTEGER || logical.INTEGER.bitWidth != 64 || !logical.INTEGER.isSigned)))
-    Unsupported("Parquet INT64 must be signed integer data");
-  encoding = {8, false};
-  return Type::Int64;
+  Unsupported("unsupported Parquet INT64 annotation");
 }
 }
 
@@ -176,8 +183,14 @@ std::optional<bool> Matches(const BoundExpr& expr, const FileLayout& file,
   if (!expr.left) return {};
   // Widening binary32 to binary64 preserves every value and its ordering.
   auto physical = [](const BoundExpr* e) {
-    return e && e->op == Op::Cast && e->type == Type::Float64 && e->left->type == Type::Float32
-               ? e->left.get() : e;
+    if (!e || e->op != Op::Cast) return e;
+    const auto from = e->left->type, to = e->type;
+    if ((from == Type::Float32 && to == Type::Float64) ||
+        (from.integer_bits() && to.integer_bits() &&
+         ((from.is_unsigned_integer() == to.is_unsigned_integer() && to.integer_bits() >= from.integer_bits()) ||
+          (!to.is_unsigned_integer() && to.integer_bits() > from.integer_bits()))) ||
+        (from.integer_bits() && to.id() == TypeId::Decimal128 && to.precision() == 20 && !to.scale())) return e->left.get();
+    return e;
   };
   bool reversed = physical(expr.left.get())->op != Op::Column;
   const auto* column = physical(reversed ? expr.right.get() : expr.left.get());
@@ -226,16 +239,22 @@ std::optional<bool> Matches(const BoundExpr& expr, const FileLayout& file,
   }
   if (type.is_floating()) return true;
   const auto encoding = file.encodings[c];
+  auto numeric_bound = [&](const std::string& bytes) -> Int128 {
+    const auto value = DecodeBound(bytes, encoding.big_endian);
+    if (type == Type::UInt64) return static_cast<uint64_t>(value);
+    if (type == Type::UInt32) return static_cast<uint32_t>(value);
+    return value;
+  };
   auto compare = [&](const std::string& bytes, Int128 number, int scale, std::string_view text) {
     if (type.has_byte_offsets()) return std::string_view(bytes).compare(text);
-    return CompareDecimal(DecodeBound(bytes, encoding.big_endian),
+    return CompareDecimal(numeric_bound(bytes),
         type.id() == TypeId::Decimal128 ? type.scale() : 0, number, scale);
   };
   if (!type.has_byte_offsets() &&
       ((stats.lower && stats.lower->size() != encoding.bytes) ||
        (stats.upper && stats.upper->size() != encoding.bytes))) return true;
   if (stats.lower && stats.upper && (type.has_byte_offsets() ? *stats.lower > *stats.upper :
-      DecodeBound(*stats.lower, encoding.big_endian) > DecodeBound(*stats.upper, encoding.big_endian)))
+      numeric_bound(*stats.lower) > numeric_bound(*stats.upper)))
     return true;
   auto allows = [&](Int128 value, int scale, std::string_view text) {
     int lo = stats.lower ? compare(*stats.lower, value, scale, text) : -1;
@@ -251,7 +270,7 @@ std::optional<bool> Matches(const BoundExpr& expr, const FileLayout& file,
     return false;
   }
   if (type.id() == TypeId::Decimal128) return allows(operand->decimal, operand->type.scale(), {});
-  return allows(operand->value, 0, operand->text);
+  return allows(LiteralNumber(*operand), operand->type.scale(), operand->text);
 }
 }
 
@@ -269,7 +288,7 @@ bool ContradictoryRanges(const ScanProjection& projection) {
   auto compare = [](const BoundExpr& a, const BoundExpr& b) {
     if (a.type.has_byte_offsets()) return a.text.compare(b.text);
     if (a.type.id() == TypeId::Decimal128) return CompareDecimal(a.decimal, a.type.scale(), b.decimal, b.type.scale());
-    return (a.value > b.value) - (a.value < b.value);
+    return (LiteralNumber(a) > LiteralNumber(b)) - (LiteralNumber(a) < LiteralNumber(b));
   };
   for (size_t i = 0; i < projection.filters.size(); ++i) {
     Endpoint lower, upper;
@@ -456,8 +475,9 @@ FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std:
           !parsed.column_orders[index].__isset.IEEE_754_TOTAL_ORDER &&
           !parsed.column_orders[index].__isset.INT96_TIMESTAMP_ORDER;
       // Legacy signed order agrees with Boolean (0/1) and signed integer storage.
-      const bool legacy = column.type == format::Type::BOOLEAN ||
-                          column.type == format::Type::INT32 || column.type == format::Type::INT64;
+      const auto type = result.schema.fields[out.columns.size() - 1].type;
+      const bool legacy = !type.is_unsigned_integer() &&
+          (column.type == format::Type::BOOLEAN || column.type == format::Type::INT32 || column.type == format::Type::INT64);
       if (column.type == format::Type::FLOAT && stats.__isset.nan_count &&
           stats.nan_count >= 0 && stats.nan_count <= group.num_rows - std::max<int64_t>(range.null_count, 0))
         range.nan_count = stats.nan_count;

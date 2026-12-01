@@ -22,10 +22,14 @@ Type Type::Decimal128(int precision, int scale) {
 namespace quixote::detail {
 std::size_t ValueBitWidth(Type type) {
   switch (type.id()) {
+    case TypeId::UInt64:
     case TypeId::Float64:
     case TypeId::Timestamp:
     case TypeId::Int64: return 64;
+    case TypeId::Int8: case TypeId::UInt8: return 8;
+    case TypeId::Int16: case TypeId::UInt16: return 16;
     case TypeId::Boolean: return 1;
+    case TypeId::UInt32:
     case TypeId::Float32:
     case TypeId::Int32:
     case TypeId::Date32: return 32;
@@ -67,9 +71,11 @@ void ValidateColumn(const Field& field, uint64_t rows, const Column& column, boo
   auto bitmap_size = end / 8 + (end % 8 != 0);
   std::size_t bytes;
   switch (field.type.id()) {
+    case TypeId::UInt64:
     case TypeId::Float64:
     case TypeId::Timestamp:
     case TypeId::Int64: bytes = CheckedSize(static_cast<std::size_t>(end), 8); break;
+    case TypeId::UInt32:
     case TypeId::Float32:
     case TypeId::Int32:
     case TypeId::Date32: bytes = CheckedSize(static_cast<std::size_t>(end), 4); break;
@@ -90,6 +96,8 @@ void ValidateColumn(const Field& field, uint64_t rows, const Column& column, boo
       bytes = previous;
       break;
     }
+    case TypeId::Int8: case TypeId::UInt8: bytes = end; break;
+    case TypeId::Int16: case TypeId::UInt16: bytes = CheckedSize(end, 2); break;
     case TypeId::Boolean: bytes = bitmap_size; break;
     default: throw EngineError(ErrorCode::Type, "unsupported column type");
   }

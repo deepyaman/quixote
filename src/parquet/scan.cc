@@ -529,7 +529,7 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
     if (expr.op == Op::IsIn && expr.left->op == Op::Column &&
         (expr.left->type == Type::Int32 || expr.left->type == Type::Int64)) {
       const auto& values = expr.membership->integers;
-      if (!values.empty() && uint64_t(values.back()) - uint64_t(values.front()) < 64) {
+      if (!values.empty() && values.back() <= INT64_MAX && values.back() - values.front() < 64) {
         membership_column_ = expr.left->column;
         integer_membership_.emplace(values.front(), values.back(), values.size(), sizeof(uint64_t), &resource_);
         for (const auto value : values) integer_membership_->Insert(value);

@@ -6,9 +6,22 @@ namespace quixote::detail {
 // because foreign Arrow buffers need not be aligned. Booleans in scratch use
 // int64 lanes; packing is confined to materialized Arrow output.
 Vector ColumnVector(Type type, const Column& column, uint64_t begin) {
-  auto kind = type.has_byte_offsets() ? Vector::Scalar : type == Type::Boolean ? Vector::Bitmap : (type == Type::Date32 || type == Type::Int32 || type == Type::Float32) ? Vector::Integers32 : Vector::Integers;
-  if (type.id() == TypeId::Decimal128)
-    kind = column.value_width == 4 ? Vector::Decimal32 : column.value_width == 8 ? Vector::Decimal64 : Vector::Decimal128;
+  Vector::Kind kind;
+  switch (type.id()) {
+    case TypeId::Binary: case TypeId::Utf8: kind = Vector::Scalar; break;
+    case TypeId::Boolean: kind = Vector::Bitmap; break;
+    case TypeId::Date32: case TypeId::Int32: case TypeId::Float32: kind = Vector::Integers32; break;
+    case TypeId::Int8: kind = Vector::Int8; break;
+    case TypeId::Int16: kind = Vector::Int16; break;
+    case TypeId::UInt8: kind = Vector::UInt8; break;
+    case TypeId::UInt16: kind = Vector::UInt16; break;
+    case TypeId::UInt32: kind = Vector::UInt32; break;
+    case TypeId::UInt64: kind = Vector::UInt64; break;
+    case TypeId::Decimal128:
+      kind = column.value_width == 4 ? Vector::Decimal32 : column.value_width == 8 ? Vector::Decimal64 : Vector::Decimal128;
+      break;
+    default: kind = Vector::Integers; break;
+  }
   return {kind, column.values.data(), column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr,
           column.offset + begin, 0, nullptr, 0, type.has_byte_offsets() ? &column : nullptr};
 }
@@ -38,6 +51,7 @@ Vector Evaluate(KernelScratch& scratch, const BoundExpr& expr, std::span<const C
                 uint64_t begin, uint64_t count, Selection selection, bool narrow_decimals) {
   if (expr.op == Op::Literal) {
     if (expr.type.id() == TypeId::Decimal128) return {.kind = Vector::DecimalScalar, .decimal = expr.decimal};
+    if (expr.type == Type::UInt64) return {.kind = Vector::DecimalScalar, .decimal = static_cast<uint64_t>(expr.value)};
     return {.scalar = expr.value, .string_literal = expr.text};
   }
   if (expr.op == Op::Column) return ColumnVector(expr.type, batch[expr.column], begin);
@@ -144,7 +158,7 @@ Vector Evaluate(KernelScratch& scratch, const BoundExpr& expr, std::span<const C
     });
   }
   scratch.next = slot + 1;
-  Vector result{decimal ? Vector::Decimal128 : Vector::Integers,
+  Vector result{decimal ? Vector::Decimal128 : expr.type == Type::UInt64 ? Vector::UInt64 : Vector::Integers,
       decimal ? reinterpret_cast<const std::byte*>(output.decimals.data()) : reinterpret_cast<const std::byte*>(output.values.data()), validity};
   if (failed) result.errors = output.errors.data();
   return result;

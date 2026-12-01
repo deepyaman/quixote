@@ -1406,6 +1406,32 @@ void DateAndStringExpressions() {
   CHECK(Values(out, 6) == (std::vector<Cell>{5, 5, 5, 5}));
 }
 
+void FixedWidthIntegers() {
+  auto runtime = MakeTestRuntime({1, 1, 4 << 20});
+  Session session(runtime, 1 << 20);
+  Schema schema{{{"n", Type::Int64, false}}};
+  auto q = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {{1, 2}})}));
+  const auto high = LitUInt64(UINT64_MAX);
+  const auto match = high.IsIn({uint8_t{255}, uint16_t{65535}, uint32_t{0xffffffff}, UINT64_MAX});
+  const std::vector<Cell> yes{1, 1}, zero{0, 0};
+  CHECK(Values(q.Select({match}).Collect()) == yes);
+  CHECK(Values(q.Select({high.Cast(Type::Utf8).Cast(Type::UInt64).Equal(high)}).Collect()) == yes);
+  CHECK(Values(q.Select({high.Cast(Type::Decimal128(20, 0)).Cast(Type::UInt64).Equal(high)}).Collect()) == yes);
+  CHECK(Values(q.Select({high.Greater(Lit(int64_t{-1}))}).Collect()) == yes);
+  CHECK(Values(q.Select({high.Add(LitUInt64(1)).Cast(Type::Int64)}).Collect()) == zero);
+  for (auto t : {Type::Int8, Type::Int16, Type::UInt8, Type::UInt16, Type::UInt32, Type::UInt64}) {
+    const auto x = Col("n").Cast(t);
+    CHECK(Values(q.Select({x.Multiply(x).Cast(Type::Int64)}).Collect()) == (std::vector<Cell>{1, 4}));
+  }
+  for (auto low : {LitInt8(INT8_MIN), LitInt16(INT16_MIN)}) {
+    CHECK(Values(q.Select({low.Negate().Equal(low)}).Collect()) == yes);
+    bool overflow = false;
+    try { q.Select({low.Abs()}).Collect(); }
+    catch (const EngineError& e) { overflow = e.code() == ErrorCode::Invalid; }
+    CHECK(overflow);
+  }
+}
+
 int main() {
   try {
     ConditionalStringScratchAcrossBatches();
@@ -1431,6 +1457,7 @@ int main() {
       CHECK(q.Select({rounded}).schema().fields[0].type == Type::Float32);
       CHECK(Values(q.Select({rounded.Cast(Type::Int64)}).Collect()) == (std::vector<Cell>{16777216}));
     }
+    FixedWidthIntegers();
     DecimalFloat32Limits();
     DecimalQueries();
     SubtractionAndInequality();

@@ -30,6 +30,12 @@ Int128 Value(Type type, const Column& column, uint64_t row) {
   switch (type.id()) {
     case TypeId::Boolean:
       return bits::GetBit(reinterpret_cast<const uint8_t*>(column.values.data()), column.offset + row);
+    case TypeId::Int8: return Load<int8_t>(column, row);
+    case TypeId::Int16: return Load<int16_t>(column, row);
+    case TypeId::UInt8: return Load<uint8_t>(column, row);
+    case TypeId::UInt16: return Load<uint16_t>(column, row);
+    case TypeId::UInt32: return Load<uint32_t>(column, row);
+    case TypeId::UInt64: return Load<uint64_t>(column, row);
     case TypeId::Int32:
     case TypeId::Date32: return Load<int32_t>(column, row);
     case TypeId::Decimal128:
@@ -665,7 +671,13 @@ class SortState {
             if (row < end) replace();
           }
         };
-        if (type == Type::Int32 || type == Type::Date32 || incoming.value_width == 4)
+        if (type == Type::Int8) screen.template operator()<int8_t>();
+        else if (type == Type::Int16) screen.template operator()<int16_t>();
+        else if (type == Type::UInt8) screen.template operator()<uint8_t>();
+        else if (type == Type::UInt16) screen.template operator()<uint16_t>();
+        else if (type == Type::UInt32) screen.template operator()<uint32_t>();
+        else if (type == Type::UInt64) screen.template operator()<uint64_t>();
+        else if (type == Type::Int32 || type == Type::Date32 || incoming.value_width == 4)
           screen.template operator()<int32_t>();
         else if (type == Type::Int64 || type.id() == TypeId::Timestamp || incoming.value_width == 8)
           screen.template operator()<int64_t>();

@@ -2,6 +2,7 @@
 #include "write.h"
 #include "block_codec.h"
 #include "gzip_codec.h"
+#include "integer.h"
 #include "write_values.h"
 #include "utf8.h"
 #include "write_metadata.h"
@@ -213,7 +214,7 @@ class ColumnEncoder {
     const auto type = schema.fields[*column_index].type;
     if (type == Type::Boolean)
       return EncodeBooleans(slices, rows, schema.fields[*column_index].nullable, options);
-    if (type == Type::Int32 || type.is_floating() || type.has_byte_offsets() || type.id() == TypeId::Timestamp)
+    if ((type.integer_bits() && type != Type::Int64) || type.is_floating() || type.has_byte_offsets() || type.id() == TypeId::Timestamp)
       return EncodeDictionaryOrDelta(slices, rows, schema.fields[*column_index], options);
     if (type.id() == TypeId::Decimal128) {
       if (type.precision() <= 9) return EncodeValues<uint32_t, true>(slices, rows, schema, options);
@@ -427,14 +428,11 @@ class ColumnEncoder {
         if (!maximum || x > number(*maximum))
           maximum = x == 0 ? std::string_view(reinterpret_cast<const char*>(&upper_zero), 4) : value;
       }
-    } else if (field.type == Type::Binary() || field.type.id() == TypeId::Timestamp) {
+    } else if (NeedsIntegerAnnotation(field.type) || field.type == Type::Binary() || field.type.id() == TypeId::Timestamp) {
       null_count += count - valid_rows;
       auto less = [type = field.type](std::string_view a, std::string_view b) {
         if (type == Type::Binary()) return a < b;
-        int64_t x, y;
-        std::memcpy(&x, a.data(), sizeof(x));
-        std::memcpy(&y, b.data(), sizeof(y));
-        return x < y;
+        return IntegerValue(type, a) < IntegerValue(type, b);
       };
       for (auto value : values) {
         if (!minimum || less(value, *minimum)) minimum = value;
@@ -492,6 +490,12 @@ uint64_t EncoderAllowance(const ParquetWriteOptions& options) {
   return uint64_t(options.page_rows) * 160 + (1u << 20);
 }
 
+uint64_t FixedPayloadWidth(Type type) {
+  // Encoded narrow integers can occupy four bytes per row in both pending groups.
+  if (type.integer_bits() && type.integer_bits() < 32) return 4;
+  return (ValueBitWidth(type) + 7) / 8;
+}
+
 // Extra contexts and codec buffers can outlive the first group. Admit them
 // only if the grant covers the largest possible later group and the final
 // footer, even when the first projected batch contains only short values.
@@ -505,7 +509,7 @@ uint64_t WriterWorkingBytes(const Schema& schema, const ParquetWriteOptions& opt
   total.Add(input.variable_bytes, 32); // payload trials, retained min/max and footer copies
   total.Add(rows, 4 * sizeof(Slice));
   for (const auto& field : schema.fields) {
-    const auto width = field.type.has_byte_offsets() ? sizeof(int32_t) : (ValueBitWidth(field.type) + 7) / 8;
+    const auto width = field.type.has_byte_offsets() ? sizeof(int32_t) : FixedPayloadWidth(field.type);
     total.Add(rows, 24 * width + 4 * sizeof(Column)); // two groups and their borrowed batch descriptors
     total.Add(pages, 512);
     WorkingBound footer(limit);
@@ -621,8 +625,16 @@ class Writer final : public QuerySink {
                                     found->byte_array_data_bytes,
                                     std::pmr::string(resource_.get()), std::pmr::string(resource_.get()), found->nan_count};
         if (found->minimum) {
-          summary.lower.assign(*found->minimum);
-          summary.upper.assign(*found->maximum);
+          const auto type = schema_.fields[next_write_].type;
+          if (type.integer_bits() && type.integer_bits() < 32) {
+            auto lo = static_cast<int32_t>(IntegerValue(type, *found->minimum));
+            auto hi = static_cast<int32_t>(IntegerValue(type, *found->maximum));
+            summary.lower.assign(reinterpret_cast<const char*>(&lo), sizeof(lo));
+            summary.upper.assign(reinterpret_cast<const char*>(&hi), sizeof(hi));
+          } else {
+            summary.lower.assign(*found->minimum);
+            summary.upper.assign(*found->maximum);
+          }
           if constexpr (std::endian::native == std::endian::big) {
             if (!schema_.fields[next_write_].type.has_byte_offsets()) {
               std::ranges::reverse(summary.lower);
@@ -679,7 +691,7 @@ class Writer final : public QuerySink {
         payload.Add(StringOffset(column.offsets, first + count) - StringOffset(column.offsets, first));
         payload.Add(count, sizeof(int32_t));
       } else {
-        payload.Add(count, (ValueBitWidth(type) + 7) / 8);
+        payload.Add(count, FixedPayloadWidth(type));
       }
     }
     return payload.bytes();

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "integer.h"
 #include "write_metadata.h"
 #include "quixote/error.h"
 #include "vendor/parquet/parquet_types.h"
@@ -64,7 +65,7 @@ format::Type::type PhysicalType(Type type) {
   if (type.has_byte_offsets()) return format::Type::BYTE_ARRAY;
   if (type == Type::Float32) return format::Type::FLOAT;
   if (type == Type::Float64) return format::Type::DOUBLE;
-  if (type == Type::Int32 || type == Type::Date32) return format::Type::INT32;
+  if ((type.integer_bits() && type.integer_bits() <= 32) || type == Type::Date32) return format::Type::INT32;
   if (type.id() == TypeId::Decimal128) {
     if (type.precision() <= 9) return format::Type::INT32;
     if (type.precision() > 18) return format::Type::FIXED_LEN_BYTE_ARRAY;
@@ -120,6 +121,17 @@ void AppendFooter(ByteBuffer& bytes, const Schema& schema, ParquetCompression co
     if (field.type.id() == TypeId::Decimal128 && field.type.precision() > 18) I32(p, 2, 16);
     I32(p, 3, field.nullable ? format::FieldRepetitionType::OPTIONAL : format::FieldRepetitionType::REQUIRED);
     String(p, 4, field.name);
+    if (NeedsIntegerAnnotation(field.type)) {
+      for (const auto& [type, converted] : parquet_integers)
+        if (type == field.type) I32(p, 6, converted);
+      format::IntType integer;
+      integer.__set_bitWidth(field.type.integer_bits());
+      integer.__set_isSigned(!field.type.is_unsigned_integer());
+      format::LogicalType logical;
+      logical.__set_INTEGER(integer);
+      p.writeFieldBegin("logicalType", T_STRUCT, 10);
+      logical.write(&p);
+    }
     if (field.type == Type::Utf8) {
       I32(p, 6, format::ConvertedType::UTF8);
       p.writeFieldBegin("logicalType", T_STRUCT, 10);
@@ -186,7 +198,7 @@ void AppendFooter(ByteBuffer& bytes, const Schema& schema, ParquetCompression co
       I64(p, 9, column.offset + column.dictionary_bytes);
       if (column.dictionary_bytes) I64(p, 11, column.offset);
       const auto type = schema.fields[c].type;
-      if (type == Type::Float32 || type == Type::Binary() || type.id() == TypeId::Timestamp) {
+      if (NeedsIntegerAnnotation(type) || type == Type::Float32 || type == Type::Binary() || type.id() == TypeId::Timestamp) {
         p.writeFieldBegin("statistics", T_STRUCT, 12);
         p.writeStructBegin("Statistics");
         I64(p, 3, column.null_count);
@@ -211,7 +223,7 @@ void AppendFooter(ByteBuffer& bytes, const Schema& schema, ParquetCompression co
   }
   p.writeListEnd(); String(p, 6, "Quixote");
   if (std::ranges::any_of(schema.fields, [](const Field& field) {
-        return field.type == Type::Float32 || field.type == Type::Binary() || field.type.id() == TypeId::Timestamp;
+        return NeedsIntegerAnnotation(field.type) || field.type == Type::Float32 || field.type == Type::Binary() || field.type.id() == TypeId::Timestamp;
       })) {
     p.writeFieldBegin("column_orders", T_LIST, 7);
     p.writeListBegin(T_STRUCT, fields);

@@ -48,6 +48,12 @@ Field ReadField(const ArrowSchema* schema, bool primitive) {
   auto view = View(schema);
   Type type;
   switch (view.type) {
+    case NANOARROW_TYPE_INT8: type = Type::Int8; break;
+    case NANOARROW_TYPE_INT16: type = Type::Int16; break;
+    case NANOARROW_TYPE_UINT8: type = Type::UInt8; break;
+    case NANOARROW_TYPE_UINT16: type = Type::UInt16; break;
+    case NANOARROW_TYPE_UINT32: type = Type::UInt32; break;
+    case NANOARROW_TYPE_UINT64: type = Type::UInt64; break;
     case NANOARROW_TYPE_INT32: type = Type::Int32; break;
     case NANOARROW_TYPE_FLOAT: type = Type::Float32; break;
     case NANOARROW_TYPE_DOUBLE: type = Type::Float64; break;
@@ -124,6 +130,12 @@ void WriteSchema(const Schema& schema, ArrowSchema* out) {
       throw EngineError(ErrorCode::Invalid, "C Data column names cannot contain NUL");
     }
     switch (field.type.id()) {
+      case TypeId::Int8: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_INT8), error); break;
+      case TypeId::Int16: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_INT16), error); break;
+      case TypeId::UInt8: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_UINT8), error); break;
+      case TypeId::UInt16: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_UINT16), error); break;
+      case TypeId::UInt32: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_UINT32), error); break;
+      case TypeId::UInt64: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_UINT64), error); break;
       case TypeId::Int32: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_INT32), error); break;
       case TypeId::Float32: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_FLOAT), error); break;
       case TypeId::Float64: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_DOUBLE), error); break;

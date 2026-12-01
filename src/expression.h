@@ -11,15 +11,15 @@ enum class Op { Column, Literal, Add, Multiply, Less, Equal, Sum, Count, CountRo
                 Divide, Negate, Cast, Avg, Min, Max, Subtract, NotEqual, And, Or, Not, IsNull, IsNotNull,
                 IfElse, Year, Month, Day, DateAddDays, DateDiffDays, IsIn, StartsWith, EndsWith, Contains, Like, Substr,
                 Length, ByteLength, Lower, Upper, Trim, LTrim, RTrim, Concat, Coalesce, Abs, Floor, Ceil, Round, Hour, Minute, Second, DateTrunc,
-                ParseFloat32, FormatFloat32, CountDistinct, RowNumber, Rank, DenseRank, Lag, Lead };
+                ParseFloat32, FormatFloat32, ParseInteger, FormatInteger, CountDistinct, RowNumber, Rank, DenseRank, Lag, Lead };
 
 inline bool OwnsStringBytes(Op op) {
-  return op == Op::FormatFloat32 || op == Op::Lower || op == Op::Upper || op == Op::Concat;
+  return op == Op::FormatInteger || op == Op::FormatFloat32 || op == Op::Lower || op == Op::Upper || op == Op::Concat;
 }
 enum class DateUnit { Year, Month, Day, Hour, Minute, Second };
 struct InList {
   std::optional<Type> element_type;
-  std::vector<int64_t> integers;
+  std::vector<Int128> integers;
   std::vector<std::string> strings;
   bool has_null = false;
 };
@@ -51,6 +51,11 @@ struct BoundExpr {
   std::shared_ptr<const InList> membership;
   int64_t length = 0;
 };
+inline Int128 LiteralNumber(const BoundExpr& literal) {
+  if (literal.type.id() == TypeId::Decimal128) return literal.decimal;
+  if (literal.type == Type::UInt64) return static_cast<uint64_t>(literal.value);
+  return literal.value;
+}
 struct WindowPlan;
 struct BoundPlan {
   Schema schema;

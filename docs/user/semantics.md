@@ -10,7 +10,8 @@ zero on empty input.
 
 | Type | Operations and limits |
 | --- | --- |
-| Int32, Int64 | Addition, subtraction, multiplication and negation wrap at the input width. Scalar and grouped integer sums return Int64. |
+| Int8, Int16, Int32, Int64 | Addition, subtraction, multiplication and negation wrap at the result width. Scalar and grouped sums return Int64. |
+| UInt8, UInt16, UInt32, UInt64 | Addition, subtraction and multiplication wrap at the result width. Scalar and grouped sums return UInt64, modulo 2⁶⁴. Unsigned negation requires a cast. |
 | Float32, Float64 | Arithmetic, comparisons and reductions. NaNs compare equal to each other and sort after numbers in ascending order. |
 | Utf8 | Bytewise comparisons, sorting, grouping and string operations. |
 | Binary | Raw bytes, including NUL. Compares in unsigned byte order. Use `byte_length()` to count bytes. |
@@ -18,6 +19,13 @@ zero on empty input.
 | Boolean | Equality, null tests and three-valued logic. |
 | Date32 | Signed days since 1970-01-01. Supports comparisons, calendar parts and day arithmetic. |
 | Decimal128 | Precision 1 to 38 and scale 0 to precision. Supports exact addition, subtraction and multiplication. |
+
+Integer arithmetic uses the wider operand type when signedness matches. For mixed
+signedness it uses the smallest signed type that can hold both ranges. Combining
+UInt64 with a signed integer requires an explicit cast for arithmetic, conditional
+branches and coalesce. Integer comparisons are exact across all widths. Integer
+division returns Float64. Integer window sums return Decimal128(38, 0).
+Integer casts check the destination range. Cast to Utf8 for base-ten text.
 
 Two Float32 operands produce Float32 for addition, subtraction, multiplication and
 division. Combining Float32 with another numeric type uses Float64. All other
@@ -38,7 +46,7 @@ value that needs more than 38 digits at that scale raises an overflow error.
 
 `coalesce(a, b, ...)` returns the first non-null value per row. Supply at least
 two arguments. Mixing Float32 with another numeric type promotes both to Float64.
-Other argument types must match, including decimal precision and scale or timestamp timezone. The result is nullable only when every argument is nullable.
+Integer arguments follow arithmetic promotion, and integers mixed with floating-point arguments use Float64. Other types must match, including decimal precision and scale or timestamp timezone. The result is nullable only when every argument is nullable.
 
 `abs()` accepts integers, floating-point values and Decimal128. The minimum signed integer
 raises an overflow error. `floor()` and `ceil()` accept the same types and leave

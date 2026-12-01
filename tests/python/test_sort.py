@@ -241,6 +241,12 @@ def test_spilled_limit_preserves_every_supported_type(tmp_path):
     repeats = 1024
     values = {
         "bool": ([True, False, None], pa.bool_()),
+        "int8": ([-128, 1, None], pa.int8()),
+        "int16": ([-32768, 1, None], pa.int16()),
+        "uint8": ([255, 1, None], pa.uint8()),
+        "uint16": ([65535, 1, None], pa.uint16()),
+        "uint32": ([2**32-1, 1, None], pa.uint32()),
+        "uint64": ([2**64-1, 1, None], pa.uint64()),
         "i32": ([3, -4, None], pa.int32()),
         "i64": ([2**50, -7, None], pa.int64()),
         "float": ([3.5, -0.0, None], pa.float32()),
