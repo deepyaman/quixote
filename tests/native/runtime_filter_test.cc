@@ -60,6 +60,64 @@ int main() {
       CHECK(filter.Mask(std::as_bytes(std::span(keys)).data(), 8, n) ==
             (UINT64_C(0x0707070707070707) & (UINT64_MAX >> (64 - n))));
   }
+  // Sparse bounded domains can represent four disjoint ranges with one
+  // bitmap. A collision may pass, but unrelated low bits must stay clear.
+  for (int64_t low : {INT64_MIN, int64_t{-311}, INT64_MAX - 400000}) {
+    constexpr int64_t period = 1 << 17;
+    RuntimeFilter filter(low, low + 3 * period + 7, 4096, period / 8, resource);
+    for (int64_t offset = 7; offset < period; offset += 128)
+      filter.Insert(low + offset);
+    std::array<int64_t, 64> block;
+    for (int64_t start = 0; start < 3 * period; start += 64) {
+      for (int i = 0; i < 64; ++i) block[i] = low + start + i;
+      CHECK(filter.Mask(std::as_bytes(std::span(block)).data(), 8, 64) ==
+            (start % 128 == 0 ? 128u : 0u));
+    }
+    const std::array<uint64_t, 8> deltas{7, period + 7, 2 * period + 7, 3 * period + 7,
+                                         3 * period + 8, 8, UINT64_MAX, 4 * period + 7};
+    std::array<int64_t, 64> keys;
+    for (size_t i = 0; i < keys.size(); ++i)
+      keys[i] = std::bit_cast<int64_t>(uint64_t(low) + deltas[i % deltas.size()]);
+    auto check_tails = [&](const auto& values) {
+      const auto* bytes = std::as_bytes(std::span(values)).data();
+      for (unsigned n = 1; n <= 64; ++n) {
+        const auto expected = UINT64_C(0x0f0f0f0f0f0f0f0f) & (UINT64_MAX >> (64 - n));
+        CHECK(RuntimeMaskScalar(filter, bytes, sizeof(values[0]), n) == expected);
+        CHECK(filter.Mask(bytes, sizeof(values[0]), n) == expected);
+      }
+    };
+    check_tails(keys);
+    if (low == -311) {
+      std::array<int32_t, 64> narrow;
+      for (size_t i = 0; i < keys.size(); ++i) narrow[i] = static_cast<int32_t>(keys[i]);
+      check_tails(narrow);
+    }
+  }
+  // Probe samples size a streaming build's bitmap. Members outside the
+  // sample still match, including both ends of the signed domain.
+  {
+    constexpr int64_t period = 1 << 17;
+    const std::array<int64_t, 2> sample{7, 3 * period + 7};
+    RuntimeFilter filter(sample, 4096, period / 8, resource);
+    for (int64_t key : {int64_t{7}, INT64_MIN + 17, INT64_MAX - 11, int64_t{-4099}, INT64_C(1000000000001)})
+      filter.Insert(key);
+    const std::array<int64_t, 8> probe{7, period + 7, 2 * period + 7, 3 * period + 7,
+                                       INT64_MIN + 17, INT64_MAX - 11, -4099, INT64_C(1000000000001)};
+    const std::array<int32_t, 8> narrow_probe{7, period + 7, 2 * period + 7, 3 * period + 7,
+                                             -4099, 0, 8, 42};
+    auto check = [&]<class T>(const std::array<T, 8>& values, uint8_t matches) {
+      std::array<T, 64> keys;
+      for (size_t i = 0; i < keys.size(); ++i) keys[i] = values[i % values.size()];
+      const auto* bytes = std::as_bytes(std::span(keys)).data();
+      for (unsigned n = 1; n <= 64; ++n) {
+        const auto expected = (UINT64_C(0x0101010101010101) * matches) & (UINT64_MAX >> (64 - n));
+        CHECK(RuntimeMaskScalar(filter, bytes, sizeof(keys[0]), n) == expected);
+        CHECK(filter.Mask(bytes, sizeof(keys[0]), n) == expected);
+      }
+    };
+    check(probe, 0xf1);
+    check(narrow_probe, 0x11);
+  }
   RuntimeFilter empty(INT64_MAX, INT64_MIN, 0, 0, resource);
   CHECK(empty.empty() && !empty.Contains(0));
 }

@@ -799,6 +799,17 @@ def test_finished_lookup_releases_build_budget_for_sibling():
         assert pa.table(query.collect(memory_limit="10 MiB")).to_pydict() == {"x": [123], "y": [456]}
 
 
+def test_nested_lookups_reuse_completed_probe_workspace():
+    with make_runtime(cpu_threads=1) as rt, qe.Session(rt) as s:
+        build = s.from_arrow(pa.table({"k": [1, 2], "v": [3, 5]}))
+        for _ in range(8):
+            probe = s.from_arrow(pa.table({"id": [2, 1]}))
+            build = probe.join(build, left_on="id", right_on="k").select("k", "v")
+        assert pa.table(build.collect(memory_limit="512 KiB")).to_pydict() == {
+            "k": [2, 1], "v": [5, 3],
+        }
+
+
 @pytest.mark.parametrize(("how", "expected"), [("semi", [0, 3]), ("anti", [1, 2, 4, 5])])
 def test_short_composite_runs_with_nullable_residual(how, expected):
     build = pa.table({"a": [1, 1, 1, 1, 2, 2], "b": [3, 4, 3, 3, 4, 4],
@@ -945,3 +956,45 @@ def test_staged_integer_sequence_endpoints(dtype, last, tmp_path):
         result = pa.table(s.from_arrow(probe).join(s.from_arrow(build), "k", how="left").collect())
     expected = {"consecutive": [None, 3, 2], "duplicate": [None, None, 2, 3], "gap": [None, 3, None], "wrap": [3, None, 2]}
     assert result["v"].to_pylist() == expected[last]
+
+
+def test_unique_composite_runs_fit_under_budget():
+    size = 1 << 18
+    right = pa.table({"a": [i // 4 for i in range(size)], "b": [i % 4 for i in range(size)],
+                      "v": range(size)})
+    left = pa.table({"a": [0, size // 4 - 1, 3, None], "b": [3, 2, 7, 2]})
+    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        query = session.from_arrow(left).join(session.from_arrow(right), on=["a", "b"], how="left")
+        assert pa.table(query.select("v").collect(memory_limit="5376 KiB")).to_pydict() == {
+            "v": [3, size - 2, None, None],
+        }
+
+
+def test_sparse_scan_semi_join_rechecks_bitmap_collisions(tmp_path):
+    import pyarrow.parquet as pq
+
+    period = 1 << 17
+    build_keys = [7, 3 * period + 7, *range(10_000, 14_096)]
+    probe_keys = [None, 7, period + 7, 2 * period + 7, 3 * period + 7, 8, 7]
+    path = tmp_path / "probe.parquet"
+    pq.write_table(pa.table({"k": probe_keys}), path, use_dictionary=False)
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+        build = session.from_arrow(pa.table({"k": build_keys}))
+        query = session.scan_parquet(path).join(build, "k", how="semi")
+        assert pa.table(query.collect())["k"].to_pylist() == [7, 3 * period + 7, 7]
+
+
+@pytest.mark.parametrize("null_index", [None, 0, 7, 8, 63, 64, 4095])
+def test_mixed_build_payloads_with_a_single_null(null_index):
+    n = 4097
+    keys = [i % 2 for i in range(n)]
+    batches = [pa.record_batch({"id": [k], "v": pa.array([10 * k], pa.int32()),
+                                "flag": [k == 0]}) for k in range(2)]
+    if null_index is not None:
+        keys[null_index] = 2
+    with make_runtime(cpu_threads=2) as rt, qe.Session(rt) as s:
+        q = s.from_arrow(pa.table({"k": keys})).join(s.from_arrow(pa.Table.from_batches(batches)),
+                                                    left_on="k", right_on="id", how="left")
+        result = pa.table(q.select("v", "flag").collect())
+    assert result.to_pydict() == {"v": [10 * k if k < 2 else None for k in keys],
+                                  "flag": [k == 0 if k < 2 else None for k in keys]}

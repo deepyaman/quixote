@@ -8,11 +8,15 @@
 
 namespace quixote::detail {
 // Immutable after publication through the join build gate. Exact signed bounds
-// surround either an exact bitmap or a blocked Bloom filter with two bits per key.
+// surround an exact bitmap, a folded bitmap or a two-bit blocked Bloom filter.
 class RuntimeFilter {
  public:
   RuntimeFilter(int64_t low, int64_t high, size_t rows, size_t max_bytes,
                 std::pmr::memory_resource*, bool ordered_probe = false);
+  // Ordered probe samples size a streaming build's approximate map.
+  // Keys outside the sample can still be inserted and found.
+  RuntimeFilter(std::span<const int64_t> probe_sample, size_t rows, size_t max_bytes,
+                std::pmr::memory_resource*);
   void Insert(int64_t key);
   bool Contains(int64_t key) const;
   uint64_t Mask(const std::byte* values, unsigned width, unsigned count) const;
@@ -29,13 +33,21 @@ class RuntimeFilter {
     return dense_ && other.dense_ && low == other.low && high == other.high && words_ == other.words_;
   }
   bool dense() const { return dense_; }
+  bool bitmap() const { return dense_ || folded_; }
+  unsigned fold_shift() const { return fold_shift_; }
+  // Low six bits of the golden-ratio multiplier. Successive segments test
+  // different bits in the same word when keys have a common alignment.
+  static constexpr uint32_t kFoldStride = 21;
   bool covers(int64_t first, int64_t last) const;
   const int64_t low, high;
   std::span<const uint64_t> words() const { return words_; }
  private:
+  RuntimeFilter(int64_t, int64_t, size_t rows, size_t max_bytes, std::pmr::memory_resource*,
+                bool ordered_probe, std::span<const int64_t> probe_sample);
   std::pmr::vector<uint64_t> words_;
   uint64_t distinct_ = 0;
-  bool dense_ = false;
+  uint8_t fold_shift_ = 0;
+  bool dense_ = false, folded_ = false;
 };
 
 uint64_t RuntimeMaskAvx2(const RuntimeFilter&, const std::byte*, unsigned, unsigned);

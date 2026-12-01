@@ -248,10 +248,6 @@ class IntegerIndex {
     first_.reserve(rows);
     if (paired_) second_.reserve(rows);
   }
-  void ReleaseMembershipKeys() {
-    std::pmr::vector<int64_t>(first_.get_allocator()).swap(first_);
-    std::pmr::vector<Chunk>(chunks_.get_allocator()).swap(chunks_);
-  }
   bool FullRange() const {
     if (!enabled || paired_) return false;
     if (consecutive_) return true;
@@ -292,6 +288,7 @@ class IntegerIndex {
   }
   bool enabled;
   bool membership() const { return membership_; }
+  bool needs_partition_links() const { return !membership_ && slots_.empty(); }
   bool AdjacentDuplicates() const { return ordered_ && payload_.empty(); }
   uint32_t OrderedNext(uint32_t row) const {
     return row + 1 < first_.size() && first_[row] == first_[row + 1] ? row + 1 : missing;
@@ -427,13 +424,19 @@ class IntegerIndex {
   void Build(size_t partition, Lookup& s, std::pmr::vector<uint32_t>& next, QueryState& query) {
     swiss_util::TempVectorHolder<IntegerLanes> storage(&s.workspace, 1);
     auto& lanes = *storage.mutable_data();
+    // Slot builds have one writer. A unique build needs no duplicate links.
+    // Payload positions increase even when null keys leave gaps in the input.
+    auto link = [&](uint32_t row, uint32_t following) {
+      if (next.empty()) next.resize(size_t(Payload(first_.size() - 1)) + 1, missing);
+      next[row] = following;
+    };
     if (paired_ && !slots_.empty()) {
       for (size_t i = first_.size(); i-- > 0;) {
         if ((i % 32768) == 0 && query.IsTerminal()) return;
         auto& slot = slots_[uint64_t(first_[i]) - uint64_t(range_.low)];
         if (!membership_ && slot != missing) {
           const auto match = FindPair(slot, first_[i], second_[i]);
-          if (match != missing) next[Payload(i)] = Payload(match);
+          if (match != missing) link(Payload(i), Payload(match));
         }
         slot = static_cast<uint32_t>(i);
       }
@@ -448,7 +451,7 @@ class IntegerIndex {
         if (membership_) slot = 0;
         else {
           const auto row = Payload(i);
-          next[row] = slot;
+          if (slot != missing) link(row, slot);
           slot = row;
         }
       }
@@ -776,7 +779,6 @@ class BuildStore {
     auto& binding = filters->keys.front();
     if (!filters->scan->NeedsRuntimeFilter(binding.source_column, *bitmap)) return false;
     binding.filter = std::move(bitmap);
-    integer_.ReleaseMembershipKeys();
     return true;
   }
 
@@ -831,7 +833,7 @@ class BuildStore {
 
   size_t Prepare(size_t contexts, const JoinFilters* filters, QueryState& query) {
     const auto partitions = integer_.Prepare(contexts, filters, query);
-    if (partitions && !integer_.membership()) next_.resize(rows_.size(), missing);
+    if (partitions && integer_.needs_partition_links()) next_.resize(rows_.size(), missing);
     return partitions;
   }
   void Build(size_t partition, Lookup& s, QueryState& query) {
@@ -945,11 +947,8 @@ class BuildStore {
       const auto width = ValueBitWidth(field.type) / 8;
       auto values = MutableBuffer::Allocate(budget, width ? width * pairs.size() : bitmap);
       auto* data = values.data();
-      std::memset(data, 0, values.size());
+      if (!width) std::memset(data, 0, bitmap);
       MutableBuffer validity;
-      if (field.nullable) validity = MutableBuffer::Allocate(budget, bitmap);
-      auto* valid = reinterpret_cast<uint8_t*>(validity.data());
-      if (valid) std::memset(valid, 0, bitmap);
       auto copy = [&]<size_t Width>() {
         for (size_t i = 0; i < pairs.size(); ++i) {
           const bool present = visit(i, [&](const PayloadView& col, uint64_t row) {
@@ -968,7 +967,16 @@ class BuildStore {
               std::memcpy(data + i * Width, col.data + row * Width, Width);
             }
           });
-          if (present && valid) valid[i / 8] |= uint8_t(1u << (i % 8));
+          if (!present) {
+            if constexpr (Width) std::memset(data + i * Width, 0, Width);
+            if (field.nullable) {
+              if (!validity.size()) {
+                validity = MutableBuffer::Allocate(budget, bitmap);
+                std::memset(validity.data(), 0xff, bitmap);
+              }
+              swiss_util::ClearBit(reinterpret_cast<uint8_t*>(validity.data()), i);
+            }
+          }
         }
       };
       switch (width) {
@@ -1087,19 +1095,22 @@ class GraceJoin {
       cap = std::min(state.limit / 64, (state.reservation - state.used) / 16);
     }
     if (cap < 8) return;
+    std::array<int64_t, 32> sample;
+    const auto n = filters.scan->SampleKeyBounds(filters.keys.front().source_column, sample);
     filter_ = std::allocate_shared<RuntimeFilter>(ResourceAllocator<RuntimeFilter>(resource),
-        INT64_MIN, INT64_MAX, index_bytes_ / index_row_bytes_, cap, resource.get());
+        std::span(sample).first(n), index_bytes_ / index_row_bytes_, cap, resource.get());
   }
   std::shared_ptr<const RuntimeFilter> TakeScanFilter() { return std::move(filter_); }
 
   // Return no result once the ordinary build finalization can open the gate.
+  template<class Local>
   std::optional<InvokeResult> BuildInput(QueryState& q, size_t index, OutputState& right,
-                                         BuildStore& store, Lookup& lookup) {
+                                         BuildStore& store, Local local) {
     if (io_ || (writing_ && (build_eof_ || !CanBufferDuringWrite()))) return InvokeResult::Waiting;
     if (flush_due_) return Flush(q, index, true);
     if (!staged_.empty() && (spilled_ || build_eof_)) {
       if (spilled_) return WriteInput(q, index, true);
-      store.Append(staged_.front(), lookup, q);
+      store.Append(staged_.front(), local(0).lookup, q);
       staged_.pop_front();
       return InvokeResult::Ready;
     }
@@ -1699,8 +1710,11 @@ class JoinState {
           if (KeepUnmatchedRight(plan_.type)) matched_build_.resize(store_->row_count());
           filter_only_ = store_->TryScanMembership(filters, resource_, query);
           if (query.IsTerminal()) return InvokeResult::Cancelled;
-          if (filter_only_) built = true;
-          else {
+          if (filter_only_) {
+            store_.reset();
+            locals_.clear();
+            built = true;
+          } else {
             const auto count = store_->Prepare(locals_.size(), filters, query);
             if (count) partitions_ = count;
             else publish();
@@ -1730,10 +1744,11 @@ class JoinState {
       output.Notify();
       return InvokeResult::Finished;
     }
+    std::unique_lock lock(mutex_);
+    if (!store_) return InvokeResult::Finished;
     auto& local = Local(index);
     bool consumed = false;
     if (!local.left || local.pending || local.lane == local.count) {
-      std::unique_lock lock(mutex_);
       if (local.left && (local.pending || local.lane == local.count)) {
         // This context owns the range until its turn to publish. Advancing
         // publish_ wakes it, provided it hasn't started an unrelated read.
@@ -1777,6 +1792,8 @@ class JoinState {
         local.next = missing;
       }
     }
+    // An assigned range keeps its context alive until its output is published.
+    lock.unlock();
     if (consumed) query.Wake();
     if (!plan_.filter) {
       ExpandUnfiltered(local);
@@ -1797,8 +1814,9 @@ class JoinState {
     std::lock_guard lock(output.mutex);
     if (tail_position_ == matched_build_.size()) {
       // All assigned probe ranges and the unmatched tail have published
-      // their own buffers. Downstream joins can reuse the build budget.
+      // their own buffers. Downstream joins can reuse the index and scratch.
       store_.reset();
+      locals_.clear();
       output.finished = true;
       output.Notify();
       return InvokeResult::Finished;
@@ -1950,10 +1968,10 @@ class SpillableJoinState final : public JoinState {
     if (built) lock.lock();
     else if (!lock.try_lock()) return InvokeResult::Waiting;
     if (in_memory_) return InvokeResult::Ready;
-    if (built) return grace_.Probe(query, index, left, output,
-                                  [this](size_t i) -> ProbeContext& { return Local(i); }, lock);
+    auto local = [this](size_t i) -> ProbeContext& { return Local(i); };
+    if (built) return grace_.Probe(query, index, left, output, local, lock);
     const bool spilling = grace_.spilled();
-    if (auto step = grace_.BuildInput(query, index, right, *store_, Local(0).lookup)) {
+    if (auto step = grace_.BuildInput(query, index, right, *store_, local)) {
       if (!spilling && grace_.spilled() && filters) grace_.StartScanFilter(*filters, resource_);
       return *step;
     }

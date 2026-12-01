@@ -9,13 +9,33 @@
 
 namespace quixote::detail {
 RuntimeFilter::RuntimeFilter(int64_t lo, int64_t hi, size_t rows, size_t max_bytes,
-    std::pmr::memory_resource* resource, bool ordered_probe) : low(lo), high(hi), words_(resource) {
+    std::pmr::memory_resource* resource, bool ordered_probe)
+    : RuntimeFilter(lo, hi, rows, max_bytes, resource, ordered_probe, {}) {}
+
+RuntimeFilter::RuntimeFilter(std::span<const int64_t> sample, size_t rows, size_t max_bytes,
+    std::pmr::memory_resource* resource)
+    : RuntimeFilter(INT64_MIN, INT64_MAX, rows, max_bytes, resource, false, sample) {}
+
+RuntimeFilter::RuntimeFilter(int64_t lo, int64_t hi, size_t rows, size_t max_bytes,
+    std::pmr::memory_resource* resource, bool ordered_probe, std::span<const int64_t> sample)
+    : low(lo), high(hi), words_(resource) {
   const auto cap = std::bit_floor(max_bytes / sizeof(uint64_t));
   if (empty() || !cap) return;
   const uint64_t distance = uint64_t(high) - uint64_t(low);
   const uint64_t required = distance / 64 + 1;
   // Small exact maps fit in L1. Avoid a large sparse map for a few keys.
   dense_ = required <= cap && (ordered_probe || required <= 4096 || required <= rows / 2 + 1);
+  // Fold up to four segments of the estimated range onto one map. A scan
+  // over ordered keys can walk a larger map with sequential word accesses.
+  const auto span = sample.empty() ? distance : uint64_t(sample.back()) - uint64_t(sample.front());
+  const auto folded_words = std::bit_ceil(span / 256 + 1);
+  const auto folded_cap = sample.empty() ? std::min<size_t>(cap, 1 << 17) : cap;
+  folded_ = !dense_ && folded_words <= std::min(folded_cap, rows);
+  if (folded_) {
+    words_.resize(size_t(folded_words));
+    if (!sample.empty()) fold_shift_ = std::countr_zero(folded_words) + 6;
+    return;
+  }
   // Aim for sixteen bits per input row in the hashed representation.
   words_.resize(std::bit_ceil(dense_ ? size_t(required) : std::min(cap, rows / 4 + 1)));
 }
@@ -24,7 +44,11 @@ namespace {
 struct Location { size_t word; uint64_t bits; };
 Location Locate(const RuntimeFilter& f, int64_t key) {
   uint64_t x = uint64_t(key) - uint64_t(f.low);
-  if (f.dense()) return {size_t(x >> 6), UINT64_C(1) << (x & 63)};
+  if (f.bitmap()) {
+    const auto word = size_t(x >> 6) & (f.words().size() - 1);
+    if (f.fold_shift()) x ^= (x >> f.fold_shift()) * RuntimeFilter::kFoldStride;
+    return {word, UINT64_C(1) << (x & 63)};
+  }
   x = uint32_t(x ^ (x >> 32)) * UINT64_C(0x9e3779b1);
   x ^= x >> 31;
   return {size_t(x >> 12) & (f.words().size() - 1),
@@ -75,10 +99,14 @@ uint64_t RuntimeFilter::Mask(const std::byte* p, unsigned width, unsigned count)
         vmovl_s32(vreinterpret_s32_u8(vld1_u8(reinterpret_cast<const uint8_t*>(p))));
     auto x = vreinterpretq_u64_s64(vsubq_s64(key, vdupq_n_s64(low)));
     uint64x2_t match;
-    if (dense_) {
-      const auto within = vceqq_u64(vbicq_u64(x, extent), vdupq_n_u64(0));
+    if (bitmap()) {
+      const auto within = vcleq_u64(x, vdupq_n_u64(uint64_t(high) - uint64_t(low)));
       const auto idx = vshrq_n_u64(vandq_u64(x, extent), 6);
       const uint64x2_t words{words_[vgetq_lane_u64(idx, 0)], words_[vgetq_lane_u64(idx, 1)]};
+      if (fold_shift_) {
+        const auto segment = vshlq_u64(x, vdupq_n_s64(-int64_t(fold_shift_)));
+        x = veorq_u64(x, vmull_n_u32(vmovn_u64(segment), kFoldStride));
+      }
       const auto shift = vbicq_u64(vdupq_n_u64(63), x);
       match = vandq_u64(within, vshlq_u64(words, vreinterpretq_s64_u64(shift)));
     } else {
