@@ -16,13 +16,14 @@ struct StreamData {
   std::shared_ptr<QueryProfiler> profiler;
   std::shared_ptr<ProfileCompletion> completion;
   void StartProfile(const SessionBinding& binding) {
-    profiler = std::make_shared<QueryProfiler>(RuntimeAccess::CpuCapacity(binding), RuntimeAccess::IoCapacity(binding));
+    profiler = std::make_shared<QueryProfiler>(RuntimeAccess::Ledger(binding), RuntimeAccess::CpuCapacity(binding),
+                                               RuntimeAccess::IoCapacity(binding));
     completion = std::make_shared<ProfileCompletion>();
     output->profiler = profiler.get();
   }
   void FinishProfile() {
     if (profiler) {
-      completion->store(std::make_shared<QueryProfile>(profiler->Finish()));
+      completion->Publish(profiler->TakeSnapshot());
       profiler.reset();
     }
   }
@@ -283,7 +284,7 @@ std::optional<Batch> ResultStream::Next() {
 }
 std::optional<QueryProfile> ResultStream::profile() const {
   if (auto completion = detail::QueryAccess::Completion(*this))
-    if (auto result = completion->load()) return *result;
+    if (auto result = completion->Get()) return *result;
   return {};
 }
 std::shared_ptr<detail::ProfileCompletion> detail::QueryAccess::Completion(const ResultStream& stream) {
@@ -382,7 +383,7 @@ std::optional<QueryProfile> SinkExecution::Finish() {
   data_->query->Wait();
   data_->eof = true;
   data_->FinishProfile();
-  if (data_->completion) return *data_->completion->load();
+  if (data_->completion) return *data_->completion->Get();
   return {};
 }
 
@@ -431,7 +432,7 @@ Table Collection::Finish() {
   data_->query->Wait();
   if (!result) throw EngineError(ErrorCode::Internal, "query finished without a collected result");
   data_->FinishProfile();
-  if (data_->completion) AttachProfile(*result, data_->completion->load());
+  if (data_->completion) AttachProfile(*result, data_->completion->Get());
   return *result;
 }
 

@@ -602,7 +602,7 @@ void Bind(nb::module_& module) {
     .def("__arrow_c_array__", ExportBatch, "requested_schema"_a = nb::none());
   nb::class_<PyStream>(module, "Stream", "Single-consumer batch cursor. Close or use a with block to cancel/drain unfinished work.\nArrow stream export transfers the cursor; retained batches remain valid.")
     .def_prop_ro("profile", [](PyStream& self) -> std::optional<QueryProfile> {
-      if (self.completion) if (auto p = self.completion->load()) return *p;
+      if (self.completion) if (auto p = self.completion->Get()) return *p;
       return {};
     })
     .def_prop_ro("schema", [](PyStream& self) -> Schema {

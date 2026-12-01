@@ -99,6 +99,77 @@ MetadataCharge::~MetadataCharge() {
   ledger_->counters.metadata_logical_bytes -= bytes_;
 }
 
+void MetadataCharge::Resize(uint64_t bytes) {
+  std::lock_guard lock(ledger_->mutex);
+  auto& total = ledger_->counters.metadata_logical_bytes;
+  total = Add(total - bytes_, bytes);
+  bytes_ = bytes;
+}
+
+ProfileLease::~ProfileLease() {
+  if (!ledger_ || !bytes_) return;
+  {
+    std::lock_guard lock(ledger_->mutex);
+    if (working_) ReleaseLocked(*working_, bytes_, false);
+    else ledger_->counters.held_bytes -= bytes_;
+  }
+  if (!working_) ledger_->NotifyRelease();
+}
+
+ProfileLease::ProfileLease(const ProfileLease& other) : ledger_(other.ledger_), bytes_(other.bytes_) {
+  if (ledger_) {
+    std::lock_guard lock(ledger_->mutex);
+    auto& stats = ledger_->counters;
+    stats.held_bytes = Add(stats.held_bytes, bytes_);
+    stats.peak_held_bytes = std::max(stats.peak_held_bytes, stats.held_bytes);
+  }
+}
+
+ProfileLease& ProfileLease::operator=(ProfileLease&& other) noexcept {
+  ProfileLease old(std::move(*this));
+  ledger_ = std::move(other.ledger_);
+  working_ = std::move(other.working_);
+  bytes_ = std::exchange(other.bytes_, 0);
+  return *this;
+}
+
+bool ProfileLease::Reserve(uint64_t bytes) {
+  std::lock_guard lock(ledger_->mutex);
+  if (bytes > working_->reservation - working_->used) return false;
+  working_->ReserveLocked(bytes);
+  bytes_ += bytes;
+  return true;
+}
+
+void ProfileLease::ReleaseWorking(uint64_t bytes) {
+  std::lock_guard lock(ledger_->mutex);
+  ReleaseLocked(*working_, bytes, false);
+  bytes_ -= bytes;
+}
+
+uint64_t ProfileLease::Available() const {
+  std::lock_guard lock(ledger_->mutex);
+  return working_->reservation - working_->used;
+}
+
+void ProfileLease::Export(uint64_t retained) {
+  {
+    std::lock_guard lock(ledger_->mutex);
+    if (working_) {
+      if (retained > bytes_) throw EngineError(ErrorCode::Internal, "profile exceeded snapshot reservation");
+      ExportLocked(*working_, retained);
+      ReleaseLocked(*working_, bytes_ - retained, false);
+    } else {
+      // A queued cancellation publishes its prepared plan and query root.
+      auto& stats = ledger_->counters;
+      stats.held_bytes = Add(stats.held_bytes - bytes_, retained);
+      stats.peak_held_bytes = std::max(stats.peak_held_bytes, stats.held_bytes);
+    }
+    bytes_ = retained;
+  }
+  working_.reset();
+}
+
 // All accounting helpers run under the ledger lock. Foreign allocators never do.
 void BudgetState::ReserveLocked(uint64_t bytes) {
   if (!active) throw EngineError(ErrorCode::Invalid, "query budget is closed");

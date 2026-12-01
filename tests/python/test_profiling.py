@@ -96,6 +96,21 @@ def test_stream_completion(enabled, close):
         assert (stream.profile is not None) == enabled
 
 
+@pytest.mark.parametrize("consume", [True, False])
+def test_exported_stream_publishes_profile(consume):
+    with qe.Runtime() as runtime, qe.Session(runtime) as session:
+        source = session.from_arrow(pa.record_batch({"k": [1, 2, 3]}))
+        stream = source.stream(profile=True)
+        with pa.RecordBatchReader.from_stream(stream) as reader:
+            assert stream.profile is None
+            if consume:
+                assert reader.read_all().num_rows == 3
+        del reader
+        profile = stream.profile
+        assert profile is not None
+        assert profile.total_wall_ms > 0
+
+
 if os.environ.get("QUIXOTE_TEST_PARQUET"):
     def test_parquet_read_write_profile(tmp_path):
         import pyarrow.parquet as pq

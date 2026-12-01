@@ -113,6 +113,30 @@ struct CountingFile : VectoredFile {
   }
 };
 
+void FusedDecimalProfile() {
+  char dir[] = "quixote-fused-decimal-XXXXXX";
+  CHECK(mkdtemp(dir));
+  struct Cleanup { const char* dir; ~Cleanup() { std::filesystem::remove_all(dir); } } cleanup{dir};
+  const auto path = (std::filesystem::path(dir) / "input.parquet").string();
+  const Schema schema{{{"p", Type::Date32, false, {}}, {"d", Type::Decimal128(12, 2), false, {}}}, {}};
+  auto runtime = MakeTestRuntime({1, 1, 32 << 20});
+  Session session(runtime, 16 << 20);
+  WriteParquet(session.FromTable(Table::FromBatches(schema,
+      {FixtureBatch(schema, {{2, 0, 1}, {5, 7, 11}})})), path);
+  auto input = ScanParquet(session, path);
+  auto result = input.Filter(Col("p").Less(Lit(std::chrono::sys_days{std::chrono::days{2}})))
+      .Select({Col("d").Multiply(Col("d")).Sum()}).Collect({.profile = true});
+  CHECK(Values(result) == (std::vector<Cell>{170}));
+  auto profile = result.profile();
+  auto fused = std::ranges::find(profile->operators, "FilterAggregate", &OperatorProfile::name);
+  CHECK(fused != profile->operators.end() && fused->rows_in == 3 && fused->rows_out == 2);
+  CHECK(fused->cpu_ns && fused->wall_ns && fused->parent_id);
+  CHECK(profile->operators.at(*fused->parent_id).rows_out == 1);
+  CHECK(std::ranges::any_of(profile->spans, [&](const TraceSpan& span) {
+    return span.operator_id == fused->id && span.name == "FilterAggregate.PartialSum" && span.rows == 2;
+  }));
+}
+
 void IndexedPageReads() {
   namespace format = parquet_format;
   namespace thrift = quixote_thrift::thrift;
@@ -682,6 +706,7 @@ int main(int argc, char** argv) {
                       .GroupBy({Col("l_returnflag"), Col("l_linestatus")}, {CountRows()}).Collect();
     CHECK(Values(result, 2) == (std::vector<Cell>{11}));
   }
+  FusedDecimalProfile();
   IndexedPageReads();
   FilteredReadPairs();
   SplitPageLengths();

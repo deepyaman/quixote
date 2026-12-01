@@ -47,8 +47,13 @@ Save `profile.to_chrome_trace_json()` to open the timeline in Perfetto, or send
 For streamed results, read `stream.profile` after EOF or `close()`.
 `query.sink_parquet(path, profile=True)` returns the writer and query profile.
 A scan records reads during execution. Footer reads used to construct the query
-occur before profiling starts. The timeline retains up to 65,536 phase spans.
-`spans_dropped` counts additional spans. Operator counters continue throughout.
+occur before profiling starts. `FilterAggregate` measures a fused predicate and
+partial sum. Its output row count is the number of rows that passed the predicate.
+
+Trace storage grows within the query memory budget. The timeline retains up to
+65,536 phase spans and may retain fewer under memory pressure. `spans_dropped`
+counts the rest. Operator counters continue throughout. A retained profile counts
+toward the runtime’s caller-held memory until you release it.
 
 ## Build and run a query
 

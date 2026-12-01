@@ -4,11 +4,17 @@ Updated 2026-12-01. Development uses feature branches and PRs against `main`.
 Frozen source/binary manifests identify tested revisions. The
 [development goal](development-goal.md) remains active as `quixote#hmn6`.
 
-**Opt-in query profiles on Linux x86-64.** C++ and Python expose operator
-counters, worker CPU time and a bounded phase timeline for collection,
-streaming and Parquet writes. In one SF1 Q09 execution, the lineitem scan
-read 57.81 MiB and returned 319,404 of 6,001,215 rows. Its workers used
-223.42 ms of CPU within a 72.85 ms query.
+**Opt-in query profiles on Linux x86-64.** C++ and Python report operator
+counters and a bounded timeline for collection, streaming and Parquet writes.
+A fused filter and partial sum reports both its elapsed time and the number
+of surviving rows. In one SF1 Q09 execution, the lineitem scan read 57.81 MiB
+and returned 319,404 of 6,001,215 rows. Its workers used 219.21 ms of CPU
+within a 73.32 ms query.
+
+A queued profiled scalar query's largest allocation fell from 3,670,016 bytes
+on `a536c10` to 416 bytes. The same unprofiled query requested 1,216 bytes
+in total on both builds. A 1 MiB query can drop phase spans under pressure
+and return its operator counters. Retained snapshots count toward held bytes.
 
 Five alternating TPC-H blocks at eight CPU threads and two I/O threads
 matched all 110 DuckDB results per mode at each scale. The table gives
@@ -16,12 +22,11 @@ median paired changes in the sum of all 22 query times on Linux at `-O2`.
 
 | Scale | Off vs. `be28bbc` wall | Off vs. baseline CPU | On vs. off wall | On vs. off CPU |
 | --- | ---: | ---: | ---: | ---: |
-| SF1 | −0.26% | −1.21% | +1.23% | +3.35% |
-| SF10 | +0.80% | +0.45% | +5.32% | +5.74% |
+| SF1 | +0.65% | +0.79% | +4.28% | +5.20% |
+| SF10 | −0.20% | −0.20% | +6.10% | +5.94% |
 
-The enabled wall-time target is below 2%. SF10 exceeded it in all five
-blocks. Disabled SF10 wall-time changes ranged from −1.21% to +4.83%.
-The zero-regression gate remains open.
+Enabled wall time exceeded the 2% target in all ten blocks. Disabled SF1
+wall time increased in all five blocks. The zero-regression gate remains open.
 
 **Statistical aggregates on Linux x86-64.** C++ and Python support sample and
 population variance and standard deviation on integers, floats and Decimal128.

@@ -24,7 +24,8 @@ std::optional<DecimalProduct> BindDecimalProduct(const BoundPlan& plan) {
   return DecimalProduct{product.left->column, factor.right->column, product.type, factor.type, constant};
 }
 
-void DecimalProduct::Accumulate(const FilterRanges& ranges, const Column& a, const Column& b,
+template<bool count_matches>
+uint64_t DecimalProduct::Accumulate(const FilterRanges& ranges, const Column& a, const Column& b,
                                 uint64_t begin, uint64_t count, DecimalSum& sum, Accumulator& state) const {
   const bool subtract = subtract_from.has_value();
   const Int128 constant = subtract_from.value_or(0);
@@ -44,11 +45,12 @@ void DecimalProduct::Accumulate(const FilterRanges& ranges, const Column& a, con
   const bool narrow = !a.validity.size() && !b.validity.size() &&
       product_type.precision() >= 19 && (!subtract ||
       (factor_type.precision() >= 10 && constant >= INT32_MIN && constant <= INT32_MAX));
-  uint64_t valid = 0;
+  uint64_t valid = 0, matched = 0;
   for (uint64_t row = 0; row < count; row += 64) {
     const auto n = static_cast<unsigned>(std::min<uint64_t>(64, count - row));
     uint64_t mask = RangeMask(ranges.columns[0], row, n);
     for (size_t c = 1; c < ranges.size && mask; ++c) mask &= RangeMask(ranges.columns[c], row, n);
+    if constexpr (count_matches) matched += std::popcount(mask);
     while (mask) {
       const auto lane = std::countr_zero(mask);
       const auto i = begin + row + lane;
@@ -77,7 +79,13 @@ void DecimalProduct::Accumulate(const FilterRanges& ranges, const Column& a, con
   }
   if (valid > UINT64_MAX - state.count) throw EngineError(ErrorCode::Invalid, "decimal sum row count overflow");
   state.count += valid;
+  return matched;
 }
+
+template uint64_t DecimalProduct::Accumulate<false>(const FilterRanges&, const Column&, const Column&,
+    uint64_t, uint64_t, DecimalSum&, Accumulator&) const;
+template uint64_t DecimalProduct::Accumulate<true>(const FilterRanges&, const Column&, const Column&,
+    uint64_t, uint64_t, DecimalSum&, Accumulator&) const;
 
 namespace {
 // Bind() can produce distinct nodes for the same operand of two aggregates.

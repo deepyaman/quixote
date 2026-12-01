@@ -71,7 +71,9 @@ execution. Print `profile->Summary()` for operator timings and row counts.
 `ToJson()` returns the counters, `ToOtelJson()` returns OTLP/JSON, and
 `ToChromeTraceJson()` returns a trace you can open in Perfetto. A profiled
 stream exposes its profile after EOF or `Close()`. Use `WriteParquetWithProfile`
-to include writing in the profile.
+to include writing in the profile. `FilterAggregate` times a fused predicate and
+partial sum. Trace storage uses the query budget, and `spans_dropped` reports
+omitted phases. Retained snapshots and their copies count toward caller-held memory.
 
 Read `Runtime::stats()` after a query finishes. In the returned `MemoryStats`,
 `peak_working_bytes` is the most working memory in use at once,

@@ -958,16 +958,16 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       if (!factors) return false;
       columns = *factors;
     }
-    if (output_->op) {
-      for (uint64_t row = 0; row < count; row += 64) {
-        const auto n = static_cast<unsigned>(std::min<uint64_t>(64, count - row));
-        auto mask = RangeMask(ranges.columns[0], row, n);
-        for (size_t c = 1; c < ranges.size && mask; ++c) mask &= RangeMask(ranges.columns[c], row, n);
-        matched += std::popcount(mask);
-      }
+    const auto accumulate = [&]<bool profile>() {
+      return product.Accumulate<profile>(ranges, columns[product.left_column], columns[product.right_column],
+                                          begin, count, local.decimals[0], local.accumulators[0]);
+    };
+    if (output_->filter_op) {
+      ProfileScope fused(output_->filter_op, "FilterAggregate.PartialSum", ProfilePhase::Fused);
+      fused.rows = matched = accumulate.template operator()<true>();
+    } else {
+      accumulate.template operator()<false>();
     }
-    product.Accumulate(ranges, columns[product.left_column], columns[product.right_column],
-                       begin, count, local.decimals[0], local.accumulators[0]);
     return true;
   }
 
@@ -983,11 +983,12 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     if (p.validity.size() || left.validity.size() || right.validity.size() ||
         p.value_width || left.value_width || right.value_width) return false;
     if (local.accumulators.empty()) local.accumulators.resize(1);
+    ProfileScope fused(output_->filter_op, "FilterAggregate.PartialSum", ProfilePhase::Fused);
     const auto result = FilterSumInt64(p.values.data() + (p.offset + begin) * 8,
         left.values.data() + (left.offset + begin) * 8,
         right.values.data() + (right.offset + begin) * 8,
         count, predicate.right->value, predicate.op == Op::Less);
-    matched = result.count;
+    fused.rows = matched = result.count;
     local.accumulators[0].sum += result.sum;
     local.accumulators[0].count += result.count;
     return true;

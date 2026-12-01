@@ -39,6 +39,7 @@ class MetadataCharge {
  public:
   MetadataCharge(std::shared_ptr<MemoryLedger> ledger, uint64_t bytes);
   ~MetadataCharge();
+  void Resize(uint64_t bytes);
   MetadataCharge(const MetadataCharge&) = delete;
   MetadataCharge& operator=(const MetadataCharge&) = delete;
  private:

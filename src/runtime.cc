@@ -151,6 +151,7 @@ struct RuntimeState : MemoryObserver {
           throw EngineError(ErrorCode::ResourceLimit, "context storage exceeds query budget");
         }
         query->budget_ = std::make_shared<QueryBudget>(ledger, query->limit_, query->reservation_, query->profiler.get());
+        if (query->profiler) query->profiler->Admit(query->budget_);
         query->context_resource_ = std::make_shared<BudgetResource>(query->budget_);
         query->contexts_.emplace(query->context_resource_.get());
         query->contexts_->reserve(query->context_count_);
@@ -433,6 +434,13 @@ struct RuntimeState : MemoryObserver {
         cleanup->context_resource_.reset();
         cleanup->prepared_ = {};
         cleanup->cancel_hook_ = {};
+        if (cleanup->profiler) {
+          try { cleanup->profiler->Seal(); }
+          catch (...) {
+            std::lock_guard lock(mutex);
+            if (!cleanup->error_) cleanup->error_ = std::current_exception();
+          }
+        }
         {
           std::lock_guard lock(mutex);
           if (cleanup->budget_) cleanup->budget_->Close();
@@ -522,7 +530,7 @@ void QueryState::RestrictWorkingMemory(uint64_t additional_bytes) {
   {
     std::lock_guard lock(runtime_->mutex);
     if (phase_ == Phase::Active && budget_)
-      changed = budget_->RestrictRemaining(additional_bytes);
+      changed = budget_->RestrictRemaining(profiler ? profiler->Reservation(additional_bytes, limit_) : additional_bytes);
   }
   if (changed) runtime_->Pump();
 }
@@ -683,9 +691,10 @@ std::shared_ptr<QueryState> RuntimeAccess::Start(const SessionBinding& binding, 
     std::optional<uint64_t> memory_limit, std::function<void()> cancel_hook, std::size_t contexts,
     std::optional<uint64_t> reservation, bool serial_start, std::shared_ptr<QueryProfiler> profiler) {
   const auto limit = MemoryLimit(binding, memory_limit);
-  const auto grant = reservation.value_or(limit);
+  auto grant = reservation.value_or(limit);
   if (!invoke || limit == 0 || contexts == 0 || grant == 0 || grant > limit)
     throw EngineError(ErrorCode::Invalid, "query requires a body and positive working grant within its budget");
+  if (profiler) grant = profiler->Reservation(grant, limit);
   auto runtime = binding.runtime->state_;
   auto query = std::make_shared<QueryState>(runtime, binding.session, limit, grant,
                                            std::move(invoke), std::move(cancel_hook), contexts, serial_start);

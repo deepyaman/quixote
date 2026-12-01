@@ -9,7 +9,8 @@ struct DecimalProduct {
   Type product_type, factor_type;
   std::optional<Int128> subtract_from;
 
-  void Accumulate(const FilterRanges&, const Column& left, const Column& right,
+  template<bool count_matches>
+  uint64_t Accumulate(const FilterRanges&, const Column& left, const Column& right,
                   uint64_t begin, uint64_t count, DecimalSum&, Accumulator&) const;
 };
 std::optional<DecimalProduct> BindDecimalProduct(const BoundPlan&);

@@ -68,6 +68,11 @@ template<class F> void Attributes(const QueryProfile& p, const TraceSpan& span, 
   }
 }
 }
+QueryProfile& QueryProfile::operator=(const QueryProfile& other) {
+  if (this != &other) *this = QueryProfile(other);
+  return *this;
+}
+
 std::string QueryProfile::ToJson() const {
   auto s = StreamOut();
   s << "{";

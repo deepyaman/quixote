@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include <mutex>
+#include <utility>
 #include "quixote/query.h"
 #include "sink.h"
 
@@ -20,7 +22,21 @@ class Collection {
   explicit Collection(std::unique_ptr<StreamData> data);
   std::unique_ptr<StreamData> data_;
 };
-using ProfileCompletion = std::atomic<std::shared_ptr<const QueryProfile>>;
+// The stream and its transferred Arrow cursor share the completed snapshot.
+class ProfileCompletion {
+ public:
+  void Publish(std::shared_ptr<const QueryProfile> result) {
+    std::lock_guard lock(mutex_);
+    result_ = std::move(result);
+  }
+  std::shared_ptr<const QueryProfile> Get() const {
+    std::lock_guard lock(mutex_);
+    return result_;
+  }
+ private:
+  mutable std::mutex mutex_;
+  std::shared_ptr<const QueryProfile> result_;
+};
 struct QueryAccess {
   static std::shared_ptr<ProfileCompletion> Completion(const ResultStream&);
   static Query SetOperation(const Query& left, const Query& right, SetKind);

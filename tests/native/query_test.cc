@@ -7,6 +7,7 @@
 #include <iostream>
 #include <latch>
 #include <limits>
+#include <locale>
 #include <future>
 #include <thread>
 #include <unistd.h>
@@ -1614,16 +1615,142 @@ void SetOperationSpill() {
   CHECK(std::filesystem::remove(directory));
 }
 
-void BoundedProfileSpans() {
-  quixote::detail::QueryProfiler profiler(1, 1);
-  auto* op = profiler.Operator("TableScan");
-  for (size_t i = 0; i < 66000; ++i) {
-    op->Output(1);
-    profiler.Span("scan", op->op.id, 1, 2, 1, 1, 0);
+void TraceIdIgnoresHostLocale() {
+  struct GroupedHex : std::numpunct<char> {
+    char do_thousands_sep() const override { return '_'; }
+    std::string do_grouping() const override { return "\1"; }
+  };
+  struct RestoreLocale {
+    std::locale original;
+    ~RestoreLocale() { std::locale::global(original); }
+  } restore;
+  std::locale::global(std::locale(restore.original, new GroupedHex));
+  const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
+  auto runtime = MakeTestRuntime({1, 1, 4 << 20});
+  Session session(runtime, 1 << 20);
+  auto result = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {{1}})}))
+      .Collect({.profile = true}).profile();
+  CHECK(result && result->trace_id.size() == 32);
+  CHECK(result->trace_id.find_first_not_of("0123456789abcdef") == std::string::npos);
+  CHECK(result->ToOtelJson().find("\"traceId\":\"" + result->trace_id + "\"") != std::string::npos);
+}
+
+void FusedIntegerProfile() {
+  const Schema schema{{{"p", Type::Int64, false, {}}, {"a", Type::Int64, false, {}},
+                       {"b", Type::Int64, false, {}}}, {}};
+  auto runtime = MakeTestRuntime({1, 1, 4 << 20});
+  Session session(runtime, 1 << 20);
+  auto fixture = FixtureBatch(schema, {{2, 0, 1}, {5, 7, 11}, {13, 17, 19}});
+  auto views = Columns(fixture);
+  std::vector<Column> columns(views.begin(), views.end());
+  for (auto& column : columns) column.validity = {};
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+  auto input = session.FromTable(Table::FromBatches(schema, {MakeBatch(budget, schema, 3, columns)}));
+  auto result = input.Filter(Col("p").Less(Lit(int64_t{2})))
+      .Select({Col("a").Add(Col("b")).Sum()}).Collect({.profile = true});
+  CHECK(Values(result) == (std::vector<Cell>{54}));
+  auto profile = result.profile();
+  auto fused = std::ranges::find(profile->operators, "FilterAggregate", &OperatorProfile::name);
+  CHECK(fused != profile->operators.end() && fused->rows_in == 3 && fused->rows_out == 2);
+  CHECK(fused->cpu_ns && fused->wall_ns && fused->parent_id);
+  CHECK(profile->operators.at(*fused->parent_id).rows_out == 1);
+  CHECK(std::ranges::any_of(profile->spans, [&](const TraceSpan& span) {
+    return span.operator_id == fused->id && span.name == "FilterAggregate.PartialSum" && span.rows == 2;
+  }));
+}
+
+void ProfileStorageLifetime() {
+  const uint64_t limit = 1 << 20;
+  auto runtime = MakeTestRuntime({1, 1, limit});
+  Session session(runtime, limit);
+  const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
+  auto input = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {{1}})}));
+  auto query = input.Select({Col("x").Sum()});
+  std::optional<QueryProfile> snapshot;
+  {
+    auto table = query.Collect({.profile = true});
+    const auto table_held = runtime->stats().held_bytes;
+    snapshot = table.profile();
+    CHECK(runtime->stats().held_bytes >= table_held + snapshot->operators.size() * sizeof(OperatorProfile));
+    CHECK(snapshot->peak_working_bytes <= limit);
   }
-  auto result = profiler.Finish();
-  CHECK(result.spans.size() == 65537 && result.spans_dropped == 464);
-  CHECK(result.operators.front().rows_out == 66000);
+  const auto retained = runtime->stats().held_bytes;
+  CHECK(retained >= snapshot->spans.size() * sizeof(TraceSpan));
+  { auto copy = *snapshot; CHECK(runtime->stats().held_bytes >= 2 * retained); }
+  CHECK(runtime->stats().held_bytes == retained);
+  snapshot.reset();
+  CHECK(runtime->stats().held_bytes == 0 && runtime->stats().working_live_bytes == 0);
+
+  // Occupy the whole admission grant. Closing a queued stream must not need
+  // admission, and must release even the cancelled profile's retained storage.
+  std::latch entered(1), release(1);
+  auto blocker = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+    entered.count_down(); release.wait(); return InvokeResult::Finished;
+  });
+  entered.wait();
+  auto working = runtime->stats().working_live_bytes;
+  {
+    auto stream = query.Stream({.profile = true});
+    const bool queued = runtime->stats().working_live_bytes == working;
+    stream.Close();
+    auto cancelled = stream.profile();
+    release.count_down();
+    blocker->Wait();
+    CHECK(queued);
+    CHECK(cancelled && cancelled->total_cpu_ns == 0 && cancelled->spans.size() == 1);
+    CHECK(runtime->stats().held_bytes >= sizeof(QueryProfile));
+  }
+  CHECK(runtime->stats().peak_working_bytes <= limit);
+  CHECK(runtime->stats().held_bytes == 0 && runtime->stats().working_live_bytes == 0);
+}
+
+void BoundedProfileSpans() {
+  for (const uint64_t limit : {1U << 20, 512U << 20}) {
+    auto ledger = std::make_shared<MemoryLedger>();
+    QueryProfiler profiler(ledger, 1, 1);
+    auto* op = profiler.Operator("TableScan");
+    auto budget = std::make_shared<QueryBudget>(ledger, limit, limit, &profiler);
+    CHECK(ledger->stats().working_live_bytes == 0);
+    profiler.Admit(budget);
+    const auto before = ledger->stats().working_live_bytes;
+    CHECK(before < 16384);
+    for (size_t i = 0; i < 66000; ++i) {
+      op->Output(1);
+      profiler.Span("scan", op->op.id, 1, 2, 1, 1, 0);
+    }
+    const auto recording = ledger->stats().working_live_bytes;
+    CHECK(recording > before && recording < limit);
+    profiler.Seal();
+    auto result = profiler.TakeSnapshot();
+    CHECK(result->spans.size() > 1 && result->spans.size() + result->spans_dropped == 66001);
+    if (limit == (1U << 20)) CHECK(result->spans.size() < 65537);
+    else CHECK(result->spans.size() == 65537 && result->spans_dropped == 464);
+    CHECK(result->operators.front().rows_out == 66000);
+    CHECK(result->peak_working_bytes >= recording + (result->spans.size() - 1) * sizeof(TraceSpan));
+    CHECK(result->peak_working_bytes <= limit && ledger->stats().working_live_bytes == 0);
+    CHECK(ledger->stats().held_bytes >= result->spans.size() * sizeof(TraceSpan));
+  }
+}
+
+void ProfileSnapshotUnderPressure() {
+  constexpr uint64_t limit = 1 << 20;
+  auto ledger = std::make_shared<MemoryLedger>();
+  QueryProfiler profiler(ledger, 1, 1);
+  auto* op = profiler.Operator("TableScan");
+  auto budget = std::make_shared<QueryBudget>(ledger, limit, limit, &profiler);
+  profiler.Admit(budget);
+  profiler.Span("TableScan.Read", op->op.id, 1, 2, 1, 1, 0);
+  auto pinned = MutableBuffer::Allocate(budget, limit - ledger->stats().working_live_bytes);
+  for (int i = 0; i < 256; ++i) profiler.Span("TableScan.Read", op->op.id, 1, 2, 1, 1, 0);
+  profiler.Seal();
+  {
+    auto profile = profiler.TakeSnapshot();
+    CHECK(profile->spans.size() == 1 && profile->spans_dropped == 257);
+    CHECK(profile->operators.size() == 1 && profile->peak_working_bytes == limit);
+    CHECK(ledger->stats().working_live_bytes == pinned.size() && ledger->stats().held_bytes > 0);
+  }
+  pinned = {};
+  CHECK(ledger->stats().working_live_bytes == 0 && ledger->stats().held_bytes == 0);
 }
 
 void QueryProfiling() {
@@ -1647,7 +1774,11 @@ void QueryProfiling() {
 
 int main() {
   try {
+    TraceIdIgnoresHostLocale();
+    FusedIntegerProfile();
+    ProfileStorageLifetime();
     BoundedProfileSpans();
+    ProfileSnapshotUnderPressure();
     QueryProfiling();
     SetOperations();
     SetCountGroupOffsetLimits();
