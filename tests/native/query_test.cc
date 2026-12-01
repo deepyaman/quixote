@@ -9,6 +9,7 @@
 #include <limits>
 #include <future>
 #include <thread>
+#include <unistd.h>
 
 #include "array_fixture.h"
 #include "decimal.h"
