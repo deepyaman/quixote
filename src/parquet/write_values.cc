@@ -59,33 +59,47 @@ ValueEncoding EncodePageValues(Type type, std::span<const std::string_view> valu
   } else if (type.has_byte_offsets()) {
     std::pmr::vector<int32_t> lengths(resource), prefixes(resource);
     std::string_view previous;
+    size_t data_size = 0, prefix_size = 0;
+    lengths.reserve(values.size());
+    prefixes.reserve(values.size());
     for (auto v : values) {
       lengths.push_back(v.size());
-      prefixes.push_back(std::mismatch(v.begin(), v.end(), previous.begin(), previous.end()).first -
-                         v.begin());
+      const auto prefix = std::mismatch(v.begin(), v.end(), previous.begin(), previous.end()).first - v.begin();
+      prefixes.push_back(prefix);
+      data_size += v.size();
+      prefix_size += prefix;
       previous = v;
     }
     EncodeDelta(std::as_bytes(std::span(lengths)), 32, trial);
-    for (auto v : values) {
-      const auto bytes = std::as_bytes(std::span(v));
-      trial.insert(trial.end(), bytes.begin(), bytes.end());
-    }
-    if (trial.size() < output.size()) {
-      output.swap(trial);
+    size_t best_size = output.size();
+    if (trial.size() + data_size < best_size) {
       best = DeltaLength;
+      best_size = trial.size() + data_size;
+      output.swap(trial);
     }
-    EncodeDelta(std::as_bytes(std::span(prefixes)), 32, trial);
     for (size_t i = 0; i < lengths.size(); ++i) lengths[i] -= prefixes[i];
+    EncodeDelta(std::as_bytes(std::span(prefixes)), 32, trial);
     Bytes suffix_lengths(resource);
     EncodeDelta(std::as_bytes(std::span(lengths)), 32, suffix_lengths);
-    trial.insert(trial.end(), suffix_lengths.begin(), suffix_lengths.end());
-    for (size_t i = 0; i < values.size(); ++i) {
-      auto bytes = std::as_bytes(std::span(values[i].substr(prefixes[i])));
-      trial.insert(trial.end(), bytes.begin(), bytes.end());
-    }
-    if (trial.size() < output.size()) {
-      output.swap(trial);
+    const auto suffix_size = trial.size() + suffix_lengths.size() + (data_size - prefix_size);
+    if (suffix_size < best_size) {
       best = DeltaBytes;
+      best_size = suffix_size;
+      output.swap(trial);
+      output.insert(output.end(), suffix_lengths.begin(), suffix_lengths.end());
+    }
+    // Both delta payload sizes are known from their length streams. Copy the
+    // selected string bytes once, directly after the winning page header.
+    if (best != Plain) {
+      const size_t header = output.size();
+      output.resize(best_size);
+      auto* dst = output.data() + header;
+      for (size_t i = 0; i < values.size(); ++i) {
+        const auto value = values[i].substr(best == DeltaBytes ? prefixes[i] : 0);
+        if (value.empty()) continue;
+        std::memcpy(dst, value.data(), value.size());
+        dst += value.size();
+      }
     }
   }
   if (first_page) {

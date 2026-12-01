@@ -392,3 +392,60 @@ def test_gzip_read_budget_and_corrupt_page(tmp_path):
         with pytest.raises(ValueError, match="CRC32"):
             session.scan_parquet(path).collect()
         assert runtime.stats()["working_live_bytes"] == 0
+
+
+@pytest.mark.parametrize("codec", ["uncompressed", "zstd", "snappy", "lz4", "gzip"])
+def test_row_group_order_all_types(tmp_path, codec):
+    import duckdb
+
+    base = codec_table()
+    rows = base.num_rows
+    source = base.append_column("bytes", pa.array(
+        [None if i % 7 == 0 else i.to_bytes(2, "big") for i in range(rows)]))
+    source = source.append_column("time", pa.array(
+        [None if i % 13 == 0 else i for i in range(rows)], type=pa.timestamp("us")))
+    path = tmp_path / "groups.parquet"
+    with make_runtime(cpu_threads=8, io_threads=2) as rt, qe.Session(rt) as s:
+        s.from_arrow(source).sink_parquet(path, compression=codec, row_group_rows=211, page_rows=73)
+        assert pa.table(s.scan_parquet(path).collect()).equals(source)
+    f = pq.ParquetFile(path)
+    assert f.num_row_groups == 10
+    for i in range(f.num_row_groups):
+        assert f.read_row_group(i).equals(source.slice(i * 211, 211))
+    with duckdb.connect(config={"threads": 1}) as db:
+        assert db.read_parquet(str(path)).to_arrow_table().equals(source)
+
+
+@pytest.mark.parametrize("workers", [1, 8])
+def test_narrow_writer_tight_budget(tmp_path, workers):
+    data = pa.table({"x": pa.array(range(64001), type=pa.int64())})
+    path = tmp_path / "bounded.parquet"
+    with make_runtime(cpu_threads=workers, io_threads=2) as rt, qe.Session(rt) as s:
+        s.from_arrow(data).sink_parquet(path, compression="zstd", row_group_rows=4096,
+                                       page_rows=257, memory_limit="128 KiB")
+        assert pq.read_table(path).equals(data)
+        assert rt.stats()["peak_working_bytes"] <= 128 * 1024
+        assert rt.stats()["working_live_bytes"] == rt.stats()["active_reserved_bytes"] == 0
+
+
+def test_single_column_sink_tiny_session_grant(tmp_path):
+    source = pa.record_batch({"k": pa.array(range(64001), type=pa.int64())})
+    path = tmp_path / "small.parquet"
+    with make_runtime(cpu_threads=8, io_threads=2) as rt, qe.Session(rt, query_memory_limit=8192) as s:
+        s.from_arrow(source).sink_parquet(path, compression="uncompressed",
+                                          row_group_rows=4096, page_rows=257)
+        assert pq.read_table(path).equals(pa.Table.from_batches([source]))
+        assert rt.stats()["peak_working_bytes"] <= 8192
+
+
+def test_write_group_with_large_binary_values_after_small_group(tmp_path):
+    import random
+    rng = random.Random(123)
+    sizes = [19] * 8 + [262144] * 16 + [19] * 8
+    source = pa.record_batch({"x": pa.array([rng.randbytes(n) for n in sizes])})
+    path = tmp_path / "skew.parquet"
+    with make_runtime(cpu_threads=8, io_threads=2) as rt, qe.Session(rt, query_memory_limit="10 MiB") as s:
+        s.from_arrow(source).sink_parquet(path, compression="uncompressed",
+                                          row_group_rows=8, page_rows=8)
+        assert pq.read_table(path).equals(pa.Table.from_batches([source]))
+        assert rt.stats()["peak_working_bytes"] <= 10 << 20
