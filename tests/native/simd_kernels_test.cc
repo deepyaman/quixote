@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "simd_filter.h"
 #include "check.h"
+#include "kernels_ext.h"
+#include "decimal_lanes.h"
 #include "string_ops.h"
 #include "group_hash.h"
 #include "group_probe.h"
@@ -244,7 +246,102 @@ void CheckDictionaryGathers() {
 }
 #endif
 
+// Compare the dispatched kernel to a scalar 128-bit oracle. A failure anywhere
+// in a block must reject the narrow result, including at an odd final row.
+void CheckDecimalProducts() {
+  using quixote::Type;
+  constexpr size_t rows = 67;
+  std::array<int64_t, rows> prices;
+  std::array<int32_t, rows> factors;
+  const auto operand = std::make_shared<BoundExpr>(BoundExpr{Op::Column, Type::Decimal128(19, 0), false});
+  BoundExpr expr{Op::Multiply, Type::Decimal128(38, 0), false};
+  expr.left = expr.right = operand;
+  KernelScratch::Slot slot(std::pmr::get_default_resource());
+  for (const int precision : {18, 38}) {
+    expr.type = Type::Decimal128(precision, 0);
+    const int64_t hi = precision == 18 ? 999999999999999999LL : INT64_MAX;
+    const int64_t lo = precision == 18 ? -hi : INT64_MIN;
+    for (const auto factor : {INT32_MIN, -7, -2, -1, 0, 1, 2, 7, INT32_MAX}) {
+      for (auto edge : std::array<int64_t, 10>{lo, hi, INT64_MIN, INT64_MAX,
+               lo / 2, lo / 2 - 1, hi / 2, hi / 2 + 1, -4294967297LL, 4294967295LL}) {
+        for (const size_t pos : {0U, 37U, 66U}) {
+          for (size_t i = 0; i < rows; ++i) {
+            prices[i] = (i % 2 ? -1 : 1) * (2147483649LL + int64_t(i));
+            factors[i] = i % 2 ? -3 : 5;
+          }
+          prices[pos] = edge;
+          factors[pos] = factor;
+          Vector left{Vector::Decimal64, reinterpret_cast<const std::byte*>(prices.data())};
+          for (bool literal : {false, true}) {
+            Vector right{Vector::Decimal32, reinterpret_cast<const std::byte*>(factors.data())};
+            if (literal) right = {.kind = Vector::DecimalScalar, .decimal = factor};
+            std::array<Int128, rows> expected;
+            for (size_t i = 0; i < rows; ++i)
+              expected[i] = Int128(prices[i]) * (literal ? factor : factors[i]);
+            const bool fits = std::ranges::all_of(expected, [&](Int128 n) { return lo <= n && n <= hi; });
+            for (bool swap : {false, true}) {
+              CHECK(TryDecimal64(expr, swap ? right : left, swap ? left : right, rows, slot) == fits);
+              if (fits) CHECK(std::ranges::equal(slot.values, expected));
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// The x86 backend returns the prefix it actually processed. Exercise the
+// widening path directly so scalar replay cannot mask an early SIMD exit.
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+void CheckWideProductPrefix() {
+  if (!__builtin_cpu_supports("avx2")) return;
+  std::array<int64_t, 64> left, right, out;
+  for (size_t i = 0; i < left.size(); ++i) {
+    left[i] = i % 2 ? INT64_MIN : -1;
+    right[i] = i % 2 ? 1 : INT64_MAX;
+  }
+  DecimalLanes a{reinterpret_cast<const std::byte*>(left.data()), 8, 0};
+  DecimalLanes b{reinterpret_cast<const std::byte*>(right.data()), 8, 0};
+  CHECK(DecimalLanesAvx2(Op::Multiply, a, b, INT64_MIN, INT64_MAX, out) == out.size());
+  for (size_t i = 0; i < out.size(); ++i) CHECK(out[i] == (i % 2 ? INT64_MIN : -INT64_MAX));
+  left[37] = right[37] = int64_t{1} << 32;
+  CHECK(DecimalLanesAvx2(Op::Multiply, a, b, INT64_MIN, INT64_MAX, out) <= 37);
+}
+#endif
+
+void CheckDecimalBlockBoundaries() {
+  using quixote::Type;
+  const auto operand = std::make_shared<BoundExpr>(BoundExpr{Op::Column, Type::Decimal128(38, 0), false});
+  BoundExpr expr{Op::Add, operand->type, false};
+  expr.left = expr.right = operand;
+  KernelScratch::Slot slot(std::pmr::get_default_resource());
+  std::array<Int128, 65> input;
+  Vector left{Vector::Decimal128, reinterpret_cast<const std::byte*>(input.data())};
+  for (auto op : {Op::Add, Op::Subtract}) {
+    expr.op = op;
+    for (int sign : {-1, 1}) {
+      const int64_t limit = sign > 0 ? INT64_MAX : INT64_MIN;
+      Vector one{.kind = Vector::DecimalScalar, .decimal = op == Op::Add ? sign : -sign};
+      for (size_t row : {0U, 31U, 32U, 63U, 64U}) {
+        input.fill(0);
+        input[row] = Int128(limit) - sign;
+        CHECK(TryDecimal64(expr, left, one, input.size(), slot));
+        CHECK(slot.values[row] == limit && slot.values[(row + 1) % input.size()] == sign);
+        input[row] = limit;
+        CHECK(!TryDecimal64(expr, left, one, input.size(), slot));
+        input[row] = Int128(limit) + sign;
+        CHECK(!TryDecimal64(expr, left, one, input.size(), slot));
+      }
+    }
+  }
+}
+
 int main() {
+  CheckDecimalProducts();
+  CheckDecimalBlockBoundaries();
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+  CheckWideProductPrefix();
+#endif
   CheckLiteralSearch();
 #if defined(QUIXOTE_TEST_SIMD_PARQUET)
   CheckPackedIndices();

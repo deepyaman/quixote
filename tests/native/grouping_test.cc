@@ -5,6 +5,7 @@
 #include "quixote/error.h"
 #include "pipeline.h"
 #include "kernels_ext.h"
+#include "grouping.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -450,6 +451,60 @@ void NarrowDecimalBoundaries() {
   CHECK(!TryDecimal64(expr, left, right, 4, slot));
 }
 
+template <class T>
+void DecimalGroupPartials() {
+  using namespace quixote::detail;
+  const auto type = Type::Decimal128(38, 0);
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"v", type, true, {}}}, {}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, {Col("v").Sum()});
+  auto* resource = std::pmr::get_default_resource();
+  for (unsigned groups : {1U, 4U, 16U}) {
+    for (bool nullable : {false, true}) {
+      GroupState state(resource, plan, resource);
+      for (unsigned g = 0; g < groups; ++g) {
+#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+        const int64_t key = g;
+        const uint8_t valid = 1;
+        uint32_t id;
+        state.Map({&key, 1}, {&valid, 1}, {&g, 1}, {&id, 1});
+        CHECK(id == g);
+#else
+        CHECK(state.FindOne(g, 1) == g);
+#endif
+      }
+      std::array<Int128, 16> sums{};
+      std::array<unsigned, 16> counts{};
+      for (int block = 0; block < 5; ++block) {
+        std::array<uint32_t, 512> ids;
+        std::array<T, 512> values;
+        std::array<uint8_t, 64> bits{};
+        for (size_t i = 0; i < ids.size(); ++i) {
+          auto id = ids[i] = (i * 7 + i / 19) % groups;
+          if (block == 0) values[i] = std::numeric_limits<T>::min();
+          else if (block == 1) values[i] = std::numeric_limits<T>::max();
+          else {
+            constexpr int bits = sizeof(T) == 8 ? 44 : 28;
+            values[i] = i % 3 ? -(T{1} << bits) : (T{1} << bits) - 1;
+          }
+          if (!nullable || (id != 15 && i % 5)) {
+            bits[i / 8] |= uint8_t(1U << (i % 8));
+            sums[id] += values[i];
+            ++counts[id];
+          }
+        }
+        constexpr auto kind = sizeof(T) == 8 ? Vector::Decimal64 : Vector::Decimal32;
+        state.AddDecimals(0, {kind, reinterpret_cast<const std::byte*>(values.data()),
+                              nullable ? bits.data() : nullptr}, ids);
+        for (unsigned id = 0; id < groups; ++id) {
+          Int128 actual;
+          CHECK(state.Decimal(id, 0).Get(type, actual) && actual == sums[id]);
+          CHECK(state.accumulators()[id].count == counts[id]);
+        }
+      }
+    }
+  }
+}
+
 void SharedInputReleasedBeforeGroupedOutput(const std::filesystem::path& path) {
   using namespace quixote::detail;
   const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
@@ -581,6 +636,8 @@ int main() {
   try {
     SpilledCountsAndCancellation();
     NarrowDecimalBoundaries();
+    DecimalGroupPartials<int32_t>();
+    DecimalGroupPartials<int64_t>();
     NullableTuplesAndExpressions(); NullEmptyOverflowAndBinding();
     FilteredMinibatchTail(); SingleKeyGroupingFitsSmallBudget();
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)

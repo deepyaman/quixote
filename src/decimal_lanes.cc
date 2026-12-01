@@ -29,51 +29,36 @@ bool Lanes(const Vector& v, int scale_delta, DecimalLanes& out) {
 }
 
 #if defined(__aarch64__)
-size_t DecimalLanesNeon(Op op, DecimalLanes a, DecimalLanes b, int64_t min, int64_t max,
-                        std::span<int64_t> out) {
-  const auto load = [](DecimalLanes v, size_t i, int64x2_t& result) {
-    if (!v.width) {
-      result = vdupq_n_s64(v.literal);
-    } else if (v.width == 4) {
-      int32x2_t words;
-      std::memcpy(&words, v.data + i * 4, 8);
-      result = vmovl_s32(words);
-    } else if (v.width == 8) {
-      std::memcpy(&result, v.data + i * 8, 16);
-    } else {
-      int64x2_t x, y;
-      std::memcpy(&x, v.data + i * 16, 16);
-      std::memcpy(&y, v.data + i * 16 + 16, 16);
-      result = vuzp1q_s64(x, y);
-      const auto fits = vceqq_s64(vuzp2q_s64(x, y), vshrq_n_s64(result, 63));
-      if (vminvq_u32(vreinterpretq_u32_u64(fits)) != UINT32_MAX) return false;
+struct Neon {
+  using U = uint64x2_t;
+  using S = int64x2_t;
+  template <int width>
+  static U Load(DecimalLanes v, size_t row, U& invalid) {
+    const unsigned bytes = width < 0 ? v.width : width;
+    if (!bytes) return vdupq_n_u64(v.literal);
+    const auto* data = v.data + row * bytes;
+    if (bytes == 4) {
+      int32x2_t narrow;
+      std::memcpy(&narrow, data, sizeof(narrow));
+      return vreinterpretq_u64_s64(vmovl_s32(narrow));
     }
-    return true;
-  };
-  size_t i = 0;
-  for (; i + 2 <= out.size(); i += 2) {
-    int64x2_t x, y;
-    if (!load(a, i, x) || !load(b, i, y)) break;
-    int64x2_t value, overflow;
-    if (op == Op::Multiply) {
-      const auto nx = vmovn_s64(x), ny = vmovn_s64(y);
-      const auto fits = vandq_u64(vceqq_s64(x, vmovl_s32(nx)), vceqq_s64(y, vmovl_s32(ny)));
-      if (vminvq_u32(vreinterpretq_u32_u64(fits)) != UINT32_MAX) break;
-      value = vmull_s32(nx, ny);
-      overflow = vdupq_n_s64(0);
-    } else {
-      const auto different = veorq_s64(x, y);
-      value = op == Op::Add ? vaddq_s64(x, y) : vsubq_s64(x, y);
-      const auto changed = veorq_s64(x, value);
-      overflow = op == Op::Add ? vbicq_s64(changed, different) : vandq_s64(changed, different);
-    }
-    const auto outside = vorrq_u64(vcltq_s64(value, vdupq_n_s64(min)), vcgtq_s64(value, vdupq_n_s64(max)));
-    const auto invalid = vorrq_u64(outside, vcltq_s64(overflow, vdupq_n_s64(0)));
-    if (vmaxvq_u32(vreinterpretq_u32_u64(invalid))) break;
-    vst1q_s64(out.data() + i, value);
+    U x;
+    std::memcpy(&x, data, sizeof(x));
+    if (bytes == 8) return x;
+    U y;
+    std::memcpy(&y, data + sizeof(x), sizeof(y));
+    const auto low = vuzp1q_u64(x, y);
+    const auto high = vuzp2q_u64(x, y);
+    invalid |= std::bit_cast<U>(std::bit_cast<S>(high) != (std::bit_cast<S>(low) >> 63));
+    return low;
   }
-  return i;
-}
+  static U Multiply32(U x, U y) {
+    return vreinterpretq_u64_s64(vmull_s32(vmovn_s64(std::bit_cast<S>(x)), vmovn_s64(std::bit_cast<S>(y))));
+  }
+  static bool AnyNegative(U x) {
+    return vmaxvq_u32(vreinterpretq_u32_u64(x >> 63)) != 0;
+  }
+};
 #endif
 }  // namespace
 
@@ -93,7 +78,7 @@ bool TryDecimal64(const BoundExpr& expr, const Vector& left, const Vector& right
 #if defined(QUIXOTE_HAS_DECIMAL_AVX2)
   if (__builtin_cpu_supports("avx2")) i = DecimalLanesAvx2(op, a, b, min, max, slot.values);
 #elif defined(__aarch64__)
-  i = DecimalLanesNeon(op, a, b, min, max, slot.values);
+  i = DecimalBlocks<Neon>::Apply(op, a, b, min, max, slot.values);
 #endif
   for (; i < count; ++i) {
     int64_t x, y;

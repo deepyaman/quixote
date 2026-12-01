@@ -1002,29 +1002,30 @@ void GroupState::AddDecimals(size_t aggregate, const Vector& v, std::span<const 
     };
     auto visit = [&]<class T>() {
       if constexpr (sizeof(T) <= 8) {
-        // Independent partials let adjacent rows update the same group without
-        // waiting for the previous row's sum and count.
-        if (!v.validity) {
-          struct Partial {
-            std::conditional_t<sizeof(T) == 4, int64_t, Int128> sum{};
-            unsigned count{};
-          };
-          std::array<std::array<Partial, small_groups>, 4> partials{};
+        // A block has at most 512 rows. Ten low bits hold its count,
+        // leaving a signed 54-bit sum. Check the actual 64-bit inputs
+        // before publishing anything; large values use the wide loop below.
+        if (!v.validity && ids.size() <= 512) {
+          std::array<std::array<uint64_t, small_groups>, 4> partials{};
           const auto* data = v.values + v.offset * sizeof(T);
+          uint64_t range = 0;
           for (size_t i = 0; i < ids.size(); ++i) {
             T value;
             std::memcpy(&value, data + i * sizeof(T), sizeof(T));
-            auto& partial = partials[i % partials.size()][ids[i]];
-            partial.sum += value;
-            ++partial.count;
+            const auto bits = static_cast<uint64_t>(value);
+            if constexpr (sizeof(T) == 8) range |= bits + (uint64_t{1} << 44);
+            partials[i % partials.size()][ids[i]] += (bits << 10) | 1;
           }
-          for (const auto& stripe : partials) {
+          // Values in [-2^44, 2^44) produce sums in [-2^53, 2^53).
+          if (range < (uint64_t{1} << 45)) {
             for (size_t id = 0; id < size(); ++id) {
-              sums[id] += stripe[id].sum;
-              counts[id] += stripe[id].count;
+              uint64_t packed = 0;
+              for (const auto& stripe : partials) packed += stripe[id];
+              sums[id] = std::bit_cast<int64_t>(packed) >> 10;
+              counts[id] = packed & 1023;
             }
+            return;
           }
-          return;
         }
       }
       if (v.validity) accumulate.template operator()<T, true>();
