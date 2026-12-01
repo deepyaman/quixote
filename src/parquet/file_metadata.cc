@@ -355,6 +355,7 @@ bool ReadLocations(const File& file, const ColumnRange& chunk, const ColumnIndex
   const auto finish = chunk.offset + chunk.length; // validated at group open
   int64_t pos = indexes.data_offset;
   if (pos < chunk.offset || pos >= finish) return false;
+  std::optional<uint32_t> byte_count_pages;
   const bool valid = ReadIndex(file, indexes.offsets, end, bytes, [&](IndexProtocol& p, int id, TType type) {
     if (type != T_LIST) return false;
     TType item;
@@ -375,13 +376,19 @@ bool ReadLocations(const File& file, const ColumnRange& chunk, const ColumnIndex
         pages.push_back({pos, loc.first_row_index, loc.compressed_page_size, 0});
         pos += loc.compressed_page_size;
       }
-    } else if (id == 2 && item == T_I64) {
-      for (uint32_t i = 0; i < n; ++i) { int64_t unused; p.readI64(unused); }
+    } else if (id == 2 && item == T_I64 && !byte_count_pages && n <= rows) {
+      byte_count_pages = n;
+      for (uint32_t i = 0; i < n; ++i) {
+        int64_t count;
+        p.readI64(count);
+        if (count < 0) return false;
+      }
     } else return false;
     p.readListEnd();
     return true;
   });
-  if (!valid || pages.empty() || pos != finish || rows - pages.back().first_row > INT32_MAX) {
+  if (!valid || pages.empty() || pos != finish || rows - pages.back().first_row > INT32_MAX ||
+      (byte_count_pages && *byte_count_pages != pages.size())) {
     pages.clear();
     return false;
   }
@@ -442,7 +449,9 @@ bool ReadBounds(const File& file, const ColumnRange& chunk, IndexBlock bounds, i
       if (!s.lower->empty() || !s.upper->empty()) return false;
       s.lower.reset();
       s.upper.reset();
-    } else if (!type.has_byte_offsets()) {
+    } else if (type.has_byte_offsets()) {
+      if (*s.lower > *s.upper) return false;
+    } else {
       if (s.lower->size() != encoding.bytes || s.upper->size() != encoding.bytes) return false;
       if (type == Type::Boolean && (uint8_t(s.lower->front()) > 1 || uint8_t(s.upper->front()) > 1 ||
                                     *s.lower > *s.upper)) return false;

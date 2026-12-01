@@ -212,7 +212,7 @@ void IndexedPageReads() {
 
   format::FileMetaData footer;
   read(footer, metadata.footer_start, metadata.footer_bytes);
-  for (int mode = 0; mode < 5; ++mode) {
+  for (int mode = 0; mode < 6; ++mode) {
     auto altered = footer;
     auto& field = altered.row_groups.front().columns.front();
     if (mode == 0) field.offset_index_offset = INT64_MAX;
@@ -221,7 +221,8 @@ void IndexedPageReads() {
     if (mode >= 3) {
       auto bad = offsets.front();
       if (mode == 3) bad.page_locations.back().first_row_index = 0;
-      else bad.page_locations.front().compressed_page_size = INT32_MAX;
+      if (mode == 4) bad.page_locations.front().compressed_page_size = INT32_MAX;
+      if (mode == 5) bad.__set_unencoded_byte_array_data_bytes({0});
       auto encoded = std::make_shared<Transport>();
       Protocol p(encoded);
       bad.write(&p);
@@ -242,7 +243,12 @@ void IndexedPageReads() {
     out << "PAR1";
     out.close();
     file->source = OpenFile(path);
+    file->reads.clear();
     CHECK(Values(filter(scan()).Collect()) == std::vector<Cell>{915});
+    const auto& first = offsets.front().page_locations.front();
+    CHECK(std::ranges::any_of(file->reads, [&](const auto& r) {
+      return r.first < first.offset + first.compressed_page_size && first.offset < r.first + int64_t(r.second);
+    }));
   }
 }
 

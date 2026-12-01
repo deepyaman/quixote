@@ -1442,6 +1442,24 @@ def test_indexed_reads_skip_damaged_filter_and_payload(tmp_path, codec, encoding
         assert pa.table(filtered.limit(3).collect()).to_pydict() == source.select(["payload"]).slice(lo, 3).to_pydict()
 
 
+def test_page_prefix_with_reversed_string_bounds(tmp_path):
+    path = tmp_path / "prefix.parquet"
+    values = [f"key-{i:04}" for i in range(256)]
+    pq.write_table(pa.table({"k": values}), path, write_page_index=True, use_dictionary=False,
+                   max_rows_per_page=32, write_batch_size=32)
+    data = bytearray(path.read_bytes())
+    chunk = pq.read_metadata(path).row_group(0).column(0)
+    start = chunk.data_page_offset + chunk.total_compressed_size
+    end = len(data) - 8 - int.from_bytes(data[-8:-4], "little")
+    assert data.count(b"key-0032", start, end) == 1
+    pos = data.index(b"key-0032", start, end)
+    data[pos:pos + 8] = b"zzz-0032"
+    path.write_bytes(data)
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        result = session.scan_parquet(path).filter(qe.col("k").starts_with("key-003")).collect()
+        assert pa.table(result)["k"].to_pylist() == values[30:40]
+
+
 @pytest.mark.parametrize("dtype", [pa.uint8(), pa.uint16(), pa.uint32(), pa.uint64()])
 def test_unsigned_indexed_multifile_ranges(tmp_path, dtype):
     midpoint = 1 << (dtype.bit_width - 1)
