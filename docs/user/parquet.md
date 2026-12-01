@@ -5,7 +5,7 @@ In C++, link `Quixote::parquet` and include `<quixote/parquet.h>`.
 
 ## Read, query and write
 
-Run `examples/parquet_roundtrip.py` to filter a file, append new rows from
+Run `examples/parquet_roundtrip.py` to filter two files together, append new rows from
 memory with `union_all`, and write the combined rows to Parquet.
 
 ```python
@@ -15,7 +15,14 @@ memory with `union_all`, and write the combined rows to Parquet.
 `session.scan_parquet(path, columns=["x", "y"])` reads the footer and exposes
 those fields in that order. Include fields used by filters as well as outputs.
 Omit `columns` to select every field. Use `columns=[]` to count rows without
-reading value columns. Keep the local file unchanged while its queries exist.
+reading value columns.
+
+Pass a nonempty iterable of paths to scan several files in the order given.
+Each path can be a string or a path object such as `pathlib.Path`.
+Quixote reads each footer when you build the query and schedules row groups
+across files when you run it. Selected fields must have the same names and
+types. If any file allows nulls in a field, the result allows nulls there.
+Keep the files unchanged while their queries exist.
 
 `query.sink_parquet(path)` writes row groups without collecting the whole
 result. The defaults are Zstd compression, 131072 rows per group and 8192 rows
@@ -24,7 +31,7 @@ Set `row_group_rows` and `page_rows` to positive sizes with at least as many row
 per group as per page. The writer closes the temporary file before publishing
 it. To replace an existing destination, pass `overwrite=True`.
 
-In C++, use `ScanParquet(session, path, columns)` and
+In C++, pass a path or a `std::vector<std::string>` of paths to `ScanParquet`. Write with
 `WriteParquet(query, path, write_options, execution_options)`.
 
 ## Supported files

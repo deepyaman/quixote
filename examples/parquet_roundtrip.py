@@ -9,12 +9,13 @@ import quixote as qe
 def run():
     data = pa.record_batch({"id": [1, 2, 3], "value": [10, None, 30]})
     with TemporaryDirectory() as directory:
-        input_path = Path(directory) / "input.parquet"
+        parts = [Path(directory) / f"part-{i}.parquet" for i in range(2)]
         output_path = Path(directory) / "output.parquet"
         with qe.Runtime(cpu_threads=2, io_threads=2) as runtime:
             with qe.Session(runtime) as session:
-                session.from_arrow(data).sink_parquet(input_path)
-                selected = session.scan_parquet(input_path).filter(
+                for part, rows in zip(parts, [data.slice(0, 2), data.slice(2)], strict=True):
+                    session.from_arrow(rows).sink_parquet(part)
+                selected = session.scan_parquet(parts).filter(
                     qe.col("value").is_not_null()
                 ).select("id", "value")
                 arrivals = session.from_arrow(pa.record_batch({"id": [4], "value": [40]}))

@@ -144,7 +144,7 @@ const BoundExpr* LiteralBound(const BoundExpr* e) {
 
 // nullopt also fences expressions which might raise an evaluation error.
 // Conjuncts after that fence cannot be used to suppress evaluation.
-std::optional<bool> Matches(const BoundExpr& expr, const FileMetadata& file,
+std::optional<bool> Matches(const BoundExpr& expr, const FileLayout& file,
                             const RowGroup& group, std::span<const size_t> filters) {
   const bool negated = expr.op == Op::Not;
   const auto& term = negated ? *expr.left : expr;
@@ -264,7 +264,7 @@ bool ContradictoryRanges(const ScanProjection& projection) {
   return false;
 }
 
-bool MayMatch(const FileMetadata& file, const RowGroup& group, std::span<const size_t> filters,
+bool MayMatch(const FileLayout& file, const RowGroup& group, std::span<const size_t> filters,
               std::span<const std::shared_ptr<const BoundExpr>> predicates) {
   for (const auto& expr : predicates) {
     auto possible = Matches(*expr, file, group, filters);
@@ -284,7 +284,8 @@ void ColumnRange::Validate(int64_t rows, int64_t footer_start) const {
     Invalid("Parquet column range exceeds data region");
 }
 
-FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std::string>>& columns) {
+FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std::string>>& columns,
+                          bool require_all) {
   const auto size = file.size();
   if (size < 12) Invalid("Parquet file is too short");
   std::array<std::byte, 4> header;
@@ -344,6 +345,11 @@ FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std:
   } else {
     selected.reserve(positions.size());
     for (std::size_t i = 0; i < positions.size(); ++i) selected.push_back(i);
+  }
+  if (require_all && selected.size() != positions.size()) {
+    for (const auto& [name, index] : positions)
+      if (std::ranges::find(selected, index) == selected.end())
+        throw EngineError(ErrorCode::Invalid, "unexpected Parquet column: " + std::string(name));
   }
   for (auto index : selected) {
     const auto& field = parsed.schema[index + 1];

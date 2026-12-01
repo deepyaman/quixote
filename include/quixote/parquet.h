@@ -10,6 +10,9 @@ namespace quixote {
 // an empty vector preserves rows without reading value columns.
 QUIXOTE_EXPORT Query ScanParquet(const Session& session, const std::string& path,
     std::optional<std::vector<std::string>> columns = std::nullopt);
+// Scan a nonempty list in path order. Selected fields match by name and type.
+QUIXOTE_EXPORT Query ScanParquet(const Session& session, const std::vector<std::string>& paths,
+    std::optional<std::vector<std::string>> columns = std::nullopt);
 enum class ParquetCompression { Uncompressed, Zstd, Snappy, Lz4Raw, Gzip };
 struct ParquetWriteOptions {
   ParquetCompression compression = ParquetCompression::Zstd;

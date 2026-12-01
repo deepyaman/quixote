@@ -258,14 +258,21 @@ void Bind(nb::module_& module) {
     .def("scan_parquet", [](PySession& self, nb::handle path,
                            std::optional<std::vector<std::string>> columns) -> std::unique_ptr<PyQuery> {
 #ifdef QUIXOTE_WITH_PARQUET
-      const auto native_path = FilePath(path);
+      if (PyUnicode_Check(path.ptr()) || PyBytes_Check(path.ptr()) || PyByteArray_Check(path.ptr()) ||
+          PyObject_HasAttrString(path.type().ptr(), "__fspath__")) {
+        const auto native_path = FilePath(path);
+        WithoutGil unlock;
+        return std::make_unique<PyQuery>(ScanParquet(*self.value, native_path, std::move(columns)), self.value);
+      }
+      std::vector<std::string> paths;
+      for (auto item : path) paths.push_back(FilePath(item));
       WithoutGil unlock;
-      return std::make_unique<PyQuery>(ScanParquet(*self.value, native_path, std::move(columns)), self.value);
+      return std::make_unique<PyQuery>(ScanParquet(*self.value, paths, std::move(columns)), self.value);
 #else
       throw EngineError(ErrorCode::NotImplemented, "Quixote was built without Parquet support");
 #endif
     }, "path"_a, nb::kw_only(), "columns"_a = nb::none(),
-       "Plan a local Parquet scan from str or PathLike[str]. columns limits input fields.\nMetadata is read during planning; data reads and decode run on execution.")
+       "Scan a local path or an iterable of paths in order. columns limits input fields.\nMetadata is read during planning; data reads and decode run on execution.")
     .def("cancel", [](PySession& self) { WithoutGil unlock; self.value->Cancel(); })
     .def("close", [](PySession& self) { WithoutGil unlock; self.value->Close(); })
     .def("__enter__", [](PySession& self) -> PySession& { return self; }, nb::rv_policy::reference_internal)

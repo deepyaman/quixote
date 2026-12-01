@@ -20,17 +20,21 @@ struct RowGroup {
   int64_t rows;
   uint64_t ordinal;
   std::vector<ColumnRange> columns;
+  size_t file_index = 0;
 };
-struct FileMetadata {
+struct FileLayout {
   Schema schema;
   std::vector<ValueEncoding> encodings;
-  std::vector<RowGroup> groups;
   int64_t footer_start;
+};
+struct FileMetadata : FileLayout {
+  std::vector<RowGroup> groups;
   uint32_t footer_bytes;
 };
 bool ContradictoryRanges(const ScanProjection&);
 std::optional<std::pair<int64_t, int64_t>> IntegerBounds(const ColumnRange&, ValueEncoding);
-bool MayMatch(const FileMetadata&, const RowGroup&, std::span<const size_t> filters,
+bool MayMatch(const FileLayout&, const RowGroup&, std::span<const size_t> filters,
               std::span<const std::shared_ptr<const BoundExpr>> predicates);
-FileMetadata ReadMetadata(const File&, const std::optional<std::vector<std::string>>& columns);
+FileMetadata ReadMetadata(const File&, const std::optional<std::vector<std::string>>& columns,
+                          bool require_all = false);
 }  // namespace quixote::detail::parquet_scan

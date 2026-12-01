@@ -415,6 +415,16 @@ int main(int argc, char** argv) {
     auto runtime = MakeTestRuntime({1, 1, 16 << 20});
     Session session(runtime, 8 << 20);
     auto scan = ScanParquet(session, (root.parent_path() / "tpch_q6.parquet").string());
+    const auto path = (root.parent_path() / "tpch_q6.parquet").string();
+    auto twice = ScanParquet(session, std::vector<std::string>{path, path}, {{"l_orderkey"}});
+    auto expected = Values(scan.Select({Col("l_orderkey")}).Collect());
+    auto repeated = expected;
+    repeated.insert(repeated.end(), expected.begin(), expected.end());
+    CHECK(Values(twice.Collect()) == repeated);
+    bool empty_rejected = false;
+    try { ScanParquet(session, std::vector<std::string>{}); }
+    catch (const EngineError& e) { empty_rejected = e.code() == ErrorCode::Invalid; }
+    CHECK(empty_rejected);
     auto result = scan.Filter(Col("l_comment").Equal(LitUtf8("synthetic Q6 boundary fixture")))
                       .GroupBy({Col("l_returnflag"), Col("l_linestatus")}, {CountRows()}).Collect();
     CHECK(Values(result, 2) == (std::vector<Cell>{11}));

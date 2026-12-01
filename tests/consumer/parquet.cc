@@ -33,6 +33,8 @@ int main(int argc, char** argv) {
 #ifdef QUIXOTE_CONSUMER_HOST_PARQUET
     CHECK(parquet::ParquetFileReader::OpenFile(written)->metadata()->num_rows() == 2);
 #endif
+    auto parts = quixote::ScanParquet(session, std::vector<std::string>{written, written});
+    CHECK(parts.Collect().num_rows() == 4);
     query = quixote::ScanParquet(session, written);
     auto stream = query.Stream();
     auto batch = stream.Next(); CHECK(batch);

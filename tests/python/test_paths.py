@@ -51,3 +51,25 @@ def test_pathlike_surrogateescaped_filename(tmp_path):
     with make_runtime() as runtime, qe.Session(runtime) as session:
         session.from_arrow(pa.record_batch({"x": [2, None, 4]})).sink_parquet(path)
         assert pa.table(session.scan_parquet(path).collect()).to_pydict() == {"x": [2, None, 4]}
+        assert pa.table(session.scan_parquet([str(path), path]).collect()).to_pydict() == {
+            "x": [2, None, 4] * 2}
+
+
+def test_multi_file_paths_bind_at_planning(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    pq.write_table(pa.table({"x": [1]}), "a")
+    pq.write_table(pa.table({"x": [2]}), "b")
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        scan = session.scan_parquet(["b", "a"])
+        monkeypatch.chdir(tmp_path.parent)
+        assert pa.table(scan.collect()).column("x").to_pylist() == [2, 1]
+        pq.write_table(pa.table({"x": [9]}), tmp_path / "replacement")
+        (tmp_path / "replacement").replace(tmp_path / "b")
+        with pytest.raises(OSError, match="changed"):
+            scan.collect()
+
+@pytest.mark.parametrize("path", [b"data.parquet", bytearray(), [b"a.parquet"], [bytearray(b"a")]])
+def test_scan_rejects_byte_paths(path):
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        with pytest.raises(TypeError):
+            session.scan_parquet(path)

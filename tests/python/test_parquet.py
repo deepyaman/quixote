@@ -1145,3 +1145,122 @@ def test_rejected_row_group_leaves_damaged_payload_unread(tmp_path):
         assert pa.table(selected.collect(max_contexts=1)).column(0).to_pylist() == values[rows // 2:]
         with pytest.raises(ValueError):
             scan.select("payload").collect(max_contexts=1)
+
+
+def test_multi_file_scan(tmp_path):
+    paths = []
+    expected = []
+    for i, codec in enumerate(["NONE", "snappy", "gzip", "lz4", "zstd"]):
+        optional = i % 2 == 1
+        schema = pa.schema([pa.field("id", pa.int64(), nullable=optional),
+                            pa.field("tag", pa.string(), nullable=False)])
+        rows = [{"id": 10 * i + 1, "tag": "a"},
+                {"id": None if optional else 10 * i + 2, "tag": "b"}]
+        table = pa.Table.from_pylist(rows, schema=schema)
+        if i % 2:
+            table = table.select(["tag", "id"])
+        path = tmp_path / f"part-{i}.parquet"
+        opts = {"use_dictionary": True} if optional else {
+            "use_dictionary": False, "column_encoding": {
+                "id": "DELTA_BINARY_PACKED", "tag": "DELTA_BYTE_ARRAY"}}
+        pq.write_table(table, path, compression=codec, row_group_size=1,
+                       data_page_version="2.0" if optional else "1.0", **opts)
+        paths.append(path)
+        expected.extend(rows)
+    empty = tmp_path / "empty.parquet"
+    with pq.ParquetWriter(empty, schema):
+        pass
+    paths.insert(1, empty)
+    empty_group = tmp_path / "empty-group.parquet"
+    pq.write_table(pa.Table.from_batches([], schema=schema), empty_group)
+    paths.append(empty_group)
+    with make_runtime(cpu_threads=4, io_threads=2) as runtime, qe.Session(runtime) as session:
+        scan = session.scan_parquet(iter(paths))
+        table = pa.table(scan.collect(max_contexts=4))
+        assert table.to_pylist() == expected
+        assert table.schema.field("id").nullable and not table.schema.field("tag").nullable
+        selected = session.scan_parquet(paths, columns=["tag", "id"]).filter(qe.col("tag") == "a")
+        assert pa.table(selected.limit(3).collect()).to_pydict() == {
+            "tag": ["a"] * 3, "id": [1, 11, 21]}
+        assert pa.table(scan.group_by("tag").agg(qe.count_rows().alias("n")).sort("tag").collect()
+                        ).to_pydict() == {"tag": ["a", "b"], "n": [5, 5]}
+        keys = session.from_arrow(pa.record_batch({"id": [31, 41]}))
+        joined = scan.join(keys, on="id", how="semi").sort("id", descending=True)
+        output = tmp_path / "result.parquet"
+        joined.sink_parquet(output)
+        assert pq.read_table(output).to_pylist() == [expected[8], expected[6]]
+        assert session.scan_parquet(paths, columns=[]).collect().num_rows == 10
+        assert session.scan_parquet([empty, empty_group]).collect().num_rows == 0
+        with scan.stream(max_contexts=2) as stream:
+            held = list(stream)
+        assert sum(batch.num_rows for batch in held) == 10
+
+
+def test_multi_file_schema_errors(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    pq.write_table(pa.table({"id": [1], "price": pa.array([None], pa.decimal128(9, 2))}), a)
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        with pytest.raises(ValueError, match="at least one"):
+            session.scan_parquet(iter(()))
+        for dtype in [pa.decimal128(9, 3), pa.decimal128(10, 2), pa.int32()]:
+            pq.write_table(pa.table({"id": [2], "price": pa.array([None], dtype)}), b)
+            with pytest.raises(ValueError, match="price"):
+                session.scan_parquet([a, b])
+            assert pa.table(session.scan_parquet([a, b], columns=["id"]).collect()
+                            ).to_pydict() == {"id": [1, 2]}
+        pq.write_table(pa.table({"id": [2]}), b)
+        with pytest.raises(ValueError, match="price"):
+            session.scan_parquet([a, b])
+        with pytest.raises(ValueError, match="price"):
+            session.scan_parquet([b, a])
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="uses Linux descriptor counts")
+def test_multi_file_descriptor_lifetime(tmp_path):
+    paths = [tmp_path / str(i) for i in range(96)]
+    for i, path in enumerate(paths):
+        pq.write_table(pa.table({"x": [i]}), path)
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+        before = len(os.listdir("/proc/self/fd"))
+        query = session.scan_parquet(paths)
+        assert len(os.listdir("/proc/self/fd")) <= before + 2
+        with query.stream(max_contexts=2) as stream:
+            retained = next(stream)
+            assert len(os.listdir("/proc/self/fd")) <= before + 4
+            session.cancel()
+            with pytest.raises(qe.CancelledError):
+                list(stream)
+        assert retained.num_rows > 0
+        assert pa.table(query.collect()).column("x").to_pylist() == list(range(96))
+        assert len(os.listdir("/proc/self/fd")) <= before + 2
+
+
+def test_multi_file_skips_unreadable_pages(tmp_path):
+    bad, good = tmp_path / "bad", tmp_path / "good"
+    for path, keys in [(bad, [100, 101]), (good, [2, 3])]:
+        pq.write_table(pa.table({"id": keys, "tag": ["b", "a"]}), path)
+    # Leave the footer intact. Reading pages from the excluded file must fail.
+    with bad.open("r+b") as output:
+        footer_size = int.from_bytes(bad.read_bytes()[-8:-4], "little")
+        output.seek(4)
+        output.write(bytes(bad.stat().st_size - footer_size - 12))
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+        scan = session.scan_parquet([bad, good])
+        assert session.scan_parquet([good, bad]).limit(1).collect(max_contexts=1).num_rows == 1
+        with pytest.raises((ValueError, RuntimeError)):
+            scan.collect()
+        assert pa.table(scan.filter(qe.col("id") < 10).collect()).column("id").to_pylist() == [2, 3]
+        keys = session.from_arrow(pa.record_batch({"id": [3]}))
+        assert pa.table(scan.join(keys, on="id", how="semi").collect()).to_pydict() == {
+            "id": [3], "tag": ["a"]}
+
+
+def test_multi_file_decimal_storage(tmp_path):
+    paths = [tmp_path / "int", tmp_path / "fixed"]
+    values = [Decimal("-1.25"), Decimal("2.00")]
+    table = pa.table({"x": pa.array(values, pa.decimal128(9, 2))})
+    for i, path in enumerate(paths):
+        pq.write_table(table, path, store_decimal_as_integer=i == 0)
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        scan = session.scan_parquet(paths).filter(qe.col("x") < Decimal("0"))
+        assert pa.table(scan.collect()).to_pydict() == {"x": values[:1] * 2}
