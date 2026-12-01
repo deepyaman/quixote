@@ -55,6 +55,19 @@ class BlockingBuild final : public BatchSource {
   const Schema schema_{{{"k", Type::Int64, false, {}}}, {}};
 };
 
+void ConsecutiveBuildWithinBudget() {
+  const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
+  auto runtime = MakeTestRuntime({1, 1, 16 << 20});
+  Session session(runtime, 2 << 20);
+  std::vector<Cell> keys;
+  for (int i = 0; i < 100000; ++i) keys.emplace_back(i - 50000);
+  auto build = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {keys})}));
+  auto probe = session.FromTable(Table::FromBatches(schema,
+      {FixtureBatch(schema, {{49999, -50000, 0, 50000}})}));
+  auto result = probe.Join(build, {"k"}, {"k"}, JoinType::Left).Collect();
+  CHECK(Values(result, 1) == (std::vector<Cell>{49999, -50000, 0, {}}));
+}
+
 void CancelDuringBuild() {
   auto runtime = MakeTestRuntime({1, 1, 8 << 20});
   Session session(runtime, 4 << 20);
@@ -405,6 +418,7 @@ void DuplicateChainAcrossBatches() {
 }  // namespace
 
 int main() {
+  ConsecutiveBuildWithinBudget();
   RepeatedStringOffsets();
   CancelDuringBuild();
   ConcurrentNestedBuilds();

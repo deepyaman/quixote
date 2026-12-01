@@ -120,7 +120,47 @@ struct Lookup {
   std::array<uint16_t, kLookup> absent;
 };
 
-struct Row { uint32_t batch, offset, next = missing; };
+struct Row { uint32_t batch, offset; };
+
+// Most runs of 64 build rows belong to one batch. Keep its location once.
+// For a run crossing a boundary, consult the ordered batch starts.
+class BuildRows {
+ public:
+  explicit BuildRows(std::pmr::memory_resource* r) : starts_(r), pages_(r) {}
+
+  void Append(uint32_t count) {
+    const auto batch = static_cast<uint32_t>(starts_.size());
+    starts_.push_back(size_);
+    if (size_ % kPage) pages_.back().offset = missing;
+    const auto end = size_ + count;
+    for (uint64_t start = pages_.size() * uint64_t{kPage}; start < end; start += kPage)
+      pages_.push_back({batch, static_cast<uint32_t>(start - size_)});
+    size_ = end;
+  }
+
+  Row operator[](uint32_t id) const {
+    const auto page = pages_[id / kPage];
+    if (page.offset != missing) return {page.batch, page.offset + id % kPage};
+    auto batch = page.batch;
+    if (id >= starts_[batch + 1]) {
+      ++batch;
+      if (batch + 1 < starts_.size() && id >= starts_[batch + 1]) {
+        const auto end = starts_.begin() + std::min(starts_.size(), size_t(page.batch) + kPage);
+        batch = static_cast<uint32_t>(std::upper_bound(starts_.begin() + batch + 1, end, id) -
+                                      starts_.begin() - 1);
+      }
+    }
+    return {batch, id - starts_[batch]};
+  }
+
+  uint32_t size() const { return size_; }
+
+ private:
+  static constexpr uint32_t kPage = 64;
+  uint32_t size_ = 0;
+  std::pmr::vector<uint32_t> starts_;
+  std::pmr::vector<Row> pages_;
+};
 struct Chain { uint32_t first, last; };
 struct Pair { uint32_t left, right; };
 
@@ -175,6 +215,35 @@ class IntegerIndex {
 
   std::span<const int64_t> Values(size_t key) const { return key == 0 ? first_ : second_; }
   KeyRange range() const { return range_; }
+  // Staging has reached EOF. Verify the complete sequence before dropping
+  // the key copy: a duplicate or gap in the last batch still needs an index.
+  bool UseStagedSequence(const std::pmr::deque<Batch>& batches, size_t key, size_t rows,
+                         QueryState& query) {
+    if (membership_ || paired_ || !rows) return false;
+    const auto type = batches.front().schema().fields[key].type;
+    const auto low = static_cast<int64_t>(KeyValue(type, Columns(batches.front())[key], 0));
+    const auto high = Int128(low) + rows - 1;
+    if (high > INT64_MAX || KeyValue(type, Columns(batches.back())[key],
+                                    batches.back().num_rows() - 1) != high) return false;
+    std::array<int64_t, kLookup> keys;
+    uint64_t position = 0;
+    for (const auto& batch : batches) {
+      for (uint32_t start = 0; start < batch.num_rows();) {
+        if (query.IsTerminal()) return false;
+        const auto n = static_cast<uint32_t>(std::min<uint64_t>(kLookup, batch.num_rows() - start));
+        LoadKey(Columns(batch)[key], type, start, n, keys.data());
+        for (uint32_t i = 0; i < n; ++i)
+          if (uint64_t(keys[i]) - uint64_t(low) != position++) return false;
+        start += n;
+      }
+    }
+    range_ = {low, static_cast<int64_t>(high)};
+    consecutive_ = true;
+    return true;
+  }
+  size_t KeyCount() const {
+    return consecutive_ ? uint64_t(range_.high) - uint64_t(range_.low) + 1 : first_.size();
+  }
   void ReserveKeys(size_t rows) {
     first_.reserve(rows);
     if (paired_) second_.reserve(rows);
@@ -184,8 +253,9 @@ class IntegerIndex {
     std::pmr::vector<Chunk>(chunks_.get_allocator()).swap(chunks_);
   }
   bool FullRange() const {
-    if (!enabled || paired_ || first_.empty()) return false;
+    if (!enabled || paired_) return false;
     if (consecutive_) return true;
+    if (first_.empty()) return false;
     if (ordered_) return false;  // Selected only for sparse ranges.
     if (!slots_.empty()) return populated_ == slots_.size();
     uint64_t distinct = 0;
@@ -222,10 +292,15 @@ class IntegerIndex {
   }
   bool enabled;
   bool membership() const { return membership_; }
+  bool AdjacentDuplicates() const { return ordered_ && payload_.empty(); }
+  uint32_t OrderedNext(uint32_t row) const {
+    return row + 1 < first_.size() && first_[row] == first_[row + 1] ? row + 1 : missing;
+  }
   bool ordered() const { return ordered_; }
 
   void Append(const Batch& batch, const std::vector<std::size_t>& keys, uint32_t base,
               Lookup& s, QueryState& query) {
+    if (consecutive_) return;
     swiss_util::TempVectorHolder<IntegerLanes> storage(&s.workspace, 1);
     auto& lanes = *storage.mutable_data();
     if (batch.num_rows() > missing - first_.size())
@@ -336,7 +411,7 @@ class IntegerIndex {
             break;
           }
         }
-        if (ordered_) return membership_ ? 0 : (first_.size() + 32767) / 32768;
+        if (ordered_) return membership_ || AdjacentDuplicates() ? 0 : (first_.size() + 32767) / 32768;
       }
     }
     const auto count = static_cast<size_t>(std::min<Int128>(n, span));
@@ -349,7 +424,7 @@ class IntegerIndex {
     return count;
   }
 
-  void Build(size_t partition, Lookup& s, std::pmr::vector<Row>& rows, QueryState& query) {
+  void Build(size_t partition, Lookup& s, std::pmr::vector<uint32_t>& next, QueryState& query) {
     swiss_util::TempVectorHolder<IntegerLanes> storage(&s.workspace, 1);
     auto& lanes = *storage.mutable_data();
     if (paired_ && !slots_.empty()) {
@@ -357,8 +432,8 @@ class IntegerIndex {
         if ((i % 32768) == 0 && query.IsTerminal()) return;
         auto& slot = slots_[uint64_t(first_[i]) - uint64_t(range_.low)];
         if (!membership_ && slot != missing) {
-          const auto next = FindPair(slot, first_[i], second_[i]);
-          if (next != missing) rows[Payload(i)].next = Payload(next);
+          const auto match = FindPair(slot, first_[i], second_[i]);
+          if (match != missing) next[Payload(i)] = Payload(match);
         }
         slot = static_cast<uint32_t>(i);
       }
@@ -373,7 +448,7 @@ class IntegerIndex {
         if (membership_) slot = 0;
         else {
           const auto row = Payload(i);
-          rows[row].next = slot;
+          next[row] = slot;
           slot = row;
         }
       }
@@ -383,7 +458,7 @@ class IntegerIndex {
       const auto start = partition * 32768;
       const auto end = std::min(first_.size() - 1, start + 32768);
       for (auto i = start; i < end; ++i)
-        if (first_[i] == first_[i + 1]) rows[Payload(i)].next = Payload(i + 1);
+        if (first_[i] == first_[i + 1]) next[Payload(i)] = Payload(i + 1);
       return;
     }
     auto& part = parts_[partition];
@@ -409,7 +484,7 @@ class IntegerIndex {
         auto& chain = part.chains[s.groups[i]];
         const auto row = Payload(chunk.start + keys.lanes[i]);
         if (chain.last == missing) chain.first = chunk.start + keys.lanes[i];
-        else rows[chain.last].next = row;
+        else next[chain.last] = row;
         chain.last = row;
       }
     }
@@ -423,7 +498,7 @@ class IntegerIndex {
     if (consecutive_) {
       for (uint32_t i = 0; i < count; ++i) {
         const auto pos = uint64_t(lanes.first[i]) - uint64_t(range_.low);
-        const bool match = s.valid[i] && pos < first_.size() &&
+        const bool match = s.valid[i] && pos < KeyCount() &&
             (!paired_ || second_[pos] == lanes.second[i]);
         s.groups[i] = match ? (membership_ ? 0 : Payload(pos)) : missing;
       }
@@ -571,7 +646,7 @@ class BuildStore {
  public:
   BuildStore(const JoinPlan& plan, std::pmr::memory_resource* r)
       : integer_(plan, r), plan_(plan), batches_(r), views_(r), key_columns_(r),
-        rows_(r), chains_(r), index_(r) {}
+        rows_(r), next_(r), chains_(r), index_(r) {}
 
   void ReserveStaged(const std::pmr::deque<Batch>& staged, QueryState& query) {
     size_t rows = 0, valid_rows = 0;
@@ -582,8 +657,12 @@ class BuildStore {
             return Columns(batch)[k].validity.size();
           })) valid_rows += batch.num_rows();
     }
-    if (!integer_.enabled || !integer_.membership()) rows_.reserve(rows);
-    if (integer_.enabled) integer_.ReserveKeys(valid_rows);
+    if (!integer_.enabled && plan_.type != JoinType::Cross) next_.reserve(rows);
+    if (integer_.enabled) {
+      if (rows == valid_rows && integer_.UseStagedSequence(staged, plan_.right_keys.front(), rows, query))
+        return;
+      integer_.ReserveKeys(valid_rows);
+    }
   }
 
   void Append(Batch batch, Lookup& scratch, QueryState& query) {
@@ -593,7 +672,6 @@ class BuildStore {
     if (batch.num_rows() > missing - rows_.size() || batch_count >= missing)
       throw EngineError(ErrorCode::ResourceLimit, "right join input has too many rows or batches");
     const auto base = static_cast<uint32_t>(rows_.size());
-    const auto which = static_cast<uint32_t>(batch_count);
     if (integer_.enabled) {
       integer_.Append(batch, plan_.right_keys, base, scratch, query);
       if (integer_.membership()) return;
@@ -617,8 +695,9 @@ class BuildStore {
       batches_.push_back(batch);
       for (const auto& col : Columns(batch)) views_.emplace_back(col);
     }
-    for (uint32_t row = 0; row < batch.num_rows(); ++row) rows_.push_back({which, row});
+    rows_.Append(static_cast<uint32_t>(batch.num_rows()));
     if (integer_.enabled || plan_.type == JoinType::Cross) return;
+    next_.resize(rows_.size(), missing);
     for (uint64_t offset = 0; offset < batch.num_rows(); offset += kLookup) {
       const auto start = static_cast<uint32_t>(offset);
       if (query.IsTerminal()) return;
@@ -640,7 +719,7 @@ class BuildStore {
         auto& chain = chains_[scratch.groups[i]];
         const auto row = base + start + i;
         if (chain.last == missing) chain.first = row;
-        else rows_[chain.last].next = row;
+        else next_[chain.last] = row;
         chain.last = row;
       }
     }
@@ -648,16 +727,11 @@ class BuildStore {
 
   void Probe(const Batch& batch, uint32_t start, uint32_t count, Lookup& scratch) const {
     if (plan_.type == JoinType::Cross) {
-      std::fill_n(scratch.groups.begin(), count, rows_.empty() ? missing : 0u);
+      std::fill_n(scratch.groups.begin(), count, rows_.size() == 0 ? missing : 0u);
       return;
     }
     if (integer_.enabled) {
       integer_.Probe(batch, plan_.left_keys, start, count, scratch);
-      // Expansion follows these build-row links immediately after the minibatch.
-      if (rows_.size() >= kPrefetchRows) {
-        for (auto id : std::span(scratch.groups).first(count))
-          if (id != missing) __builtin_prefetch(&rows_[id], 0, 1);
-      }
       return;
     }
     KeyBatch keys{*this, batch, plan_.left_keys, start};
@@ -738,7 +812,7 @@ class BuildStore {
       if (integer_.enabled && !key) range = integer_.range();
       else visit([&](int64_t v) { range.Include(v); });
       if (query.IsTerminal()) return;
-      const auto count = integer_.enabled ? integer_.Values(key).size() : chains_.size();
+      const auto count = integer_.enabled ? integer_.KeyCount() : chains_.size();
       const auto cap = FilterCapacity(count, query) / filters.keys.size();
       // Bounds still prune outlying groups when the sampled keys all match.
       const bool range_only = integer_.FullRange() ||
@@ -756,10 +830,12 @@ class BuildStore {
   }
 
   size_t Prepare(size_t contexts, const JoinFilters* filters, QueryState& query) {
-    return integer_.Prepare(contexts, filters, query);
+    const auto partitions = integer_.Prepare(contexts, filters, query);
+    if (partitions && !integer_.membership()) next_.resize(rows_.size(), missing);
+    return partitions;
   }
   void Build(size_t partition, Lookup& s, QueryState& query) {
-    integer_.Build(partition, s, rows_, query);
+    integer_.Build(partition, s, next_, query);
   }
 
   size_t row_count() const { return rows_.size(); }
@@ -789,7 +865,8 @@ class BuildStore {
 
   uint32_t Next(uint32_t row) const {
     if (plan_.type == JoinType::Cross) return row + 1 < rows_.size() ? row + 1 : missing;
-    return rows_[row].next;
+    if (!next_.empty()) return next_[row];
+    return integer_.AdjacentDuplicates() ? integer_.OrderedNext(row) : missing;
   }
 
   Batch Gather(const std::shared_ptr<QueryBudget>& budget, BudgetResource& resource,
@@ -955,7 +1032,8 @@ class BuildStore {
   std::pmr::vector<Batch> batches_;
   std::pmr::vector<PayloadView> views_;
   std::pmr::vector<Column> key_columns_;
-  std::pmr::vector<Row> rows_;
+  BuildRows rows_;
+  std::pmr::vector<uint32_t> next_;
   std::pmr::vector<Chain> chains_;
   SwissTable index_;
 };

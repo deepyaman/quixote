@@ -901,3 +901,47 @@ def test_recursive_spill_keeps_left_hits_between_build_chunks(tmp_path, workers)
         assert stats["total_spilled_bytes"] >= 3 * n * 16
         assert stats["peak_working_bytes"] <= 16 << 20
         assert stats["spilled_bytes"] == 0 and not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("dtype", [pa.int32(), pa.int64()])
+@pytest.mark.parametrize("how", ["inner", "left", "right", "full", "semi", "anti"])
+def test_late_duplicate_across_uneven_build_batches(dtype, how):
+    low = -(1 << (dtype.bit_width - 1))
+    high = -(low + 1)
+    schema = pa.schema([("k", dtype), ("payload", pa.int64())])
+    keys = [*range(-260, 257), None, low, high, -4]
+    build = pa.table({"k": keys, "payload": range(len(keys))}, schema=schema)
+    build = pa.Table.from_batches([
+        *build.slice(0, 257).to_batches(max_chunksize=1),
+        *build.slice(257).to_batches(max_chunksize=129),
+    ])
+    left_keys = [high, -4, low, None, 259]
+    with make_runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+        left = session.from_arrow(pa.table({"k": pa.array(left_keys, dtype)}))
+        result = pa.table(left.join(session.from_arrow(build), "k", how=how).collect())
+    if how in ("semi", "anti"):
+        assert result["k"].to_pylist() == (left_keys[:3] if how == "semi" else left_keys[3:])
+        return
+    matched = [519, 256, 520, 518]
+    expected = matched + ([None, None] if how in ("left", "full") else [])
+    if how in ("right", "full"):
+        expected += [i for i in range(len(keys)) if i not in matched]
+    assert result["payload"].to_pylist() == expected
+
+
+@pytest.mark.parametrize("dtype", [pa.int32(), pa.int64()])
+@pytest.mark.parametrize("last", ["consecutive", "duplicate", "gap", "wrap"])
+def test_staged_integer_sequence_endpoints(dtype, last, tmp_path):
+    high = (1 << (dtype.bit_width - 1)) - 1
+    low = -high - 1
+    tail = {"consecutive": high, "duplicate": high - 1, "gap": high, "wrap": low}[last]
+    build_keys = [high - 3, high - 2, high - 1, tail]
+    if last == "gap":
+        build_keys[2] = high - 2  # Endpoints still bracket four consecutive integers.
+    table = pa.table({"k": pa.array(build_keys, dtype), "v": range(4)})
+    build = pa.Table.from_batches(table.to_batches(max_chunksize=3))
+    probe = pa.table({"k": pa.array([low, high, high - 1], dtype)})
+    with make_runtime(cpu_threads=1, spill_directory=tmp_path) as rt, qe.Session(rt) as s:
+        result = pa.table(s.from_arrow(probe).join(s.from_arrow(build), "k", how="left").collect())
+    expected = {"consecutive": [None, 3, 2], "duplicate": [None, None, 2, 3], "gap": [None, 3, None], "wrap": [3, None, 2]}
+    assert result["v"].to_pylist() == expected[last]
