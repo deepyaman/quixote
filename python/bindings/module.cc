@@ -16,7 +16,6 @@
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/vector.h>
 #include <nanobind/stl/unique_ptr.h>
-#include <nanobind/make_iterator.h>
 
 namespace quixote::python {
 namespace {
@@ -186,8 +185,11 @@ void Close(PyStream& stream) {
   if (stream.busy) throw nb::value_error("stream is already in use");
   if (!stream.value) return;
   Busy busy(stream);
-  WithoutGil unlock;
-  stream.value->Close(); stream.value.reset(); stream.session.reset();
+  {
+    WithoutGil unlock;
+    stream.value->Close(); stream.value.reset(); stream.session.reset();
+  }
+  stream.sources.reset();
 }
 // Keep translator payloads in interpreter-owned state, so deleting a module
 // reference cannot invalidate a translator registered with nanobind.
@@ -226,6 +228,7 @@ void RegisterErrors(nb::module_& module) {
 void Bind(nb::module_& module) {
   RegisterErrors(module);
   BindTypes(module);
+  BindArrowOwner(module);
   nb::class_<PyRuntime>(module, "Runtime", "Shared CPU/I/O workers and admission budget. Close explicitly or use a with block.\n\nThread counts are positive integers. memory_limit accepts integer bytes or a\nKiB/MiB/GiB string. Caller-held output can exceed this admission limit.")
     .def("__init__", [](PyRuntime* self, nb::handle cpu, nb::handle io, nb::handle memory,
                         const std::string& executor) {
@@ -273,6 +276,7 @@ void Bind(nb::module_& module) {
         auto name = sql::Fold(nb::cast<std::string>(key));
         sources[nb::str(name.data(), name.size())] = source;
       }
+      nb::list origins;
       auto lookup = [&](const std::string& name) -> std::optional<Query> {
         nb::gil_scoped_acquire lock;
         nb::str key(name.data(), name.size());
@@ -281,6 +285,7 @@ void Bind(nb::module_& module) {
         if (nb::isinstance<PyQuery>(source)) {
           auto& query = nb::cast<PyQuery&>(source);
           if (query.session != self.value) sql::Fail(select.pos, "table belongs to another session: " + name);
+          if (query.sources.is_valid()) origins.append(query.sources);
           return *query.value;
         }
         if (PyUnicode_Check(source.ptr()) || nb::hasattr(source, "__fspath__")) {
@@ -292,10 +297,15 @@ void Bind(nb::module_& module) {
           throw EngineError(ErrorCode::NotImplemented, "Quixote was built without Parquet support");
 #endif
         }
-        return *FromArrow(self, source)->value;
+        auto query = FromArrow(self, source);
+        if (query->sources.is_valid()) origins.append(query->sources);
+        return *query->value;
       };
-      WithoutGil unlock;
-      return std::make_unique<PyQuery>(sql::Plan(*self.value, select, lookup), self.value);
+      auto query = [&] { WithoutGil unlock; return sql::Plan(*self.value, select, lookup); }();
+      nb::object owners;
+      if (origins.size() == 1) owners = origins[0];
+      else if (origins.size() > 1) owners = std::move(origins);
+      return std::make_unique<PyQuery>(std::move(query), self.value, std::move(owners));
     }, "query"_a, "tables"_a = nb::dict())
     .def("from_arrow", FromArrow, "input"_a,
          "Import an Arrow PyCapsule array/stream producer without requiring PyArrow.\nArray inputs can execute repeatedly; imported streams admit one execution.\nQuixote Result/Batch inputs reuse their immutable owners.")
@@ -398,24 +408,24 @@ void Bind(nb::module_& module) {
     .def(nb::init<std::string, bool, bool>(), "name"_a, nb::kw_only(),
          "descending"_a = false, "nulls_first"_a = false);
   module.def("count_rows", CountRows, "Count selected rows, including null values. Empty input returns zero.");
-  nb::class_<PyQuery>(module, "Query", "Immutable bound query. Plan methods return new queries; collect/stream/sink execute them.\n\nArray inputs are reusable; imported stream inputs admit one execution. Inspect\nschema or explain without pulling source batches.")
+  nb::class_<PyQuery>(module, "Query", nb::type_slots(Sources::Slots<PyQuery>()), "Immutable bound query. Plan methods return new queries; collect/stream/sink execute them.\n\nArray inputs are reusable; imported stream inputs admit one execution. Inspect\nschema or explain without pulling source batches.")
     .def_prop_ro("schema", [](const PyQuery& self) -> Schema { return self.value->schema(); },
                  "Independent output schema snapshot; does not execute or retain output buffers.")
     .def("filter", [](const PyQuery& self, Expr predicate) {
-      return std::make_unique<PyQuery>(self.value->Filter(std::move(predicate)), self.session);
+      return std::make_unique<PyQuery>(self.value->Filter(std::move(predicate)), self.session, self.sources);
     }, "predicate"_a, "Keep valid true rows. False and null predicate values are discarded.")
     .def("select", [](const PyQuery& self, nb::args expressions) {
       std::vector<Expr> selected; selected.reserve(expressions.size());
       for (nb::handle expression : expressions)
         selected.push_back(PyUnicode_Check(expression.ptr()) ? Col(nb::cast<std::string>(expression))
                                                              : Expression(expression));
-      return std::make_unique<PyQuery>(self.value->Select(std::move(selected)), self.session);
+      return std::make_unique<PyQuery>(self.value->Select(std::move(selected)), self.session, self.sources);
     }, "Project column names, expressions or scalar literals. Alias computed columns for stable names.\nReductions must be top-level and cannot be mixed with row expressions.")
     .def("group_by", [](const PyQuery& self, nb::args expressions) {
       std::vector<Expr> keys; keys.reserve(expressions.size());
       for (nb::handle key : expressions)
         keys.push_back(PyUnicode_Check(key.ptr()) ? Col(nb::cast<std::string>(key)) : Expression(key));
-      return std::make_unique<PyGroupedQuery>(*self.value, self.session, std::move(keys));
+      return PyGroupedQuery{{self.sources}, *self.value, self.session, std::move(keys)};
     }, "Group by integer, Float64, UTF-8, boolean or Date32 expressions, then call agg.\nNull keys group together; output order is unspecified. Group state must fit the query budget.")
     .def("join", [](const PyQuery& self, const PyQuery& other, nb::object on, nb::object left_on,
                     nb::object right_on, std::string how, std::optional<Expr> filter, std::string suffix) {
@@ -432,8 +442,11 @@ void Bind(nb::module_& module) {
       else throw nb::value_error("unknown join type");
       auto left = ColumnNames(on.is_none() ? left_on : on);
       auto right = ColumnNames(on.is_none() ? right_on : on);
+      auto owners = self.sources.is_valid() ? self.sources : other.sources;
+      if (self.sources.is_valid() && other.sources.is_valid() && !self.sources.is(other.sources))
+        owners = nb::make_tuple(self.sources, other.sources);
       return std::make_unique<PyQuery>(self.value->Join(*other.value, std::move(left), std::move(right),
-          type, std::move(filter), std::move(suffix)), self.session);
+          type, std::move(filter), std::move(suffix)), self.session, std::move(owners));
     }, "other"_a, "on"_a = nb::none(), nb::kw_only(), "left_on"_a = nb::none(),
        "right_on"_a = nb::none(), "how"_a = "inner", "filter"_a = nb::none(), "suffix"_a = "_right")
     .def("limit", [](const PyQuery& self, nb::handle rows) {
@@ -441,7 +454,7 @@ void Bind(nb::module_& module) {
         throw nb::type_error("limit rows must be a nonnegative integer");
       const auto count = PyLong_AsUnsignedLongLong(rows.ptr());
       if (PyErr_Occurred()) throw nb::python_error();
-      return std::make_unique<PyQuery>(self.value->Limit(count), self.session);
+      return std::make_unique<PyQuery>(self.value->Limit(count), self.session, self.sources);
     }, "n"_a, "Keep the first n rows in source order; grouped order is unspecified.\nZero preserves the schema without pulling input. Earlier operators execute before the limit.")
     .def("window", [](const PyQuery& self, nb::args expressions, nb::object partition_by, nb::object order_by) {
       std::vector<Expr> functions;
@@ -455,7 +468,7 @@ void Bind(nb::module_& module) {
       if (nb::isinstance<nb::str>(order_by) || nb::isinstance<SortKey>(order_by)) add_key(order_by);
       else if (!order_by.is_none()) for (auto key : nb::iter(order_by)) add_key(key);
       return std::make_unique<PyQuery>(self.value->Window(ColumnNames(partition_by),
-          std::move(keys), std::move(functions)), self.session);
+          std::move(keys), std::move(functions)), self.session, self.sources);
     }, "expressions"_a, nb::kw_only(), "partition_by"_a = nb::none(), "order_by"_a = nb::none(),
        "Append named window functions over a partition and optional ordering.")
     .def("sort", [](const PyQuery& self, nb::args names, nb::object descending, bool nulls_first) {
@@ -477,7 +490,7 @@ void Bind(nb::module_& module) {
           keys[i].descending = direction == Py_True;
         }
       }
-      return std::make_unique<PyQuery>(self.value->Sort(std::move(keys)), self.session);
+      return std::make_unique<PyQuery>(self.value->Sort(std::move(keys)), self.session, self.sources);
     }, "by"_a, nb::kw_only(), "descending"_a = false, "nulls_first"_a = false,
        "Stable sort by column names. A sequence of directions must match the keys.\nConsumes all input before output. Sort state and engine-owned buffers must fit the query budget; no spilling.")
     .def("explain", [](const PyQuery& self) { return self.value->Explain(); },
@@ -510,37 +523,42 @@ void Bind(nb::module_& module) {
     .def("collect", [](const PyQuery& self, nb::handle memory, nb::handle contexts) {
       CheckSignals(); const auto options = Options(memory, contexts);
       auto collection = [&] { WithoutGil unlock; return detail::QueryAccess::StartCollect(*self.value, options); }();
-      return Wait(collection, [&] { return collection.Finish(); });
+      return PyResult{{self.sources}, Wait(collection, [&] { return collection.Finish(); })};
     }, nb::kw_only(), "memory_limit"_a = nb::none(), "max_contexts"_a = nb::none(),
        "Execute and retain a Result. Complete output must fit the query working budget.\nmemory_limit overrides the session default; max_contexts is a positive CPU-context cap.\nUse stream() when the output would not fit. Python waits are interruptible.")
     .def("stream", [](const PyQuery& self, nb::handle memory, nb::handle contexts) {
       CheckSignals(); const auto options = Options(memory, contexts);
-      WithoutGil unlock;
-      return std::make_unique<PyStream>(self.value->Stream(options), self.session);
+      auto stream = [&] { WithoutGil unlock; return self.value->Stream(options); }();
+      return std::make_unique<PyStream>(std::move(stream), self.session, self.sources);
     }, nb::kw_only(), "memory_limit"_a = nb::none(), "max_contexts"_a = nb::none(),
        "Start bounded batch production. Iterate the single cursor or export it through Arrow.\nRetaining delivered batches does not block later pulls. Close or use a with block.\nmemory_limit and max_contexts have the same meaning as in collect().");
   auto query_type = module.attr("Query");
   query_type.attr("write_parquet") = query_type.attr("sink_parquet");
-  nb::class_<PyGroupedQuery>(module, "GroupedQuery", "Grouped query builder; agg binds its reductions and returns a Query.")
+  nb::class_<PyGroupedQuery>(module, "GroupedQuery", nb::type_slots(Sources::Slots<PyGroupedQuery>()), "Grouped query builder; agg binds its reductions and returns a Query.")
     .def("agg", [](const PyGroupedQuery& self, nb::args expressions) {
       std::vector<Expr> aggregates; aggregates.reserve(expressions.size());
       for (nb::handle expression : expressions) aggregates.push_back(Expression(expression));
-      return std::make_unique<PyQuery>(self.query.value->GroupBy(self.keys, std::move(aggregates)), self.query.session);
+      return std::make_unique<PyQuery>(self.query.GroupBy(self.keys, std::move(aggregates)), self.session, self.sources);
     }, "Aggregate sum/count/count_rows expressions. No arguments returns distinct keys.");
-  nb::class_<Table>(module, "Result", "Immutable retained table. Batch iterators and Arrow stream exports are independent and repeatable.\nThe result and its batches remain usable after session/runtime close.")
-    .def_prop_ro("num_rows", &Table::num_rows)
-    .def_prop_ro("schema", &Table::schema, nb::rv_policy::copy)
-    .def("iter_batches", [](const Table& self) {
-      const auto batches = self.batches();
-      return nb::make_iterator<nb::rv_policy::copy>(nb::type<Table>(), "_BatchIterator",
-                                                   batches.begin(), batches.end());
-    }, nb::keep_alive<0, 1>(), "Iterate immutable batches from the beginning. The iterator retains this result;\neach returned batch owns its storage independently.")
+  nb::class_<PyResult>(module, "Result", nb::type_slots(Sources::Slots<PyResult>()), "Immutable retained table. Batch iterators and Arrow stream exports are independent and repeatable.\nThe result and its batches remain usable after session/runtime close.")
+    .def_prop_ro("num_rows", [](const PyResult& self) { return self.value.num_rows(); })
+    .def_prop_ro("schema", [](const PyResult& self) { return self.value.schema(); })
+    .def("iter_batches", [](const PyResult& self) {
+      return PyBatchIterator{{self.sources}, self.value};
+    }, "Iterate immutable batches from the beginning. The iterator retains this result;\neach returned batch owns its storage independently.")
     .def("__arrow_c_stream__", ExportResult, "requested_schema"_a = nb::none());
-  nb::class_<Batch>(module, "Batch", "Immutable batch with schema, row count and Arrow C Data export. Retains its own storage.")
-    .def_prop_ro("num_rows", &Batch::num_rows)
-    .def_prop_ro("schema", &Batch::schema, nb::rv_policy::copy)
+  nb::class_<PyBatchIterator>(module, "_BatchIterator", nb::type_slots(Sources::Slots<PyBatchIterator>()))
+    .def("__iter__", [](PyBatchIterator& self) -> PyBatchIterator& { return self; }, nb::rv_policy::reference_internal)
+    .def("__next__", [](PyBatchIterator& self) {
+      auto batches = self.value.batches();
+      if (self.index == batches.size()) throw nb::stop_iteration();
+      return PyBatch{{self.sources}, batches[self.index++]};
+    });
+  nb::class_<PyBatch>(module, "Batch", nb::type_slots(Sources::Slots<PyBatch>()), "Immutable batch with schema, row count and Arrow C Data export. Retains its own storage.")
+    .def_prop_ro("num_rows", [](const PyBatch& self) { return self.value.num_rows(); })
+    .def_prop_ro("schema", [](const PyBatch& self) { return self.value.schema(); })
     .def("__arrow_c_array__", ExportBatch, "requested_schema"_a = nb::none());
-  nb::class_<PyStream>(module, "Stream", "Single-consumer batch cursor. Close or use a with block to cancel/drain unfinished work.\nArrow stream export transfers the cursor; retained batches remain valid.")
+  nb::class_<PyStream>(module, "Stream", nb::type_slots(Sources::Slots<PyStream>()), "Single-consumer batch cursor. Close or use a with block to cancel/drain unfinished work.\nArrow stream export transfers the cursor; retained batches remain valid.")
     .def_prop_ro("schema", [](PyStream& self) -> Schema {
       Busy busy(self);
       return self.value->schema();
@@ -550,7 +568,7 @@ void Bind(nb::module_& module) {
       Busy busy(self);
       auto batch = Wait(*self.value, [&] { return self.value->Next(); });
       if (!batch) throw nb::stop_iteration();
-      return *batch;
+      return PyBatch{{self.sources}, *batch};
     })
     .def("close", Close)
     .def("__enter__", [](PyStream& self) -> PyStream& { return self; }, nb::rv_policy::reference_internal)

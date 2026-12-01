@@ -14,6 +14,20 @@ struct PythonOwner {
   ~PythonOwner() { nb::gil_scoped_acquire lock; Py_DECREF(object); }
   PyObject* object;
 };
+// Foreign buffers share one Python reference. All Python plans and results derived
+// from this import visit the same node, even when just one of them remains live.
+struct ProducerEdge { std::weak_ptr<PythonOwner> owner; };
+int VisitProducer(PyObject* self, visitproc visit, void* arg) {
+  Py_VISIT(Py_TYPE(self));
+  if (nb::inst_ready(self)) {
+    if (auto owner = nb::inst_ptr<ProducerEdge>(self)->owner.lock())
+      Py_VISIT(owner->object);
+  }
+  return 0;
+}
+PyType_Slot producer_slots[] = {
+    {Py_tp_traverse, reinterpret_cast<void*>(VisitProducer)},
+    {0, nullptr}};
 // Only the root is replaced; its foreign release callback still sees the exact
 // struct it exported. The root also retains the Python producer.
 template <class T> struct ForeignOwner {
@@ -36,6 +50,11 @@ void WrapForeign(T* value, const std::shared_ptr<PythonOwner>& producer) {
   state->original = *value;
   value->release = ForeignOwner<T>::Free;
   value->private_data = holder.release();
+}
+// A C Data consumer may move a child array out of the exported batch.
+void RetainExportSources(ArrowArray* array, const std::shared_ptr<PythonOwner>& sources) {
+  for (int64_t i = 0; i < array->n_children; ++i) WrapForeign(array->children[i], sources);
+  WrapForeign(array, sources);
 }
 template <class T> T* CapsulePointer(nb::handle capsule, const char* name) {
   auto* value = static_cast<T*>(PyCapsule_GetPointer(capsule.ptr(), name));
@@ -137,6 +156,7 @@ class PythonSource final : public BatchSource {
 struct CursorOwner {
   Owned<ArrowArrayStream> inner;
   std::shared_ptr<Session> session;
+  std::shared_ptr<PythonOwner> sources;
   static CursorOwner& Get(ArrowArrayStream* stream) { return *static_cast<CursorOwner*>(stream->private_data); }
   static int Schema(ArrowArrayStream* stream, ArrowSchema* out) noexcept {
     WithoutGil unlock; auto& inner = Get(stream).inner.value;
@@ -144,7 +164,12 @@ struct CursorOwner {
   }
   static int Next(ArrowArrayStream* stream, ArrowArray* out) noexcept {
     WithoutGil unlock; auto& inner = Get(stream).inner.value;
-    return inner.get_next(&inner, out);
+    auto code = inner.get_next(&inner, out);
+    if (!code && out->release && Get(stream).sources) {
+      try { RetainExportSources(out, Get(stream).sources); }
+      catch (const std::bad_alloc&) { Release(out); return ENOMEM; }
+    }
+    return code;
   }
   static const char* Error(ArrowArrayStream* stream) noexcept {
     auto& inner = Get(stream).inner.value; return inner.get_last_error(&inner);
@@ -159,17 +184,27 @@ struct CursorOwner {
     stream->private_data = nullptr;
   }
 };
+void PublishStream(ArrowArrayStream* out, std::unique_ptr<CursorOwner> state) {
+  *out = {CursorOwner::Schema, CursorOwner::Next, CursorOwner::Error, CursorOwner::Free, state.release()};
+}
 }  // namespace
 
+void BindArrowOwner(nb::module_& module) {
+  nb::class_<ProducerEdge>(module, "_ArrowProducer", nb::type_slots(producer_slots));
+}
+
 std::unique_ptr<PyQuery> FromArrow(PySession& session, nb::handle input) {
-  if (nb::isinstance<Table>(input)) {
-    return std::make_unique<PyQuery>(session.value->FromTable(nb::cast<Table>(input)), session.value);
+  if (nb::isinstance<PyResult>(input)) {
+    auto& result = nb::cast<PyResult&>(input);
+    return std::make_unique<PyQuery>(session.value->FromTable(result.value), session.value, result.sources);
   }
-  if (nb::isinstance<Batch>(input)) {
-    auto batch = nb::cast<Batch>(input);
-    return std::make_unique<PyQuery>(session.value->FromTable(Table::FromBatches(batch.schema(), {batch})), session.value);
+  if (nb::isinstance<PyBatch>(input)) {
+    auto& batch = nb::cast<PyBatch&>(input);
+    auto table = Table::FromBatches(batch.value.schema(), {batch.value});
+    return std::make_unique<PyQuery>(session.value->FromTable(std::move(table)), session.value, batch.sources);
   }
   auto producer = std::make_shared<PythonOwner>(input);
+  auto edge = nb::cast(ProducerEdge{producer});
   if (nb::hasattr(input, "__arrow_c_array__")) {
     nb::object pair = input.attr("__arrow_c_array__")();
     if (!PyTuple_Check(pair.ptr()) || PyTuple_GET_SIZE(pair.ptr()) != 2) {
@@ -189,7 +224,7 @@ std::unique_ptr<PyQuery> FromArrow(PySession& session, nb::handle input) {
     auto batch = ImportArray(schema, &wrapped.value);
     pending->original = *array;
     array->release = nullptr;
-    return std::make_unique<PyQuery>(session.value->FromTable(Table::FromBatches(batch.schema(), {batch})), session.value);
+    return std::make_unique<PyQuery>(session.value->FromTable(Table::FromBatches(batch.schema(), {batch})), session.value, std::move(edge));
   }
   if (nb::hasattr(input, "__arrow_c_stream__")) {
     nb::object capsule = input.attr("__arrow_c_stream__")();
@@ -206,21 +241,31 @@ std::unique_ptr<PyQuery> FromArrow(PySession& session, nb::handle input) {
     catch (...) { error->Rethrow(); throw; }
     pending->owns = true;
     stream->release = nullptr;
-    return std::make_unique<PyQuery>(session.value->FromSource(std::move(source)), session.value);
+    return std::make_unique<PyQuery>(session.value->FromSource(std::move(source)), session.value, std::move(edge));
   }
   throw nb::type_error("input must implement __arrow_c_array__ or __arrow_c_stream__");
 }
-nb::object ExportBatch(const Batch& batch, nb::handle requested_schema) {
+nb::object ExportBatch(const PyBatch& batch, nb::handle requested_schema) {
   CheckRequested(requested_schema);
   auto schema = NewCapsule<ArrowSchema>();
   auto array = NewCapsule<ArrowArray>();
-  ExportArray(batch, OutputPointer<ArrowSchema>(schema), OutputPointer<ArrowArray>(array));
+  auto* out = OutputPointer<ArrowArray>(array);
+  ExportArray(batch.value, OutputPointer<ArrowSchema>(schema), out);
+  if (batch.sources.is_valid()) RetainExportSources(out, std::make_shared<PythonOwner>(batch.sources));
   return nb::make_tuple(schema, array);
 }
-nb::object ExportResult(const Table& result, nb::handle requested_schema) {
+nb::object ExportResult(const PyResult& result, nb::handle requested_schema) {
   CheckRequested(requested_schema);
   auto capsule = NewCapsule<ArrowArrayStream>();
-  ExportTable(result, OutputPointer<ArrowArrayStream>(capsule));
+  auto* out = OutputPointer<ArrowArrayStream>(capsule);
+  if (result.sources.is_valid()) {
+    auto state = std::make_unique<CursorOwner>();
+    state->sources = std::make_shared<PythonOwner>(result.sources);
+    ExportTable(result.value, &state->inner.value);
+    PublishStream(out, std::move(state));
+  } else {
+    ExportTable(result.value, out);
+  }
   return capsule;
 }
 nb::object ExportCursor(PyStream& stream, nb::handle requested_schema) {
@@ -229,12 +274,14 @@ nb::object ExportCursor(PyStream& stream, nb::handle requested_schema) {
   auto capsule = NewCapsule<ArrowArrayStream>();
   auto state = std::make_unique<CursorOwner>();
   state->session = stream.session;
+  if (stream.sources.is_valid()) state->sources = std::make_shared<PythonOwner>(stream.sources);
   {
     WithoutGil unlock;
     ExportStream(std::move(*stream.value), &state->inner.value);
     stream.value.reset(); stream.session.reset();
   }
-  *OutputPointer<ArrowArrayStream>(capsule) = {CursorOwner::Schema, CursorOwner::Next, CursorOwner::Error, CursorOwner::Free, state.release()};
+  PublishStream(OutputPointer<ArrowArrayStream>(capsule), std::move(state));
+  stream.sources.reset();
   return capsule;
 }
 }  // namespace quixote::python

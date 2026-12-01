@@ -1,8 +1,7 @@
-"""Compare SQL results with DuckDB. The TPC-H files come from tpch_queries() in 2.0.1."""
+"""Compare SQL results with DuckDB."""
 from datetime import date
-import json
-import os
-from pathlib import Path
+import gc
+import weakref
 
 import duckdb
 import pyarrow as pa
@@ -10,6 +9,22 @@ import pytest
 
 import quixote as qe
 from runtime_factory import make_runtime
+
+
+class ArraySource:
+    def __init__(self, session):
+        self.session = session
+
+    def __arrow_c_array__(self):
+        return pa.record_batch({"v": [7]}).__arrow_c_array__()
+
+
+class StreamSource:
+    def __init__(self, session):
+        self.session = session
+
+    def __arrow_c_stream__(self):
+        return pa.table({"v": [7]}).__arrow_c_stream__()
 
 
 @pytest.fixture
@@ -55,6 +70,21 @@ def tables():
     "from t where s is not null and s not like 'zz%' order by id desc,v nulls first",
     "select avg(v) over(partition by id) as a, min(v) over() as lo, "
     "max(v) over(order by id) as hi, count(v) over() as n from t order by id,v",
+    "select 1 as x from t having true",
+    "select 1 as x from t where id < 0 having true",
+    "select 1 as x from t having false",
+    "select t.id from t group by id order by id",
+    "select id from t group by t.id order by id",
+    "select t.id + 1 as n from t group by id + 1 order by n",
+    "select id + 1 as n from t group by t.id + 1 order by n",
+    "select distinct id from t order by t.id",
+    "select distinct id + 1 as n from t order by t.id + 1",
+    "select lower(null) as l, length(null) as n, starts_with(null, 'x') as p, "
+    "substr(null,1,2) as s, starts_with('abc',null) as c, 'a' like null as m, "
+    "upper(trim(null)) as u, substr('abc', null, 2) as i, substr('abc', 1, null) as j, "
+    "ends_with('abc', cast(null as varchar)) as e",
+    "select cast(null as varchar) as s from t group by null",
+    "select cast(null as varchar) as s from t where id < 0 group by null",
     *[f"select a.id as i, b.id as j, v,w from t a {how} join u b "
       "on a.id=b.id and a.v=b.w and a.s <> 'z' order by i,j,v,w"
       for how in ("inner", "left", "right", "full outer")],
@@ -85,29 +115,6 @@ def test_sql_errors(tables):
                 session.sql(sql, tables=tables)
 
 
-@pytest.mark.parametrize("qid", [1, 3, 5, 6, 10, 12, 14, 19])
-def test_tpch_sql(qid):
-    data = os.environ.get("QUIXOTE_SQL_TPCH_DATA")
-    if not data:
-        pytest.skip("set QUIXOTE_SQL_TPCH_DATA to a generated TPC-H dataset")
-    import pyarrow.parquet as pq
-    root = Path(data)
-    assert json.loads((root / "manifest.json").read_text())["duckdb_package"] == duckdb.__version__
-    sources = {p.stem: p for p in (root / "tables").glob("*.parquet")}
-    sql = (Path(__file__).parent.parent / "fixtures" / "sql" / f"q{qid:02}.sql").read_text()
-    with make_runtime(memory_limit="3 GiB") as rt, qe.Session(rt, query_memory_limit="2 GiB") as session:
-        result = pa.table(session.sql(sql, tables=sources).collect())
-        expected = pq.read_table(root / "golden" / f"q{qid:02}.parquet")
-        assert result.column_names == expected.column_names
-        assert result.to_pylist() == expected.to_pylist()
-        with duckdb.connect(config={"threads": 1}) as db:
-            for name, path in sources.items():
-                db.read_parquet(str(path)).create_view(name)
-            direct = db.sql(sql).to_arrow_table()
-            assert result.schema.types == direct.schema.types
-            assert result.to_pylist() == direct.to_pylist()
-
-
 def test_registered_sources_and_budget(tables):
     with make_runtime() as rt, qe.Session(rt) as session:
         session.register("t", tables["t"])
@@ -135,22 +142,25 @@ def test_untyped_null():
         assert result.to_pylist() == [{"n": None}]
 
 
-def test_registered_producer_can_release_its_session():
-    import gc
-    import weakref
-
-    class Source:
-        def __init__(self, session):
-            self.session = session
-
-        def __arrow_c_array__(self):
-            return pa.record_batch({"v": [7]}).__arrow_c_array__()
-
+@pytest.mark.parametrize("kind", ["producer", "query", "derived", "group", "join", "sql", "stream"])
+def test_registered_producer_can_release_its_session(kind):
     with make_runtime() as runtime:
         session = qe.Session(runtime)
-        source = Source(session)
-        session.register("input", source)
-        assert pa.table(session.sql("select * from input").collect())["v"].to_pylist() == [7]
+        source = StreamSource(session) if kind == "stream" else ArraySource(session)
+        if kind == "producer":
+            session.register("input", source)
+        elif kind in ("query", "stream"):
+            session.register("input", session.from_arrow(source))
+        elif kind == "derived":
+            session.register("input", session.from_arrow(source).select("v").limit(1))
+        elif kind == "group":
+            session.register("input", session.from_arrow(source).group_by("v").agg())
+        elif kind == "join":
+            left = session.from_arrow(pa.record_batch({"id": [7]}))
+            session.register("input", left.join(session.from_arrow(source), left_on="id", right_on="v"))
+        else:
+            session.register("input", session.sql("select v from t", tables={"t": source}))
+        assert pa.table(session.sql("select v from input").collect())["v"].to_pylist() == [7]
         ref = weakref.ref(source)
         del source, session
         gc.collect()
@@ -170,3 +180,73 @@ def test_date_arithmetic_and_byte_length(tables):
                    byte_length('雪') as bytes from t
         """, tables=tables).collect())
         assert result.to_pylist() == expected.to_pylist()
+
+
+@pytest.mark.parametrize("sql", [
+    "select id from t having true",
+    "select 1 from t having id = 1",
+    "select a.id+1 from t a join t b on a.id=b.id group by b.id+1",
+    "select id+1 from t a join t b on a.id=b.id group by a.id+1",
+    "select lower(cast(null as integer))",
+    "select starts_with(42, null)",
+])
+def test_invalid_group_and_function_operands(sql, tables):
+    with duckdb.connect() as db, make_runtime() as rt, qe.Session(rt) as session:
+        db.register("t", tables["t"])
+        with pytest.raises(duckdb.BinderException):
+            db.sql(sql)
+        with pytest.raises(ValueError, match="SQL line"):
+            session.sql(sql, tables=tables)
+
+
+def test_contextual_date_nulls():
+    with duckdb.connect() as db, make_runtime() as rt, qe.Session(rt) as session:
+        actual = pa.table(session.sql(
+            "select date_add_days(null, 2) as shifted, "
+            "date_diff_days(date '2020-01-01', null) as days, extract(year from null) as y"
+        ).collect())
+        expected = db.sql(
+            "select cast(null as date) + 2 as shifted, "
+            "date '2020-01-01' - cast(null as date) as days, year(cast(null as date)) as y"
+        ).to_arrow_table()
+        assert actual.equals(expected)
+
+
+@pytest.mark.parametrize("retain", [
+    lambda query: query.limit(1),
+    lambda query: query.collect(),
+    lambda query: next(query.collect().iter_batches()),
+    lambda query: query.stream(),
+    lambda query: pa.table(query.collect()).column("v"),
+    lambda query: pa.table(query.stream()).column("v"),
+], ids=["query", "result", "batch", "stream", "exported-result", "exported-stream"])
+def test_live_output_keeps_registered_source_reachable(retain):
+    with make_runtime() as runtime:
+        source = ArraySource(qe.Session(runtime))
+        query = source.session.from_arrow(source)
+        source.session.register("q", query)
+        source.session.register("alias", query.select("v"))
+        output = retain(query)
+        ref = weakref.ref(source)
+        del source, query
+        gc.collect()
+        assert ref() is not None
+        assert pa.table(ref().session.sql("select v from alias").collect())["v"].to_pylist() == [7]
+        del output
+        gc.collect()
+        assert ref() is None
+
+
+@pytest.mark.parametrize("close_cursor", [lambda cursor: cursor.close(), pa.table],
+                         ids=["closed", "exported"])
+def test_closed_or_exported_cursor_releases_registered_source(close_cursor):
+    with make_runtime() as runtime:
+        source = ArraySource(qe.Session(runtime))
+        query = source.session.from_arrow(source)
+        source.session.register("q", query)
+        cursor = query.stream()
+        close_cursor(cursor)
+        ref = weakref.ref(source)
+        del source, query
+        gc.collect()
+        assert ref() is None

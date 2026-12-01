@@ -105,14 +105,12 @@ bool Aggregate(const E& e) {
          (e.text == "sum" || e.text == "avg" || e.text == "min" || e.text == "max" ||
           e.text == "count");
 }
-bool Same(const E& a, const E& b) {
+bool Same(const Scope& scope, const E& a, const E& b) {
   if (a.kind != b.kind || a.window || b.window || a.args.size() != b.args.size()) return false;
-  if (a.kind == Kind::Column) {
-    if (Fold(a.text) != Fold(b.text) || Fold(a.qualifier) != Fold(b.qualifier)) return false;
-  } else if (a.text != b.text)
-    return false;
+  if (a.kind == Kind::Column) return &Resolve(scope, a) == &Resolve(scope, b);
+  if (a.text != b.text) return false;
   for (size_t i = 0; i < a.args.size(); ++i)
-    if (!Same(a.args[i], b.args[i])) return false;
+    if (!Same(scope, a.args[i], b.args[i])) return false;
   return true;
 }
 struct Replacement {
@@ -136,19 +134,21 @@ Expr Null(Type type) {
 }
 class Binder {
  public:
-  Binder(const Scope& scope, const Schema& schema, const std::vector<Replacement>& replacements)
-      : scope_(scope), input_(detail::BindInput(schema)), replacements_(replacements) {}
+  Binder(const Scope& scope, const Schema& schema, const std::vector<Replacement>& replacements,
+         bool grouped = false)
+      : scope_(scope), input_(detail::BindInput(schema)), replacements_(replacements), grouped_(grouped) {}
   Expr Bind(const E& e, Type null_type = Type::Int32) const {
-    for (auto& r : replacements_) {
-      if (&e == r.expr || Same(e, *r.expr)) return Col(r.name);
-      if (e.kind == Kind::Column && r.expr->kind == Kind::Column &&
-          Resolve(scope_, e).physical == Resolve(scope_, *r.expr).physical)
-        return Col(r.name);
-    }
+    // An untyped NULL takes its type from each use, even when it is also a group key.
+    if (e.kind != Kind::Null)
+      for (auto& r : replacements_)
+        if (&e == r.expr || Same(scope_, e, *r.expr)) return Col(r.name);
     if (e.window) Fail(e.pos, "window function is not allowed here");
     switch (e.kind) {
-      case Kind::Column:
-        return Col(Resolve(scope_, e).physical);
+      case Kind::Column: {
+        const auto& col = Resolve(scope_, e);
+        if (grouped_) Fail(e.pos, "column " + col.name + " must appear in GROUP BY or an aggregate");
+        return Col(col.physical);
+      }
       case Kind::Star:
         Fail(e.pos, "unexpected *");
       case Kind::Number:
@@ -272,14 +272,15 @@ class Binder {
     }
     if (f == "date_add_days" || f == "date_diff_days") {
       Arity(e, 2, 2);
-      auto x = Bind(e.args[0]);
-      auto y = Bind(e.args[1]);
+      auto x = Bind(e.args[0], Type::Date32);
+      auto y = Bind(e.args[1], f == "date_add_days" ? Type::Int32 : Type::Date32);
       return f == "date_add_days" ? x.DateAddDays(y) : x.DateDiffDays(y);
     }
     if (f == "starts_with" || f == "ends_with" || f == "contains") {
       Arity(e, 2, 2);
+      auto x = Bind(e.args[0], Type::Utf8);
+      if (IsNullPattern(e.args[1])) return NullPattern(x);
       if (e.args[1].kind != Kind::String) Fail(e.pos, "expected literal string pattern");
-      auto x = Bind(e.args[0]);
       auto& pattern = e.args[1].text;
       return f == "contains"      ? x.Contains(pattern)
              : f == "starts_with" ? x.StartsWith(pattern)
@@ -287,11 +288,20 @@ class Binder {
     }
     if (f == "substring" || f == "substr") {
       Arity(e, 2, 3);
-      return Bind(e.args[0]).Substr(Integer(e.args[1]),
-                                    e.args.size() == 3 ? Integer(e.args[2]) : INT32_MAX);
+      auto x = Bind(e.args[0], Type::Utf8);
+      bool null_start = e.args[1].kind == Kind::Null;
+      bool null_length = e.args.size() == 3 && e.args[2].kind == Kind::Null;
+      auto start = null_start ? 1 : Integer(e.args[1]);
+      auto length = e.args.size() == 2 || null_length ? INT32_MAX : Integer(e.args[2]);
+      if (null_start || null_length) {
+        detail::BindSelect(input_, {x.Substr(start, length)});
+        return Null(Type::Utf8);
+      }
+      return x.Substr(start, length);
     }
     Arity(e, 1, 1);
-    auto x = Bind(e.args[0]);
+    bool date_part = f == "year" || f == "month" || f == "day";
+    auto x = Bind(e.args[0], date_part ? Type::Date32 : Type::Utf8);
     if (f == "year") return x.Year();
     if (f == "month") return x.Month().Cast(Type::Int64);
     if (f == "day") return x.Day().Cast(Type::Int64);
@@ -306,6 +316,15 @@ class Binder {
   }
 
  private:
+  static bool IsNullPattern(const E& e) {
+    return e.kind == Kind::Null ||
+           (e.kind == Kind::Cast && e.args[0].kind == Kind::Null && CastType(e) == Type::Utf8);
+  }
+  Expr NullPattern(const Expr& value) const {
+    // Pattern kernels take a literal. Validate the other operand before folding NULL.
+    detail::BindSelect(input_, {value.Like("")});
+    return Null(Type::Boolean);
+  }
   Expr Binary(const E& e) const {
     auto& op = e.text;
     const E &a = e.args[0], &b = e.args[1];
@@ -315,8 +334,10 @@ class Binder {
     }
     if (op == "||") return Bind(a, Type::Utf8).Concat(Bind(b, Type::Utf8));
     if (op == "like") {
+      auto x = Bind(a, Type::Utf8);
+      if (IsNullPattern(b)) return NullPattern(x);
       if (b.kind != Kind::String) Fail(b.pos, "expected literal LIKE pattern");
-      return Bind(a, Type::Utf8).Like(b.text);
+      return x.Like(b.text);
     }
     if (op == "in") {
       auto probe = Get(a);
@@ -391,6 +412,7 @@ class Binder {
   const Scope& scope_;
   detail::BoundPlan input_;
   const std::vector<Replacement>& replacements_;
+  bool grouped_;
 };
 
 void SplitAnd(const E& e, std::vector<const E*>& terms) {
@@ -661,7 +683,7 @@ struct Planner {
       if (e.window) windows.push_back(&e);
       if (!Aggregate(e)) return true;
       for (auto& r : replacements)
-        if (Same(e, *r.expr)) return false;
+        if (Same(scope, e, *r.expr)) return false;
       auto name = Fresh();
       aggregates.push_back(source.Function(e, false).Alias(name));
       replacements.push_back({&e, name});
@@ -670,10 +692,13 @@ struct Planner {
     for (auto& i : items) Walk(i.expr, discover);
     if (s.having) Walk(*s.having, discover);
     for (auto& o : s.order) Walk(o.expr, discover);
+    if (s.having && keys.empty() && aggregates.empty())
+      aggregates.push_back(CountRows().Alias(Fresh()));
     if (!keys.empty())
       q = Group(q, keys, aggregates);
     else if (!aggregates.empty())
       q = q.Select(aggregates);
+    bool grouped = !keys.empty() || !aggregates.empty();
     if (s.having) {
       auto expanded = *s.having;
       auto expand = [&](auto&& self, E& e) -> void {
@@ -687,10 +712,10 @@ struct Planner {
         for (auto& arg : e.args) self(self, arg);
       };
       expand(expand, expanded);
-      q = q.Filter(Binder(scope, q.schema(), replacements).Bind(expanded, Type::Boolean));
+      q = q.Filter(Binder(scope, q.schema(), replacements, grouped).Bind(expanded, Type::Boolean));
     }
     for (auto e : windows) {
-      Binder binder(scope, q.schema(), replacements);
+      Binder binder(scope, q.schema(), replacements, grouped);
       std::vector<std::string> parts;
       std::vector<SortKey> order;
       std::vector<Expr> project;
@@ -708,7 +733,7 @@ struct Planner {
       q = q.Select(project).Window(parts, order, {fn});
       replacements.push_back({e, name});
     }
-    Binder binder(scope, q.schema(), replacements);
+    Binder binder(scope, q.schema(), replacements, grouped);
     std::vector<Expr> project, output, distinct;
     std::vector<std::string> names;
     std::set<std::string> used;
@@ -729,7 +754,7 @@ struct Planner {
     for (auto& o : s.order) {
       const auto& key = output_ref(o.expr, true);
       size_t i = 0;
-      while (i < items.size() && &items[i].expr != &key && !Same(items[i].expr, key)) ++i;
+      while (i < items.size() && &items[i].expr != &key && !Same(scope, items[i].expr, key)) ++i;
       std::string field;
       if (i < items.size())
         field = names[i];

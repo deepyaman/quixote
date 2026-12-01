@@ -11,6 +11,12 @@ int main() {
   auto query = session.Sql("SELECT count(*) AS n FROM items", {{"items", empty}});
   CHECK(query.schema().fields.at(0).name == "n");
   CHECK(query.Filter(Col("n").Equal(Lit(int64_t{0}))).Collect().num_rows() == 1);
+  auto implicit = session.Sql("SELECT 1 AS x FROM items HAVING TRUE", {{"items", empty}});
+  CHECK(implicit.Collect().num_rows() == 1);
+  auto grouped = session.Sql("SELECT CAST(NULL AS VARCHAR) AS s FROM items GROUP BY NULL",
+                             {{"items", empty}});
+  CHECK(grouped.schema().fields.at(0).type == Type::Utf8);
+  CHECK(grouped.Collect().num_rows() == 0);
   auto cte = session.Sql(
       "WITH items AS (SELECT 7 AS x) "
       "SELECT a.x * b.x AS square FROM items a JOIN items b ON a.x=b.x");
