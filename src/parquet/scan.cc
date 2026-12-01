@@ -266,6 +266,19 @@ class Plan final : public ScanPlan {
     total.Add(projection.outputs.size(), 3 * sizeof(std::size_t));
     return total.bytes();
   }
+  bool HasDisjointKeyInteriors(size_t column) const override {
+    const auto type = schema().fields[column].type;
+    if (type != Type::Int32 && type != Type::Int64) return false;
+    std::optional<int64_t> previous;
+    for (const auto& group : metadata.groups) {
+      const auto& key = group.columns[column];
+      if (!key.exact_bounds || key.null_count != 0) return false;
+      const auto bounds = IntegerBounds(key, metadata.encodings[column]);
+      if (!bounds || (previous && bounds->first < *previous)) return false;
+      previous = bounds->second;
+    }
+    return true;
+  }
   size_t SampleKeyBounds(size_t column, std::span<int64_t> sample) const override {
     const auto groups = std::min(sample.size() / 2, metadata.groups.size());
     if (groups < 8) return 0;
@@ -669,7 +682,8 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
       prefix = SelectScanRows(context, count, work);
     if (!deferred) {
       context.row += count;
-      return {ScanStatus::Ready, context.filters, count, group.ordinal + context.row - count};
+      return {ScanStatus::Ready, context.filters, count, group.ordinal + context.row - count, {},
+              context.row == count, context.row == group.rows};
     }
     if (work.fused_reduction && !context.dictionary_filter)
       first_match = FirstRangeMatch(*work.filter_plan, context.filters, count);

@@ -406,6 +406,9 @@ FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std:
       if (ordered && (stats.__isset.min_value || stats.__isset.max_value)) {
         if (stats.__isset.min_value) range.lower = stats.min_value;
         if (stats.__isset.max_value) range.upper = stats.max_value;
+        range.exact_bounds = stats.__isset.min_value && stats.__isset.max_value &&
+            stats.__isset.is_min_value_exact && stats.is_min_value_exact &&
+            stats.__isset.is_max_value_exact && stats.is_max_value_exact;
       } else if (legacy) {
         if (stats.__isset.min) range.lower = stats.min;
         if (stats.__isset.max) range.upper = stats.max;

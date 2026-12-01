@@ -8,6 +8,8 @@
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <functional>
+#include <string_view>
 #include <unistd.h>
 #include <sys/stat.h>
 
@@ -18,11 +20,15 @@ namespace {
   throw EngineError(ErrorCode::IO, std::string("spill ") + action + ": " + error.message());
 }
 
-constexpr uint64_t magic = 0x31505345544f5851ULL;
+constexpr uint64_t magic = 0x32505345544f5851ULL;
 struct FrameHash {
   uint64_t value = 14695981039346656037ULL;
-  void Update(std::span<const std::byte> bytes) {
-    for (auto b : bytes) value = (value ^ std::to_integer<uint8_t>(b)) * 1099511628211ULL;
+  void AddField(std::span<const std::byte> bytes) {
+    if (bytes.empty()) return;
+    // Writer and reader visit logical fields in the same order, regardless
+    // of how staging buffers split their I/O. Files live within one process.
+    const std::string_view field(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    value = (value ^ std::hash<std::string_view>{}(field)) * 1099511628211ULL;
   }
 };
 }  // namespace
@@ -126,7 +132,7 @@ void SpillWriter::Write(SpillFile& file, const Batch& batch, const std::shared_p
     used = 0;
   };
   auto put = [&](std::span<const std::byte> bytes) {
-    hash.Update(bytes);
+    hash.AddField(bytes);
     if (bytes.empty()) return;
     if (bytes.size() > staging.size() - used) flush();
     if (bytes.size() >= staging.size()) file.Append(bytes);
@@ -213,7 +219,7 @@ std::optional<Batch> SpillReader::Next(const SpillFile& file, const Schema& sche
       buffered_size = 0;
       buffered_end = offset_ + bytes.size();
     }
-    hash.Update(bytes);
+    hash.AddField(bytes);
     offset_ += bytes.size();
   };
   auto word = [&] {

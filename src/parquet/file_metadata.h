@@ -13,6 +13,7 @@ struct ColumnRange {
   bool external, encrypted, supported_encoding;
   int64_t null_count = -1;
   std::optional<std::string> lower, upper;
+  bool exact_bounds = false;
   void Validate(int64_t rows, int64_t footer_start) const;
 };
 struct RowGroup {

@@ -545,11 +545,11 @@ void SpilledCountsAndCancellation() {
   for (bool merge : {false, true}) {
     using namespace quixote::detail;
     auto runtime = MakeTestRuntime({1, 1, 8 << 20, path});
-    Session session(runtime, 512 << 10);
+    Session session(runtime, 256 << 10);
     auto input = std::make_shared<MergeInput>(batch);
     auto plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()}));
     auto output = std::make_shared<OutputState>();
-    auto invoke = MakePipeline(std::make_shared<Input>(input), plan, output, false, 2, 512 << 10).invoke;
+    auto invoke = MakePipeline(std::make_shared<Input>(input), plan, output, false, 2, 256 << 10).invoke;
     bool cancelled_during_write = false;
     uint64_t previous = 0;
     size_t child_steps = 0;

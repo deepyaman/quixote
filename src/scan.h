@@ -30,6 +30,7 @@ struct ScanResult {
   uint64_t rows, ordinal;
   // When present the scan has already evaluated all predicates for this slice.
   std::optional<std::span<const uint32_t>> selection{};
+  bool first_in_group = false, last_in_group = false;
 };
 struct ScanOutput {
   std::span<const Column> columns;
@@ -86,6 +87,9 @@ class ScanPlan {
   using PublishRange = std::function<void(QueryState&, int64_t, int64_t)>;
   virtual std::shared_ptr<ScanPlan> ObserveCoveringRange(size_t, size_t, const ScanPlan&, size_t,
                                                         PublishRange) const { return {}; }
+  // Complete row groups belong to one context. When certified for this key,
+  // only their endpoints can also belong to any other row group.
+  virtual bool HasDisjointKeyInteriors(size_t) const { return false; }
   // Distributed endpoints from ordered row groups, for estimating the cost of
   // a second membership check. A scan may decline to supply a sample.
   virtual size_t SampleKeyBounds(size_t, std::span<int64_t>) const { return 0; }

@@ -391,7 +391,7 @@ def test_ordered_decimal_runs_fit_budget(tmp_path):
                    path, store_decimal_as_integer=True, row_group_size=32768)
     with make_runtime(cpu_threads=1) as rt, qe.Session(rt) as session:
         grouped = session.scan_parquet(path).group_by("k").agg(qe.col("v").sum().alias("s"))
-        result = pa.table(grouped.filter(qe.col("s") > Decimal(1)).collect(memory_limit="36 MiB"))
+        result = pa.table(grouped.filter(qe.col("s") > Decimal(1)).collect(memory_limit="12 MiB"))
         assert result.num_rows == 0
         assert rt.stats()["working_live_bytes"] == 0
 
@@ -725,3 +725,89 @@ def test_external_float_sum_keeps_single_context_addition_order(spill_path, scan
             got = pa.table(q.filter(qe.col("k") == 0).stream(memory_limit=limit))
             assert got.to_pylist() == [{"k": 0, "s": 1., "avg": 1. / 3.}]
             assert (rt.stats()["total_spilled_bytes"] > 0) == (directory is not None)
+
+
+@pytest.mark.parametrize("contexts", [1, 4])
+def test_dense_counter_carry_with_nulls(contexts):
+    n = 100_000
+    batch = pa.record_batch({"k": [0, 1] * n, "v": [1, None] * n})
+    table = pa.Table.from_batches([batch] * 3)
+    with make_runtime(cpu_threads=contexts) as rt, qe.Session(rt) as session:
+        counts = session.from_arrow(table).group_by("k").agg(qe.col("v").count())
+        assert rows(pa.table(counts.collect(max_contexts=contexts))) == Counter([(0, 3 * n), (1, 0)])
+
+
+@pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
+@pytest.mark.parametrize("stats", ["exact", "max_inexact", "min_inexact", "no_exact_flags", "missing", "overlap", "null"])
+def test_filtered_group_range_certificate(tmp_path, stats):
+    from decimal import Decimal
+
+    # With the same working budget only certified ranges can drop interior
+    # sums. Re-read the fallback cases with enough memory to check the result.
+    n = 384_000
+    block = 16_000
+    keys = list(range(n))
+    if stats == "overlap":
+        keys[-1] = 123
+    elif stats == "null":
+        keys[-1] = None
+    path = tmp_path / "ranges.parquet"
+    pq.write_table(pa.table({"k": pa.array(keys, pa.int32()),
+                             "v": pa.array([1] * n, pa.decimal128(12, 0))}),
+                   path, row_group_size=block, store_decimal_as_integer=True,
+                   write_statistics=stats != "missing")
+    if stats in {"max_inexact", "min_inexact", "no_exact_flags"}:
+        # In the Thrift compact Statistics struct, fields 5 and 6 are the
+        # little-endian maximum and minimum. Fields 7 and 8 are inline bools.
+        data = path.read_bytes()
+        length = int.from_bytes(data[-8:-4], "little")
+        footer = data[-8 - length:-8]
+        bounds = b"\x28\x04" + struct.pack("<i", block - 1) + b"\x18\x04" + bytes(4)
+        flags = bounds + b"\x11\x11\x00"
+        assert footer.count(flags) == 1
+        exact_flags = {"max_inexact": b"\x12\x11", "min_inexact": b"\x11\x12", "no_exact_flags": b""}[stats]
+        footer = footer.replace(flags, bounds + exact_flags + b"\x00")
+        path.write_bytes(data[:-8 - length] + footer + struct.pack("<I", len(footer)) + data[-4:])
+
+    with make_runtime(cpu_threads=1) as rt, qe.Session(rt) as session:
+        sums = session.scan_parquet(path).group_by("k").agg(qe.col("v").sum().alias("s"))
+        query = sums.filter(qe.col("s") > Decimal(1))
+        if stats != "exact":
+            with pytest.raises(qe.ResourceLimitError):
+                query.collect(memory_limit="6 MiB")
+        result = query.collect(memory_limit="6 MiB" if stats == "exact" else "128 MiB")
+        assert rows(pa.table(result)) == (Counter([(123, 2)]) if stats == "overlap" else Counter())
+
+
+@pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
+@pytest.mark.parametrize("contexts", [1, 4])
+def test_filtered_sum_keeps_shared_boundaries_and_disordered_interiors(tmp_path, contexts):
+    from decimal import Decimal
+
+    # Both 4 and 8 cross a row-group boundary. Within the second range,
+    # the later contribution to 6 changes whether it passes the filter.
+    keys = [1, 2, 3, 4, 4,  4, 6, 7, 6, 8,  8, 9, 10, 11, 12]
+    values = [0, 7, 0, 2, 1,  3, 4, 0, 4, 9,  -8, 0, 0, 0, 0]
+    path = tmp_path / "boundaries.parquet"
+    pq.write_table(pa.table({"k": pa.array(keys, pa.int32()), "v": pa.array(values, pa.decimal128(12, 0))}),
+                   path, row_group_size=5, store_decimal_as_integer=True)
+    with make_runtime(cpu_threads=contexts) as rt, qe.Session(rt) as session:
+        sums = session.scan_parquet(path).group_by("k").agg(qe.col("v").sum().alias("s"))
+        actual = pa.table(sums.filter(qe.col("s") > Decimal(5)).collect(max_contexts=contexts))
+        assert rows(actual) == Counter([(2, 7), (4, 6), (6, 8)])
+
+
+def test_parallel_fixed_key_flush_combines_sources(spill_path):
+    n = 250_000
+    keys = pa.array([i << 32 for i in range(n)], pa.int64())
+    batch = pa.record_batch({"k": keys})
+    table = pa.Table.from_batches([batch] * 4)
+    with qe.Runtime(cpu_threads=4, io_threads=2, spill_directory=spill_path) as rt, qe.Session(rt) as session:
+        grouped = session.from_arrow(table).group_by("k").agg(qe.count_rows().alias("n"))
+        actual = pa.table(grouped.stream(memory_limit="16 MiB", max_contexts=4)).sort_by("k")
+        assert actual["k"].combine_chunks().equals(keys)
+        assert actual["n"].to_pylist() == [4] * n
+        stats = rt.stats()
+        assert stats["peak_working_bytes"] <= 16 * 2**20
+        assert stats["spilled_bytes"] == 0 < stats["total_spilled_bytes"]
+        assert list(spill_path.iterdir()) == []

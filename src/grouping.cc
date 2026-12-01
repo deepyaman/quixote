@@ -11,6 +11,7 @@
 #include <bitset>
 #include <cstring>
 #include <limits>
+#include <utility>
 
 namespace quixote::detail {
 GroupState::GroupState(std::pmr::memory_resource* resource, const BoundPlan& plan,
@@ -27,7 +28,7 @@ GroupState::GroupState(std::pmr::memory_resource* resource, const BoundPlan& pla
       accumulators_(resource),
       hashes_(resource),
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-      slots_(resource), distinct_bits_(resource), dense_counts_(resource), packed_rows_(resource),
+      slots_(resource), distinct_bits_(resource), dense_counts_(resource), count_carries_(resource), packed_rows_(resource),
 #endif
       decimal_indices_(resource),
       decimal_sums_(resource) {
@@ -203,13 +204,13 @@ struct IntegerKeyLanes {
 // for several adjacent matches; its interned ID is reusable within the tile.
 template <size_t N, bool DeferDistinct = false>
 bool MapColumnTuple(GroupState& group, std::span<const Column> input, uint64_t begin,
-                    uint64_t count, Selection selection) {
+                    uint64_t count, Selection selection, size_t row_limit = 0) {
   const auto& exprs = group.plan.keys;
   for (const auto& key : exprs) {
     if (key->op != Op::Column || (!key->type.has_byte_offsets() && key->type != Type::Int32 &&
         key->type != Type::Int64 && key->type != Type::Date32)) return false;
   }
-  constexpr size_t tile = 64;
+  constexpr size_t tile = DeferDistinct ? 256 : 64;
   const PackedLayout layout(N);
   const size_t rows = selection ? selection->size() : count;
   for (size_t first = 0; first < rows; first += tile) {
@@ -262,7 +263,7 @@ bool MapColumnTuple(GroupState& group, std::span<const Column> input, uint64_t b
         for (size_t c = 0; c < N; ++c) hash = HashGroupKey(hash, keys[r][c], valid[r][c]);
         return hash;
       };
-      if (n > 4 && group.size() + n <= 262144) {
+      if (n > 4 && group.size() + n <= row_limit) {
         const auto before = group.size();
         for (; i < 4; ++i) group.FindOrInsert(keys[i], valid[i], hash_row(i));
         if (group.size() - before >= 3 && fits) {
@@ -283,13 +284,13 @@ bool MapColumnTuple(GroupState& group, std::span<const Column> input, uint64_t b
 
 // A fused prefix count eliminates duplicate full tuples in the destination
 // partition. Where most sampled tuples are new, retain the rest of the tile
-// as packed words. Limit deferred rows to 2 MiB per source.
+// as packed words. Bound deferred rows by the context memory allowance.
 bool GroupState::BufferDistinct(std::span<const Column> input, uint64_t begin, uint64_t count,
-                                Selection selection) {
+                                Selection selection, size_t row_limit) {
   if (key_count_ == 2 && plan.keys.front()->type.has_byte_offsets())
-    return MapColumnTuple<2, true>(*this, input, begin, count, selection);
-  if (key_count_ == 3) return MapColumnTuple<3, true>(*this, input, begin, count, selection);
-  if (key_count_ == 4) return MapColumnTuple<4, true>(*this, input, begin, count, selection);
+    return MapColumnTuple<2, true>(*this, input, begin, count, selection, row_limit);
+  if (key_count_ == 3) return MapColumnTuple<3, true>(*this, input, begin, count, selection, row_limit);
+  if (key_count_ == 4) return MapColumnTuple<4, true>(*this, input, begin, count, selection, row_limit);
   return false;
 }
 
@@ -324,10 +325,12 @@ bool GroupState::AccumulateDense(std::span<const Column> input, uint64_t begin, 
     if (distinct_bits_.empty()) {
       const auto base = low & ~int64_t{4095};
       const uint64_t width = uint64_t(high) - uint64_t(base);
-      if (width >= std::min<uint64_t>(1 << 23, rows * 64)) return false;
+      // A Parquet page can sample the whole column domain. Bound its
+      // expansion in bytes as well as by the number of observed rows.
+      if (width / 16384 >= rows) return false;
       const auto words = std::bit_ceil(width / 64 + 1);
-      if (words * (8 + (aggregate_count_ ? 512 : 0)) > byte_limit) return false;
-      distinct_base_ = base;
+      if (words > byte_limit / (8 + (aggregate_count_ ? 64 * sizeof(uint16_t) : 0))) return false;
+      distinct_base_ = low >= 0 && uint64_t(high) / 64 < words ? 0 : base;
       distinct_bits_.resize(words);
       if (aggregate_count_) dense_counts_.resize(words * 64);
     }
@@ -342,10 +345,11 @@ bool GroupState::AccumulateDense(std::span<const Column> input, uint64_t begin, 
         distinct_count_ += (word & bit) == 0;
         word |= bit;
         if constexpr (counts) {
-          if constexpr (nullable)
-            dense_counts_[offset] += bits::GetBit(reinterpret_cast<const uint8_t*>(operand->validity.data()),
-                                                  operand->offset + begin + r);
-          else ++dense_counts_[offset];
+          if constexpr (nullable) {
+            if (!bits::GetBit(reinterpret_cast<const uint8_t*>(operand->validity.data()),
+                              operand->offset + begin + r)) continue;
+          }
+          if (++dense_counts_[offset] == 0) count_carries_[offset] += uint64_t{1} << 16;
         }
       }
     };
@@ -611,6 +615,20 @@ void GroupState::CountPrefixes(const GroupState& distinct, size_t begin) {
   }
 }
 
+// All rows from this source range have arrived. Monotonic compact keys make
+// its interior final. Keep both boundaries for keys split across row groups.
+void GroupState::PruneOrderedRange(size_t begin, const SumFilter& filter) {
+  if (!compact_sums_ || keys_.size() <= begin + 2) return;
+  size_t out = begin + 1;
+  for (size_t i = out; i < keys_.size(); ++i) {
+    if (i + 1 != keys_.size() && !filter.Accepts(OrderedSum(i))) continue;
+    keys_[out] = keys_[i];
+    accumulators_[out++] = accumulators_[i];
+  }
+  keys_.resize(out);
+  accumulators_.resize(out);
+}
+
 void GroupState::ExpandOrderedSums() {
   if (!compact_sums_) return;
   valid_.resize(keys_.size(), 1);
@@ -699,8 +717,21 @@ bool GroupState::AccumulateNarrowSum(std::span<const Column> input, uint64_t beg
 
 void GroupState::MergeDistinctWords(const GroupState& other, size_t begin, size_t count) {
   if (!dense_counts_.empty()) {
-    for (size_t i = begin * 64; i < (begin + count) * 64; ++i)
-      dense_counts_[i] += other.dense_counts_[i];
+    const auto end = (begin + count) * 64;
+    bool carried = false;
+    for (size_t i = begin * 64; i < end; ++i) {
+      const auto addend = other.dense_counts_[i];
+      dense_counts_[i] += addend;
+      carried |= dense_counts_[i] < addend;
+    }
+    // Most ranges fit entirely in the low lanes. Update the sparse high
+    // parts in a second pass so that the common merge can vectorize.
+    if (carried)
+      for (size_t i = begin * 64; i < end; ++i)
+        if (dense_counts_[i] < other.dense_counts_[i]) count_carries_[i] += uint64_t{1} << 16;
+    for (auto it = other.count_carries_.lower_bound(begin * 64);
+         it != other.count_carries_.end() && it->first < end; ++it)
+      count_carries_[it->first] += it->second;
   }
   for (size_t w = begin; w < begin + count; ++w) {
     distinct_count_ += std::popcount(other.distinct_bits_[w] & ~distinct_bits_[w]);
@@ -724,6 +755,7 @@ void VisitDistinct(std::span<const uint64_t> words, int64_t base, Emit emit) {
 void GroupState::MoveBitmapTo(GroupState& empty) {
   empty.distinct_bits_.swap(distinct_bits_);
   empty.dense_counts_.swap(dense_counts_);
+  empty.count_carries_.swap(count_carries_);
   empty.distinct_base_ = distinct_base_;
   empty.distinct_count_ = std::exchange(distinct_count_, 0);
 }
@@ -737,9 +769,10 @@ void GroupState::MaterializeDistinct() {
     keys_.push_back(value);
     hashes_.push_back(HashNumericGroupKey(value, true));
     if (!dense_counts_.empty())
-      accumulators_.push_back({.count = dense_counts_[uint64_t(value) - uint64_t(distinct_base_)]});
+      accumulators_.push_back({.count = DenseCount(uint64_t(value) - uint64_t(distinct_base_))});
   });
-  std::pmr::vector<uint64_t>(resource_).swap(dense_counts_);
+  std::pmr::vector<uint16_t>(resource_).swap(dense_counts_);
+  count_carries_.clear();
   valid_.resize(distinct_count_, 1);
   std::pmr::vector<uint64_t>(resource_).swap(distinct_bits_);
   distinct_count_ = 0;
@@ -761,7 +794,7 @@ Batch GroupState::EmitDistinct(const std::shared_ptr<QueryBudget>& budget, size_
       std::memcpy(values.data() + offset, &narrow, 4);
     }
     if (aggregate_count_) {
-      const auto n = dense_counts_[uint64_t(value) - uint64_t(distinct_base_)];
+      const auto n = DenseCount(uint64_t(value) - uint64_t(distinct_base_));
       std::memcpy(counts.data() + index++ * sizeof(n), &n, sizeof(n));
     }
     offset += width;
@@ -1157,6 +1190,8 @@ size_t GroupState::SpillExtent() const {
 
 Batch GroupState::EncodePartials(const std::shared_ptr<QueryBudget>& budget, size_t& position,
                                  size_t max_rows, size_t byte_target, size_t prefix) const {
+  const bool single_count = aggregate_count_ == 1 &&
+      (plan.values[0]->op == Op::Count || plan.values[0]->op == Op::CountRows);
   auto encode = [&](size_t row, std::byte* destination) -> size_t {
     Record record{destination};
     std::span<const int64_t> keys;
@@ -1169,7 +1204,7 @@ Batch GroupState::EncodePartials(const std::shared_ptr<QueryBudget>& budget, siz
       if (!(distinct_bits_[row / 64] & (uint64_t{1} << (row % 64)))) return 0;
       decoded[0] = static_cast<int64_t>(uint64_t(distinct_base_) + row);
       keys = std::span(decoded).first(1);
-      if (!dense_counts_.empty()) dense.count = dense_counts_[row];
+      if (!dense_counts_.empty()) dense.count = DenseCount(row);
     } else if (compact_sums_) {
       keys = Key(row);
     } else if (row >= hashes_.size()) {
@@ -1198,6 +1233,17 @@ Batch GroupState::EncodePartials(const std::shared_ptr<QueryBudget>& budget, siz
     else for (size_t c = 0; c < aggregate_count_; ++c) {
       auto acc = accumulators_.empty() ? dense : accumulators_[row * aggregate_count_ + c];
       const auto& expr = *plan.values[c];
+      if (single_count && acc.count <= UINT32_MAX) {
+        record.Put(static_cast<uint32_t>(acc.count));
+        continue;
+      }
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+      if (compact_sums_ && acc.count <= UINT32_MAX && std::in_range<int32_t>(OrderedSum(row))) {
+        record.Put(static_cast<uint32_t>(acc.count));
+        record.Put(static_cast<int32_t>(OrderedSum(row)));
+        continue;
+      }
+#endif
       record.Put(acc);
       if (expr.type.has_byte_offsets() && acc.count) record.PutText(extrema[acc.sum]);
       if (WideAggregate(expr)) {
@@ -1260,6 +1306,9 @@ void GroupState::MergePartials(const Batch& batch) {
   const StringColumnView records(Columns(batch)[0]);
   scratch.keys.resize(key_count_);
   scratch.valid.resize(key_count_);
+  const bool single_count = aggregate_count_ == 1 &&
+      (plan.values[0]->op == Op::Count || plan.values[0]->op == Op::CountRows);
+  const bool decimal_sum = aggregate_count_ == 1 && plan.values[0]->op == Op::Sum && decimal_count_;
   for (size_t r = 0; r < batch.num_rows(); ++r) {
     auto record = records.Get(r).value();
     auto key = TakeText(record);
@@ -1283,6 +1332,21 @@ void GroupState::MergePartials(const Batch& batch) {
 #else
     const auto id = FindOrInsert(scratch.keys, scratch.valid, hash);
 #endif
+    // The fixed-size payload distinguishes a narrow partial from an
+    // Accumulator followed by its full decimal limbs. Keys use the same
+    // encoding in both forms so they partition together after promotion.
+    if (key.empty() && single_count && record.size() == sizeof(uint32_t)) {
+      accumulators_[id].count += Take<uint32_t>(record);
+      continue;
+    }
+    if (key.empty() && decimal_sum && record.size() == sizeof(uint32_t) + sizeof(int32_t)) {
+      const auto count = Take<uint32_t>(record);
+      if (count > UINT64_MAX - accumulators_[id].count)
+        throw EngineError(ErrorCode::Invalid, "decimal sum row count overflow");
+      accumulators_[id].count += count;
+      Decimal(id, 0).Add(Take<int32_t>(record));
+      continue;
+    }
     for (size_t c = 0; c < aggregate_count_; ++c) {
       const auto& expr = *plan.values[c];
       auto& acc = partial.accumulators_[c];
@@ -1322,7 +1386,8 @@ void GroupState::Reset() {
   std::pmr::vector<DecimalSum>(resource_).swap(decimal_sums_);
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   std::pmr::vector<GroupHash>(resource_).swap(hashes_);
-  std::pmr::vector<uint64_t>(resource_).swap(dense_counts_);
+  std::pmr::vector<uint16_t>(resource_).swap(dense_counts_);
+  count_carries_.clear();
   distinct_count_ = 0;
   std::pmr::vector<uint64_t>(resource_).swap(packed_rows_);
   compact_sums_ = false;
@@ -1383,8 +1448,7 @@ std::optional<Batch> SumFilter::Reduce(const std::shared_ptr<QueryBudget>& budge
 #endif
     if (!group.Decimal(id, 0).Get(type, value))
       throw EngineError(ErrorCode::Invalid, "decimal sum overflow");
-    const int comparison = (value > constant) - (value < constant);
-    if (!(outcomes & (1u << (1 + comparison)))) continue;
+    if (!Accepts(value)) continue;
     if (matches == selected.size()) {
       if (!compact) return ReduceGroups(budget, resource, group.plan, group, begin, count);
       dense = true;

@@ -17,6 +17,7 @@
 #pragma once
 #include "kernels.h"
 #include <algorithm>
+#include <map>
 #include "group_hash.h"
 #if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
 #include "swiss_table.h"
@@ -54,6 +55,7 @@ struct GroupScratch {
 // Dense payloads are independent of SwissTable slot order.
 // Only the owning execution context mutates this state until final merging.
 struct Vector;
+struct SumFilter;
 class GroupState {
  public:
   GroupState(std::pmr::memory_resource*, const BoundPlan& plan,
@@ -102,7 +104,7 @@ class GroupState {
         (!other.distinct_bits_.empty() && distinct_base_ == other.distinct_base_ &&
          distinct_bits_.size() >= other.distinct_bits_.size()));
   }
-  bool BufferDistinct(std::span<const Column>, uint64_t begin, uint64_t count, Selection);
+  bool BufferDistinct(std::span<const Column>, uint64_t begin, uint64_t count, Selection, size_t row_limit);
   void AppendPacked(std::span<const uint64_t> words) {
     packed_rows_.insert(packed_rows_.end(), words.begin(), words.end());
   }
@@ -112,6 +114,7 @@ class GroupState {
   void CountPrefixes(const GroupState& distinct, size_t begin);
   bool AccumulateNarrowSum(std::span<const Column>, uint64_t begin, uint64_t count, bool filtered);
   void ExpandOrderedSums();
+  void PruneOrderedRange(size_t begin, const SumFilter&);
   bool compact_sums() const { return compact_sums_; }
   int64_t OrderedSum(size_t id) const { return static_cast<int64_t>(accumulators_[id].sum); }
   bool AccumulateDense(std::span<const Column>, uint64_t begin, uint64_t count, Selection, uint64_t byte_limit);
@@ -180,7 +183,15 @@ class GroupState {
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   std::pmr::vector<uint32_t> slots_;
   std::pmr::vector<uint64_t> distinct_bits_;
-  std::pmr::vector<uint64_t> dense_counts_;
+  std::pmr::vector<uint16_t> dense_counts_;
+  // Only keys reaching 65536 contributions need a high part.
+  std::pmr::map<size_t, uint64_t> count_carries_;
+  uint64_t DenseCount(size_t offset) const {
+    const uint64_t low = dense_counts_[offset];
+    if (count_carries_.empty()) return low;
+    const auto it = count_carries_.find(offset);
+    return it == count_carries_.end() ? low : low + it->second;
+  }
   int64_t distinct_base_ = 0;
   size_t distinct_count_ = 0;
   // Deferred distinct tuples follow the indexed rows in Partition and Merge.
@@ -197,6 +208,10 @@ struct SumFilter {
   Int128 constant;
   unsigned outcomes;  // bits for sum less than, equal to, or greater than the constant
 
+  bool Accepts(Int128 value) const {
+    const int comparison = (value > constant) - (value < constant);
+    return outcomes & (1u << (1 + comparison));
+  }
   static std::optional<SumFilter> Bind(const BoundPlan&, const BoundPlan*);
   std::optional<Batch> Reduce(const std::shared_ptr<QueryBudget>&, BudgetResource*,
                               const GroupState&, size_t begin, size_t count) const;
