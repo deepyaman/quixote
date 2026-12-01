@@ -44,6 +44,12 @@ inline uint64_t HashGroupKey(uint64_t previous, int64_t value, bool valid) {
 }
 #endif
 
+// The lookup table stores one 64-bit lane per key. Wider values use local
+// dictionary IDs, translated by value when contexts merge or spill.
+inline bool InternedGroupKey(Type type) {
+  return type.has_byte_offsets() || type.id() == TypeId::Decimal128;
+}
+
 struct GroupScratch {
   explicit GroupScratch(std::pmr::memory_resource* r) : keys(r), valid(r), hashes(r), ids(r) {}
   std::pmr::vector<int64_t> keys;

@@ -51,6 +51,13 @@ void AggregateStages() {
     auto runtime = MakeConsumerRuntime({1, 1, 512 << 10});
     Session session(runtime, 128 << 10);
     auto rows = session.FromTable(Table::FromBatches(input.schema(), {input}));
+    auto unique = rows.UnionAll(rows).Distinct();
+    CHECK(unique.Collect().num_rows() == 3);
+    auto counts = unique.GroupBy({}, {Col("x").CountDistinct()}).Collect();
+    ArrowSchema count_schema{}; ArrowArray count_array{};
+    ExportArray(counts.batches()[0], &count_schema, &count_array);
+    CHECK(*static_cast<const int64_t*>(count_array.children[0]->buffers[1]) == 3);
+    count_array.release(&count_array); count_schema.release(&count_schema);
     auto doubled = rows.UnionAll(rows).Select({Col("x").Sum()}).Collect();
     ArrowSchema sum_schema{}; ArrowArray sum_array{};
     ExportArray(doubled.batches()[0], &sum_schema, &sum_array);

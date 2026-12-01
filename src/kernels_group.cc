@@ -11,7 +11,7 @@ template <class Fn>
 void VisitGroupKey(GroupState& groups, KernelScratch& scratch, const BoundExpr& expr,
                    std::span<const Column> batch, uint64_t begin, uint64_t count,
                    Selection selection, Fn fn) {
-  if (!expr.type.has_byte_offsets() && expr.type != Type::Float64) {
+  if (!InternedGroupKey(expr.type) && expr.type != Type::Float64) {
     VisitExpression(scratch, expr, batch, begin, count, selection, fn);
     return;
   }
@@ -21,11 +21,56 @@ void VisitGroupKey(GroupState& groups, KernelScratch& scratch, const BoundExpr& 
     throw EngineError(ErrorCode::Invalid, "group key overflow");
   fn([&](uint64_t row) -> int64_t {
     if (expr.type.has_byte_offsets()) return groups.strings.Intern(*ReadString(v, row));
+    if (expr.type.id() == TypeId::Decimal128) {
+      const Int128 value = ReadLane(v, row);
+      return groups.strings.Intern({reinterpret_cast<const char*>(&value), sizeof(value)});
+    }
     const auto value = std::bit_cast<double>(static_cast<int64_t>(ReadLane(v, row)));
     return FloatKey(value);
   }, [&](uint64_t row) { return IsValid(v, row); });
 }
 }  // namespace
+
+Column MarkDistinctRuns(const std::shared_ptr<QueryBudget>& budget, const Batch& batch,
+                        const std::optional<Batch>& previous, std::span<const BoundPlan::OrderKey> keys) {
+  const size_t rows = batch.num_rows();
+  auto flags = MutableBuffer::Allocate(budget, (rows + 7) / 8);
+  std::memset(flags.data(), 0, flags.size());
+  auto* starts = reinterpret_cast<uint8_t*>(flags.data());
+  if (!previous) bits::SetBitTo(starts, 0, true);
+  const auto columns = Columns(batch);
+  for (const auto& key : keys) {
+    const auto c = key.column;
+    const Type type = batch.schema().fields[c].type;
+    const auto current = ColumnVector(type, columns[c]);
+    const auto prior = previous ? ColumnVector(type, Columns(*previous)[c]) : current;
+    for (size_t row = 0; row < rows; ++row) {
+      if (bits::GetBit(starts, row)) continue;
+      const auto& other = row ? current : prior;
+      const auto j = row ? row - 1 : previous->num_rows() - 1;
+      const bool a = IsValid(current, row), b = IsValid(other, j);
+      bool different = a != b;
+      if (a && b) {
+        if (type.has_byte_offsets()) different = ReadString(current, row) != ReadString(other, j);
+        else if (type == Type::Float64) {
+          auto key = [](Int128 lane) { return FloatKey(std::bit_cast<double>(static_cast<int64_t>(lane))); };
+          different = key(ReadLane(current, row)) != key(ReadLane(other, j));
+        } else different = ReadLane(current, row) != ReadLane(other, j);
+      }
+      bits::SetBitTo(starts, row, different);
+    }
+  }
+  const auto arg = keys.back().column;
+  const auto value = ColumnVector(batch.schema().fields[arg].type, columns[arg]);
+  if (value.validity) {
+    for (size_t row = 0; row < rows; ++row)
+      if (!IsValid(value, row)) bits::SetBitTo(starts, row, false);
+  }
+  // COUNT reads the validity bits. The same bits encode a true Boolean for
+  // each present value so the intermediate column is a valid Arrow bitmap.
+  auto marked = std::move(flags).Freeze();
+  return {marked, marked};
+}
 
 void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input,
     uint64_t begin, uint64_t count, Selection selection, GroupState& groups) {
@@ -199,9 +244,19 @@ Batch ReduceGroups(const std::shared_ptr<QueryBudget>& budget, BudgetResource* r
       continue;
     }
     OutputColumn output(budget, plan.schema.fields[c], count);
-    Write(output, plan.schema.fields[c].type, count, [](auto r) { return r; },
-        [&](auto r) { return groups.Key(begin + r)[c]; },
-        [&](auto r) { return groups.Valid(begin + r)[c] != 0; });
+    if (plan.keys[c]->type.id() == TypeId::Decimal128) {
+      Write(output, plan.keys[c]->type, count, [](auto r) { return r; },
+          [&](auto r) {
+            Int128 value;
+            const auto bytes = groups.strings.Get(groups.Key(begin + r)[c]);
+            std::memcpy(&value, bytes.data(), sizeof(value));
+            return value;
+          }, [&](auto r) { return groups.Valid(begin + r)[c] != 0; });
+    } else {
+      Write(output, plan.schema.fields[c].type, count, [](auto r) { return r; },
+          [&](auto r) { return groups.Key(begin + r)[c]; },
+          [&](auto r) { return groups.Valid(begin + r)[c] != 0; });
+    }
     columns.push_back(output.Finish());
   }
   const auto aggregates = plan.values.size();

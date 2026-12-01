@@ -56,6 +56,7 @@ class QUIXOTE_EXPORT Query {
  public:
   Query Filter(Expr predicate) const;
   Query Select(std::vector<Expr> expressions) const;
+  Query Distinct() const;
   Query GroupBy(std::vector<Expr> keys, std::vector<Expr> aggregates) const;
   Query UnionAll(Query other) const;
   Query Join(Query right, std::vector<std::string> left_keys, std::vector<std::string> right_keys,

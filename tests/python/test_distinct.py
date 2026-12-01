@@ -1,0 +1,171 @@
+from decimal import Decimal
+
+import duckdb
+import pyarrow as pa
+import pytest
+
+import quixote as qe
+from runtime_factory import make_runtime
+
+
+@pytest.mark.parametrize(("type_", "pair"), [
+    (pa.int32(), [1, -1]), (pa.int64(), [2**56, 0]),
+    (pa.float64(), [0.0, float("nan")]), (pa.bool_(), [False, True]),
+    (pa.date32(), [0, -1]), (pa.decimal128(38, 2), [Decimal("18446744073709551616.00"), Decimal(0)]),
+    (pa.string(), ["", "é"]), (pa.binary(), [b"", b"\x00\xff"]),
+    (pa.timestamp("us"), [1, -1]), (pa.timestamp("us", tz="UTC"), [1, -1]),
+])
+def test_distinct_values_and_counts(type_, pair):
+    first, second = pair
+    other = -0.0 if type_ == pa.float64() else first
+    values = pa.array([first, None, second, other, second, None, None], type_)
+    table = pa.table({"k": [1, 1, 1, 1, 1, None, None], "v": values})
+    with make_runtime() as runtime, qe.Session(runtime) as session, duckdb.connect() as db:
+        db.register("t", table)
+        q = session.from_arrow(table.to_batches()[0])
+        distinct = q.distinct()
+        assert "distinct" in distinct.explain().lower()
+        with distinct.stream() as stream:
+            rows = pa.RecordBatchReader.from_stream(stream).read_all()
+        assert rows.schema == table.schema
+        db.register("actual", rows)
+        assert db.sql("select count(*) from actual").fetchall() == [(4,)]
+        assert not db.sql("(select distinct * from t) except all from actual").fetchall()
+        grouped = q.group_by([qe.col("k")], [qe.col("v").count_distinct().alias("n"),
+                                             qe.count_rows().alias("rows")])
+        result = pa.table(grouped.collect()).sort_by("k")
+        assert result.to_pydict() == {"k": [1, None], "n": [2, 0], "rows": [5, 2]}
+        assert result.schema.field("n") == pa.field("n", pa.int64(), nullable=False)
+        for source, count in [(q, 2), (q.filter(qe.lit(False)), 0)]:
+            assert pa.table(source.group_by([], [qe.col("v").count_distinct()]).collect()).to_pydict() == {
+                "count_distinct(v)": [count]}
+        assert q.filter(qe.lit(False)).distinct().collect().num_rows == 0
+
+
+def test_mixed_counts_with_post_aggregation():
+    table = pa.table({"k": [None, None, None, None, "a"], "x": [1, 2, 1, None, None],
+                      "y": [3, 3, 5, 5, None]})
+    x, y = qe.col("x"), qe.col("y")
+    with make_runtime() as runtime, qe.Session(runtime) as session, duckdb.connect() as db:
+        db.register("t", table)
+        q = session.from_arrow(table.to_batches()[0])
+        for keys in [[], ["k"]]:
+            aggs = [(x.count_distinct() + 1).alias("next"), y.count_distinct().alias("ys"),
+                    x.count_distinct().alias("xs"), (x + 1).count_distinct().alias("offsets"),
+                    x.sum(), x.count(), qe.count_rows(), y.min(), y.max(), y.avg()]
+            result = pa.table(q.group_by(*keys).agg(*aggs).collect())
+            db.register("actual", result)
+            key = "k," if keys else ""
+            group = "group by k" if keys else ""
+            expected = (f"select {key} count(distinct x)+1, count(distinct y), count(distinct x), "
+                        f"count(distinct x+1), sum(x), count(x), count(*), min(y), max(y), avg(y) from t {group}")
+            assert db.sql(f"({expected}) except all from actual").fetchall() == []
+            assert db.sql(f"from actual except all ({expected})").fetchall() == []
+        with pytest.raises(ValueError):
+            q.select(x.count_distinct())
+        with pytest.raises(ValueError):
+            q.group_by("k").agg(x.sum().count_distinct())
+        with pytest.raises(ValueError):
+            q.group_by("k").agg(qe.col("missing").count_distinct())
+
+
+@pytest.mark.parametrize("count", [False, True])
+def test_distinct_spill_and_close(tmp_path, count):
+    n = 100_003
+    table = pa.table({"x": [str(i) for i in range(n)] * 2})
+    with make_runtime(cpu_threads=1, spill_directory=tmp_path.resolve()) as runtime, qe.Session(runtime) as session:
+        def query():
+            q = session.from_arrow(table.to_batches()[0])
+            return q.group_by().agg(qe.col("x").count_distinct()) if count else q.distinct()
+        with query().stream(memory_limit="8 MiB") as stream:
+            batches = pa.RecordBatchReader.from_stream(stream).read_all()
+        if count:
+            assert batches.column(0).to_pylist() == [n]
+        else:
+            assert sorted(map(int, batches.column(0).to_pylist())) == list(range(n))
+        assert runtime.stats()["total_spilled_bytes"] > 0
+        with query().stream(memory_limit="8 MiB") as stream:
+            if not count:
+                next(iter(stream))
+        assert runtime.stats()["spilled_bytes"] == 0
+        assert not list(tmp_path.iterdir())
+
+
+def test_distinct_preserves_schema_and_composes(tmp_path):
+    schema = pa.schema([pa.field("id", pa.int64(), nullable=False, metadata={b"key": b"order"}),
+                        pa.field("v", pa.string())], metadata={b"source": b"sales"})
+    batch = pa.record_batch([[1, 1, 2, 2, 3], ["a", "a", None, None, "a"]], schema)
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        q = session.from_arrow(batch)
+        unique = q.union_all(q).distinct()
+        assert pa.table(unique.collect()).schema.equals(schema, check_metadata=True)
+        other = session.from_arrow(pa.record_batch({"id": [2, 3]}))
+        path = tmp_path / "unique.parquet"
+        (unique.join(other, on="id", how="semi").filter(qe.col("id") >= 2)
+         .window(qe.row_number().alias("row"), order_by=["id"])
+         .select("id", "row").distinct().sort("id").limit(2).write_parquet(path))
+        assert pa.table(session.scan_parquet(path).collect()).to_pydict() == {"id": [2, 3], "row": [1, 2]}
+
+
+def test_count_distinct_cancel_with_live_spill(tmp_path):
+    from threading import Event
+
+    entered, release = Event(), Event()
+    with make_runtime(cpu_threads=1, spill_directory=tmp_path.resolve()) as runtime, qe.Session(runtime) as session:
+        schema = pa.schema([("x", pa.string())])
+
+        def batches():
+            for start in range(0, 200_000, 4096):
+                yield pa.record_batch([[str(start + i) for i in range(4096)]], schema)
+                if runtime.stats()["spilled_bytes"]:
+                    entered.set()
+                    assert release.wait(30)
+                    return
+
+        source = pa.RecordBatchReader.from_batches(schema, batches())
+        q = session.from_arrow(source).group_by().agg(qe.col("x").count_distinct())
+        with q.stream(memory_limit="4 MiB") as stream:
+            try:
+                assert entered.wait(30)
+                session.cancel()
+            finally:
+                release.set()
+            with pytest.raises(qe.CancelledError):
+                next(stream)
+        assert runtime.stats()["spilled_bytes"] == 0
+        assert list(tmp_path.iterdir()) == []
+
+
+def test_mixed_counts_across_sorted_spill_runs(tmp_path):
+    n = 120_003
+    source = pa.record_batch({"k": [i % 3 for i in range(n)], "a": [i % 1009 for i in range(n)],
+                              "b": [(i // 3) % 11 if i % 3 else None for i in range(n)]})
+    with make_runtime(cpu_threads=2, spill_directory=tmp_path.resolve()) as runtime, qe.Session(runtime) as session:
+        q = session.from_arrow(source).group_by("k").agg(qe.col("a").count_distinct().alias("a"),
+                                                        qe.col("b").count_distinct().alias("b"),
+                                                        qe.count_rows().alias("n"))
+        result = pa.table(q.collect(memory_limit="8 MiB")).sort_by("k")
+        assert result.to_pydict() == {"k": [0, 1, 2], "a": [1009] * 3, "b": [0, 11, 11], "n": [40001] * 3}
+        assert runtime.stats()["spilled_bytes"] == 0 < runtime.stats()["total_spilled_bytes"]
+        assert list(tmp_path.iterdir()) == []
+
+
+def test_wide_decimal_keys_merge_and_spill(tmp_path):
+    # All values have the same low 64 bits. Independent input batches assign
+    # different dictionary IDs when their rows arrive in reverse order.
+    values = [Decimal(i << 64) for i in range(12_000)] + [None]
+    t = pa.decimal128(38, 0)
+    schema = pa.schema([("d", t), pa.field("x", pa.int64(), nullable=False)])
+    batch = pa.record_batch([values, [1] * len(values)], schema)
+    reverse = pa.record_batch([values[::-1], [2] * len(values)], schema)
+    table = pa.Table.from_batches([batch, reverse] * 4)
+    with make_runtime(cpu_threads=4, spill_directory=tmp_path.resolve()) as runtime, qe.Session(runtime) as session:
+        q = session.from_arrow(table).distinct()
+        assert q.collect(memory_limit="12 MiB", max_contexts=4).num_rows == len(values) * 2
+        q = session.from_arrow(table).group_by("d").agg(qe.col("x").count_distinct().alias("n"))
+        result = pa.table(q.collect(memory_limit="12 MiB", max_contexts=4))
+        assert result.num_rows == len(values)
+        assert set(result["d"].to_pylist()) == set(values)
+        assert set(result["n"].to_pylist()) == {2}
+        assert runtime.stats()["spilled_bytes"] == 0 < runtime.stats()["total_spilled_bytes"]
+        assert not list(tmp_path.iterdir())

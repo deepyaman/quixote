@@ -415,7 +415,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     if (!groups_.empty() && budget_->state()->ledger->spill) {
       spill_ = std::allocate_shared<GroupSpill>(ResourceAllocator<GroupSpill>(resource_), resource_.get(), contexts, budget_->state()->limit);
       has_variable_groups_ = std::ranges::any_of(plan_->keys, [](const auto& expr) {
-        return expr->type.has_byte_offsets();
+        return InternedGroupKey(expr->type);
       }) || std::ranges::any_of(plan_->values, [](const auto& expr) { return expr->type.has_byte_offsets(); });
       // Preserve frame order for floating-point partials and leave room
       // for every concurrent frame, partition copy and writer buffer.
@@ -1607,10 +1607,46 @@ struct LazyPipeline {
 };
 }  // namespace
 
+// Sorted input makes every (group, operand) run contiguous. Replace that
+// operand with a nullable Boolean for COUNT, preserving all other columns.
+// Only context zero advances the cursor, including across batch boundaries.
+static Invocation MarkDistinct(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
+                               std::shared_ptr<OutputState> output) {
+  return [input, plan, output, previous = std::optional<Batch>{}](QueryState& query, size_t index) mutable {
+    if (index) return InvokeResult::Waiting;
+    std::unique_lock out_lock(output->mutex);
+    if (output->batch) return InvokeResult::OutputBlocked;
+    std::optional<Batch> batch;
+    {
+      std::lock_guard lock(input->channel->mutex);
+      batch.swap(input->channel->batch);
+      if (!batch) {
+        if (!input->channel->finished) return InvokeResult::Waiting;
+        previous.reset();
+        output->finished = true;
+        output->Notify();
+        return InvokeResult::Finished;
+      }
+    }
+    const size_t rows = batch->num_rows();
+    if (!rows) return InvokeResult::Ready;
+    const auto budget = query.budget();
+    BudgetResource resource(budget);
+    const auto source = Columns(*batch);
+    std::pmr::vector<Column> columns(source.begin(), source.end(), &resource);
+    columns[plan->order.back().column] = MarkDistinctRuns(budget, *batch, previous, plan->order);
+    output->batch = MakeSinkBatch(budget, plan->schema, rows, columns);
+    previous = std::move(batch);
+    output->Notify();
+    return InvokeResult::Ready;
+  };
+}
+
 static PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,
     bool restrict_memory, std::shared_ptr<JoinFilters> filters = {}, std::optional<SumFilter> sum_filter = {},
     std::shared_ptr<const BoundPlan> prefix = {}) {
+  if (plan->distinct == BoundPlan::Distinct::Mark) return {MarkDistinct(input, plan, output), limit};
   if (plan->window) return {MakeWindowPipeline(input, plan, output), limit};
   if (!plan->order.empty())
     return {MakeSortPipeline(std::move(input), std::move(plan), std::move(output), collect), limit};
@@ -1921,7 +1957,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     auto stage = *it;
     const auto next = std::next(it);
     const auto k = next == plans.rend() ? 0 : (*next)->row_limit.value_or(0);
-    if (!stage->order.empty() && k) {
+    if (!stage->order.empty() && stage->distinct != BoundPlan::Distinct::Mark && k) {
       auto top = std::make_shared<BoundPlan>(*stage);
       top->row_limit = k;
       stage = std::move(top);

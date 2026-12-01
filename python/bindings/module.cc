@@ -341,6 +341,7 @@ void Bind(nb::module_& module) {
     .def("is_not_null", &Expr::IsNotNull, "Test for a non-null value; returns a non-null boolean expression.")
     .def("__bool__", [](const Expr&) -> bool { throw nb::type_error("expressions have no truth value; pass them to filter or select"); })
     .def("sum", &Expr::Sum, "Sum numeric values, ignoring nulls. Empty/all-null input returns null.")
+    .def("count_distinct", &Expr::CountDistinct, "Count different non-null values in each group.")
     .def("count", &Expr::Count, "Count non-null values, including false booleans. Empty input returns zero.")
     .def("lag", [](const Expr& e, int64_t offset, nb::handle value) {
       return e.Lag(offset, value.is_none() ? std::nullopt : std::optional(Literal(value)));
@@ -374,6 +375,16 @@ void Bind(nb::module_& module) {
                                                              : Expression(expression));
       return std::make_unique<PyQuery>(self.value->Select(std::move(selected)), self.session);
     }, "Project column names, expressions or scalar literals. Alias computed columns for stable names.\nReductions must be top-level and cannot be mixed with row expressions.")
+    .def("distinct", [](const PyQuery& self) {
+      return std::make_unique<PyQuery>(self.value->Distinct(), self.session);
+    }, "Keep one copy of each row. Nulls compare equal.")
+    .def("group_by", [](const PyQuery& self, nb::list keys, nb::list aggregates) {
+      std::vector<Expr> grouped, values;
+      for (auto key : keys)
+        grouped.push_back(PyUnicode_Check(key.ptr()) ? Col(nb::cast<std::string>(key)) : Expression(key));
+      for (auto value : aggregates) values.push_back(Expression(value));
+      return std::make_unique<PyQuery>(self.value->GroupBy(std::move(grouped), std::move(values)), self.session);
+    }, "keys"_a, "aggregates"_a)
     .def("group_by", [](const PyQuery& self, nb::args expressions) {
       std::vector<Expr> keys; keys.reserve(expressions.size());
       for (nb::handle key : expressions)

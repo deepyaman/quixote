@@ -64,6 +64,10 @@ return null for a null input.
 
 Group keys may be integers, Float64, Utf8, Binary, Boolean, Timestamp or Date32. Null keys form their own groups.
 Use `group_by(*keys).agg()` or C++ `GroupBy(keys, {})` for one row per distinct tuple.
+Use `distinct()` or C++ `Distinct()` to compare all columns, including decimals.
+Rows with nulls in the same positions compare equal when their other values match.
+In a group, `count_distinct()` (C++ `CountDistinct()`) ignores nulls and
+returns a non-nullable Int64. A group with only nulls returns zero.
 Group order is unspecified. Filter/project/limit preserve source order, subject
 to any earlier unordered grouping. Direct column aliases retain field metadata;
 computed expressions clear it. Schema metadata survives. Duplicate output names
