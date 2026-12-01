@@ -5,8 +5,18 @@
 #include "shared_subplan.h"
 #include "quixote/error.h"
 #include <algorithm>
+#include <cerrno>
 #include <charconv>
+#include <cmath>
+#include <concepts>
+#include <cstdlib>
+#include <limits>
+#include <locale.h>
+#include <new>
 #include <set>
+#ifdef __APPLE__
+#include <xlocale.h>
+#endif
 
 namespace quixote::sql {
 namespace {
@@ -38,13 +48,27 @@ const Column& Resolve(const Scope& scope, const E& e) {
   if (auto col = Find(scope, e)) return *col;
   Fail(e.pos, "unknown column " + (e.qualifier.empty() ? "" : e.qualifier + ".") + e.text);
 }
-template <class T>
+template <std::integral T>
 T Number(std::string_view s, Position pos) {
   T n{};
   auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), n);
   if (ec != std::errc{} || end != s.data() + s.size())
     Fail(pos, "invalid number " + std::string(s));
   return n;
+}
+double ParseDouble(const std::string& text, Position pos) {
+  locale_t locale = newlocale(LC_NUMERIC_MASK, "C", nullptr);
+  if (!locale) throw std::bad_alloc();
+  char* end;
+  errno = 0;
+  const double value = strtod_l(text.c_str(), &end, locale);
+  const bool range_error = errno == ERANGE;
+  freelocale(locale);
+  // strtod_l may also set ERANGE for a representable subnormal.
+  if (end == text.c_str() || end != text.c_str() + text.size() || !std::isfinite(value) ||
+      (range_error && (value == 0 || std::abs(value) == std::numeric_limits<double>::max())))
+    Fail(pos, "invalid number " + text);
+  return value;
 }
 int64_t Integer(const E& e) {
   if (e.kind == Kind::Unary && e.text == "-" && e.args[0].kind == Kind::Number)
@@ -182,7 +206,7 @@ class Binder {
         Fail(e.pos, "unexpected *");
       case Kind::Number:
         if (e.text.find_first_of("eE") != std::string::npos)
-          return Lit(Number<double>(e.text, e.pos));
+          return Lit(ParseDouble(e.text, e.pos));
         if (e.text.find('.') != std::string::npos) return LitDecimal(e.text);
         return IntegerLiteral(Integer(e));
       case Kind::String:

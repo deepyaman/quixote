@@ -1,6 +1,7 @@
 """Compare SQL results with DuckDB."""
 from datetime import date
 import gc
+import locale
 import weakref
 
 import duckdb
@@ -102,6 +103,29 @@ def test_duckdb_parity(sql, tables):
         assert actual.schema.types == expected.schema.types
         assert actual.column_names == expected.column_names
         assert actual.to_pylist() == expected.to_pylist()
+
+
+def test_scientific_literals():
+    original_locale = locale.setlocale(locale.LC_NUMERIC)
+    try:
+        # Minimal wheel images may only provide the C locale.
+        for candidate in ("de_DE.UTF-8", "fr_FR.UTF-8", "C"):
+            try:
+                locale.setlocale(locale.LC_NUMERIC, candidate)
+                break
+            except locale.Error:
+                continue
+        with make_runtime() as rt, qe.Session(rt) as session:
+            query = session.sql("select 1.25e+2 as a, -2.5E-1 as b, "
+                                "5e-324 as tiny, 0.0e-9999 as zero")
+            result = pa.table(query.collect())
+            assert result.schema.types == [pa.float64()] * 4
+            assert result.to_pylist() == [{"a": 125.0, "b": -0.25, "tiny": 5e-324, "zero": 0.0}]
+            for literal in ("1e9999", "1e-9999"):
+                with pytest.raises(ValueError, match=rf"line 2, column 3: invalid number {literal}$"):
+                    session.sql(f"select\n  {literal}")
+    finally:
+        locale.setlocale(locale.LC_NUMERIC, original_locale)
 
 
 def test_sql_errors(tables):
