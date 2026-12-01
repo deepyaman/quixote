@@ -69,3 +69,7 @@ The two sales tied for first place both include the full tie in their total.
 
 Use `qe.col("amount").lag(default=0)` to read the preceding sale in the
 same region. Chain another `window()` to change the partition or ordering.
+
+## Disk spilling
+
+Pass `spill_directory` to `Runtime` to let sorts write temporary runs. For example, `Runtime(spill_directory=path, max_spill_bytes="16 GiB")` caps live runs across queries.

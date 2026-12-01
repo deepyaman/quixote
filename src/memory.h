@@ -20,7 +20,13 @@ struct MemoryObserver {
 };
 
 // Output retains accounting, but only a weak reference to an admission observer.
+class SpillDirectory;
 struct MemoryLedger {
+  std::shared_ptr<SpillDirectory> spill;
+  uint64_t max_spill_bytes = 0, reserved_spill_bytes = 0;
+  void ReserveSpill(uint64_t bytes);
+  void FinishWrite(uint64_t reserved, uint64_t written) noexcept;
+  void ReleaseSpill(uint64_t bytes) noexcept;
   MemoryStats stats() const;
   void NotifyRelease() noexcept;
   mutable std::mutex mutex;

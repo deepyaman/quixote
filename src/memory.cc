@@ -70,6 +70,28 @@ MemoryStats MemoryLedger::stats() const {
   return counters;
 }
 
+void MemoryLedger::ReserveSpill(uint64_t bytes) {
+  std::lock_guard lock(mutex);
+  const auto pending = Add(reserved_spill_bytes, bytes);
+  if (max_spill_bytes && Add(counters.spilled_bytes, pending) > max_spill_bytes)
+    throw EngineError(ErrorCode::ResourceLimit, "runtime spill byte limit exceeded");
+  Add(counters.total_spilled_bytes, pending);
+  reserved_spill_bytes = pending;
+}
+
+void MemoryLedger::FinishWrite(uint64_t reserved, uint64_t written) noexcept {
+  std::lock_guard lock(mutex);
+  reserved_spill_bytes -= reserved;
+  counters.total_spilled_bytes += written;
+  counters.spilled_bytes += written;
+  counters.peak_spilled_bytes = std::max(counters.peak_spilled_bytes, counters.spilled_bytes);
+}
+
+void MemoryLedger::ReleaseSpill(uint64_t bytes) noexcept {
+  std::lock_guard lock(mutex);
+  counters.spilled_bytes -= bytes;
+}
+
 void MemoryLedger::NotifyRelease() noexcept {
   if (auto listener = observer.lock()) listener->MemoryChanged();
 }

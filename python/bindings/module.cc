@@ -41,7 +41,7 @@ std::vector<std::string> ColumnNames(nb::handle value) {
   return keys;
 }
 
-uint64_t Bytes(nb::handle input) {
+uint64_t Bytes(nb::handle input, const char* name = "memory_limit", bool allow_zero = false) {
   uint64_t value = 0;
   if (PyLong_Check(input.ptr()) && !PyBool_Check(input.ptr())) {
     value = PyLong_AsUnsignedLongLong(input.ptr());
@@ -49,20 +49,20 @@ uint64_t Bytes(nb::handle input) {
   } else if (PyUnicode_Check(input.ptr())) {
     auto text = nb::cast<std::string>(input);
     auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
-    if (error != std::errc{}) throw nb::value_error("memory_limit requires an integer and KiB, MiB or GiB");
+    if (error != std::errc{}) throw nb::value_error((std::string(name) + " requires an integer and KiB, MiB or GiB").c_str());
     std::string_view suffix(end, text.data() + text.size());
     if (suffix.starts_with(' ')) suffix.remove_prefix(1);
     uint64_t scale = 0;
     if (suffix == "KiB") scale = 1024;
     else if (suffix == "MiB") scale = 1024 * 1024;
     else if (suffix == "GiB") scale = 1024 * 1024 * 1024;
-    else throw nb::value_error("memory_limit units must be KiB, MiB or GiB");
+    else throw nb::value_error((std::string(name) + " units must be KiB, MiB or GiB").c_str());
     if (value > std::numeric_limits<uint64_t>::max() / scale) {
-      PyErr_SetString(PyExc_OverflowError, "memory_limit exceeds uint64"); throw nb::python_error();
+      PyErr_Format(PyExc_OverflowError, "%s exceeds uint64", name); throw nb::python_error();
     }
     value *= scale;
-  } else throw nb::type_error("memory_limit must be an integer byte count or a KiB, MiB or GiB string");
-  if (!value) throw nb::value_error("memory_limit must be positive");
+  } else throw nb::type_error((std::string(name) + " must be an integer byte count or a KiB, MiB or GiB string").c_str());
+  if (!value && !allow_zero) throw nb::value_error("memory_limit must be positive");
   return value;
 }
 std::size_t Threads(nb::handle input) {
@@ -212,8 +212,10 @@ void Bind(nb::module_& module) {
   BindTypes(module);
   nb::class_<PyRuntime>(module, "Runtime", "Shared CPU/I/O workers and admission budget. Close explicitly or use a with block.\n\nThread counts are positive integers. memory_limit accepts integer bytes or a\nKiB/MiB/GiB string. Caller-held output can exceed this admission limit.")
     .def("__init__", [](PyRuntime* self, nb::handle cpu, nb::handle io, nb::handle memory,
-                        const std::string& executor) {
+                        const std::string& executor, nb::handle directory, nb::handle max_spill) {
       auto options = RuntimeOptions{Threads(cpu), Threads(io), Bytes(memory)};
+      if (!directory.is_none()) options.spill_directory = FilePath(directory);
+      options.max_spill_bytes = Bytes(max_spill, "max_spill_bytes", true);
       WithoutGil unlock;
       if (executor == "thread_pool") new (self) PyRuntime{Runtime::Make(options)};
       else if (executor == "tbb") {
@@ -224,7 +226,7 @@ void Bind(nb::module_& module) {
 #endif
       } else throw EngineError(ErrorCode::Invalid, "unknown CPU executor: " + executor);
     }, nb::kw_only(), "cpu_threads"_a = 1, "io_threads"_a = 1, "memory_limit"_a = "512 MiB",
-       "cpu_executor"_a = "thread_pool")
+       "cpu_executor"_a = "thread_pool", "spill_directory"_a = nb::none(), "max_spill_bytes"_a = 0)
     .def("close", [](PyRuntime& self) { WithoutGil unlock; self.value->Close(); })
     .def("stats", [](const PyRuntime& self) {
       auto stats = self.value->stats(); nb::dict out;
@@ -236,6 +238,9 @@ void Bind(nb::module_& module) {
       out["peak_held_bytes"] = stats.peak_held_bytes;
       out["imported_logical_bytes"] = stats.imported_logical_bytes;
       out["metadata_logical_bytes"] = stats.metadata_logical_bytes;
+      out["spilled_bytes"] = stats.spilled_bytes;
+      out["peak_spilled_bytes"] = stats.peak_spilled_bytes;
+      out["total_spilled_bytes"] = stats.total_spilled_bytes;
       return out;
     }, "Current byte counts and lifetime peaks for reserved, working and caller-held memory.")
     .def("__enter__", [](PyRuntime& self) -> PyRuntime& { return self; }, nb::rv_policy::reference_internal)

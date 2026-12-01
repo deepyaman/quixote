@@ -4,6 +4,17 @@ Updated 2026-11-30. Development uses feature branches and PRs against `main`.
 Frozen source/binary manifests identify tested revisions. The
 [development goal](development-goal.md) remains active as `quixote#hmn6`.
 
+**External sort on Linux x86-64.** An opt-in spill directory lets a sort write
+stable runs and merge them within its query budget. Sorting all eight SF 10
+customer columns by nation key and descending customer key matched PyArrow
+for all 1,500,000 rows. At a 64 MiB limit the in-memory control exhausted its
+budget. The streaming external sort peaked at 22.56 MiB of working memory
+and wrote 771.93 MiB across its runs and intermediate merges. Live disk use
+peaked at 375.65 MiB and returned to zero. With spilling disabled, two
+eight-thread SF 1 runs matched 22/22 goldens each. The sum of query medians
+was 678.08 and 668.97 ms, against 648.87 and 682.56 ms for the base in
+opposite run orders. Apple Silicon spill qualification remains open.
+
 **Peak memory in TPC-H runs.** The harness reports peak working and reserved
 bytes for each query at the selected runtime and query limits. DuckDB can use
 a separate memory limit and spill to the dataset volume during generation and

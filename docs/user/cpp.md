@@ -82,3 +82,7 @@ to rank sales within each region, highest first. Use an empty vector for
 either set of keys. Each expression needs a unique output alias. Add
 `Col("sales").Lag(1, Lit(int64_t{0})).Alias("previous")` to the same call
 to read the preceding Int64 sale, with zero for the first sale in each region.
+
+## Disk spilling
+
+Set `RuntimeOptions::spill_directory` to a writable directory to let sorts write temporary runs. Set `max_spill_bytes` to limit their combined live size across queries.

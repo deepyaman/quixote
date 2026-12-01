@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "runtime.h"
+#include "spill.h"
 
 #include <condition_variable>
 #include <list>
@@ -695,6 +696,9 @@ std::shared_ptr<Runtime> detail::RuntimeAccess::Make(RuntimeOptions options,
     throw EngineError(ErrorCode::Invalid, "runtime capacities must be positive");
   }
   auto state = std::make_shared<RuntimeState>(options, make_cpu(options.cpu_threads));
+  if (!options.spill_directory.empty())
+    state->ledger->spill = std::make_shared<detail::SpillDirectory>(options.spill_directory);
+  state->ledger->max_spill_bytes = options.max_spill_bytes;
   state->ledger->observer = state;
   return std::shared_ptr<Runtime>(new Runtime(std::move(state)));
 }

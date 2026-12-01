@@ -1,0 +1,252 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "spill.h"
+#include "utf8.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+
+namespace quixote::detail {
+namespace {
+[[noreturn]] void IoError(const char* action) {
+  const auto error = std::error_code(errno, std::generic_category());
+  throw EngineError(ErrorCode::IO, std::string("spill ") + action + ": " + error.message());
+}
+
+constexpr uint64_t magic = 0x31505345544f5851ULL;
+struct FrameHash {
+  uint64_t value = 14695981039346656037ULL;
+  void Update(std::span<const std::byte> bytes) {
+    for (auto b : bytes) value = (value ^ std::to_integer<uint8_t>(b)) * 1099511628211ULL;
+  }
+};
+}  // namespace
+
+SpillDirectory::SpillDirectory(const std::filesystem::path& path) {
+  if (path.native().find(char(0)) != std::string::npos)
+    throw EngineError(ErrorCode::Invalid, "spill directory contains a null character");
+  constexpr int flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_DIRECTORY;
+  fd_ = open(path.is_absolute() ? "/" : ".", flags);
+  if (fd_ < 0) IoError("open directory");
+  try {
+    for (const auto& part : path.relative_path()) {
+      if (part.empty() || part == ".") continue;
+      int child = openat(fd_, part.c_str(), flags);
+      if (child < 0 && errno == ENOENT) {
+        if (mkdirat(fd_, part.c_str(), 0700) < 0 && errno != EEXIST) IoError("create directory");
+        child = openat(fd_, part.c_str(), flags);
+      }
+      if (child < 0) IoError("open directory");
+      close(fd_);
+      fd_ = child;
+    }
+    close(Create());  // Check the same create/unlink operation used by queries.
+  } catch (...) {
+    close(fd_);
+    throw;
+  }
+}
+SpillDirectory::~SpillDirectory() { close(fd_); }
+
+int SpillDirectory::Create() const {
+  static std::atomic<uint64_t> counter{};
+  for (;;) {
+    char name[96];
+    std::snprintf(name, sizeof(name), "quixote-%ld-%llu", static_cast<long>(getpid()),
+                  static_cast<unsigned long long>(counter.fetch_add(1, std::memory_order_relaxed)));
+    int fd = openat(fd_, name, O_CREAT | O_EXCL | O_NOFOLLOW | O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0) {
+      if (errno == EEXIST || errno == EINTR) continue;
+      IoError("create");
+    }
+    while (unlinkat(fd_, name, 0) < 0) {
+      if (errno == EINTR) continue;
+      const int error = errno;
+      close(fd);
+      errno = error;
+      IoError("unlink");
+    }
+    return fd;
+  }
+}
+
+SpillFile::SpillFile(std::shared_ptr<MemoryLedger> ledger)
+    : ledger_(std::move(ledger)), fd_(ledger_->spill->Create()) {}
+SpillFile::SpillFile(SpillFile&& other) noexcept
+    : ledger_(std::move(other.ledger_)), fd_(std::exchange(other.fd_, -1)), size_(std::exchange(other.size_, 0)) {}
+SpillFile::~SpillFile() { Discard(); }
+void SpillFile::Discard() noexcept {
+  if (fd_ >= 0) {
+    close(std::exchange(fd_, -1));
+    ledger_->ReleaseSpill(std::exchange(size_, 0));
+  }
+}
+
+void SpillFile::Append(std::span<const std::byte> bytes) {
+  if (bytes.empty()) return;
+  const auto reserved = bytes.size();
+  ledger_->ReserveSpill(reserved);
+  while (!bytes.empty()) {
+    const auto n = write(fd_, bytes.data(), bytes.size());
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) {
+      ledger_->FinishWrite(reserved, reserved - bytes.size());
+      IoError("write");
+    }
+    size_ += n;
+    bytes = bytes.subspan(n);
+  }
+  ledger_->FinishWrite(reserved, reserved);
+}
+
+void SpillFile::Read(uint64_t offset, std::span<std::byte> bytes) const {
+  if (offset > size_ || bytes.size() > size_ - offset)
+    throw EngineError(ErrorCode::IO, "truncated spill frame");
+  while (!bytes.empty()) {
+    const auto n = pread(fd_, bytes.data(), bytes.size(), offset);
+    if (n < 0 && errno == EINTR) continue;
+    if (n < 0) IoError("read");
+    if (!n) throw EngineError(ErrorCode::IO, "truncated spill file");
+    offset += n;
+    bytes = bytes.subspan(n);
+  }
+}
+
+void SpillWriter::Write(SpillFile& file, const Batch& batch, const std::shared_ptr<QueryBudget>& budget) try {
+  FrameHash hash;
+  auto staging = MutableBuffer::Allocate(budget, std::min<uint64_t>(16 * 1024, budget->state()->limit / 64 + 1));
+  size_t used = 0;
+  auto flush = [&] {
+    file.Append({staging.data(), used});
+    used = 0;
+  };
+  auto put = [&](std::span<const std::byte> bytes) {
+    hash.Update(bytes);
+    if (bytes.empty()) return;
+    if (bytes.size() > staging.size() - used) flush();
+    if (bytes.size() >= staging.size()) file.Append(bytes);
+    else {
+      std::memcpy(staging.data() + used, bytes.data(), bytes.size());
+      used += bytes.size();
+    }
+  };
+  auto word = [&](uint64_t value) { put(std::as_bytes(std::span(&value, 1))); };
+  const auto rows = batch.num_rows();
+  word(magic);
+  word(rows);
+  word(Columns(batch).size());
+  auto buffer = [&](std::span<const std::byte> bytes) { word(bytes.size()); put(bytes); };
+  auto bitmap = [&](const Buffer& source, uint64_t offset) {
+    const auto n = rows / 8 + (rows % 8 != 0);
+    if (!source.size() || !n) { word(0); return; }
+    auto bytes = std::span(source.data(), source.size()).subspan(offset / 8);
+    const auto shift = offset % 8;
+    if (!shift) { buffer(bytes.first(n)); return; }
+    auto packed = MutableBuffer::Allocate(budget, n);
+    for (size_t i = 0; i < n; ++i) {
+      unsigned value = std::to_integer<unsigned>(bytes[i]) >> shift;
+      if (i + 1 < bytes.size()) value |= std::to_integer<unsigned>(bytes[i+1]) << (8-shift);
+      packed.data()[i] = std::byte(value);
+    }
+    buffer({packed.data(), n});
+  };
+  for (size_t c = 0; c < Columns(batch).size(); ++c) {
+    const auto& column = Columns(batch)[c];
+    const auto type = batch.schema().fields[c].type;
+    const auto offset = column.offset;
+    word(column.value_width);
+    bitmap(column.validity, offset);
+    const auto values = std::span(column.values.data(), column.values.size());
+    if (type.has_byte_offsets()) {
+      const auto first = rows ? StringOffset(column.offsets, offset) : 0;
+      const auto last = rows ? StringOffset(column.offsets, offset + rows) : 0;
+      const auto bytes = CheckedSize(rows+1, 4);
+      if (!first && rows) {
+        buffer(std::span(column.offsets.data(), column.offsets.size()).subspan(offset*4, bytes));
+      } else {
+        auto offsets = MutableBuffer::Allocate(budget, bytes);
+        auto* data = reinterpret_cast<int32_t*>(offsets.data());
+        for (size_t i = 0; i <= rows; ++i) data[i] = rows ? StringOffset(column.offsets, offset+i) - first : 0;
+        buffer({offsets.data(), bytes});
+      }
+      buffer(values.subspan(first, last-first));
+    } else if (type == Type::Boolean) {
+      bitmap(column.values, offset);
+    } else {
+      const auto width = column.value_width ? column.value_width : ValueBitWidth(type)/8;
+      buffer(values.subspan(offset * width, rows * width));
+    }
+  }
+  const auto checksum = hash.value;
+  put(std::as_bytes(std::span(&checksum, 1)));
+  flush();
+} catch (...) {
+  file.Discard();
+  throw;
+}
+
+std::optional<Batch> SpillReader::Next(const SpillFile& file, const Schema& schema,
+                                       const std::shared_ptr<QueryBudget>& budget) {
+  if (offset_ == file.size()) return {};
+  FrameHash hash;
+  const auto capacity = std::min<uint64_t>({4096, file.size() - offset_, budget->state()->limit / 64 + 1});
+  auto staging = MutableBuffer::Allocate(budget, capacity);
+  uint64_t buffered_end = offset_;
+  size_t buffered_size = 0;
+  auto take = [&](std::span<std::byte> bytes) {
+    if (bytes.empty()) return;
+    if (bytes.size() > file.size() - offset_) throw EngineError(ErrorCode::IO, "truncated spill frame");
+    if (bytes.size() > buffered_end - offset_ && bytes.size() < capacity) {
+      buffered_size = std::min<uint64_t>(capacity, file.size() - offset_);
+      file.Read(offset_, {staging.data(), buffered_size});
+      buffered_end = offset_ + buffered_size;
+    }
+    if (bytes.size() <= buffered_end - offset_) {
+      std::memcpy(bytes.data(), staging.data() + buffered_size - (buffered_end - offset_), bytes.size());
+    } else {
+      file.Read(offset_, bytes);
+      buffered_size = 0;
+      buffered_end = offset_ + bytes.size();
+    }
+    hash.Update(bytes);
+    offset_ += bytes.size();
+  };
+  auto word = [&] {
+    uint64_t value;
+    take(std::as_writable_bytes(std::span(&value, 1)));
+    return value;
+  };
+  if (word() != magic) throw EngineError(ErrorCode::IO, "invalid spill frame");
+  const auto rows = word();
+  if (word() != schema.fields.size()) throw EngineError(ErrorCode::IO, "invalid spill column count");
+  auto buffer = [&] {
+    const auto size = word();
+    if (size > file.size() - offset_) throw EngineError(ErrorCode::IO, "truncated spill buffer");
+    if (!size) return Buffer{};
+    auto data = MutableBuffer::Allocate(budget, size);
+    take({data.data(), size});
+    return std::move(data).Freeze();
+  };
+  BudgetResource resource(budget);
+  std::pmr::vector<Column> columns(&resource);
+  columns.reserve(schema.fields.size());
+  for (const auto& field : schema.fields) {
+    auto& column = columns.emplace_back();
+    const auto width = word();
+    if (width && (field.type.id() != TypeId::Decimal128 || (width != 4 && width != 8)))
+      throw EngineError(ErrorCode::IO, "invalid spill value width");
+    column.value_width = width;
+    column.validity = buffer();
+    if (field.type.has_byte_offsets()) column.offsets = buffer();
+    column.values = buffer();
+  }
+  const auto checksum = hash.value;
+  if (word() != checksum) throw EngineError(ErrorCode::IO, "spill checksum mismatch");
+  return MakeSinkBatch(budget, schema, rows, columns);
+}
+}  // namespace quixote::detail
