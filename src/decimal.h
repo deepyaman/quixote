@@ -24,6 +24,7 @@ inline bool FitsDecimal(Int128 value, Type type) noexcept {
 struct DecimalLiteral { Int128 value; Type type; };
 DecimalLiteral ParseDecimal(std::string_view);
 std::string DecimalString(Int128, int scale);
+float DecimalToFloat32(Int128 coefficient, uint8_t scale);
 
 inline int CompareDecimal(Int128 left, int left_scale, Int128 right, int right_scale) noexcept {
   if (left_scale < right_scale) return -CompareDecimal(right, right_scale, left, left_scale);

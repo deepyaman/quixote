@@ -240,6 +240,19 @@ def test_scaled_decimal_from_float(session):
     assert pa.table(q.select(qe.col("x").cast(target)).collect())[0].to_pylist() == expected
 
 
+@pytest.mark.skipif(not os.getenv("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
+def test_full_precision_decimal_to_float32(session, tmp_path):
+    maximum = Decimal("9" * 37 + ".9")
+    values = [maximum.copy_negate(), Decimal(0), None, maximum]
+    table = pa.table({"value": pa.array(values, pa.decimal128(38, 1))})
+    path = tmp_path / "decimals.parquet"
+    pq.write_table(table, path)
+    for query in [session.from_arrow(table), session.scan_parquet(path)]:
+        result = pa.table(query.select(qe.col("value").cast(qe.float32)).collect())[0]
+        assert result.type == pa.float32()
+        assert result.combine_chunks().view(pa.uint32()).to_pylist() == [0xfcf0bdc2, 0, None, 0x7cf0bdc2]
+
+
 def test_text_cast(session):
     values = [" +1.25 ", "-0", "1e-100", "-inf", "nan", None]
     q = session.from_arrow(pa.record_batch({"s": values}))

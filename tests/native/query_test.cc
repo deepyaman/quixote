@@ -10,6 +10,7 @@
 #include <thread>
 
 #include "array_fixture.h"
+#include "decimal.h"
 #include "quixote/error.h"
 #include "quixote/query.h"
 #include "query.h"
@@ -225,6 +226,21 @@ void LiteralQueries() {
   auto chained = session.FromTable(input).Select({Col("x").Add(Lit(int64_t{1})).Alias("z")})
       .Filter(Col("z").Less(Lit(int64_t{5}))).Select({Col("z").Add(Lit(int64_t{10}))}).Collect();
   CHECK(Values(chained) == (std::vector<Cell>{12, 14}));
+}
+
+void DecimalFloat32Limits() {
+  using namespace quixote::detail;
+  // Nearest binary32 values for coefficient / 10 and coefficient / 10^38.
+  struct Case { Int128 coefficient; uint32_t tenths, scale38; };
+  const Case cases[] = {
+      {std::numeric_limits<Int128>::min(), 0xfd4ccccd, 0xbfd9c7dd},
+      {std::numeric_limits<Int128>::max(), 0x7d4ccccd, 0x3fd9c7dd},
+      {-DecimalPower(38), 0xfcf0bdc2, 0xbf800000},
+  };
+  for (const auto& test : cases) {
+    CHECK(std::bit_cast<uint32_t>(DecimalToFloat32(test.coefficient, 1)) == test.tenths);
+    CHECK(std::bit_cast<uint32_t>(DecimalToFloat32(test.coefficient, 38)) == test.scale38);
+  }
 }
 
 void DecimalQueries() {
@@ -1415,6 +1431,7 @@ int main() {
       CHECK(q.Select({rounded}).schema().fields[0].type == Type::Float32);
       CHECK(Values(q.Select({rounded.Cast(Type::Int64)}).Collect()) == (std::vector<Cell>{16777216}));
     }
+    DecimalFloat32Limits();
     DecimalQueries();
     SubtractionAndInequality();
     BooleanLogicAndCheckedErrors();

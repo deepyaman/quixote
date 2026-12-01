@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "decimal.h"
 #include "quixote/error.h"
+#include <cstdlib>
+#include <limits>
 
 namespace quixote::detail {
 bool AddDecimalScaled(Int128 left, int left_scale, Int128 right, int right_scale,
@@ -48,6 +50,29 @@ std::string DecimalString(Int128 value, int scale) {
   if (scale) digits.insert(digits.size() - scale, 1, '.');
   if (negative) digits.insert(0, 1, '-');
   return digits;
+}
+
+float DecimalToFloat32(Int128 coefficient, uint8_t scale) {
+  // Keep every digit through strtof so a binary64 intermediate cannot round
+  // away the deciding digit at a binary32 midpoint. No decimal point is needed.
+  constexpr auto max_digits = std::numeric_limits<UInt128>::digits10 + 1;
+  std::array<char, 1 + max_digits + sizeof("e-255")> text;
+  size_t first = text.size() - 1;
+  text.back() = '\0';
+  auto prepend_digits = [&](auto magnitude) {
+    do {
+      text.at(--first) = static_cast<char>('0' + magnitude % 10);
+      magnitude /= 10;
+    } while (magnitude);
+  };
+  prepend_digits(scale);
+  text.at(--first) = '-';
+  text.at(--first) = 'e';
+  auto magnitude = static_cast<UInt128>(coefficient);
+  if (coefficient < 0) magnitude = UInt128{0} - magnitude;
+  prepend_digits(magnitude);
+  if (coefficient < 0) text.at(--first) = '-';
+  return std::strtof(text.data() + first, nullptr);
 }
 
 bool DecimalSum::Get(Type type, Int128& value) const noexcept {

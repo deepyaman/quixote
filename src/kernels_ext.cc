@@ -3,8 +3,6 @@
 #include "string_ops.h"
 #include "vendor/arrow/bit_util.h"
 #include <limits>
-#include <charconv>
-#include <cstdlib>
 
 namespace quixote::detail {
 namespace {
@@ -77,17 +75,7 @@ bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result) {
       value = static_cast<float>(x);
       if (std::isfinite(x) && !std::isfinite(value)) return false;
     } else if (from.scale()) {
-      // Parse the exact decimal so a value next to a binary32 midpoint cannot
-      // lose the deciding digit in an intermediate binary64 conversion.
-      char text[48];
-      char* first = text + 39;
-      auto magnitude = static_cast<UInt128>(input < 0 ? -input : input);
-      do { *--first = '0' + magnitude % 10; magnitude /= 10; } while (magnitude);
-      if (input < 0) *--first = '-';
-      text[39] = 'e';
-      auto end = std::to_chars(text + 40, std::end(text), -from.scale()).ptr;
-      *end = '\0';
-      value = std::strtof(first, nullptr);  // Integer coefficient and exponent only.
+      value = DecimalToFloat32(input, from.scale());
     } else {
       value = static_cast<float>(input);
     }
