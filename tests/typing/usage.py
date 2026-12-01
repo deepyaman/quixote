@@ -7,7 +7,7 @@ import quixote as qe
 
 
 def inspect_query(input: object, output: Path) -> None:
-    with qe.Runtime(cpu_threads=2, memory_limit="16 MiB") as runtime:
+    with qe.Runtime(cpu_threads=2, memory_limit="16 MiB", spill_directory=None, max_spill_bytes=0) as runtime:
         with qe.Session(runtime, query_memory_limit="4 MiB") as session:
             session.register("source", input)
             assert_type(session.sql("SELECT * FROM source"), qe.Query)
@@ -59,3 +59,6 @@ def inspect_query(input: object, output: Path) -> None:
             assert_type(runtime.stats()["peak_working_bytes"], int)
             assert_type(runtime.stats()["peak_reserved_bytes"], int)
             assert_type(runtime.stats()["peak_held_bytes"], int)
+            assert_type(runtime.stats()["spilled_bytes"], int)
+            assert_type(runtime.stats()["peak_spilled_bytes"], int)
+            assert_type(runtime.stats()["total_spilled_bytes"], int)

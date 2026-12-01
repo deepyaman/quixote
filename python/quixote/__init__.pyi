@@ -78,13 +78,18 @@ class _RuntimeStats(TypedDict):
     peak_working_bytes: int
     peak_reserved_bytes: int
     peak_held_bytes: int
+    spilled_bytes: int
+    peak_spilled_bytes: int
+    total_spilled_bytes: int
     imported_logical_bytes: int
     metadata_logical_bytes: int
 
 class Runtime:
     def __init__(self, *, cpu_threads: int = 1, io_threads: int = 1,
                  memory_limit: _Bytes = "512 MiB",
-                 cpu_executor: Literal["thread_pool", "tbb"] = "thread_pool") -> None: ...
+                 cpu_executor: Literal["thread_pool", "tbb"] = "thread_pool",
+                 spill_directory: str | _PathLike[str] | None = None,
+                 max_spill_bytes: _Bytes = 0) -> None: ...
     def close(self) -> None: ...
     def stats(self) -> _RuntimeStats: ...
     def __enter__(self) -> Runtime: ...

@@ -200,3 +200,124 @@ def test_topk_above_one_run_fits_working_budget():
         q = session.from_arrow(data).sort("k", descending=True)
         result = pa.table(q.limit(2049).collect(memory_limit="1 MiB", max_contexts=1))
         assert result["k"].to_pylist() == list(range(131071, 129022, -1))
+
+
+@pytest.mark.parametrize("workers", [1, 8])
+def test_external_sort_stable_multipass_and_cleanup(tmp_path, workers):
+    # A large single source batch also exercises partitioning the incoming row index.
+    n = 600_000
+    ids = pa.array(range(n))
+    table = pa.table({"key": pa.array([i % 17 for i in range(n)]), "id": ids})
+    with qe.Runtime(cpu_threads=workers) as runtime, qe.Session(runtime) as session:
+        with pytest.raises(qe.ResourceLimitError):
+            next(session.from_arrow(table).sort("key").stream(memory_limit="8 MiB"))
+    directory = tmp_path / "runs"
+    with qe.Runtime(cpu_threads=workers, spill_directory=directory) as runtime, qe.Session(runtime) as session:
+        result = pa.table(session.from_arrow(table).sort("key").stream(memory_limit="8 MiB"))
+        assert result.equals(table.sort_by([("key", "ascending"), ("id", "ascending")]))
+        stats = runtime.stats()
+        assert stats["peak_working_bytes"] <= 8 * 1024**2
+        assert stats["total_spilled_bytes"] > stats["peak_spilled_bytes"] > 0
+        assert stats["spilled_bytes"] == 0
+        assert list(directory.iterdir()) == []
+
+
+def test_external_sort_quota_and_invalid_directory(tmp_path):
+    path = tmp_path / "regular-file"
+    path.touch()
+    with pytest.raises((ValueError, OSError), match="spill"):
+        qe.Runtime(spill_directory=path)
+    with qe.Runtime(spill_directory=tmp_path, max_spill_bytes="1 KiB") as runtime, qe.Session(runtime) as session:
+        q = session.from_arrow(pa.table({"x": range(400_000)})).sort("x")
+        with pytest.raises(qe.ResourceLimitError, match="spill"):
+            next(q.stream(memory_limit="8 MiB"))
+        assert runtime.stats()["spilled_bytes"] == 0
+        assert list(tmp_path.iterdir()) == [path]
+
+
+def test_spilled_limit_preserves_every_supported_type(tmp_path):
+    from datetime import UTC, datetime
+
+    repeats = 1024
+    values = {
+        "bool": ([True, False, None], pa.bool_()),
+        "i32": ([3, -4, None], pa.int32()),
+        "i64": ([2**50, -7, None], pa.int64()),
+        "double": ([float("nan"), -0.0, None], pa.float64()),
+        "date": ([date(2000, 1, 1), date(1999, 1, 2), None], pa.date32()),
+        "ts": ([datetime(2020, 1, 1), datetime(1980, 1, 1), None], pa.timestamp("us")),
+        "utc": ([datetime(2020, 1, 1, tzinfo=UTC), datetime(1980, 1, 1, tzinfo=UTC), None],
+                pa.timestamp("us", tz="UTC")),
+        "decimal": ([Decimal("1.23"), Decimal("-4.56"), None], pa.decimal128(25, 2)),
+        "text": (["å\x00x", "", None], pa.string()),
+        "binary": ([b"\x00\xff", b"", None], pa.binary()),
+    }
+    batch = pa.record_batch({k: pa.array(v * repeats, t) for k, (v, t) in values.items()}).slice(1)
+    table = pa.Table.from_batches([batch] * 64).append_column("ordinal", pa.array(range(batch.num_rows * 64)))
+
+    def result(directory, limit):
+        with qe.Runtime(spill_directory=directory) as runtime, qe.Session(runtime) as session:
+            q = session.from_arrow(table).sort("double", "binary", "utc", descending=[True, False, True],
+                                              nulls_first=True).limit(100_000)
+            out = pa.table(q.stream(memory_limit=limit)).combine_chunks()
+            # Compare the bits of NaNs and signed zeros using their integer view.
+            index = out.schema.get_field_index("double")
+            out = out.set_column(index, "double", out.column(index).chunk(0).view(pa.int64()))
+            return out, runtime.stats()
+
+    reference, _ = result(None, "128 MiB")
+    actual, stats = result(tmp_path, "8 MiB")
+    assert actual.equals(reference)
+    assert stats["total_spilled_bytes"] > 0
+    assert stats["spilled_bytes"] == 0
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_cancel_during_external_merge(tmp_path):
+    with qe.Runtime(spill_directory=tmp_path) as runtime, qe.Session(runtime) as session:
+        q = session.from_arrow(pa.table({"x": range(400_000)})).sort("x", descending=True)
+        with q.stream(memory_limit="8 MiB") as stream:
+            assert next(stream).num_rows > 0
+            assert runtime.stats()["spilled_bytes"] > 0
+            session.cancel()
+        assert runtime.stats()["spilled_bytes"] == 0
+        assert list(tmp_path.iterdir()) == []
+
+
+def test_cancel_during_run_generation(tmp_path):
+    import threading
+
+    entered, release = threading.Event(), threading.Event()
+    batch = pa.record_batch({"x": range(4096)})
+    with qe.Runtime(spill_directory=tmp_path) as runtime, qe.Session(runtime) as session:
+        def batches():
+            for _ in range(100):
+                if runtime.stats()["spilled_bytes"]:
+                    entered.set()
+                    assert release.wait(10)
+                    return
+                yield batch
+
+        source = pa.RecordBatchReader.from_batches(batch.schema, batches())
+        with session.from_arrow(source).sort("x").stream(memory_limit="8 MiB") as stream:
+            try:
+                assert entered.wait(10)
+                session.cancel()
+            finally:
+                release.set()
+            with pytest.raises(qe.CancelledError):
+                next(stream)
+        assert runtime.stats()["spilled_bytes"] == 0
+        assert list(tmp_path.iterdir()) == []
+
+
+def test_external_sort_large_imported_binary_rows(tmp_path):
+    # Imported buffers are outside the working budget; the row index alone fits.
+    keys = list(reversed(range(10)))
+    values = [bytes([key]) * 2**20 for key in keys]
+    table = pa.table({"key": keys, "payload": values})
+    with qe.Runtime(spill_directory=tmp_path) as runtime, qe.Session(runtime) as session:
+        result = pa.table(session.from_arrow(table).sort("key").stream(memory_limit="8 MiB"))
+        assert result.equals(table.take(list(reversed(range(10)))))
+        assert runtime.stats()["peak_working_bytes"] <= 8 * 2**20
+        assert runtime.stats()["spilled_bytes"] == 0

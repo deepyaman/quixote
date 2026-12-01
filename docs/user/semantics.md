@@ -73,8 +73,7 @@ and mixed scalar/reduction projections are errors.
 Equal keys keep incoming order. Nulls come last by default in either direction;
 use `nulls_first=True` to put them first. With a positive limit immediately
 after the sort, Quixote scans all rows but keeps only the best candidates and
-the batches they reference. Both limited and full sorts must fit their working
-state in memory.
+the batches they reference. Set a spill directory to sort inputs larger than the working budget.
 
 ## Window functions
 
@@ -162,7 +161,7 @@ Smaller fitting queries can pass a larger waiting query.
 An admitted stream keeps progressing even if the results you hold grow beyond
 the runtime limit. Process memory can exceed the runtime limit. Imported
 Arrow data, some metadata, adapter/codec allocations and allocator overhead are
-outside the working budget. The engine does not spill data to disk. A large
+outside the working budget. A large
 page, dictionary or group table can exhaust the budget even when streaming.
 
 `runtime.stats()` / C++ `MemoryStats` expose `active_reserved_bytes`,
@@ -191,3 +190,9 @@ release all exported objects.
 | An imported stream cannot run a second time | Import the producer again. A PyArrow RecordBatch input is repeatable; an imported Table uses its one-shot stream interface. |
 | A Parquet field is unsupported | For a flat schema, pass `columns=[...]` with only the fields you need. Nested schemas cannot be read. |
 | Output already exists | Choose another path or explicitly pass `overwrite=True`. Failed writes preserve the existing destination. |
+
+## Disk spilling
+
+Sorts can use temporary files when the runtime has a spill directory. An empty directory setting disables spilling. A zero spill byte limit allows unlimited disk use. The working memory limit still applies to input, each merge, and collected output. Stream results to consume an output larger than the query budget.
+
+Runtime statistics report live disk use (`spilled_bytes`), its lifetime peak (`peak_spilled_bytes`), and all bytes written including intermediate merges (`total_spilled_bytes`). Closing or cancelling the query releases its files.

@@ -40,6 +40,8 @@ class QuerySample:
     cpu_ms: float
     peak_working_bytes: int
     peak_reserved_bytes: int
+    peak_spilled_bytes: int
+    total_spilled_bytes: int
 
 
 @dataclass
@@ -52,6 +54,8 @@ class QueryEvalRecord:
     cpu_ms: float | None = None
     peak_working_bytes: int | None = None
     peak_reserved_bytes: int | None = None
+    peak_spilled_bytes: int | None = None
+    total_spilled_bytes: int | None = None
     duckdb_ms: float | None = None
     duckdb_threads: int | None = None
     ratio_vs_duckdb: float | None = None
@@ -231,12 +235,16 @@ def _execute_query(
     io_threads: int,
     memory_limit: str,
     query_memory_limit: str,
+    spill_dir: Path | None = None,
+    max_spill_bytes: str | int = 0,
 ) -> tuple[pa.Table, QuerySample]:
     with (
         qe.Runtime(
             cpu_threads=cpu_threads,
             io_threads=io_threads,
             memory_limit=memory_limit,
+            spill_directory=spill_dir,
+            max_spill_bytes=max_spill_bytes,
         ) as runtime,
         qe.Session(runtime, query_memory_limit=query_memory_limit) as session,
     ):
@@ -251,12 +259,15 @@ def _execute_query(
         wall_ms = (time.perf_counter() - t0) * 1000.0
         del result
         stats = runtime.stats()
+        if stats["spilled_bytes"]:
+            raise RuntimeError(f"live spill files after collect: {stats['spilled_bytes']} bytes")
         if stats["active_reserved_bytes"] != 0 or stats["working_live_bytes"] != 0:
             raise RuntimeError(
                 f"memory accounting leak after collect: active_reserved={stats['active_reserved_bytes']} "
                 f"working_live={stats['working_live_bytes']}"
             )
-    return table, QuerySample(wall_ms, cpu_ms, stats["peak_working_bytes"], stats["peak_reserved_bytes"])
+    return table, QuerySample(wall_ms, cpu_ms, stats["peak_working_bytes"], stats["peak_reserved_bytes"],
+                              stats["peak_spilled_bytes"], stats["total_spilled_bytes"])
 
 
 def run_eval(
@@ -269,6 +280,8 @@ def run_eval(
     runs: int = 3,
     memory_limit: str = "2 GiB",
     query_memory_limit: str = "1 GiB",
+    spill_dir: Path | None = None,
+    max_spill_bytes: str | int = 0,
     build_dir: Path | None = None,
     skip_hash_check: bool = False,
 ) -> dict:
@@ -302,6 +315,8 @@ def run_eval(
                 io_threads=io_threads,
                 memory_limit=memory_limit,
                 query_memory_limit=query_memory_limit,
+                spill_dir=spill_dir,
+                max_spill_bytes=max_spill_bytes,
             )
             cmp_res = compare_tables(table, golden_table, spec)
             del table
@@ -327,6 +342,8 @@ def run_eval(
                     io_threads=1,
                     memory_limit=memory_limit,
                     query_memory_limit=query_memory_limit,
+                    spill_dir=spill_dir,
+                    max_spill_bytes=max_spill_bytes,
                 )
                 cmp_1t = compare_tables(table_1t, golden_table, spec)
                 del table_1t
@@ -355,6 +372,8 @@ def run_eval(
                         io_threads=io_threads,
                         memory_limit=memory_limit,
                         query_memory_limit=query_memory_limit,
+                        spill_dir=spill_dir,
+                        max_spill_bytes=max_spill_bytes,
                     )
                     c_chk = compare_tables(t_res, golden_table, spec)
                     del t_res
@@ -381,6 +400,8 @@ def run_eval(
                     min_ms=min_ms,
                     cpu_ms=med_cpu,
                     peak_working_bytes=max(s.peak_working_bytes for s in samples),
+                    peak_spilled_bytes=max(s.peak_spilled_bytes for s in samples),
+                    total_spilled_bytes=max(s.total_spilled_bytes for s in samples),
                     peak_reserved_bytes=max(s.peak_reserved_bytes for s in samples),
                     duckdb_ms=duckdb_ms,
                     duckdb_threads=duckdb_threads,
@@ -417,6 +438,8 @@ def run_eval(
         "mode": mode,
         "memory_limit": memory_limit,
         "query_memory_limit": query_memory_limit,
+        "spill_dir": str(spill_dir) if spill_dir is not None else None,
+        "max_spill_bytes": max_spill_bytes,
         "threads": threads,
         "duckdb_threads": duckdb_threads,
         "duckdb_package": manifest.get("duckdb_package"),
@@ -459,6 +482,8 @@ def _print_report(report: dict) -> None:
         rat = "-" if r["ratio_vs_duckdb"] is None else f"{r['ratio_vs_duckdb']:.2f}x"
         peak = "-" if r["peak_working_bytes"] is None else f"{r['peak_working_bytes'] / 1024**2:.2f}"
         detail = r["error"] or ""
+        if r.get("total_spilled_bytes"):
+            detail = f"spill {r['total_spilled_bytes']:,} bytes written, {r['peak_spilled_bytes']:,} peak"
         print(f"{r['query']:<6} {r['status']:<14} {rows:>6} {med:>9} {cpu:>9} {peak:>9} {ddb:>9} {rat:>7}  {detail}")
     simd = report["simd"]
     if not simd["ok"]:
@@ -479,6 +504,8 @@ def main() -> None:
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--memory-limit", default="2 GiB", help="Quixote runtime memory limit")
     parser.add_argument("--query-memory-limit", default="1 GiB", help="Working memory budget per query")
+    parser.add_argument("--spill-dir", type=Path, help="Directory for temporary files")
+    parser.add_argument("--max-spill-bytes", help="Maximum live spill size, e.g. 16 GiB")
     parser.add_argument("--build-dir", type=Path, default=None)
     parser.add_argument("--skip-hash-check", action="store_true")
     parser.add_argument("--json-out", type=Path, default=None)
@@ -486,6 +513,7 @@ def main() -> None:
     args = parser.parse_args()
 
     qids = [int(x.strip()) for x in args.queries.split(",") if x.strip()] or None
+    spill_limit = args.max_spill_bytes or "0"
     report = run_eval(
         args.data_dir,
         mode=args.mode,
@@ -496,6 +524,8 @@ def main() -> None:
         memory_limit=args.memory_limit,
         query_memory_limit=args.query_memory_limit,
         build_dir=args.build_dir,
+        spill_dir=args.spill_dir,
+        max_spill_bytes=int(spill_limit) if spill_limit.isdecimal() else spill_limit,
         skip_hash_check=args.skip_hash_check,
     )
     _print_report(report)

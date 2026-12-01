@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "pipeline.h"
 #include "sort.h"
+#include "spill.h"
 #include "string_ops_view.h"
 #include "kernels_ext.h"
 
@@ -179,6 +180,27 @@ class SortRanks {
   size_t offset_ = 0, pass_ = 0;
 };
 
+// Runs remain in arrival order. Compact four adjacent equal-level runs as
+// input arrives, so even a long stream needs only logarithmically many files.
+struct ExternalSort {
+  static constexpr size_t max_fan_in = 4;
+  struct Run {
+    SpillFile file;
+    unsigned level;
+    SpillReader reader;
+    uint64_t row = 0;
+    bool eof = false;
+    std::optional<Batch> head;
+  };
+  explicit ExternalSort(std::pmr::memory_resource* resource) : runs(resource) {}
+  std::pmr::vector<Run> runs;
+  std::optional<SpillFile> destination;
+  std::optional<Batch> remainder;
+  size_t merge_count = 0, output_chunk_rows = 32768;
+  uint64_t emitted = 0, input_offset = 0, largest_frame = 0;
+  bool flush = false, final_merge = false;
+};
+
 class SortState {
  public:
   SortState(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,
@@ -190,6 +212,8 @@ class SortState {
         collected_resource_(std::make_shared<BudgetResource>(budget_)),
         collected_(collected_resource_.get()) {
     heap_ = plan_->row_limit && *plan_->row_limit <= RowOrder::run_rows;
+    if (resource_->ledger()->spill)
+      external_ = std::allocate_shared<ExternalSort>(ResourceAllocator<ExternalSort>(resource_), resource_.get());
     if (!heap_ && SortRanks::Supports(*plan_)) ranks_.emplace(resource_.get(), *plan_);
     if (!input_->channel) throw EngineError(ErrorCode::Internal, "sort requires a stage channel");
   }
@@ -197,26 +221,47 @@ class SortState {
   InvokeResult Invoke(QueryState& query) {
     if (query.IsTerminal()) return InvokeResult::Cancelled;
     if (output_->stopped) return InvokeResult::Finished;
-    if (!pending_ && !buffered_.empty()) {
+    if (external_ && external_->merge_count) return MergeStep(query);
+    if (external_ && external_->flush && sorted_) return WriteRun(query);
+    if ((!external_ || !external_->flush) && !pending_ && !buffered_.empty()) {
       pending_.emplace(buffered_[buffered_index_++]);
       if (buffered_index_ == buffered_.size())
         std::pmr::vector<Batch>(resource_.get()).swap(buffered_);
     }
-    if (pending_) {
+    if (pending_ && (!external_ || !external_->flush)) {
       KeepBest();
+      MaybeFlush();
       return InvokeResult::Ready;
     }
-    if (!input_finished_) {
+    if (!input_finished_ && (!external_ || !external_->flush)) {
       std::optional<Batch> batch;
-      bool eof;
-      {
+      bool eof = false;
+      if (external_ && external_->remainder) batch.swap(external_->remainder);
+      else {
         auto& source = *input_->channel;
         std::lock_guard lock(source.mutex);
         batch.swap(source.batch);
         eof = source.finished;
       }
       if (batch) {
-        if (plan_->row_limit && !heap_) {
+        if (external_ && !heap_ && batch->num_rows()) {
+          // Leave room for the merge scratch index, output frame, and upstream.
+          const auto max_rows = std::max<uint64_t>(1, budget_->state()->limit / (8 * sizeof(SortRow)));
+          const auto start = external_->input_offset;
+          const auto remaining = batch->num_rows() - start;
+          const auto count = std::min<uint64_t>(max_rows - order_.rows.size(), remaining);
+          if (start || count < remaining) {
+            std::pmr::vector<Column> columns(Columns(*batch).begin(), Columns(*batch).end(), resource_.get());
+            for (auto& column : columns) column.offset += start;
+            auto prefix = MakeSinkBatch(budget_, plan_->schema, count, columns);
+            if (count < remaining) {
+              external_->remainder.emplace(*batch);
+              external_->input_offset = start + count;
+            } else external_->input_offset = 0;
+            batch.emplace(prefix);
+          }
+        }
+        if (plan_->row_limit && !heap_ && (!external_ || !external_->remainder)) {
           // A large limit may cover most of the input. Keep the ordinary row
           // index while it fits in two runs of k, then replay that prefix into
           // the heap in arrival order. Subtract to avoid doubling a uint64 limit.
@@ -237,6 +282,7 @@ class SortState {
         if (heap_) {
           pending_.swap(batch);
           KeepBest();
+          MaybeFlush();
           query.Wake();
           return InvokeResult::Ready;
         }
@@ -244,14 +290,18 @@ class SortState {
         batches_.push_back(*batch);
         if (ranks_ && !ranks_->Append(*plan_, *batch)) ranks_.reset();
         for (uint64_t row = 0; row < batch->num_rows(); ++row) order_.rows.push_back({index, row});
+        MaybeFlush();
         query.Wake();
         return InvokeResult::Ready;
       }
       if (!eof) return InvokeResult::Waiting;
-      heap_size_ = order_.rows.size();
-      if (order_.rows.size() < RowOrder::run_rows) ranks_.reset();
-      if (ranks_) ranks_->Finish(*plan_);
       input_finished_ = true;
+      if (external_ && !external_->runs.empty() && order_.rows.empty()) {
+        ScheduleMerge();
+      } else {
+        FinishIndex();
+        if (external_ && !external_->runs.empty()) external_->flush = true;
+      }
       return InvokeResult::Ready;
     }
     if (!sorted_) {
@@ -285,15 +335,20 @@ class SortState {
     }
     const size_t output_rows = std::min<uint64_t>(plan_->row_limit.value_or(UINT64_MAX), order_.rows.size());
     if (position_ < output_rows) {
-      const auto count = std::min<std::size_t>(32768, output_rows - position_);
-      auto batch = Materialize(count);
+      const auto chunk = external_ ? external_->output_chunk_rows : 32768;
+      const auto count = std::min(chunk, output_rows - position_);
+      std::optional<Batch> batch;
+      try {
+        batch.emplace(Materialize(count));
+      } catch (const EngineError& error) {
+        // A wide imported column can fit in the row index but exceed the
+        // working budget when copied into one output batch.
+        if (!external_ || count == 1 || error.code() != ErrorCode::ResourceLimit) throw;
+        external_->output_chunk_rows = count / 2;
+        return InvokeResult::Ready;
+      }
       position_ += count;
-      std::lock_guard lock(output_->mutex);
-      if (output_->failed) return InvokeResult::Cancelled;
-      if (collect_) collected_.push_back(std::move(batch));
-      else output_->batch.emplace(std::move(batch));
-      output_->Notify();
-      return InvokeResult::Ready;
+      return Publish(std::move(*batch));
     }
     // Foreign release callbacks and exported-buffer accounting can synchronously
     // pump cancellation, whose hook needs output_->mutex.
@@ -323,6 +378,173 @@ class SortState {
   }
 
  private:
+  InvokeResult Publish(Batch batch) {
+    std::lock_guard lock(output_->mutex);
+    if (output_->failed) return InvokeResult::Cancelled;
+    if (collect_) collected_.push_back(std::move(batch));
+    else output_->batch.emplace(std::move(batch));
+    output_->Notify();
+    return InvokeResult::Ready;
+  }
+
+  void FinishIndex() {
+    heap_size_ = order_.rows.size();
+    if (order_.rows.size() < RowOrder::run_rows) ranks_.reset();
+    if (ranks_) ranks_->Finish(*plan_);
+  }
+
+  void BeginRun() {
+    FinishIndex();
+    external_->flush = true;
+  }
+
+  void MaybeFlush() {
+    if (!external_ || order_.rows.empty()) return;
+    auto& state = *budget_->state();
+    bool pressure;
+    {
+      std::lock_guard lock(state.ledger->mutex);
+      pressure = state.used >= state.limit / 3 ||
+          order_.rows.size() >= state.limit / (8 * sizeof(SortRow));
+    }
+    if (pressure) BeginRun();
+  }
+
+  uint64_t RowBytes(const Batch& batch, uint64_t row) const {
+    uint64_t bytes = sizeof(SortRow);
+    auto columns = Columns(batch);
+    for (size_t i = 0; i < columns.size(); ++i) {
+      const auto type = plan_->schema.fields[i].type;
+      if (type.has_byte_offsets()) {
+        const auto& column = columns[i];
+        const auto index = column.offset + row;
+        bytes += 5u + (StringOffset(column.offsets, index+1) - StringOffset(column.offsets, index));
+      } else bytes += 1 + (ValueBitWidth(type)+7)/8;
+    }
+    return bytes;
+  }
+
+  uint64_t FrameBudget() const {
+    return std::min<uint64_t>(256 * 1024, budget_->state()->limit / 32);
+  }
+
+  InvokeResult WriteFrame(QueryState& query, Batch batch) {
+    query.StartIO(0, [this, batch = std::move(batch)] {
+      if (!external_->destination) external_->destination.emplace(resource_->ledger());
+      auto& file = *external_->destination;
+      const auto start = file.size();
+      SpillWriter::Write(file, batch, budget_);
+      external_->largest_frame = std::max(external_->largest_frame, file.size() - start);
+    });
+    return InvokeResult::Ready;
+  }
+
+  InvokeResult WriteRun(QueryState& query) {
+    const auto end = std::min<uint64_t>(order_.rows.size(), plan_->row_limit.value_or(UINT64_MAX));
+    if (position_ < end) {
+      size_t count = 0;
+      uint64_t bytes = 0;
+      while (position_ + count < end && count < RowOrder::run_rows) {
+        const auto row = order_.rows[position_ + count];
+        const auto size = RowBytes(batches_[row.batch], row.row);
+        if (count && bytes + size > FrameBudget()) break;
+        bytes += size;
+        ++count;
+      }
+      auto batch = Materialize(count);
+      position_ += count;
+      return WriteFrame(query, std::move(batch));
+    }
+    auto& ext = *external_;
+    ext.runs.push_back({std::move(*ext.destination), 0, {}});
+    ext.destination.reset();
+    ext.flush = false;
+    order_ = RowOrder(resource_.get());
+    std::pmr::vector<Batch>(resource_.get()).swap(batches_);
+    std::pmr::vector<uint64_t>(resource_.get()).swap(batch_numbers_);
+    position_ = 0;
+    sorted_ = false;
+    ScheduleMerge();
+    return InvokeResult::Ready;
+  }
+
+  void ScheduleMerge() {
+    auto& ext = *external_;
+    // A single long string can exceed the normal frame target. Leave room for
+    // output and upstream work and reduce merge width for these runs.
+    const auto fan_in = std::clamp<size_t>(budget_->state()->limit / 2 / ext.largest_frame,
+                                            2, ExternalSort::max_fan_in);
+    const auto n = ext.runs.size();
+    if (!input_finished_ && (n < fan_in || ext.runs[n-fan_in].level != ext.runs.back().level)) return;
+    ext.merge_count = std::min(n, fan_in);
+    ext.final_merge = input_finished_ && n <= fan_in;
+  }
+
+  InvokeResult MergeStep(QueryState& query) {
+    auto& ext = *external_;
+    const auto first = ext.runs.size() - ext.merge_count;
+    auto runs = std::span(ext.runs).subspan(first);
+    const auto limit = plan_->row_limit.value_or(UINT64_MAX);
+    if (ext.emitted < limit) {
+      if (ext.final_merge) {
+        std::lock_guard lock(output_->mutex);
+        if (output_->batch) return InvokeResult::OutputBlocked;
+      }
+      for (auto& run : runs) {
+        if (run.head && run.row == run.head->num_rows()) run.head.reset();
+        if (!run.head && !run.eof) {
+          query.StartIO(0, [this, &run] {
+            run.head = run.reader.Next(run.file, plan_->schema, budget_);
+            run.eof = !run.head;
+            run.row = 0;
+          });
+          return InvokeResult::Ready;
+        }
+      }
+      // Gather only from current heads. Stop before crossing a frame boundary
+      // so all selected rows remain valid through materialization.
+      std::array<size_t, ExternalSort::max_fan_in> slots{};
+      for (size_t i = 0; i < runs.size(); ++i) {
+        slots[i] = batches_.size();
+        if (runs[i].head) batches_.push_back(*runs[i].head);
+      }
+      uint64_t bytes = 0;
+      while (order_.rows.size() < RowOrder::run_rows && order_.rows.size() < limit - ext.emitted) {
+        size_t best = runs.size();
+        for (size_t i = 0; i < runs.size(); ++i) {
+          if (!runs[i].head) continue;
+          if (best == runs.size() || Before(Columns(*runs[i].head), runs[i].row,
+                    Columns(*runs[best].head), runs[best].row, false)) best = i;
+        }
+        if (best == runs.size()) break;
+        auto& run = runs[best];
+        const auto size = RowBytes(*run.head, run.row);
+        if (!order_.rows.empty() && bytes + size > FrameBudget()) break;
+        bytes += size;
+        order_.rows.push_back({slots[best], run.row++});
+        if (run.row == run.head->num_rows()) break;
+      }
+      if (!order_.rows.empty()) {
+        auto batch = Materialize(order_.rows.size());
+        ext.emitted += order_.rows.size();
+        order_.rows.clear();
+        batches_.clear();
+        return ext.final_merge ? Publish(std::move(batch)) : WriteFrame(query, std::move(batch));
+      }
+    }
+    const auto level = runs.front().level + 1;
+    while (ext.runs.size() > first) ext.runs.pop_back();
+    ext.merge_count = ext.emitted = 0;
+    if (ext.final_merge) {
+      sorted_ = true;  // The ordinary output path publishes EOF or the collected table.
+    } else {
+      ext.runs.push_back({std::move(*ext.destination), level, {}});
+      ext.destination.reset();
+      ScheduleMerge();
+    }
+    return InvokeResult::Ready;
+  }
+
   bool Before(std::span<const Column> a, uint64_t left, std::span<const Column> b, uint64_t right,
               bool earlier_ordinal) const {
     for (const auto& key : plan_->order) {
@@ -479,6 +701,7 @@ class SortState {
   bool collect_, input_finished_ = false, sorted_ = false, published_ = false;
   std::pmr::vector<Batch> batches_;
   RowOrder order_;
+  std::shared_ptr<ExternalSort> external_;
   std::optional<SortRanks> ranks_;
   std::pmr::vector<uint64_t> batch_numbers_;
   std::pmr::vector<Batch> buffered_;

@@ -311,3 +311,24 @@ def test_invalid_sizes(size):
 def test_invalid_size_types(size):
     with pytest.raises(TypeError):
         make_runtime(memory_limit=size)
+
+
+def test_runtime_spill_directory_access(tmp_path):
+    directory = tmp_path / "runs"
+    directory.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(directory, target_is_directory=True)
+    with pytest.raises(OSError, match="spill"):
+        qe.Runtime(spill_directory=link)
+    directory.chmod(0o500)
+    try:
+        import os
+        if not os.access(directory, os.W_OK):
+            with pytest.raises(OSError, match="spill"):
+                qe.Runtime(spill_directory=directory)
+    finally:
+        directory.chmod(0o700)
+    with qe.Runtime(spill_directory=directory, max_spill_bytes=1) as runtime, qe.Session(runtime) as session:
+        assert pa.table(session.from_arrow(inputs()).sort("x").limit(1).collect())["x"][0].as_py() == 1
+        assert runtime.stats()["total_spilled_bytes"] == 0
+        assert list(directory.iterdir()) == []

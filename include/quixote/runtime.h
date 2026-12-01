@@ -2,6 +2,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <map>
 #include <string>
@@ -23,6 +24,8 @@ struct RuntimeOptions {
   std::size_t cpu_threads = 1;
   std::size_t io_threads = 1;
   uint64_t memory_limit = 512 * 1024 * 1024;
+  std::filesystem::path spill_directory{};
+  uint64_t max_spill_bytes = 0;
 };
 
 class QUIXOTE_EXPORT Runtime {

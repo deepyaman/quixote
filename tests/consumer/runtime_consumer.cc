@@ -8,7 +8,7 @@
 
 int main() {
   try {
-    auto runtime = quixote::Runtime::Make({2, 1, 4096});
+    auto runtime = quixote::Runtime::Make({2, 1, 4096, std::filesystem::canonical(std::filesystem::temp_directory_path()), 1024});
     quixote::Session session(runtime, 2048);
     const quixote::Schema schema{{{"x", quixote::Type::Int64, true, {}}}, {{"source", "consumer"}}};
     auto result = session.FromTable(quixote::Table::FromBatches(schema, {}))
@@ -31,6 +31,7 @@ int main() {
     const auto stats = runtime->stats();
     CHECK(stats.active_reserved_bytes == 0 && stats.working_live_bytes == 0);
     CHECK(stats.peak_working_bytes > 0 && stats.peak_working_bytes <= stats.peak_reserved_bytes);
+    CHECK(stats.spilled_bytes == 0 && stats.peak_spilled_bytes == 0 && stats.total_spilled_bytes == 0);
     CHECK(stats.held_bytes > 0 && stats.held_bytes <= stats.peak_held_bytes);
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
