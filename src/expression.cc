@@ -179,9 +179,13 @@ namespace quixote::detail {
 namespace {
 struct Binding { std::shared_ptr<const BoundExpr> expr; Field field; bool aggregate = false; };
 
-Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction) {
+Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction, const Binding* probe = nullptr) {
   if (node.op >= Op::RowNumber)
     throw EngineError(ErrorCode::Invalid, "Pass window functions to Window()/window().");
+  if (node.op == Op::ProbeValue) {
+    if (!probe) throw EngineError(ErrorCode::Internal, "unbound comparison probe");
+    return *probe;
+  }
   if (node.op == Op::Column) {
     for (std::size_t i = 0; i < input.schema.fields.size(); ++i) {
       if (input.schema.fields[i].name == node.name) return {input.values[i], input.schema.fields[i]};
@@ -189,7 +193,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction) {
     throw EngineError(ErrorCode::Invalid, "unknown field: " + node.name);
   }
   if (node.op == Op::Alias) {
-    auto bound = Bind(*node.left, input, reduction);
+    auto bound = Bind(*node.left, input, reduction, probe);
     bound.field.name = node.name;
     return bound;
   }
@@ -217,7 +221,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction) {
     binding.aggregate = true;
     if (node.op == Op::CountRows) binding.field.name = "count_rows()";
     else {
-      auto child = Bind(*node.left, input, false);
+      auto child = Bind(*node.left, input, false, probe);
       if ((node.op == Op::Avg || node.op == Op::Sum) && !numeric(child.field.type)) {
         throw EngineError(ErrorCode::Type, "sum and avg require numeric input");
       }
@@ -232,11 +236,28 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction) {
     result->nullable = binding.field.nullable = node.op != Op::Count && node.op != Op::CountRows;
     return binding;
   }
-  auto left = Bind(*node.left, input, false);
+  auto left = Bind(*node.left, input, false, probe);
+  if (node.op == Op::ProbePredicate) {
+    // A materialized column or literal is already a value. Keep its identity
+    // visible to scan predicate pushdown and Parquet row-group pruning.
+    if (left.expr->op == Op::Column || left.expr->op == Op::Literal)
+      return Bind(*node.right, input, false, &left);
+    Binding reference{std::make_shared<BoundExpr>(
+        BoundExpr{Op::ProbeValue, left.field.type, left.field.nullable}),
+        {"probe", left.field.type, left.field.nullable}};
+    auto predicate = Bind(*node.right, input, false, &reference);
+    if (predicate.field.type != Type::Boolean)
+      throw EngineError(ErrorCode::Internal, "comparison predicate must be boolean");
+    result->left = left.expr;
+    result->right = predicate.expr;
+    result->type = Type::Boolean;
+    result->nullable = predicate.field.nullable;
+    return {result, predicate.field};
+  }
   if (node.op == Op::IsIn && node.right) {
     // Row-dependent Boolean IN has two steps: union candidate sets into a
     // three-bit mask, then test the probe against that mask.
-    auto right = Bind(*node.right, input, false);
+    auto right = Bind(*node.right, input, false, probe);
     const bool test = node.type == Type::Boolean;
     if ((left.field.type != Type::Boolean && (test || left.field.type != Type::Int64)) ||
         (right.field.type != Type::Int64 && (test || right.field.type != Type::Boolean)))
@@ -258,7 +279,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction) {
     return {result, {"NULL", node.type, true}};
   }
   if (node.op == Op::Coalesce) {
-    auto right = Bind(*node.right, input, false);
+    auto right = Bind(*node.right, input, false, probe);
     if (left.field.type != right.field.type)
       throw EngineError(ErrorCode::Type, "coalesce operands must have the same type");
     result->left = left.expr;
@@ -270,7 +291,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction) {
   if (node.op == Op::IfElse) {
     if (left.field.type != Type::Boolean)
       throw EngineError(ErrorCode::Type, "if_else condition must be boolean");
-    auto yes = Bind(*node.right, input, false), no = Bind(*node.otherwise, input, false);
+    auto yes = Bind(*node.right, input, false, probe), no = Bind(*node.otherwise, input, false, probe);
     auto a = yes.field.type, b = no.field.type;
     auto type = a;
     if (a != b) {
@@ -345,7 +366,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction) {
         !(node.op == Op::ByteLength && type == Type::Binary()))
       throw EngineError(ErrorCode::Type, name + " requires UTF-8");
     if (node.right) {
-      auto right = Bind(*node.right, input, false);
+      auto right = Bind(*node.right, input, false, probe);
       const auto rhs = right.field.type;
       if (node.op == Op::DateAddDays && rhs != Type::Int32 && rhs != Type::Int64)
         throw EngineError(ErrorCode::Type, "date_add_days requires Int32 or Int64 days");
@@ -386,7 +407,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction) {
     binding.field.name = name + left.field.name + ")";
     return binding;
   }
-  auto right = Bind(*node.right, input, false);
+  auto right = Bind(*node.right, input, false, probe);
   if (node.op == Op::And || node.op == Op::Or) {
     if (left.field.type != Type::Boolean || right.field.type != Type::Boolean)
       throw EngineError(ErrorCode::Type, "and/or require boolean operands");

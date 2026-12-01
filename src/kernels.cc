@@ -183,8 +183,15 @@ bool AnyErrors(const Vector& left, const Vector& right, uint64_t count,
   return false;
 }
 
-Vector Evaluate(KernelScratch& scratch, const BoundExpr& expr, std::span<const Column> batch,
-                uint64_t begin, uint64_t count, Selection selection, bool narrow_decimals = false) {
+Vector EvaluateWithProbe(KernelScratch& scratch, const BoundExpr& expr, std::span<const Column> batch,
+                uint64_t begin, uint64_t count, Selection selection, bool narrow_decimals,
+                const Vector* probe) {
+  if (expr.op == Op::ProbeValue) return *probe;
+  if (expr.op == Op::ProbePredicate) {
+    const auto value = EvaluateWithProbe(scratch, *expr.left, batch, begin, count, selection, narrow_decimals, probe);
+    // Keep the probe's scratch slots alive until all comparisons in the body finish.
+    return EvaluateWithProbe(scratch, *expr.right, batch, begin, count, selection, narrow_decimals, &value);
+  }
   if (expr.op == Op::Literal) {
     if (expr.type.id() == TypeId::Decimal128) return {.kind = Vector::DecimalScalar, .decimal = expr.decimal};
     return {.scalar = expr.value, .string_literal = expr.text};
@@ -192,10 +199,10 @@ Vector Evaluate(KernelScratch& scratch, const BoundExpr& expr, std::span<const C
   if (expr.op == Op::Column) return ColumnVector(expr.type, batch[expr.column], begin);
   const auto slot = scratch.next++;
   if (slot == scratch.slots.size()) scratch.slots.emplace_back(scratch.slots.get_allocator().resource());
-  const auto left = Evaluate(scratch, *expr.left, batch, begin, count, selection, narrow_decimals);
-  const auto right = expr.right ? Evaluate(scratch, *expr.right, batch, begin, count, selection, narrow_decimals) : Vector{};
+  const auto left = EvaluateWithProbe(scratch, *expr.left, batch, begin, count, selection, narrow_decimals, probe);
+  const auto right = expr.right ? EvaluateWithProbe(scratch, *expr.right, batch, begin, count, selection, narrow_decimals, probe) : Vector{};
   if (expr.op >= Op::IfElse) {
-    const auto other = expr.otherwise ? Evaluate(scratch, *expr.otherwise, batch, begin, count, selection, narrow_decimals) : Vector{};
+    const auto other = expr.otherwise ? EvaluateWithProbe(scratch, *expr.otherwise, batch, begin, count, selection, narrow_decimals, probe) : Vector{};
     // Substrings, trims and conditional arms can borrow a descendant's bytes.
     if (!expr.type.has_byte_offsets() || OwnsStringBytes(expr.op)) scratch.next = slot + 1;
     return EvaluateExprOp(expr, left, right, other, count, selection, scratch.slots[slot]);
@@ -302,6 +309,11 @@ Vector Evaluate(KernelScratch& scratch, const BoundExpr& expr, std::span<const C
       decimal ? reinterpret_cast<const std::byte*>(output.decimals.data()) : reinterpret_cast<const std::byte*>(output.values.data()), validity};
   if (failed) result.errors = output.errors.data();
   return result;
+}
+
+Vector Evaluate(KernelScratch& scratch, const BoundExpr& expr, std::span<const Column> batch,
+                uint64_t begin, uint64_t count, Selection selection, bool narrow_decimals = false) {
+  return EvaluateWithProbe(scratch, expr, batch, begin, count, selection, narrow_decimals, nullptr);
 }
 
 // Fuse strict roots with their consumers; only nested expressions and the

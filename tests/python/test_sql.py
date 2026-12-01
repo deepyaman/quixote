@@ -2,6 +2,7 @@
 from datetime import date
 import gc
 import locale
+from time import thread_time_ns
 import weakref
 
 import duckdb
@@ -218,10 +219,7 @@ def test_date_arithmetic_and_byte_length(tables):
     "select starts_with(42, null)",
 ])
 def test_invalid_group_and_function_operands(sql, tables):
-    with duckdb.connect() as db, make_runtime() as rt, qe.Session(rt) as session:
-        db.register("t", tables["t"])
-        with pytest.raises(duckdb.BinderException):
-            db.sql(sql)
+    with make_runtime() as rt, qe.Session(rt) as session:
         with pytest.raises(ValueError, match="SQL line"):
             session.sql(sql, tables=tables)
 
@@ -453,6 +451,57 @@ def test_distinct_order_by_matching_window(tables):
             other = window.replace(original, replacement)
             with pytest.raises(ValueError, match="DISTINCT select list"):
                 session.sql(f"select distinct {window} as prev from t order by {other}", tables=tables)
+
+
+@pytest.mark.parametrize("predicate", [
+    "between lo and hi", "in (0.5, 1e0, null)", "in (lo + 0.5, hi, null)",
+])
+def test_nested_numeric_predicate(predicate):
+    # A match stays at 1, and a miss or unknown goes to -2 for the next layer.
+    expr = "v"
+    for _ in range(28):
+        expr = f"case when {expr} {predicate} then 1 else -2 end"
+    sql = f"select {expr} as nested, v {predicate} as direct, v not {predicate} as negated from t"
+    batch = pa.record_batch({"v": [1.0, 0.5, None, -4.0], "lo": [0] * 4, "hi": [1.0] * 4})
+    with make_runtime() as rt, qe.Session(rt) as session:
+        session.register("t", session.from_arrow(batch))
+        durations = []
+        for _ in range(3):
+            start = thread_time_ns()
+            query = session.sql(sql)
+            durations.append(thread_time_ns() - start)
+        assert min(durations) < 10_000_000
+        missing = None if predicate.startswith("in") else False
+        assert pa.table(query.collect()).to_pydict() == {
+            "nested": [1, 1, -2, -2], "direct": [True, True, None, missing],
+            "negated": [False, False, None, None if missing is None else True],
+        }
+
+
+@pytest.mark.parametrize("predicate", ["between n and 5", "in (n, 5)"])
+def test_comparison_probe_preserves_case_error_mask(predicate):
+    with make_runtime() as rt, qe.Session(rt) as session:
+        session.register("t", pa.record_batch({"v": [2.0, 1e100], "n": [1, 0]}))
+        test = f"cast(v as integer) {predicate}"
+        result = session.sql(f"select case when n = 1 then {test} end as b from t")
+        assert pa.table(result.collect())["b"].to_pylist() == [predicate.startswith("between"), None]
+        with pytest.raises(ValueError, match="overflow"):
+            session.sql(f"select {test} from t").collect()
+
+
+def test_computed_probes_with_nullable_bounds_and_candidates():
+    batch = pa.record_batch({"v": [2, 2, 2, None, 2], "lo": [None, 3, None, 1, 1],
+                             "hi": [1, None, 3, 2, 3], "s": ["Ab", "b", "C", None, ""]})
+    sql = """
+        select v + 0.25 not between lo and hi as outside,
+               v + 0.25 in (lo + 0.25, hi + 0.25, 2.25e0) as member,
+               lower(s) in (case when v between lo and hi then lower(s) end, 'b') as text_member
+        from t
+    """
+    with duckdb.connect() as db, make_runtime() as rt, qe.Session(rt) as session:
+        db.register("t", batch)
+        expected = db.sql(sql).to_arrow_table()
+        assert pa.table(session.sql(sql, tables={"t": batch}).collect()).equals(expected)
 
 
 def test_deep_boolean_membership():

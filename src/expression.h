@@ -9,7 +9,7 @@
 namespace quixote::detail {
 enum class Op { Column, Literal, Add, Multiply, Less, Equal, Sum, Count, CountRows, Alias, LessEqual,
                 Divide, Negate, Cast, Avg, Min, Max, Subtract, NotEqual, And, Or, Not, IsNull, IsNotNull,
-                IfElse, Coalesce, Year, Month, Day, DateAddDays, DateDiffDays, IsIn, StartsWith, EndsWith, Contains, Like, Substr,
+                IfElse, Coalesce, ProbePredicate, ProbeValue, Year, Month, Day, DateAddDays, DateDiffDays, IsIn, StartsWith, EndsWith, Contains, Like, Substr,
                 Length, ByteLength, Lower, Upper, Trim, LTrim, RTrim, Concat, TypedNull, RowNumber, Rank, DenseRank, Lag, Lead };
 
 inline bool OwnsStringBytes(Op op) {
@@ -36,6 +36,11 @@ struct ExprAccess {
   static Expr Make(ExprNode node) { return Expr(std::make_shared<ExprNode>(std::move(node))); }
   static Expr Coalesce(const Expr& first, const Expr& next, Type type) {
     return Make({Op::Coalesce, {}, 0, type, first.node_, next.node_});
+  }
+  // References in the predicate read the nearest enclosing probe value.
+  static Expr ProbeValue() { return Make({Op::ProbeValue, {}}); }
+  static Expr ProbePredicate(const Expr& value, const Expr& predicate) {
+    return Make({Op::ProbePredicate, {}, 0, Type::Boolean, value.node_, predicate.node_});
   }
   static const ExprNode& Get(const Expr& expr) { return *expr.node_; }
 };

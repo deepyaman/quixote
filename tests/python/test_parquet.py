@@ -525,6 +525,16 @@ def test_group_statistics_skip_filter_io(tmp_path, values, predicate, expected):
         assert runtime.stats()["working_live_bytes"] == runtime.stats()["active_reserved_bytes"] == 0
 
 
+def test_sql_between_prunes_row_groups(tmp_path):
+    path = tmp_path / "ranges.parquet"
+    pq.write_table(pa.table({"k": pa.array(range(6), type=pa.int32())}), path, row_group_size=2,
+                   use_dictionary=False, compression="NONE")
+    corrupt_data_page(path, 0, 0)
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        query = session.sql("select k from t where k between 3 and 5", tables={"t": path})
+        assert pa.table(query.collect())["k"].to_pylist() == [3, 4, 5]
+
+
 def test_predicate_first_skips_unmatched_payload(tmp_path):
     path = tmp_path / "deferred.parquet"
     pq.write_table(pa.table({"a": [3, 4, None, 3, 2, 1], "b": [0, 0, 3, 4, 2, 0],

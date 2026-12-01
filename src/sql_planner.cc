@@ -494,7 +494,8 @@ class Binder {
         return x.expr.IsIn(std::move(values));
       std::vector<Expr> predicates;
       for (size_t i = 1; i < e.args.size(); ++i) {
-        auto lhs = x, rhs = operand(i);
+        Value lhs{detail::ExprAccess::ProbeValue(), x.type};
+        auto rhs = operand(i);
         Coerce(lhs, rhs, a, e.args[i]);
         predicates.push_back(lhs.expr.Equal(rhs.expr));
       }
@@ -505,14 +506,16 @@ class Binder {
                                                      : predicates[i].Or(predicates[i + 1]));
         predicates = std::move(pairs);
       }
-      return predicates.front();
+      return detail::ExprAccess::ProbePredicate(x.expr, predicates.front());
     }
     auto y = operand(1);
     if (op == "between") {
-      auto z = operand(2), upper = x;
-      Coerce(x, y, a, b);
+      Value lower{detail::ExprAccess::ProbeValue(), x.type}, upper = lower;
+      auto z = operand(2);
+      Coerce(lower, y, a, b);
       Coerce(upper, z, a, e.args[2]);
-      return x.expr.GreaterEqual(y.expr).And(upper.expr.LessEqual(z.expr));
+      return detail::ExprAccess::ProbePredicate(
+          x.expr, lower.expr.GreaterEqual(y.expr).And(upper.expr.LessEqual(z.expr)));
     }
     Coerce(x, y, a, b);
     if (op == "+") return x.expr.Add(y.expr);
