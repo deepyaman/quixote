@@ -721,6 +721,13 @@ void VisitDistinct(std::span<const uint64_t> words, int64_t base, Emit emit) {
 }
 }  // namespace
 
+void GroupState::MoveBitmapTo(GroupState& empty) {
+  empty.distinct_bits_.swap(distinct_bits_);
+  empty.dense_counts_.swap(dense_counts_);
+  empty.distinct_base_ = distinct_base_;
+  empty.distinct_count_ = std::exchange(distinct_count_, 0);
+}
+
 void GroupState::MaterializeDistinct() {
   if (distinct_bits_.empty()) return;
   keys_.reserve(distinct_count_);
@@ -1098,6 +1105,177 @@ void GroupState::MergeRow(size_t id, const GroupState& other, size_t i) {
       Decimal(id, c).Merge(other.Decimal(i, c));
     }
     target.count += source.count;
+  }
+}
+
+// Frames contain canonical key bytes followed by unfinalized accumulators. A
+// length prefix separates the key so repartition never needs to interpret the
+// payload. Intern IDs and extrema indices are meaningful only in their arena.
+namespace {
+using Record = std::pmr::vector<std::byte>;
+template<class T> void Put(Record& out, const T& value) {
+  const auto bytes = std::as_bytes(std::span(&value, 1));
+  out.insert(out.end(), bytes.begin(), bytes.end());
+}
+void PutText(Record& out, std::string_view text) {
+  Put(out, uint64_t(text.size()));
+  const auto bytes = std::as_bytes(std::span(text));
+  out.insert(out.end(), bytes.begin(), bytes.end());
+}
+template<class T> T Take(std::string_view& record) {
+  if (record.size() < sizeof(T)) throw EngineError(ErrorCode::IO, "short grouped spill record");
+  T value;
+  std::memcpy(&value, record.data(), sizeof(T));
+  record.remove_prefix(sizeof(T));
+  return value;
+}
+std::string_view TakeText(std::string_view& record) {
+  const auto n = Take<uint64_t>(record);
+  if (n > record.size()) throw EngineError(ErrorCode::IO, "short grouped spill field");
+  const auto result = record.substr(0, n);
+  record.remove_prefix(n);
+  return result;
+}
+}  // namespace
+
+const Schema& GroupState::SpillSchema() {
+  static const Schema schema{{{"partial", Type::Binary(), false, {}}}, {}};
+  return schema;
+}
+
+size_t GroupState::SpillExtent() const {
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+  if (!distinct_bits_.empty()) return distinct_bits_.size() * 64;
+#endif
+  return size();
+}
+
+Batch GroupState::EncodePartials(const std::shared_ptr<QueryBudget>& budget, size_t& position,
+                                 size_t max_rows, size_t byte_target, size_t prefix) const {
+  Record data(resource_);
+  std::pmr::vector<int32_t> offsets(1, 0, resource_);
+  const size_t end = std::min(SpillExtent(), position + max_rows);
+  for (; position < end && data.size() < byte_target; ++position) {
+    const size_t row = position;
+    std::span<const int64_t> keys;
+    std::span<const uint8_t> valid;
+    Accumulator dense;
+    std::array<int64_t, 4> decoded;
+    std::array<uint8_t, 4> presence;
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+    if (!distinct_bits_.empty()) {
+      if (!(distinct_bits_[row / 64] & (uint64_t{1} << (row % 64)))) continue;
+      decoded[0] = static_cast<int64_t>(uint64_t(distinct_base_) + row);
+      keys = std::span(decoded).first(1);
+      if (!dense_counts_.empty()) dense.count = dense_counts_[row];
+    } else if (compact_sums_) {
+      keys = Key(row);
+    } else if (row >= hashes_.size()) {
+      auto k = std::span(decoded).first(key_count_);
+      auto v = std::span(presence).first(key_count_);
+      PackedLayout(key_count_).Decode(packed_rows_[row - hashes_.size()], k, v);
+      keys = k;
+      valid = v;
+    } else
+#endif
+    {
+      keys = Key(row);
+      valid = Valid(row);
+    }
+    const auto start = data.size();
+    Put(data, uint64_t{0});
+    for (size_t c = 0; c < (prefix ? prefix : key_count_); ++c) {
+      const bool present = valid.empty() || valid[c];
+      Put(data, uint8_t(present));
+      if (!present) continue;
+      if (plan.keys[c]->type.has_byte_offsets()) PutText(data, strings.Get(keys[c]));
+      else Put(data, keys[c]);
+    }
+    const uint64_t key_bytes = data.size() - start - sizeof(uint64_t);
+    std::memcpy(data.data() + start, &key_bytes, sizeof(key_bytes));
+    if (prefix && !aggregate_count_) Put(data, Accumulator{.count = 1});
+    else for (size_t c = 0; c < aggregate_count_; ++c) {
+      auto acc = accumulators_.empty() ? dense : accumulators_[row * aggregate_count_ + c];
+      const auto& expr = *plan.values[c];
+      Put(data, acc);
+      if (expr.type.has_byte_offsets() && acc.count) PutText(data, extrema[acc.sum]);
+      if (WideAggregate(expr)) {
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+        if (compact_sums_) {
+          DecimalSum sum;
+          sum.Add(OrderedSum(row));
+          Put(data, sum);
+        } else
+#endif
+        Put(data, Decimal(row, c));
+      }
+    }
+    if (data.size() > INT32_MAX) throw EngineError(ErrorCode::ResourceLimit, "group spill record exceeds binary offset range");
+    offsets.push_back(static_cast<int32_t>(data.size()));
+  }
+  Column column{Buffer::Copy(budget, data), {}, 0, 0, Buffer::Copy(budget, std::as_bytes(std::span(offsets)))};
+  return MakeSinkBatch(budget, SpillSchema(), offsets.size() - 1, {&column, 1});
+}
+
+void GroupState::PartitionPartials(const Batch& batch, unsigned level, Buckets& buckets) {
+  std::pmr::string seeded(buckets.get_allocator().resource());
+  const StringColumnView records(Columns(batch)[0]);
+  for (size_t row = 0; row < batch.num_rows(); ++row) {
+    auto record = records.Get(row).value();
+    auto key = TakeText(record);
+    if (level) {
+      seeded.assign(reinterpret_cast<const char*>(&level), sizeof(level));
+      seeded.append(key);
+      key = seeded;
+    }
+    const auto hash = std::hash<std::string_view>{}(key);
+    buckets[hash % buckets.size()].push_back(row);
+  }
+}
+
+void GroupState::MergePartials(const Batch& batch) {
+  GroupState partial(resource_, plan, resource_);
+  partial.accumulators_.resize(aggregate_count_);
+  partial.decimal_sums_.resize(decimal_count_);
+  partial.extrema.resize(aggregate_count_);
+  const StringColumnView records(Columns(batch)[0]);
+  scratch.keys.resize(key_count_);
+  scratch.valid.resize(key_count_);
+  for (size_t r = 0; r < batch.num_rows(); ++r) {
+    auto record = records.Get(r).value();
+    auto key = TakeText(record);
+    GroupHash hash = 0;
+    for (size_t c = 0; c < key_count_; ++c) {
+      const bool valid = Take<uint8_t>(key);
+      const int64_t value = !valid ? 0 : plan.keys[c]->type.has_byte_offsets() ?
+          strings.Intern(TakeText(key)) : Take<int64_t>(key);
+      scratch.keys[c] = value;
+      scratch.valid[c] = valid;
+#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+      const auto part = HashNumericGroupKey(value, valid);
+      hash = c ? CombineGroupHashes(hash, part) : part;
+#else
+      hash = HashGroupKey(hash, value, valid);
+#endif
+    }
+#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+    uint32_t id;
+    Map(scratch.keys, scratch.valid, {&hash, 1}, {&id, 1});
+#else
+    const auto id = FindOrInsert(scratch.keys, scratch.valid, hash);
+#endif
+    for (size_t c = 0; c < aggregate_count_; ++c) {
+      const auto& expr = *plan.values[c];
+      auto& acc = partial.accumulators_[c];
+      acc = Take<Accumulator>(record);
+      if (expr.type.has_byte_offsets() && acc.count) {
+        partial.extrema[c].assign(TakeText(record));
+        acc.sum = c;
+      }
+      if (WideAggregate(expr)) partial.Decimal(0, c) = Take<DecimalSum>(record);
+    }
+    if (!key.empty() || !record.empty()) throw EngineError(ErrorCode::IO, "invalid grouped spill record");
+    MergeRow(id, partial, 0);
   }
 }
 

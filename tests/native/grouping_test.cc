@@ -8,10 +8,13 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <latch>
 #include <limits>
 #include <thread>
+#include <unistd.h>
 
 using namespace quixote;
 using Rows = std::vector<std::vector<Cell>>;
@@ -447,8 +450,98 @@ void NarrowDecimalBoundaries() {
   CHECK(!TryDecimal64(expr, left, right, 4, slot));
 }
 
+void SpilledCountsAndCancellation() {
+  char name[] = "/tmp/quixote-grouping-XXXXXX";
+  CHECK(mkdtemp(name));
+  const auto path = std::filesystem::canonical(name);
+  const Schema schema{{{"k", Type::Int64, true, {}}}, {}};
+  std::vector<Cell> keys(48001);
+  for (size_t i = 1; i < keys.size(); ++i) keys[i] = static_cast<int64_t>(i) << 20;
+  auto batch = FixtureBatch(schema, {keys});
+  for (size_t threads : {1, 8}) {
+    auto runtime = MakeTestRuntime({threads, 1, 32 << 20, path});
+    Session session(runtime, 2 << 20);
+    auto source = session.FromTable(Table::FromBatches(schema, {batch, batch}));
+    auto query = source.GroupBy({Col("k")}, {CountRows()});
+    auto stream = query.Stream({.max_contexts = threads});
+    std::vector<Cell> actual;
+    while (auto out = stream.Next()) {
+      auto table = Table::FromBatches(stream.schema(), {*out});
+      auto values = Values(table);
+      actual.insert(actual.end(), values.begin(), values.end());
+      for (auto count : Values(table, 1)) CHECK(count == 2);
+    }
+    std::sort(actual.begin(), actual.end());
+    CHECK(actual == keys);
+    CHECK(runtime->stats().total_spilled_bytes > 0);
+    CHECK(runtime->stats().spilled_bytes == 0);
+    CHECK(runtime->stats().peak_working_bytes <= 2 << 20);
+
+    // The source pauses after its first batch. All its rows have been
+    // consumed, but EOF has not been delivered and the runs are still live.
+    auto paused = std::make_shared<PausedSource>(batch, false);
+    auto pending = session.FromSource(paused).GroupBy({Col("k")}, {CountRows()}).Stream({.max_contexts = 1});
+    paused->entered.wait();
+    CHECK(runtime->stats().spilled_bytes > 0);
+    session.Cancel();
+    try { pending.Next(); CHECK(false); }
+    catch (const EngineError& e) { CHECK(e.code() == ErrorCode::Cancelled); }
+    pending.Close();
+    CHECK(runtime->stats().spilled_bytes == 0);
+
+    Session failing_session(runtime, 2 << 20);
+    auto failing = std::make_shared<PausedSource>(batch, true);
+    auto failure = failing_session.FromSource(failing).GroupBy({Col("k")}, {CountRows()})
+        .Stream({.max_contexts = 1});
+    try { failure.Next(); CHECK(false); }
+    catch (const EngineError& e) {
+      CHECK(e.code() == ErrorCode::IO);
+      CHECK(std::string_view(e.what()) == "grouping source failed");
+    }
+    failure.Close();
+    CHECK(runtime->stats().spilled_bytes == 0);
+    CHECK(std::filesystem::is_empty(path));
+  }
+  // A decrease after EOF marks the release of a repartitioned parent.
+  // Four more invocations put the executor in its child's read/merge loop.
+  for (bool merge : {false, true}) {
+    using namespace quixote::detail;
+    auto runtime = MakeTestRuntime({1, 1, 8 << 20, path});
+    Session session(runtime, 512 << 10);
+    auto input = std::make_shared<MergeInput>(batch);
+    auto plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()}));
+    auto output = std::make_shared<OutputState>();
+    auto invoke = MakePipeline(std::make_shared<Input>(input), plan, output, false, 2, 512 << 10).invoke;
+    bool cancelled_during_write = false;
+    uint64_t previous = 0;
+    size_t child_steps = 0;
+    auto running = RuntimeAccess::Start(session, [&, body = std::move(invoke)](QueryState& state, size_t index) {
+      const auto result = body(state, index);
+      if (index != 0) return result;
+      const auto stats = runtime->stats();
+      if (child_steps || (input->finished == 2 && stats.spilled_bytes < previous))
+        ++child_steps;
+      // Before EOF this scan only does I/O to write a partition. A fast
+      // write can finish between the invocation and its observer.
+      if (!merge && !input->finished && stats.spilled_bytes &&
+          (state.HasOutstandingIO(0) || stats.spilled_bytes > previous))
+        cancelled_during_write = true;
+      previous = stats.spilled_bytes;
+      if (cancelled_during_write || child_steps == 4 || output->batch) state.Cancel();
+      return result;
+    }, {}, [output] { output->Fail(); }, 2);
+    try { running->Wait(); CHECK(false); }
+    catch (const EngineError& e) { CHECK(e.code() == ErrorCode::Cancelled); }
+    CHECK(merge ? child_steps == 4 : cancelled_during_write);
+    CHECK(runtime->stats().peak_spilled_bytes > 0);
+    CHECK(runtime->stats().spilled_bytes == 0);
+  }
+  CHECK(std::filesystem::remove(path));
+}
+
 int main() {
   try {
+    SpilledCountsAndCancellation();
     NarrowDecimalBoundaries();
     NullableTuplesAndExpressions(); NullEmptyOverflowAndBinding();
     FilteredMinibatchTail(); SingleKeyGroupingFitsSmallBudget();

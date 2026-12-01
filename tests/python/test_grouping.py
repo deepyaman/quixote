@@ -439,18 +439,26 @@ def test_filtered_narrow_sums_promote_without_losing_rows(tmp_path):
             assert values[None] == 6
 
 
-def test_skewed_prefix_merges_packed_and_wide_suffixes():
+@pytest.fixture
+def spill_path(tmp_path):
+    return tmp_path.resolve()
+
+
+@pytest.mark.parametrize("spill", [False, True])
+def test_skewed_prefix_merges_packed_and_wide_suffixes(spill_path, spill):
     # One partition receives more tuples than fit in a bounded sort. Include
     # null, the largest packable suffix, and integers that need the full key.
     suffixes = list(range(70001)) + [None, 2**32 - 2, 2**32 - 1, -17]
     batch = pa.record_batch({"a": ["same"] * len(suffixes), "b": [9] * len(suffixes),
                              "c": suffixes})
     data = pa.Table.from_batches([batch, batch, batch])
-    with make_runtime(cpu_threads=4) as rt, qe.Session(rt) as s:
+    with make_runtime(cpu_threads=4, spill_directory=spill_path if spill else None) as rt, qe.Session(rt) as s:
         full = s.from_arrow(data).group_by("a", "b", "c").agg()
         query = full.group_by("a", "b").agg(qe.count_rows().alias("n"))
-        assert pa.table(query.collect(max_contexts=4)).to_pylist() == [
+        assert pa.table(query.collect(max_contexts=4, memory_limit="4 MiB" if spill else "128 MiB")).to_pylist() == [
             {"a": "same", "b": 9, "n": 70005}]
+        assert (rt.stats()["total_spilled_bytes"] > 0) == spill
+        assert rt.stats()["spilled_bytes"] == 0
         assert rt.stats()["working_live_bytes"] == rt.stats()["active_reserved_bytes"] == 0
 
 
@@ -465,3 +473,196 @@ def test_count_distinct_prefixes_with_constant_and_varying_bytes():
         distinct = s.from_arrow(data).group_by("a", "b", "c").agg()
         result = distinct.group_by("a", "b").agg(qe.count_rows().alias("n")).collect()
         assert rows(pa.table(result)) == Counter((*k, n) for k, n in expected.items())
+
+
+@pytest.mark.parametrize("workers", [1, 8])
+def test_external_groups_merge_partial_aggregates(spill_path, workers):
+    n = 60_001
+    keys = [None if i == 0 else i for i in range(n)]
+    batches = [pa.record_batch({
+        "k": keys, "v": pa.array([amount if i % 101 else None for i in range(n)], pa.decimal128(28, 0)),
+        "s": pa.array([value] * n, pa.binary()),
+        "t": pa.array([None if value is None else value.decode() + "é"] * n, pa.string()),
+    }) for amount, value in [(10**24, b"z\x00"), (None, None), (-10**24 + 9, b"\x00x")]]
+    data = pa.Table.from_batches(batches)
+
+    def run(directory, limit):
+        with qe.Runtime(cpu_threads=workers, spill_directory=directory) as rt, qe.Session(rt) as session:
+            query = session.from_arrow(data).group_by("k").agg(
+                qe.col("v").sum().alias("sum"), qe.col("v").avg().alias("avg"),
+                qe.col("v").min().alias("min_v"), qe.col("v").max().alias("max_v"),
+                qe.col("v").count().alias("n"), qe.count_rows().alias("rows"),
+                qe.col("s").min().alias("lo"), qe.col("s").max().alias("hi"),
+                qe.col("t").min().alias("first"), qe.col("t").max().alias("last"))
+            table = pa.table(query.stream(memory_limit=limit, max_contexts=workers))
+            return table.sort_by("k"), rt.stats()
+
+    expected, _ = run(None, "256 MiB")
+    actual, stats = run(spill_path, "8 MiB")
+    assert actual.equals(expected)
+    assert stats["total_spilled_bytes"] > 0
+    assert stats["peak_working_bytes"] <= 8 * 2**20
+    assert stats["spilled_bytes"] == 0
+    assert list(spill_path.iterdir()) == []
+
+
+def test_external_distinct_typed_keys_and_prefix(spill_path):
+    from datetime import date, datetime, timezone
+
+    n = 40003
+    idx = range(n)
+    batch = pa.record_batch({
+        "txt": [None if i % 4 == 0 else "é" for i in idx],
+        "bin": [None if i % 3 == 0 else b"x\x00y" for i in idx],
+        "f": [[-0.0, 0.0, float("nan"), None][i % 4] for i in idx],
+        "b": [[True, False, None][i % 3] for i in idx],
+        "d": pa.array([date(1980, 1, 2), None] * (n // 2) + [None], pa.date32()),
+        "ts": pa.array([None, datetime(2013, 4, 5)] * (n // 2) + [None], pa.timestamp("us")),
+        "utc": pa.array([datetime(2021, 4, 5, tzinfo=timezone.utc), None] * (n // 2) + [None],
+                        pa.timestamp("us", tz="UTC")),
+        "i32": pa.array([i % 101 for i in idx], pa.int32()), "id": pa.array(idx, pa.int64()),
+    })
+    table = pa.Table.from_batches([batch, batch])
+
+    def run(directory, limit):
+        with qe.Runtime(cpu_threads=1, spill_directory=directory) as rt, qe.Session(rt) as s:
+            grouped = s.from_arrow(table).group_by(*batch.schema.names).agg()
+            result = pa.table(grouped.stream(memory_limit=limit)).combine_chunks().sort_by("id")
+            f = result.schema.get_field_index("f")
+            result = result.set_column(f, "f", result.column(f).chunk(0).view(pa.int64()))
+            grouped = s.from_arrow(table).group_by(*batch.schema.names).agg()
+            counts = grouped.group_by("txt", "bin").agg(qe.count_rows().alias("n"))
+            subtotal = pa.table(counts.stream(memory_limit=limit))
+            return result, rows(subtotal), rt.stats()
+
+    expected, counts, _ = run(None, "96 MiB")
+    actual, subtotals, stats = run(spill_path, "2 MiB")
+    assert actual.equals(expected)
+    assert subtotals == counts
+    assert stats["total_spilled_bytes"] > stats["peak_spilled_bytes"] > 0
+    assert stats["spilled_bytes"] == 0
+    assert list(spill_path.iterdir()) == []
+
+
+def test_external_groups_quota_and_cancel_during_output(spill_path):
+    data = pa.table({"k": range(120_000)})
+    for quota in (1024, 0):
+        with qe.Runtime(spill_directory=spill_path, max_spill_bytes=quota) as rt, qe.Session(rt) as s:
+            q = s.from_arrow(data).group_by("k").agg(qe.col("k").sum().alias("s"))
+            with q.stream(memory_limit="2 MiB") as stream:
+                if quota:
+                    with pytest.raises(qe.ResourceLimitError, match="spill"):
+                        next(stream)
+                else:
+                    assert next(stream).num_rows
+                    assert rt.stats()["spilled_bytes"] > 0
+                    s.cancel()
+            assert rt.stats()["spilled_bytes"] == 0
+            assert list(spill_path.iterdir()) == []
+
+
+def test_external_groups_repartition_and_having(spill_path):
+    # Every partition needs more space than its share of the initial pass.
+    # Rewriting at least one parent makes total disk writes exceed peak live disk.
+    from decimal import Decimal
+
+    n = 220_003
+    batch = pa.record_batch({"k": range(n), "v": pa.array([1] * n, pa.decimal128(15, 0))})
+    tail = pa.record_batch({"k": [17, 218_993], "v": pa.array([5, 9], pa.decimal128(15, 0))})
+    with qe.Runtime(spill_directory=spill_path) as rt, qe.Session(rt) as session:
+        table = pa.Table.from_batches([batch, tail])
+        grouped = session.from_arrow(table).group_by("k").agg(qe.col("v").sum().alias("total"))
+        result = grouped.filter(qe.col("total") > Decimal(1)).collect(memory_limit="2 MiB")
+        assert rows(pa.table(result)) == Counter([(17, 6), (218_993, 10)])
+        stats = rt.stats()
+        assert stats["total_spilled_bytes"] > stats["peak_spilled_bytes"] > 0
+        assert stats["spilled_bytes"] == 0
+        assert stats["peak_working_bytes"] <= 2 * 2**20
+        assert list(spill_path.iterdir()) == []
+
+
+def test_spill_configured_small_and_empty_groups_stay_in_memory(spill_path):
+    with qe.Runtime(spill_directory=spill_path, max_spill_bytes=1) as rt, qe.Session(rt) as session:
+        for keys in ([], [None, 2, None, 3]):
+            table = pa.table({"k": pa.array(keys, pa.int64())})
+            query = session.from_arrow(table).group_by("k").agg(qe.count_rows().alias("n"))
+            assert rows(pa.table(query.collect())) == Counter(Counter(keys).items())
+        assert rt.stats()["total_spilled_bytes"] == 0
+
+
+def test_external_groups_large_binary_keys(spill_path):
+    keys = [i.to_bytes(4, "little") + bytes(2048) for i in range(4000)]
+    batch = pa.record_batch({"k": pa.array(keys, pa.binary())})
+    with qe.Runtime(spill_directory=spill_path) as rt, qe.Session(rt) as session:
+        data = pa.Table.from_batches([batch, batch])
+        query = session.from_arrow(data).group_by("k").agg(qe.count_rows().alias("n"))
+        result = pa.table(query.stream(memory_limit="4 MiB"))
+        assert rows(result) == Counter((k, 2) for k in keys)
+        assert rt.stats()["total_spilled_bytes"] > 0
+        assert rt.stats()["spilled_bytes"] == 0
+
+
+def test_spill_dense_distinct_before_sparse_tail_expands_bitmap(spill_path):
+    keys = [(i * 8191) % 131072 for i in range(131072)] + [-1]
+    with qe.Runtime(spill_directory=spill_path) as rt, qe.Session(rt) as session:
+        data = pa.table({"k": pa.array(keys, pa.int64())})
+        query = session.from_arrow(data).group_by("k").agg()
+        actual = pa.table(query.stream(memory_limit="3 MiB"))
+        assert actual.num_rows == len(keys)
+        assert set(actual["k"].to_pylist()) == set(keys)
+        assert rt.stats()["total_spilled_bytes"] > 0
+        assert rt.stats()["spilled_bytes"] == 0
+
+
+def test_external_group_float_canonical_keys_and_partial_sums(spill_path):
+    import math
+
+    n = 65_536
+    nan = struct.unpack("d", struct.pack("Q", 0x7ff8000000000303))[0]
+    batches = [pa.record_batch({
+        "id": range(n), "f": [zero if i % 2 else null_nan for i in range(n)],
+        "val": [amount] * n,
+    }) for zero, null_nan, amount in [(-0.0, nan, -3.25), (0.0, math.nan, 4.5)]]
+    with qe.Runtime(spill_directory=spill_path) as rt, qe.Session(rt) as s:
+        query = s.from_arrow(pa.Table.from_batches(batches)).group_by("id", "f").agg(
+            qe.col("val").sum().alias("total"), qe.col("val").avg().alias("avg"))
+        result = pa.table(query.stream(memory_limit="4 MiB")).sort_by("id").combine_chunks()
+        assert result["id"].to_pylist() == list(range(n))
+        assert result["total"].to_pylist() == [1.25] * n
+        assert result["avg"].to_pylist() == [0.625] * n
+        assert result["f"].chunk(0).view(pa.uint64()).to_pylist() == [0x7ff8000000000000, 0] * (n // 2)
+        assert rt.stats()["spilled_bytes"] == 0 < rt.stats()["total_spilled_bytes"]
+
+
+@pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
+def test_external_filtered_scan_resumes_wide_key_slices(spill_path):
+    n = 4096
+    keys = [i.to_bytes(2, "big") + bytes(1024) for i in range(n)]
+    keep = [i % 3 != 0 for i in range(n)]
+    data = pa.table({"k": keys * 2, "keep": keep * 2})
+    path = spill_path / "groups.parquet"
+    pq.write_table(data, path, row_group_size=512, use_dictionary=False, compression="zstd")
+    with qe.Runtime(spill_directory=spill_path / "runs") as rt, qe.Session(rt) as s:
+        query = s.scan_parquet(path).filter(qe.col("keep")).group_by("k").agg(qe.count_rows().alias("n"))
+        result = pa.table(query.stream(memory_limit="8 MiB"))
+        assert rows(result) == Counter((k, 2) for k, ok in zip(keys, keep) if ok)
+        assert rt.stats()["spilled_bytes"] == 0 < rt.stats()["total_spilled_bytes"]
+
+
+@pytest.mark.parametrize("scan", [False, pytest.param(True, marks=pytest.mark.skipif(
+    not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="requires Parquet"))])
+def test_external_float_sum_keeps_single_context_addition_order(spill_path, scan):
+    # The final two contributions must not be rounded into one partial.
+    table = pa.table({"keep": [True] * 100003, "k": list(range(100001)) + [0, 0],
+                      "v": [1e16] + [0.] * 100000 + [-1e16, 1.]})
+    path = spill_path / "floats.parquet"
+    if scan:
+        pq.write_table(table, path, row_group_size=4096)
+    for directory, limit in ((None, "64 MiB"), (spill_path / "runs", "4 MiB")):
+        with qe.Runtime(cpu_threads=1, spill_directory=directory) as rt, qe.Session(rt) as s:
+            data = s.scan_parquet(path) if scan else s.from_arrow(table)
+            q = data.filter(qe.col("keep")).group_by("k").agg(
+                qe.col("v").sum().alias("s"), qe.col("v").avg().alias("avg"))
+            got = pa.table(q.filter(qe.col("k") == 0).stream(memory_limit=limit))
+            assert got.to_pylist() == [{"k": 0, "s": 1., "avg": 1. / 3.}]
+            assert (rt.stats()["total_spilled_bytes"] > 0) == (directory is not None)

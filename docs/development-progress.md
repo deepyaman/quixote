@@ -15,6 +15,42 @@ eight-thread SF 1 runs matched 22/22 goldens each. The sum of query medians
 was 678.08 and 668.97 ms, against 648.87 and 682.56 ms for the base in
 opposite run orders. Apple Silicon spill qualification remains open.
 
+**Spillable grouping on Linux x86-64.** With a spill directory configured,
+grouping writes partial aggregates to disk when its tables approach the query
+memory limit. It merges one hash partition at a time, splitting it again if
+needed, and releases each file as it finishes. The disk path supports the
+existing grouping keys, nullable values, and Decimal128 aggregates. Fused
+distinct-prefix counts deduplicate complete tuples before counting each prefix.
+
+At SF 10, Q18 exhausted its 128 MiB working memory budget with spilling
+disabled. With spilling enabled it matched all 100 rows of the DuckDB 2.0.1
+golden at both limits below. Q13 (46 rows) and Q16 (27,840 rows) also matched.
+Each query finished with zero live spill bytes. Wall times are single runs
+on a shared host.
+
+| Query | Limit, workers | Peak working bytes | Peak spill bytes | Total bytes written | Wall ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Q18 | 128 MiB, 8 | 51,842,619 | 1,101,904,353 | 2,088,797,672 | 23,135.803 |
+| Q18 | 64 MiB, 1 | 34,381,552 | 1,101,700,276 | 2,087,444,488 | 18,773.241 |
+| Q13 | 128 MiB, 8 | 84,313,332 | 530,022,170 | 530,022,992 | 6,114.974 |
+| Q13 | 64 MiB, 1 | 44,896,480 | 462,793,129 | 462,793,951 | 5,994.417 |
+| Q16 | 128 MiB, 8 | 60,726,205 | 99,490,842 | 190,460,268 | 1,889.600 |
+| Q16 | 64 MiB, 1 | 43,744,934 | 90,971,840 | 92,326,608 | 1,145.944 |
+
+With spilling disabled, the candidate and base `6ca5966` matched all 22
+goldens in both run orders at both scales. The table sums the eight-worker
+query medians from five runs per SF 1 query and three per SF 10 query.
+Each cell lists the base time followed by the candidate time.
+
+| Scale | Base measured first (ms) | Candidate measured first (ms) |
+| --- | ---: | ---: |
+| SF 1 | 652.15 / 657.14 | 675.12 / 688.07 |
+| SF 10 | 5,870.34 / 5,800.08 | 5,942.89 / 5,952.25 |
+
+In focused 15-run SF 1 repeats, Q18 took 0.60 and 3.44 ms less than the
+base. The differences for Q03, Q06, Q08, Q21 and Q22 changed direction with
+run order. The per-query no-regression gate remains open.
+
 **Peak memory in TPC-H runs.** The harness reports peak working and reserved
 bytes for each query at the selected runtime and query limits. DuckDB can use
 a separate memory limit and spill to the dataset volume during generation and

@@ -115,6 +115,7 @@ class GroupState {
   bool compact_sums() const { return compact_sums_; }
   int64_t OrderedSum(size_t id) const { return static_cast<int64_t>(accumulators_[id].sum); }
   bool AccumulateDense(std::span<const Column>, uint64_t begin, uint64_t count, Selection, uint64_t byte_limit);
+  void MoveBitmapTo(GroupState& empty);
   void MaterializeDistinct();
   Batch EmitDistinct(const std::shared_ptr<QueryBudget>&, size_t begin, size_t words) const;
   size_t DistinctWords() const { return distinct_bits_.size(); }
@@ -124,6 +125,12 @@ class GroupState {
 #endif
   using Buckets = std::pmr::vector<std::pmr::vector<uint32_t>>;
   void Partition(std::size_t begin, std::size_t count, Buckets&, size_t prefix = 0) const;
+  static const Schema& SpillSchema();
+  size_t SpillExtent() const;
+  Batch EncodePartials(const std::shared_ptr<QueryBudget>&, size_t& position, size_t max_rows,
+                       size_t byte_target, size_t prefix = 0) const;
+  static void PartitionPartials(const Batch&, unsigned level, Buckets&);
+  void MergePartials(const Batch&);
   void Merge(const GroupState&, std::size_t begin, std::size_t count,
              std::span<const uint32_t> selected = {});
   void MergeRow(size_t destination, const GroupState& source, size_t row);

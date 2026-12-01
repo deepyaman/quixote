@@ -6,6 +6,8 @@
 #include "kernels_ext.h"
 #include "task_trace.h"
 #include "grouping.h"
+#include "spill.h"
+#include "utf8.h"
 #include "filtered_collect.h"
 #include "masked_reduce.h"
 #include "decimal_reduce.h"
@@ -92,6 +94,141 @@ struct GroupContext {
     state.reset();
     key_storage.reset();
   }
+};
+
+class GroupMemory final : public std::pmr::memory_resource {
+ public:
+  explicit GroupMemory(std::pmr::memory_resource* upstream) : upstream_(upstream) {}
+  size_t size() const { return bytes_.load(std::memory_order_relaxed); }
+ private:
+  void* do_allocate(size_t n, size_t alignment) override {
+    auto* p = upstream_->allocate(n, alignment);
+    bytes_.fetch_add(n, std::memory_order_relaxed);
+    return p;
+  }
+  void do_deallocate(void* p, size_t n, size_t alignment) override {
+    bytes_.fetch_sub(n, std::memory_order_relaxed);
+    upstream_->deallocate(p, n, alignment);
+  }
+  bool do_is_equal(const memory_resource& other) const noexcept override { return this == &other; }
+  std::pmr::memory_resource* upstream_;
+  std::atomic<size_t> bytes_{0};
+};
+
+// Context zero owns the disk pass. Other contexts finish their current input
+// morsel before its state is inspected. StartIO keeps file access off the CPU
+// executor and pins each frame through the scheduler's completion boundary.
+struct GroupSpill {
+  static constexpr size_t fanout = 16;
+  using Files = std::array<std::optional<SpillFile>, fanout>;
+  struct Run {
+    std::optional<SpillFile> file;
+    unsigned level;
+  };
+  enum class Phase { Input, Flush, Read, Consume, Publish };
+  struct Tail {
+    std::span<const Column> columns;
+    uint64_t begin = 0, rows = 0;
+    Selection selection;
+  };
+  GroupSpill(std::pmr::memory_resource* resource, size_t contexts, uint64_t limit)
+      : memory(resource), runs(resource), tails(contexts, resource), deferred_bitmaps(contexts, resource),
+        input_bytes(limit / contexts / 16) {}
+
+  // Foreign Arrow buffers may exceed the query budget. Use physical offsets
+  // to bound the bytes a morsel could copy into its group and extrema arenas.
+  size_t BoundRows(std::span<const Column> columns, size_t begin, size_t rows, Selection selection) const {
+    auto count = selection ? selection->size() : rows;
+    while (count > 1) {
+      uint64_t available = input_bytes;
+      bool fits = true;
+      for (const auto& column : columns) {
+        if (!column.offsets.size()) continue;
+        const auto offset = column.offset + begin;
+        const auto first = offset + (selection ? selection->front() : 0);
+        const auto end = offset + (selection ? (*selection)[count - 1] + 1 : count);
+        const uint64_t bytes = StringOffset(column.offsets, end) - StringOffset(column.offsets, first);
+        if (bytes > available) {
+          fits = false;
+          break;
+        }
+        available -= bytes;
+      }
+      if (fits) break;
+      count = (count + 1) / 2;
+    }
+    return count;
+  }
+
+  // IEEE additions cannot be regrouped at flush boundaries. Once the first
+  // partial has been written, give each input row a private ordinal key so
+  // the ordinary kernels produce one unrounded contribution per row. Omit
+  // that key from the record and replay the contributions in frame order.
+  void PrepareFloatingRows(const BoundPlan& plan, const std::shared_ptr<QueryBudget>& budget) {
+    if (float_rows || !std::ranges::any_of(plan.values, [](const auto& expr) {
+          return (expr->op == Op::Sum || expr->op == Op::Avg) && expr->left->type == Type::Float64;
+        })) return;
+    float_rows.emplace(plan);
+    auto ordinal = std::make_shared<BoundExpr>();
+    ordinal->op = Op::Column;
+    ordinal->type = Type::Int32;
+    ordinal->column = input_columns;
+    float_rows->keys.emplace_back(std::move(ordinal));
+    auto buffer = MutableBuffer::Allocate(budget, input_rows * sizeof(int32_t));
+    std::iota(reinterpret_cast<int32_t*>(buffer.data()),
+              reinterpret_cast<int32_t*>(buffer.data()) + input_rows, 0);
+    ordinals = std::move(buffer).Freeze();
+  }
+
+  void AccumulateFloatingRows(GroupState& group, KernelScratch& scratch, std::span<const Column> columns,
+                              uint64_t begin, uint64_t count, Selection selection) {
+    std::pmr::vector<Column> input(columns.begin(), columns.end(), scratch.slots.get_allocator().resource());
+    for (auto& column : input) column.offset += begin;
+    input.push_back({ordinals, {}});
+    AccumulateGroups(scratch, group.plan, input, 0, count, selection, group);
+  }
+
+  void Push(Files& files, unsigned level) {
+    for (auto& file : files) {
+      if (file) runs.push_back({std::move(*file), level});
+      file.reset();
+    }
+  }
+
+  void Write(QueryState& query, const std::shared_ptr<QueryBudget>& budget, Files& files,
+             const Batch& frame, unsigned level, BudgetResource* resource) {
+    if (!frame.num_rows()) return;
+    GroupState::Buckets buckets(fanout, resource);
+    GroupState::PartitionPartials(frame, level, buckets);
+    std::pmr::vector<std::pair<size_t, Batch>> parts(resource);
+    for (size_t p = 0; p < fanout; ++p) {
+      if (buckets[p].empty()) continue;
+      const auto column = GatherColumn(budget, GroupState::SpillSchema().fields[0], Columns(frame)[0], buckets[p]);
+      parts.emplace_back(p, MakeSinkBatch(budget, GroupState::SpillSchema(), buckets[p].size(), {&column, 1}));
+    }
+    query.StartIO(0, [&files, budget, parts = std::move(parts)] {
+      for (const auto& [p, frame] : parts) {
+        if (!files[p]) files[p].emplace(budget->state()->ledger);
+        SpillWriter::Write(*files[p], frame, budget);
+      }
+    });
+  }
+
+  Phase phase = Phase::Input;
+  GroupMemory memory;
+  Files partitions, prefixes;
+  std::pmr::vector<Run> runs;
+  std::pmr::vector<Tail> tails;
+  std::pmr::vector<std::shared_ptr<GroupState>> deferred_bitmaps;
+  const uint64_t input_bytes;
+  std::optional<BoundPlan> float_rows;
+  Buffer ordinals;
+  size_t input_columns = 0;
+  SpillReader reader;
+  std::optional<Batch> frame;
+  size_t source = 0, position = 0;
+  size_t input_rows = 32768;
+  bool coordinating = false, spilled = false, counting_prefixes = false, splitting = false;
 };
 
 // DISTINCT(a, b, ...) followed by GROUP BY(a, ...) COUNT(*) can count each
@@ -243,7 +380,16 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     has_decimal_sums_ = plan_->aggregate && std::any_of(plan_->values.begin(), plan_->values.end(),
         [](const auto& value) { return WideAggregate(*value); });
     for (std::size_t i = 0; i < contexts; ++i) locals_.emplace_back(resource_.get());
-    for (auto& group : groups_) group.Init(resource_.get(), *plan_);
+    if (!groups_.empty() && budget_->state()->ledger->spill) {
+      spill_ = std::allocate_shared<GroupSpill>(ResourceAllocator<GroupSpill>(resource_), resource_.get(), contexts, budget_->state()->limit);
+      spill_->input_columns = input_->scan ? projection.outputs.size() : input_->schema.fields.size();
+      // Bound concurrent group growth between opportunities to flush.
+      const size_t row_bytes = 64 + 32 * plan_->keys.size() + 128 * plan_->values.size();
+      spill_->input_rows = std::clamp<size_t>(budget_->state()->limit / contexts / 8 / row_bytes, 1, 32768);
+    }
+    std::pmr::memory_resource* table_memory = resource_.get();
+    if (spill_) table_memory = &spill_->memory;
+    for (auto& group : groups_) group.Init(table_memory, *plan_);
     for (auto group = filters; group && !eof_; group = group->downstream.get()) {
       for (const auto& binding : group->keys) {
         const auto& filter = *binding.filter;
@@ -299,17 +445,26 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   }
 
   InvokeResult Invoke(QueryState& query, std::size_t index) {
-    uint64_t remaining = 32768;
-    ScanWork scan_work;
-    InvokeResult result;
-    do {
-      result = InvokeBatch(query, index, remaining, scan_work);
-    } while (scan_ && result == InvokeResult::Ready && remaining && scan_work.read_bytes);
-    if (scan_ && remaining != 32768) query.Wake();
-    return result;
+    return spill_ ? InvokeInput<true>(query, index) : InvokeInput<false>(query, index);
   }
 
  private:
+  // Select once per invocation so the in-memory loop has no per-batch spill
+  // accounting, scan-tail handling, or coordination checks.
+  template<bool spillable>
+  InvokeResult InvokeInput(QueryState& query, std::size_t index) {
+    const uint64_t quantum = spillable ? spill_->input_rows : 32768;
+    uint64_t remaining = quantum;
+    ScanWork scan_work;
+    InvokeResult result;
+    do {
+      result = InvokeBatch<spillable>(query, index, remaining, scan_work);
+    } while (scan_ && result == InvokeResult::Ready && remaining && scan_work.read_bytes);
+    if (scan_ && remaining != quantum) query.Wake();
+    return result;
+  }
+
+  template<bool spillable>
   InvokeResult InvokeBatch(QueryState& query, std::size_t index, uint64_t& remaining,
                            ScanWork& scan_work) {
     std::optional<Work> work;
@@ -325,9 +480,29 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         std::lock_guard output_lock(output_->mutex);
         if (output_->failed) return InvokeResult::Cancelled;
       }
+      if (spillable && spill_->coordinating) return InvokeResult::Waiting;
       DrainOrdered();
+      if (spillable && !finished_) {
+        if (eof_ && spill_->spilled && spill_->phase == GroupSpill::Phase::Input)
+          spill_->phase = GroupSpill::Phase::Flush;
+        if (spill_->phase != GroupSpill::Phase::Input) {
+          scan_work.read_bytes = 0;
+          if (active_ || index != 0) return InvokeResult::Waiting;
+          spill_->coordinating = true;
+          lock.unlock();
+          const auto result = SpillStep(query);
+          lock.lock();
+          spill_->coordinating = false;
+          if (finished_ || spill_->phase == GroupSpill::Phase::Input) query.Wake();
+          return result;
+        }
+      }
       if (!finished_ && eof_ && !active_ && !groups_.empty() && !merge_target_) {
-        PrepareMerge();
+        PrepareMerge<spillable>();
+        if (spillable && spill_->phase == GroupSpill::Phase::Flush) {
+          query.Wake();
+          return InvokeResult::Ready;
+        }
         if (parallel_output_) query.Wake();
       }
       if (parallel_output_ && !finished_) {
@@ -364,10 +539,10 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       }
       if (scan_) {
         if (locals_[index].finished) return InvokeResult::Waiting;
-      } else if (replay_) {
+      } else if (replay_ && !spillable) {
         replay = replay_;
       } else {
-        work = Acquire(query, index);
+        work = Acquire<spillable>(query, index, remaining);
         if (!work) return eof_ && active_ == 0 ? InvokeResult::Ready : InvokeResult::Waiting;
         if (!plan_->aggregate) ordered_.Reserve(slot, next_ordinal_++, 1);
       }
@@ -399,7 +574,14 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
 
     auto& local = locals_[index];
     bool reduced = false;
-    if (scan_) {
+    if (scan_ && spillable && spill_->tails[index].rows) {
+      const auto tail = std::exchange(spill_->tails[index], {});
+      columns = tail.columns;
+      begin = tail.begin;
+      count = tail.rows;
+      selection = tail.selection;
+      remaining = 0;
+    } else if (scan_) {
       if (!plan_->predicates.empty() || !runtime_filters_.empty()) {
         scan_work.runtime_filters = runtime_filters_;
         scan_work.fused_reduction = decimal_product_.has_value() || masked_reduction_;
@@ -422,6 +604,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         {
           std::lock_guard lock(mutex_);
           --active_;
+          // A pending scan read wakes its own context. The last active reader
+          // must also wake context zero if it was waiting to start a flush.
+          if (!active_ && spillable && spill_->phase == GroupSpill::Phase::Flush) query.Wake();
           if (next.status == ScanStatus::Finished) {
             local.finished = true;
             eof_ = ++finished_inputs_ == locals_.size();
@@ -467,6 +652,22 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
           selection = SelectPayload(columns, count, selection, local.payload_rows);
       }
     }
+    if (scan_ && spillable) {
+      const auto n = spill_->BoundRows(columns, begin, count, selection);
+      if (n < (selection ? selection->size() : count)) {
+        // Scan views and selection indices live until Next on this context.
+        // Consume the tail after a flush without advancing the scan cursor.
+        auto& tail = spill_->tails[index];
+        if (selection) {
+          tail = {columns, begin, count, selection->subspan(n)};
+          selection = selection->first(n);
+        } else {
+          tail = {columns, begin + n, count - n, {}};
+          count = n;
+        }
+        remaining = 0;
+      }
+    }
     if (!scan_) {
       columns = Columns(work->input);
       begin = work->begin;
@@ -483,12 +684,27 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     if (!reduced) {
       if (!groups_.empty()) {
         auto& group = *groups_[index].state;
+        if (spillable && &group.plan != plan_.get()) {
+          spill_->AccumulateFloatingRows(group, local.scratch, columns, begin, count, selection);
+        } else {
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-        if (!group.AccumulateDense(columns, begin, count, selection, budget_->state()->limit / groups_.size() / 8) &&
-            !(prefix_ && group.BufferDistinct(columns, begin, count, selection)) &&
-            (selection || !group.AccumulateNarrowSum(columns, begin, count, sum_filter_.has_value())))
-#endif
+          if (!group.AccumulateDense(columns, begin, count, selection, budget_->state()->limit / groups_.size() / 8)) {
+            // An out-of-domain key can expand one membership bit into a full
+            // hash entry. Keep the bitmap for the disk writer before that jump.
+            if (spillable && group.DistinctWords() && MergeWouldExceedShare(group.size())) {
+              auto& bitmap = spill_->deferred_bitmaps[index];
+              bitmap = std::allocate_shared<GroupState>(ResourceAllocator<GroupState>(resource_),
+                                                         &spill_->memory, *plan_, &spill_->memory);
+              group.MoveBitmapTo(*bitmap);
+            }
+            if (!(prefix_ && group.BufferDistinct(columns, begin, count, selection)) &&
+                (selection || !group.AccumulateNarrowSum(columns, begin, count, sum_filter_.has_value())))
+              AccumulateGroups(local.scratch, *plan_, columns, begin, count, selection, group);
+          }
+#else
           AccumulateGroups(local.scratch, *plan_, columns, begin, count, selection, group);
+#endif
+        }
       } else if (plan_->aggregate) {
         if (local.accumulators.empty()) local.accumulators.resize(plan_->values.size());
         if (has_decimal_sums_ && local.decimals.empty()) local.decimals.resize(plan_->values.size());
@@ -503,6 +719,11 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     }
     {
       std::lock_guard lock(mutex_);
+      if (spillable && (spill_->deferred_bitmaps[index] || (groups_[index].state->size() &&
+          (&groups_[index].state->plan != plan_.get() || GroupMemoryPressure())))) {
+        spill_->spilled = true;
+        spill_->phase = GroupSpill::Phase::Flush;
+      }
       if (!plan_->aggregate) ordered_.Publish(slot, std::move(result));
       --active_;
       // Finite scalar input needs no later invocation to discover EOF.
@@ -605,13 +826,15 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     uint64_t begin, count;
   };
 
-  std::optional<Work> Acquire(QueryState& query, std::size_t context) {
+  template<bool spillable>
+  std::optional<Work> Acquire(QueryState& query, std::size_t context, size_t remaining) {
     if (eof_) return {};
     if (!current_ || position_ == current_->num_rows()) {
       current_.reset();
       position_ = 0;
-      if (input_->table) {
-        if (table_index_ < input_->table->batches().size()) current_ = input_->table->batches()[table_index_++];
+      if (input_->table || (spillable && replay_)) {
+        const auto batches = spillable && replay_ ? replay_->batches() : input_->table->batches();
+        if (table_index_ < batches.size()) current_ = batches[table_index_++];
         else eof_ = true;
       } else if (input_->channel) {
         auto& channel = *input_->channel;
@@ -658,10 +881,11 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       }
       // A private channel already owns sealed storage on this query's budget;
       // importing it would reject narrow decimals and duplicate descriptors.
-      if (current_ && !input_->channel) current_ = ImportBatch(budget_, resource_.get(), *current_);
+      if (current_ && !input_->channel && (!spillable || !replay_)) current_ = ImportBatch(budget_, resource_.get(), *current_);
     }
     if (eof_) return {};
-    const auto count = std::min<uint64_t>(32768, current_->num_rows() - position_);
+    auto count = std::min<uint64_t>(spillable ? remaining : 32768, current_->num_rows() - position_);
+    if constexpr (spillable) count = spill_->BoundRows(Columns(*current_), position_, count, {});
     Work work{*current_, position_, count};
     position_ += count;
     return work;
@@ -752,6 +976,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   }
 #endif
 
+  template<bool spillable>
   void PrepareMerge() {
     std::size_t largest = 0;
     for (std::size_t i = 1; i < groups_.size(); ++i)
@@ -773,6 +998,14 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     const auto& destination = *groups_[largest].state;
     if (!prefix_ && std::ranges::all_of(groups_, [&](const auto& g) { return destination.CoversDistinct(*g.state); }))
       return;
+    if (spillable && (prefix_ || std::ranges::any_of(groups_, [](const auto& g) {
+          return g.state->DistinctWords() != 0;
+        })) && MergeWouldExceedShare(to_merge + destination.size())) {
+      merge_target_.reset();
+      spill_->spilled = true;
+      spill_->phase = GroupSpill::Phase::Flush;
+      return;
+    }
     for (auto& group : groups_) group.state->MaterializeDistinct();
     if (!prefix_ && (to_merge == 0 || (to_merge >= 32768 && PrepareOrderedGroups(to_merge)))) return;
     for (auto& group : groups_) group.state->ExpandOrderedSums();
@@ -867,6 +1100,149 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       source.Reset();
     }
     query.Wake();
+    return InvokeResult::Ready;
+  }
+
+  bool MergeWouldExceedShare(size_t rows) const {
+    const auto& state = *budget_->state();
+    const size_t row_bytes = 32 + 9 * plan_->keys.size() + sizeof(Accumulator) * plan_->values.size() +
+        (has_decimal_sums_ ? sizeof(DecimalSum) * plan_->values.size() : 0);
+    std::lock_guard guard(state.ledger->mutex);
+    return rows > (state.limit - state.used) / 3 / row_bytes;
+  }
+
+  bool GroupMemoryPressure() const {
+    const auto& state = *budget_->state();
+    std::lock_guard guard(state.ledger->mutex);
+    // Other stages (notably join builds and collected output) can stay live
+    // across the entire disk pass. Repartition only when the table itself
+    // consumes its share of the remaining space.
+    return spill_->memory.size() >= (state.limit - state.used) / 3;
+  }
+
+  InvokeResult SpillStep(QueryState& query) {
+    using Phase = GroupSpill::Phase;
+    auto& spill = *spill_;
+    auto& position = spill.position;
+    const auto& plan = spill.counting_prefixes ? *prefix_ : *plan_;
+    const auto frame_bytes = std::max<uint64_t>(1, std::min<uint64_t>(1 << 20, budget_->state()->limit / 64));
+    if (spill.phase == Phase::Flush) {
+      while (spill.source < groups_.size()) {
+        auto& group = groups_[spill.source];
+        auto& bitmap = spill.deferred_bitmaps[spill.source];
+        auto& state = bitmap ? *bitmap : *group.state;
+        if (position < state.SpillExtent()) {
+          const size_t prefix = &state.plan == plan_.get() ? 0 : plan_->keys.size();
+          auto batch = state.EncodePartials(budget_, position, 16384, frame_bytes, prefix);
+          spill.Write(query, budget_, spill.partitions, batch, 0, resource_.get());
+          return InvokeResult::Ready;
+        }
+        if (bitmap) {
+          bitmap.reset();
+          position = 0;
+          continue;
+        }
+        group.Reset();
+        if (!eof_) {
+          spill.PrepareFloatingRows(plan, budget_);
+          group.Init(&spill.memory, spill.float_rows ? *spill.float_rows : plan);
+        }
+        ++spill.source;
+        position = 0;
+      }
+      spill.source = 0;
+      if (!eof_) {
+        spill.phase = Phase::Input;
+        return InvokeResult::Ready;
+      }
+      spill.Push(spill.partitions, 1);
+      spill.phase = Phase::Read;
+    }
+
+    auto& group = groups_.front();
+    if (spill.phase == Phase::Read) {
+      if (spill.runs.empty() && prefix_ && !spill.counting_prefixes) {
+        spill.counting_prefixes = true;
+        spill.Push(spill.prefixes, 1);
+        return InvokeResult::Ready;
+      }
+      if (spill.runs.empty()) {
+        {
+          std::lock_guard lock(output_->mutex);
+          if (collect_) output_->table.emplace(MakeTable(plan.schema, collected_resource_, std::move(collected_)));
+          finished_ = true;
+          output_->Notify();
+        }
+        return InvokeResult::Ready;
+      }
+      if (!group.state && !spill.splitting) group.Init(&spill.memory, plan);
+      spill.phase = Phase::Consume;
+      query.StartIO(0, [&spill, budget = budget_] {
+        auto& file = spill.runs.back().file;
+        spill.frame = spill.reader.Next(*file, GroupState::SpillSchema(), budget);
+        if (!spill.frame) file.reset();
+      });
+      return InvokeResult::Ready;
+    }
+
+    if (spill.phase == Phase::Consume) {
+      const unsigned level = spill.runs.back().level;
+      if (spill.frame) {
+        auto frame = std::move(*spill.frame);
+        spill.frame.reset();
+        if (spill.splitting) {
+          spill.Write(query, budget_, spill.partitions, frame, level, resource_.get());
+        } else {
+          group.state->MergePartials(frame);
+          if (GroupMemoryPressure() && group.state->size() > 1) {
+            if (level >= 16)
+              throw EngineError(ErrorCode::ResourceLimit, "group partition exceeds working memory");
+            // Replay the parent from its first frame. This avoids serializing
+            // the growing merge table while memory is tight.
+            group.Reset();
+            spill.reader = SpillReader{};
+            spill.splitting = true;
+          }
+        }
+        spill.phase = Phase::Read;
+      } else {
+        spill.reader = SpillReader{};
+        spill.runs.pop_back();
+        if (spill.splitting) {
+          spill.Push(spill.partitions, level + 1);
+          spill.splitting = false;
+          spill.phase = Phase::Read;
+        } else {
+          group.state->DropLookup();
+          spill.phase = Phase::Publish;
+        }
+      }
+      return InvokeResult::Ready;
+    }
+
+    auto& target = *group.state;
+    if (position == target.size()) {
+      group.Reset();
+      position = 0;
+      spill.phase = Phase::Read;
+    } else if (prefix_ && !spill.counting_prefixes) {
+      // Each unique full tuple contributes one row to the prefix count. The
+      // second disk pass combines prefixes even when their suffixes were skewed.
+      auto batch = target.EncodePartials(budget_, position, 4096, frame_bytes, prefix_->keys.size());
+      spill.Write(query, budget_, spill.prefixes, batch, 0, resource_.get());
+    } else {
+      std::lock_guard lock(output_->mutex);
+      if (output_->batch) return InvokeResult::OutputBlocked;
+      const auto n = std::min<size_t>(1024, target.size() - position);
+      auto batch = sum_filter_ ? sum_filter_->Reduce(budget_, resource_.get(), target, position, n) :
+          std::optional(ReduceGroups(budget_, resource_.get(), plan, target, position, n));
+      position += n;
+      if (batch) {
+        if (collect_) collected_.push_back(std::move(*batch));
+        else output_->batch.emplace(std::move(*batch));
+        output_->Notify();
+      }
+    }
     return InvokeResult::Ready;
   }
 
@@ -998,6 +1374,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   std::optional<DecimalProduct> decimal_product_;
   bool has_decimal_sums_ = false;
   std::pmr::vector<Local> locals_;
+  std::shared_ptr<GroupSpill> spill_;
   std::pmr::vector<GroupContext> groups_;
   std::pmr::vector<GroupSlice> group_slices_{resource_.get()};
   std::optional<std::size_t> merge_target_;
