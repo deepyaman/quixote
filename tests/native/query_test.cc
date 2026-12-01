@@ -19,6 +19,7 @@
 #include "runtime.h"
 #include "kernels.h"
 #include "pipeline.h"
+#include "set_ops.h"
 #include "string_ops.h"
 #include "utf8.h"
 
@@ -1471,6 +1472,62 @@ void SetOperations() {
   CHECK(sorted(l.Except(r, true)) == (std::vector<Cell>{{}, 7, 9, 9}));
 }
 
+void SetOperationOffsetLimits() {
+  using namespace quixote::detail;
+  const Schema schema{{{"text", Type::Utf8}, {"bytes", Type::Binary()},
+                       {"left", Type::Int64}, {"total", Type::Int64}}};
+  const Schema count_schema{{schema.fields[2], schema.fields[3]}};
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 8 << 20);
+  const std::string large(1 << 20, 'x');
+  const auto text = MakeStrings(budget, 2, [&](size_t row) -> StringValue {
+    return row == 0 ? std::string_view(large) : "short";
+  });
+  const auto binary = MakeStrings(budget, 2, [&](size_t row) -> StringValue {
+    return row == 1 ? std::string_view(large) : std::string_view("\0", 1);
+  });
+  for (auto kind : {SetKind::ExceptAll, SetKind::IntersectAll}) {
+    const auto counts = FixtureBatch(count_schema, {{4096, 4098}, kind == SetKind::ExceptAll
+        ? std::vector<Cell>{4096, 4100} : std::vector<Cell>{8192, 8194}});
+    const std::array columns{text, binary, Columns(counts)[0], Columns(counts)[1]};
+    const auto groups = MakeBatch(budget, schema, 2, columns);
+    // Inspect the actual gather selections without materializing 8 GiB of output.
+    SetRowCursor cursor;
+    std::array<size_t, 2> copies{};
+    std::pmr::vector<uint32_t> rows;
+    bool finished;
+    do {
+      finished = cursor.Select(groups, kind, uint64_t{64} << 30, rows);
+      CHECK(!rows.empty());
+      std::array<uint64_t, 2> payload{};
+      for (auto row : rows) {
+        CHECK(row < copies.size());
+        ++copies[row];
+        CHECK(copies[row] <= 4096);
+        for (size_t c = 0; c < payload.size(); ++c)
+          payload[c] += StringAt(columns[c], row)->size();
+      }
+      for (auto bytes : payload) CHECK(bytes <= INT32_MAX);
+    } while (!finished);
+    CHECK(copies[0] == 4096 && copies[1] == 4096);
+  }
+
+  // The row spans 2 GiB across 2048 columns, each backed by the same 1 MiB value.
+  Schema wide;
+  std::vector<Column> columns(2048, text);
+  for (size_t i = 0; i < columns.size(); ++i)
+    wide.fields.push_back({std::to_string(i), Type::Utf8});
+  const auto counts = FixtureBatch(count_schema, {{2}, {2}});
+  wide.fields.insert(wide.fields.end(), count_schema.fields.begin(), count_schema.fields.end());
+  columns.insert(columns.end(), Columns(counts).begin(), Columns(counts).end());
+  const auto groups = MakeBatch(budget, wide, 1, columns);
+  SetRowCursor cursor;
+  std::pmr::vector<uint32_t> rows;
+  CHECK(!cursor.Select(groups, SetKind::ExceptAll, uint64_t{64} << 30, rows));
+  CHECK(rows.size() == 1 && rows[0] == 0);
+  CHECK(cursor.Select(groups, SetKind::ExceptAll, uint64_t{64} << 30, rows));
+  CHECK(rows.size() == 1 && rows[0] == 0);
+}
+
 void SetOperationSpill() {
   const Schema schema{{{"x", Type::Int64, false}}};
   auto directory = (std::filesystem::temp_directory_path() / "quixote-set-test-XXXXXX").string();
@@ -1511,6 +1568,7 @@ void SetOperationSpill() {
 int main() {
   try {
     SetOperations();
+    SetOperationOffsetLimits();
     SetOperationSpill();
     NonfiniteStatisticalPartials();
     ConditionalStringScratchAcrossBatches();
