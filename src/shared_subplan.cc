@@ -69,6 +69,19 @@ bool HasSharedWork(const QueryData& node) {
   return false;
 }
 
+uint64_t InputRowsNeeded(const QueryData& node, uint64_t output_rows) {
+  if (node.right || !node.left) return UINT64_MAX;
+  // A logical operator can introduce several physical stages. In particular,
+  // BindWindow exposes a projection over the partition-consuming window.
+  for (auto stage = node.plan.get(); stage != node.left->plan->upstream.get();
+       stage = stage->upstream.get()) {
+    if (!stage || !stage->predicates.empty() || stage->aggregate || !stage->order.empty() ||
+        stage->window) return UINT64_MAX;
+    output_rows = std::min(output_rows, stage->row_limit.value_or(UINT64_MAX));
+  }
+  return output_rows;
+}
+
 // An unfused consumer needs every value. A fused aggregate may require
 // computed values too, e.g. SUM(price * quantity). Do not evaluate a
 // throwing expression that both branches pruned or guarded by a filter.
@@ -133,11 +146,7 @@ class SharedPlanner {
       if (!use.readers || node.plan->row_limit == 0) continue;
       // Projections preserve row counts. If every reader stops after a prefix,
       // replay only the largest requested prefix, even for an unbounded stream.
-      const auto& plan = *node.plan;
-      const bool preserves_rows = !node.right && plan.predicates.empty() && !plan.aggregate &&
-                                  plan.order.empty() && !plan.window;
-      const auto input_rows = preserves_rows
-          ? std::min(use.rows_needed, plan.row_limit.value_or(UINT64_MAX)) : UINT64_MAX;
+      const auto input_rows = InputRowsNeeded(node, use.rows_needed);
       for (const auto* input : {node.left.get(), node.right.get()}) {
         if (!input) continue;
         auto& upstream = uses_.at(input);

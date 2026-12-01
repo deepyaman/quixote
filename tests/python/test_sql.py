@@ -393,3 +393,52 @@ def test_shared_stream_with_bounded_readers():
         ).collect())
         assert result.to_pydict() == {"v": [0, 1], "r": [0, 1]}
         assert len(reads) < 100
+
+
+def test_shared_stream_window_needs_whole_partition():
+    data = pa.table({"v": [1, 2, 3, 4]})
+    with make_runtime() as rt, qe.Session(rt) as session:
+        session.register("t", session.from_arrow(data.to_reader()))
+        q = session.sql(
+            "select a.v, a.total from (select v, sum(v) over () as total from t limit 2) a "
+            "join (select v from t limit 3) b on a.v=b.v order by a.v"
+        )
+        assert pa.table(q.collect()).to_pydict() == {"v": [1, 2], "total": [10, 10]}
+
+
+def test_distinct_order_by_matching_window(tables):
+    with make_runtime() as rt, qe.Session(rt) as session:
+        result = session.sql("select distinct row_number() over () as r "
+                             "order by row_number() over ()")
+        assert pa.table(result.collect()).to_pydict() == {"r": [1]}
+        window = "lag(v, 1, 0) over (partition by id order by s desc nulls first)"
+        qualified = window.replace("id", "t.id").replace("by s ", "by t.s ")
+        result = session.sql(f"select distinct {window} as prev from t order by {qualified}",
+                             tables=tables)
+        assert pa.table(result.collect()).to_pydict() == {"prev": [0, 3]}
+        for original, replacement in [
+            ("lag(", "lead("), ("v, 1", "v, 2"), ("1, 0", "1, 1"),
+            ("partition by id", "partition by v"), ("desc", "asc"),
+            ("nulls first", "nulls last"),
+        ]:
+            other = window.replace(original, replacement)
+            with pytest.raises(ValueError, match="DISTINCT select list"):
+                session.sql(f"select distinct {window} as prev from t order by {other}", tables=tables)
+
+
+def test_deep_boolean_membership():
+    probe = "b"
+    dynamic = "b"
+    for _ in range(28):
+        probe = f"({probe} in (true, false))"
+        dynamic = f"({dynamic} in (x, y))"
+    with make_runtime() as rt, qe.Session(rt) as session:
+        q = session.sql(f"select {probe} as member, b in (true, null) as nullable, "
+                        f"b not in (false) as negated, {dynamic} as dynamic from t",
+                        tables={"t": pa.record_batch({"b": [True, False, None],
+                                                      "x": [True, None, True],
+                                                      "y": [False, True, False]})})
+        assert pa.table(q.collect()).to_pydict() == {
+            "member": [True, True, None], "nullable": [True, None, None],
+            "negated": [True, False, None], "dynamic": [True, None, None],
+        }

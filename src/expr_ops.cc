@@ -115,7 +115,22 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
       valid = valid && Valid(right, row);
       failed = valid && (failed || Failed(right, row));
     }
-    if (expr.op == Op::Coalesce || expr.op == Op::IfElse) {
+    if (expr.op == Op::IsIn && expr.right) {
+      auto mask = [&](const Vector& v, Type type) -> int64_t {
+        if (type == Type::Int64) return static_cast<int64_t>(ReadLane(v, row));
+        return !Valid(v, row) ? 4 : ReadLane(v, row) ? 2 : 1;
+      };
+      if (expr.type == Type::Int64) {
+        valid = true;
+        failed = Failed(left, row) || Failed(right, row);
+        if (!failed) out.values[row] = mask(left, expr.left->type) | mask(right, expr.right->type);
+      } else if (valid && !failed) {
+        auto candidates = mask(right, expr.right->type);
+        bool match = candidates & mask(left, Type::Boolean);
+        out.values[row] = match;
+        valid = match || !(candidates & 4);
+      }
+    } else if (expr.op == Op::Coalesce || expr.op == Op::IfElse) {
       const bool coalesce = expr.op == Op::Coalesce;
       const bool first = coalesce ? valid : (!failed && valid && ReadLane(left, row));
       const auto& arm = coalesce ? (first ? left : right) : (first ? right : other);

@@ -233,6 +233,24 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction) {
     return binding;
   }
   auto left = Bind(*node.left, input, false);
+  if (node.op == Op::IsIn && node.right) {
+    // Row-dependent Boolean IN has two steps: union candidate sets into a
+    // three-bit mask, then test the probe against that mask.
+    auto right = Bind(*node.right, input, false);
+    const bool test = node.type == Type::Boolean;
+    if ((left.field.type != Type::Boolean && (test || left.field.type != Type::Int64)) ||
+        (right.field.type != Type::Int64 && (test || right.field.type != Type::Boolean)))
+      throw EngineError(ErrorCode::Internal, "invalid Boolean membership operands");
+    result->left = left.expr;
+    result->right = right.expr;
+    result->type = node.type;
+    result->nullable = test;
+    // Statistics can rule out a row group only if neither Boolean can match.
+    static const auto possible = std::make_shared<const InList>(
+        InList{Type::Boolean, {0, 1}, {}, true});
+    result->membership = possible;
+    return {result, {test ? "is_in" : "boolean_set", node.type, result->nullable}};
+  }
   if (node.op == Op::TypedNull) {
     result->left = left.expr;
     result->type = node.type;
@@ -304,7 +322,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction) {
       case Op::IsIn: {
         const auto& list = *node.membership;
         const Type expected = type == Type::Int32 ? Type::Int64 : type;
-        if ((!expected.has_byte_offsets() && expected != Type::Int64 && expected.id() != TypeId::Timestamp) ||
+        if ((!expected.has_byte_offsets() && expected != Type::Int64 && expected != Type::Boolean &&
+             expected.id() != TypeId::Timestamp) ||
             (list.element_type && *list.element_type != expected))
           throw EngineError(ErrorCode::Type, "is_in requires matching literal types");
         result->membership = node.membership;

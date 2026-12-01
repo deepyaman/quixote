@@ -132,11 +132,20 @@ bool Aggregate(const E& e) {
           e.text == "count");
 }
 bool Same(const Scope& scope, const E& a, const E& b) {
-  if (a.kind != b.kind || a.window || b.window || a.args.size() != b.args.size()) return false;
+  if (a.kind != b.kind || bool(a.window) != bool(b.window) || a.args.size() != b.args.size())
+    return false;
   if (a.kind == Kind::Column) return &Resolve(scope, a) == &Resolve(scope, b);
   if (a.text != b.text) return false;
   for (size_t i = 0; i < a.args.size(); ++i)
     if (!Same(scope, a.args[i], b.args[i])) return false;
+  if (a.window) {
+    auto same_key = [&](const E& x, const E& y) { return Same(scope, x, y); };
+    auto same_order = [&](const Order& x, const Order& y) {
+      return x.descending == y.descending && x.nulls_first == y.nulls_first && same_key(x.expr, y.expr);
+    };
+    return std::ranges::equal(a.window->partition, b.window->partition, same_key) &&
+           std::ranges::equal(a.window->order, b.window->order, same_order);
+  }
   return true;
 }
 struct Replacement {
@@ -379,6 +388,48 @@ class Binder {
     detail::BindSelect(input_, {value.Like("")});
     return Null(Type::Boolean);
   }
+  Expr BooleanIn(const E& e, const Expr& probe) const {
+    auto combine = [](const Expr& left, const Expr& right, Type type) {
+      return detail::ExprAccess::Make({detail::Op::IsIn, {}, 0, type,
+          std::make_shared<detail::ExprNode>(detail::ExprAccess::Get(left)),
+          std::make_shared<detail::ExprNode>(detail::ExprAccess::Get(right))});
+    };
+    // A Boolean list needs just three bits per row: false, true, and NULL.
+    // Fold constants here and union row-dependent candidates in a balanced tree.
+    int64_t literals = 0;
+    std::vector<Expr> candidates;
+    for (size_t i = 1; i < e.args.size(); ++i) {
+      const auto& item = e.args[i];
+      if (item.kind == Kind::Boolean) literals |= item.text == "true" ? 2 : 1;
+      else if (item.kind == Kind::Null) literals |= 4;
+      else {
+        auto value = Get(item);
+        if (value.type != Type::Boolean) Fail(item.pos, "expression operand types do not match");
+        candidates.push_back(std::move(value.expr));
+      }
+    }
+    if (candidates.empty()) {
+      auto list = std::make_shared<detail::InList>();
+      list->element_type = Type::Boolean;
+      if (literals & 1) list->integers.push_back(0);
+      if (literals & 2) list->integers.push_back(1);
+      list->has_null = (literals & 4) != 0;
+      detail::ExprNode node{detail::Op::IsIn, {}, 0, Type::Boolean,
+                            std::make_shared<detail::ExprNode>(detail::ExprAccess::Get(probe))};
+      node.membership = std::move(list);
+      return detail::ExprAccess::Make(std::move(node));
+    }
+    if (literals) candidates.push_back(Lit(literals));
+    while (candidates.size() > 1) {
+      std::vector<Expr> pairs;
+      for (size_t i = 0; i < candidates.size(); i += 2)
+        pairs.push_back(i + 1 == candidates.size() ? candidates[i]
+            : combine(candidates[i], candidates[i + 1], Type::Int64));
+      candidates = std::move(pairs);
+    }
+    if (!literals && e.args.size() == 2) return probe.Equal(candidates.front());
+    return combine(probe, candidates.front(), Type::Boolean);
+  }
   Expr Binary(const E& e) const {
     auto& op = e.text;
     const E &a = e.args[0], &b = e.args[1];
@@ -395,6 +446,7 @@ class Binder {
     }
     if (op == "in") {
       auto probe = Get(a);
+      if (probe.type == Type::Boolean) return BooleanIn(e, probe.expr);
       std::vector<InValue> values;
       for (size_t i = 1; i < e.args.size(); ++i) {
         const auto& item = e.args[i];
@@ -784,6 +836,9 @@ struct Planner {
       q = q.Filter(Binder(scope, q.schema(), replacements, grouped).Bind(expanded, Type::Boolean));
     }
     for (auto e : windows) {
+      if (std::ranges::any_of(replacements, [&](const auto& r) {
+            return r.expr->window && Same(scope, *r.expr, *e);
+          })) continue;
       Binder binder(scope, q.schema(), replacements, grouped);
       std::vector<std::string> parts;
       std::vector<SortKey> order;

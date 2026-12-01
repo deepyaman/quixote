@@ -1129,3 +1129,20 @@ def test_date_pair_after_integer_membership(tmp_path):
         assert pa.table(query.collect())["row"].to_pylist() == [
             i for i in rows if keys[i] in (1, 3) and left[i] is not None
             and right[i] is not None and left[i] < right[i] and i != 8]
+
+
+def test_boolean_membership_truth_table(tmp_path):
+    from itertools import product
+    import duckdb
+
+    b, x, y = zip(*product((True, False, None), repeat=3))
+    data = pa.table({"b": b, "x": x, "y": y})
+    path = tmp_path / "booleans.parquet"
+    pq.write_table(data, path, row_group_size=3)
+    query = "select b, x, y, b in (x, y) as m, b not in (x, null, y, false) as n from t"
+    filtered = "select b,x,y from t where b in (x,y)"
+    with duckdb.connect() as db, make_runtime() as rt, qe.Session(rt) as session:
+        db.register("t", data)
+        for sql in (query, filtered):
+            result = pa.table(session.sql(sql, tables={"t": path}).collect())
+            assert result.to_pylist() == db.sql(sql).to_arrow_table().to_pylist()
