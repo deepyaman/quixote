@@ -809,3 +809,95 @@ def test_short_composite_runs_with_nullable_residual(how, expected):
         other = qe.col("supplier") != qe.col("supplier_right")
         joined = s.from_arrow(probe).join(s.from_arrow(build), on=["a", "b"], how=how, filter=other)
         assert pa.table(joined.select("id").collect())["id"].to_pylist() == expected
+
+
+@pytest.mark.parametrize("how", ["inner", "left", "right", "full", "semi", "anti"])
+def test_grace_replay_order_across_workers(tmp_path, how):
+    duckdb = pytest.importorskip("duckdb")
+    # Duplicate matches cross lookup ranges and frame boundaries. Keep original
+    # row IDs so repeated keys cannot hide a missing or repeated match.
+    n = 200000
+    build = pa.table({"k": [None if i % 503 == 0 else i % 100003 for i in range(n)], "v": range(n)})
+    # Many probe rows of one key land in the same partition. Different
+    # worker ranges can then hit the same build row of a right or full join.
+    keys = [None if i % 211 == 0 else 37 if i % 2 else i % 100019 for i in range(36000)]
+    probe = pa.table({"k": keys, "u": range(len(keys))})
+    cols = ["u"] if how in ("semi", "anti") else ["u", "v"]
+    with duckdb.connect(config={"threads": 1}) as db:
+        db.register("p", probe)
+        db.register("b", build)
+        expected = db.sql(f"SELECT {', '.join(cols)} FROM p {how} JOIN b "
+                          f"ON p.k=b.k AND p.u<b.v ORDER BY {', '.join(cols)}").to_arrow_table()
+    previous = None
+    for workers in (1, 8):
+        with make_runtime(cpu_threads=workers, spill_directory=tmp_path.resolve()) as rt, qe.Session(rt) as s:
+            q = s.from_arrow(probe).join(s.from_arrow(build), "k", how=how, filter=qe.col("u") < qe.col("v"))
+            actual = pa.table(q.select(*cols).stream(memory_limit="16 MiB"))
+            assert actual.sort_by([(c, "ascending") for c in cols]).equals(expected)
+            if previous is not None:
+                assert actual.equals(previous)
+            previous = actual
+            stats = rt.stats()
+            assert stats["total_spilled_bytes"] > 0 and stats["spilled_bytes"] == 0
+            assert stats["peak_working_bytes"] <= 16 << 20 and not list(tmp_path.iterdir())
+
+
+def test_spilled_join_filters_parquet_probe_before_spill(tmp_path):
+    import os
+
+    if not os.environ.get("QUIXOTE_TEST_PARQUET"):
+        pytest.skip("Parquet component")
+    import pyarrow.parquet as pq
+
+    path = tmp_path / "probe.parquet"
+    pq.write_table(pa.table({"k": range(300000)}), path)
+    build = pa.table({"id": [i % 32 for i in range(180000)]})
+    directory = tmp_path / "spill"
+    with make_runtime(cpu_threads=8, spill_directory=directory, max_spill_bytes="2 MiB") as rt, qe.Session(rt) as s:
+        query = s.scan_parquet(path).join(s.from_arrow(build), left_on="k", right_on="id", how="semi")
+        result = pa.table(query.stream(memory_limit="16 MiB"))
+        assert sorted(result["k"].to_pylist()) == list(range(32))
+        assert rt.stats()["total_spilled_bytes"] > 0 and rt.stats()["spilled_bytes"] == 0
+        assert not list(directory.iterdir())
+
+
+def test_spilled_filter_keeps_unsampled_probe_key(tmp_path):
+    import os
+
+    if not os.environ.get("QUIXOTE_TEST_PARQUET"):
+        pytest.skip("Parquet component")
+    import pyarrow.parquet as pq
+
+    groups = [list(range(8 * i, 8 * i + 8)) for i in range(64)]
+    groups[1][3] = -3000
+    path = tmp_path / "probe.parquet"
+    pq.write_table(pa.table({"k": [v for group in groups for v in group]}), path, row_group_size=8)
+    build = pa.table({"k": [None, 0, -3000, 511] * 45000})
+    with make_runtime(cpu_threads=8, spill_directory=tmp_path / "spill") as rt, qe.Session(rt) as s:
+        q = s.scan_parquet(path).join(s.from_arrow(build), "k", how="semi")
+        assert sorted(pa.table(q.stream(memory_limit="16 MiB"))["k"].to_pylist()) == [-3000, 0, 511]
+        assert rt.stats()["total_spilled_bytes"] > 0 and rt.stats()["spilled_bytes"] == 0
+
+
+@pytest.mark.parametrize("workers", [1, 8])
+def test_recursive_spill_keeps_left_hits_between_build_chunks(tmp_path, workers):
+    # These distinct integer keys share every recursive bucket. The final
+    # bucket must replay its probe against several chunks of the hot build.
+    n = 360000
+    build = pa.table({"k": [1] * (n - 1) + [5009], "v": range(n)})
+    keys = [9332] * 5000
+    keys[10], keys[2011], keys[4012], keys[-1] = 1, 1, 5009, None
+    wanted = list(range(len(keys)))
+    wanted[10], wanted[2011], wanted[4012] = 0, n - 2, n - 1
+    probe = pa.table({"k": keys, "wanted": wanted, "id": range(len(keys))})
+    with make_runtime(cpu_threads=workers, spill_directory=tmp_path.resolve()) as rt, qe.Session(rt) as s:
+        q = s.from_arrow(probe).join(s.from_arrow(build), "k", how="left",
+                                     filter=qe.col("wanted") == qe.col("v"))
+        actual = pa.table(q.select("id", "v").stream(memory_limit="16 MiB")).sort_by("id")
+        matches = [None] * len(keys)
+        matches[10], matches[2011], matches[4012] = 0, n - 2, n - 1
+        assert actual.to_pydict() == {"id": list(range(len(keys))), "v": matches}
+        stats = rt.stats()
+        assert stats["total_spilled_bytes"] >= 3 * n * 16
+        assert stats["peak_working_bytes"] <= 16 << 20
+        assert stats["spilled_bytes"] == 0 and not list(tmp_path.iterdir())

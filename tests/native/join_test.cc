@@ -327,6 +327,26 @@ void DuplicateChainBeforeLeftEOF(std::size_t workers, std::size_t contexts,
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
+void SpillSmallBatchesWithinQuota() {
+  auto directory = (std::filesystem::temp_directory_path() / "quixote-join-small-XXXXXX").string();
+  CHECK(mkdtemp(directory.data()));
+  const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
+  auto runtime = MakeTestRuntime({8, 2, 32 << 20, std::filesystem::canonical(directory), 700 << 10});
+  Session session(runtime, 4 << 20);
+  std::vector<Cell> keys(128);
+  for (size_t i = 0; i < keys.size(); ++i) keys[i] = i;
+  auto batch = FixtureBatch(schema, {keys});
+  auto build = session.FromTable(Table::FromBatches(schema, std::vector<Batch>(512, batch)));
+  auto probe = session.FromTable(Table::FromBatches(schema, {batch}));
+  auto stream = probe.Join(build, {"k"}, {"k"}).Stream();
+  size_t rows = 0;
+  while (auto next = stream.Next()) rows += next->num_rows();
+  CHECK(rows == 65536);
+  CHECK(runtime->stats().total_spilled_bytes && !runtime->stats().spilled_bytes);
+  CHECK(std::filesystem::is_empty(directory));
+  std::filesystem::remove(directory);
+}
+
 void SpillSkewedFullJoin() {
   auto directory = (std::filesystem::temp_directory_path() / "quixote-join-XXXXXX").string();
   CHECK(mkdtemp(directory.data()));
@@ -398,6 +418,7 @@ int main() {
   DuplicateChainBeforeLeftEOF(1, 2, 65536, 8);
   DuplicateChainBeforeLeftEOF(2, 2, 65536, 8);
   DuplicateChainAcrossBatches();
+  SpillSmallBatchesWithinQuota();
   SpillSkewedFullJoin();
   const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, false, {}}}, {}};
   for (std::size_t workers : {1, 8}) {
