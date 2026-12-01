@@ -15,9 +15,9 @@
 #define ZSTD_STATIC_LINKING_ONLY
 #include <zstd.h>
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstring>
-#include <array>
 #include <mutex>
 
 #if defined(__aarch64__) && defined(__ARM_NEON)
@@ -470,16 +470,17 @@ class Writer final : public QuerySink {
  public:
   Writer(std::shared_ptr<BudgetResource> resource, std::shared_ptr<BudgetState> budget, Schema schema,
          std::shared_ptr<WriteFile> file, ParquetWriteOptions options, std::size_t preparations)
-      : resource_(std::move(resource)), budget_(std::move(budget)), schema_(std::move(schema)), file_(std::move(file)), options_(options),
+      : resource_(std::move(resource)), budget_(std::move(budget)), schema_(std::move(schema)),
+        file_(std::move(file)), options_(options),
         groups_{Group(resource_.get()), Group(resource_.get())},
         group_rows_(resource_.get()), summaries_(resource_.get()),
-        encoders_(HasHeadroom(preparations) ? preparations : std::min(preparations, schema_.fields.size()),
-                  resource_.get()) {}
+        encoders_(HasHeadroom(preparations) ? preparations : 1, resource_.get()) {}
 
   InvokeResult Prepare(QueryState& query, OutputState& output, std::size_t index) override {
     if (cancelled_) return InvokeResult::Cancelled;
     std::unique_lock lock(mutex_);
-    if (footer_ready_ || preparing_footer_) return footer_ready_ ? InvokeResult::Finished : InvokeResult::Waiting;
+    if (footer_ready_) return InvokeResult::Finished;
+    if (preparing_footer_) return InvokeResult::Waiting;
     if (index >= encoders_.size()) return InvokeResult::Finished;
     // Only sealed groups are visible to encoders. A slot is not recycled until
     // every encoded column, including its borrowed statistics, has moved to I/O.
@@ -498,15 +499,13 @@ class Writer final : public QuerySink {
       if (consumed) {
         const auto count = std::min<uint64_t>(options_.row_group_rows - group.rows,
                                                carry_->num_rows() - carry_offset_);
-        group.slices.push_back({*carry_, carry_offset_, count});
+        if (count) group.slices.push_back({*carry_, carry_offset_, count});
         group.rows += count;
         carry_offset_ += count;
         if (carry_offset_ == carry_->num_rows()) { carry_.reset(); carry_offset_ = 0; }
-        collecting_ = true;
       }
       if (group.rows == options_.row_group_rows || (eof_ && group.rows)) {
         ++sealed_;
-        collecting_ = false;
         group.overlap = encoders_.size() > 1 && HasHeadroom(encoders_.size(), &group);
         lock.unlock(); query.Wake(); return InvokeResult::Ready;
       }
@@ -576,7 +575,7 @@ class Writer final : public QuerySink {
           group.slices.clear();
           group.rows = group.claimed = next_write_ = 0;
           --sealed_;
-          if (sealed_ || collecting_) front_ = 1 - front_;
+          if (groups_[1 - front_].rows) front_ = 1 - front_;
         }
       } else return InvokeResult::Waiting;
     }
@@ -646,7 +645,7 @@ class Writer final : public QuerySink {
   uint64_t carry_offset_ = 0;
   std::size_t front_ = 0, sealed_ = 0, next_write_ = 0;
   int64_t offset_ = 4;
-  bool collecting_ = false, preparing_footer_ = false;
+  bool preparing_footer_ = false;
   bool eof_ = false, footer_ready_ = false, started_ = false, written_ = false;
   std::atomic<bool> cancelled_{false};
   std::mutex mutex_;

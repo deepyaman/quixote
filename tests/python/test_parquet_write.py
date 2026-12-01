@@ -449,3 +449,13 @@ def test_write_group_with_large_binary_values_after_small_group(tmp_path):
                                           row_group_rows=8, page_rows=8)
         assert pq.read_table(path).equals(pa.Table.from_batches([source]))
         assert rt.stats()["peak_working_bytes"] <= 10 << 20
+
+
+def test_wide_writer_tiny_session_grant(tmp_path):
+    source = pa.record_batch({f"c{i}": [i] for i in range(16)})
+    path = tmp_path / "wide.parquet"
+    with make_runtime(cpu_threads=32, io_threads=2) as rt, qe.Session(rt, query_memory_limit="15 KiB") as s:
+        s.from_arrow(source).sink_parquet(path, compression="uncompressed",
+                                          row_group_rows=1, page_rows=1)
+        assert pq.read_table(path).equals(pa.Table.from_batches([source]))
+        assert rt.stats()["peak_working_bytes"] <= 15 << 10
