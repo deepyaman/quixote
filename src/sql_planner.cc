@@ -224,18 +224,23 @@ class Binder {
       }
       case Kind::Case: {
         std::optional<Type> common;
-        auto consider = [&](const E& arm) {
-          if (arm.kind == Kind::Null) return;
-          auto type = Get(arm).type;
-          common = common ? CommonType(*common, type, arm.pos) : type;
+        std::vector<std::optional<Expr>> arms;
+        auto bind_arm = [&](const E& arm) {
+          if (arm.kind == Kind::Null) {
+            arms.emplace_back();
+          } else {
+            auto value = Get(arm);
+            common = common ? CommonType(*common, value.type, arm.pos) : value.type;
+            arms.emplace_back(std::move(value.expr));
+          }
         };
-        for (size_t i = 1; i < e.args.size(); i += 2) consider(e.args[i]);
-        consider(e.args.back());
+        for (size_t i = 1; i < e.args.size(); i += 2) bind_arm(e.args[i]);
+        bind_arm(e.args.back());
         auto type = common.value_or(null_type);
-        auto result = Bind(e.args.back(), type).Cast(type);
-        for (size_t i = e.args.size() - 1; i > 0; i -= 2)
-          result = IfElse(Bind(e.args[i - 2], Type::Boolean), Bind(e.args[i - 1], type).Cast(type),
-                          result);
+        auto typed_arm = [&](size_t i) { return arms[i] ? arms[i]->Cast(type) : Null(type); };
+        auto result = typed_arm(arms.size() - 1);
+        for (size_t i = arms.size() - 1; i > 0; --i)
+          result = IfElse(Bind(e.args[2 * (i - 1)], Type::Boolean), typed_arm(i - 1), result);
         return result;
       }
       case Kind::Unary: {
@@ -286,14 +291,14 @@ class Binder {
       Arity(e, 1, 1);
       if (f == "count" && e.args[0].kind == Kind::Star && e.args[0].qualifier.empty())
         return CountRows();
+      if (f == "sum") {
+        auto value = Get(e.args[0]);
+        if (!window && (value.type == Type::Int32 || value.type == Type::Int64))
+          return value.expr.Cast(Type::Decimal128(38, 0)).Sum();
+        return value.expr.Sum();
+      }
       auto x = Bind(e.args[0]);
       if (f == "count") return x.Count();
-      if (f == "sum") {
-        auto type = Get(e.args[0]).type;
-        if (!window && (type == Type::Int32 || type == Type::Int64))
-          return x.Cast(Type::Decimal128(38, 0)).Sum();
-        return x.Sum();
-      }
       if (f == "avg") return x.Avg();
       if (f == "min") return x.Min();
       return x.Max();
@@ -307,16 +312,13 @@ class Binder {
       return result;
     }
     if (f == "coalesce") {
-      Arity(e, 1, 64);
       std::optional<Type> common;
       std::vector<Value> args;
       for (const auto& a : e.args) {
-        if (a.kind == Kind::Null) continue;
         auto arg = Get(a);
         common = common ? CommonType(*common, arg.type, a.pos) : arg.type;
         args.push_back(std::move(arg));
       }
-      if (!common) return Null(Type::Int32);
       auto result = args.back().expr.Cast(*common);
       for (size_t i = args.size() - 1; i > 0; --i)
         result = detail::ExprAccess::Coalesce(args[i - 1].expr.Cast(*common), result, *common);
@@ -425,12 +427,13 @@ class Binder {
       return predicates.front();
     }
     auto x = Get(a), y = Get(b);
-    Coerce(x, y, a, b);
     if (op == "between") {
-      auto z = Get(e.args[2]), upper = Get(a);
+      auto z = Get(e.args[2]), upper = x;
+      Coerce(x, y, a, b);
       Coerce(upper, z, a, e.args[2]);
       return x.expr.GreaterEqual(y.expr).And(upper.expr.LessEqual(z.expr));
     }
+    Coerce(x, y, a, b);
     if (op == "+") return x.expr.Add(y.expr);
     if (op == "-") return x.expr.Subtract(y.expr);
     if (op == "*") return x.expr.Multiply(y.expr);

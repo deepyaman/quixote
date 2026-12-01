@@ -268,6 +268,12 @@ class Parser {
           }
           if (Eat("order")) e.window->order = Ordering(depth + 1);
           Need(")");
+        } else if (e.kind == Kind::Call && e.text == "coalesce") {
+          if (e.args.empty() || e.args.size() > 64) Fail(e.pos, "invalid argument count for coalesce");
+          // Bare NULL operands cannot supply a value or a type. If none remain,
+          // let the enclosing expression supply the NULL type during binding.
+          std::erase_if(e.args, [](const auto& arg) { return arg.kind == Kind::Null; });
+          if (e.args.empty()) e = {Kind::Null, {}, first.pos};
         }
       } else {
         e.text = name;

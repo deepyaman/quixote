@@ -322,3 +322,74 @@ def test_nested_coalesce_and_concat(tables):
         result = pa.table(session.sql(sql, tables=tables).collect())
         assert result["n"].to_pylist() == [1, 3, 4, 0]
         assert result["label"].to_pylist() == [s + "!" * 28 for s in ("A", "b", "", "z")]
+
+
+def test_nested_case(tables):
+    value = "v"
+    for _ in range(28):
+        value = f"case when id < 3 then {value} else -1 end"
+    with make_runtime() as rt, qe.Session(rt) as session:
+        q = session.sql(f"select {value} as n from t order by id,v", tables=tables)
+        assert pa.table(q.collect())["n"].to_pylist() == [1, 3, 4, -1]
+
+
+def test_all_null_coalesce():
+    sql = """select lower(coalesce(null, null)) as s,
+                    coalesce(coalesce(null, null), 'x') as fallback,
+                    case when true then coalesce(null, null) else 'y' end as arm,
+                    coalesce(null, null) as n"""
+    with make_runtime() as rt, qe.Session(rt) as session:
+        result = pa.table(session.sql(sql).collect())
+        assert result.schema.types == [pa.string(), pa.string(), pa.string(), pa.int32()]
+        assert result.schema.field("n").nullable
+        assert result.to_pylist() == [{"s": None, "fallback": "x", "arm": None, "n": None}]
+        with pytest.raises(ValueError, match="incompatible operand types"):
+            session.sql("select coalesce(cast(null as int), 'x')")
+
+
+@pytest.mark.parametrize("cte", [False, True])
+@pytest.mark.parametrize("limit", ["", " limit 3"])
+def test_shared_one_shot_stream(cte, limit):
+    batch = pa.record_batch({"v": [2, 1, 2, None]})
+    reads = []
+
+    def batches():
+        reads.append(1)
+        yield batch
+
+    with make_runtime() as rt, qe.Session(rt) as session:
+        reader = pa.RecordBatchReader.from_batches(batch.schema, batches())
+        session.register("t", session.from_arrow(reader))
+        source = "x" if cte else "t"
+        sql = ("with x as (select v from t) " if cte else "") + (
+            f"select a.v as l,b.v as r from {source} a join {source} b on a.v=b.v"
+        )
+        assert session.sql(sql + " limit 0").collect().num_rows == 0
+        query = session.sql(sql + limit)
+        assert reads == []
+        result = pa.table(query.collect()).to_pylist()
+        assert len(result) == (3 if limit else 5)
+        assert all(row["l"] == row["r"] for row in result)
+        if not limit:
+            assert sorted(row["l"] for row in result) == [1, 2, 2, 2, 2]
+        assert reads == [1]
+
+
+def test_shared_stream_with_bounded_readers():
+    schema = pa.schema([("v", pa.int64())])
+    reads = []
+
+    def batches():
+        for i in range(100):
+            reads.append(i)
+            yield pa.record_batch([[i]], schema=schema)
+
+    with make_runtime(cpu_threads=1) as rt, qe.Session(rt) as session:
+        reader = pa.RecordBatchReader.from_batches(schema, batches())
+        session.register("t", session.from_arrow(reader))
+        result = pa.table(session.sql(
+            "select a.v,b.v as r from (select v from t limit 2) a "
+            "join (select v from t limit 3) b on a.v=b.v order by a.v"
+        ).collect())
+        assert result.to_pydict() == {"v": [0, 1], "r": [0, 1]}
+        assert len(reads) < 100

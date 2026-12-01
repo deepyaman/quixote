@@ -121,13 +121,27 @@ class SharedPlanner {
     // Visit consumers first. A materialized producer reads each input once,
     // while a fused node passes all of its readers through to its inputs.
     uses_.at(order_.back()).readers = 1;
+    uses_.at(order_.back()).rows_needed = UINT64_MAX;
     for (auto it = order_.rbegin(); it != order_.rend(); ++it) {
       const auto& node = **it;
       auto& use = uses_.at(&node);
-      use.share = use.readers > 1 && !use.probe && use.needs_values && HasSharedWork(node);
+      // A stream admits only one reader. Replay its common projection when safe,
+      // or the source itself when consumers have pruned different expressions.
+      const bool replay_stream = node.input->source && (!node.left || use.needs_values);
+      const bool reuse_work = !streaming_limit && !use.probe && use.needs_values && HasSharedWork(node);
+      use.share = use.readers > 1 && (replay_stream || reuse_work);
+      if (!use.readers || node.plan->row_limit == 0) continue;
+      // Projections preserve row counts. If every reader stops after a prefix,
+      // replay only the largest requested prefix, even for an unbounded stream.
+      const auto& plan = *node.plan;
+      const bool preserves_rows = !node.right && plan.predicates.empty() && !plan.aggregate &&
+                                  plan.order.empty() && !plan.window;
+      const auto input_rows = preserves_rows
+          ? std::min(use.rows_needed, plan.row_limit.value_or(UINT64_MAX)) : UINT64_MAX;
       for (const auto* input : {node.left.get(), node.right.get()}) {
         if (!input) continue;
         auto& upstream = uses_.at(input);
+        upstream.rows_needed = std::max(upstream.rows_needed, input_rows);
         upstream.readers = std::min(2, upstream.readers + (use.share ? 1 : use.readers));
         upstream.needs_values = upstream.needs_values || NeedsValues(node, *input);
       }
@@ -154,6 +168,8 @@ class SharedPlanner {
       if (use.share) {
         auto shared = std::make_shared<SharedResult>();
         shared->output->internal_sink = true;
+        if (use.rows_needed < plan.row_limit.value_or(UINT64_MAX))
+          result.plan = std::make_shared<BoundPlan>(BindLimit(*result.plan, use.rows_needed));
         producers.push_back({result.input, result.plan, shared});
         result = {std::make_shared<Input>(plan.schema, shared),
                   std::make_shared<BoundPlan>(BindInput(plan.schema))};
@@ -167,6 +183,7 @@ class SharedPlanner {
  private:
   struct Use {
     int readers = 0;
+    uint64_t rows_needed = 0;
     bool needs_values = false, share = false, probe = false;
     JoinChild result;
   };
@@ -180,7 +197,7 @@ PreparedPipeline PrepareQuery(const QueryData& data, std::shared_ptr<OutputState
   if (data.input->join) {
     SharedPlanner planner;
     planner.Visit(data);
-    if (planner.has_repeated_node && !planner.streaming_limit) {
+    if (planner.has_repeated_node) {
       auto root = planner.Build();
       if (!planner.producers.empty())
         return MakePipeline(ReuseGroupedProbePages(root.input), root.plan, std::move(output), collect, contexts, limit,
