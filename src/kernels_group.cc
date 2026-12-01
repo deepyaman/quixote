@@ -192,7 +192,7 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
       for (size_t r = 0; r < rows; ++r) {
         auto id = ids[r];
         AccumulateExtended(expr,v,selection ? (*selection)[r] : r,state[size_t(id)*aggregates+c],
-                           WideAggregate(expr) ? &groups.Decimal(id,c) : nullptr, groups.extrema);
+                           WideAggregate(expr) ? &groups.Decimal(id,c) : nullptr, groups.aggregate_storage);
       }
       continue;
     }
@@ -267,15 +267,15 @@ Batch ReduceGroups(const std::shared_ptr<QueryBudget>& budget, BudgetResource* r
     if (field.type.has_byte_offsets()) {
       columns.push_back(MakeStrings(budget,count,[&](size_t r) -> StringValue {
         auto& a = state[r*aggregates];
-        return a.count ? StringValue(groups.extrema[a.sum]) : std::nullopt;
+        return a.count ? StringValue(groups.aggregate_storage.strings[a.sum]) : std::nullopt;
       }));
       continue;
     }
     OutputColumn output(budget, field, count);
     if (ExtendedAggregate(expr)) {
       Write(output,field.type,count,[](auto r){return r;},[&](auto r){
-        return FinishExtended(expr,state[r*aggregates],WideAggregate(expr) ? &groups.Decimal(begin+r,c) : nullptr);
-      },[&](auto r){return state[r*aggregates].count != 0;});
+        return FinishExtended(expr,state[r*aggregates],WideAggregate(expr) ? &groups.Decimal(begin+r,c) : nullptr, groups.aggregate_storage.moments);
+      },[&](auto r){return AggregateValid(expr.op, state[r*aggregates]);});
     } else if (field.type.id() == TypeId::Decimal128) {
       bool failed = false;
       Write(output, field.type, count, [](auto r) { return r; },

@@ -92,11 +92,14 @@ inline bool WideAggregate(const BoundExpr& e) {
   return e.type.id() == TypeId::Decimal128 || e.op == Op::Avg;
 }
 inline bool ExtendedAggregate(const BoundExpr& e) {
-  return e.op == Op::Avg || e.op == Op::Min || e.op == Op::Max ||
+  return IsVariance(e.op) || e.op == Op::AnyValue || e.op == Op::Avg || e.op == Op::Min || e.op == Op::Max ||
          (e.op == Op::Sum && e.type == Type::Float64);
 }
-void AccumulateExtended(const BoundExpr&, const Vector&, uint64_t, Accumulator&, DecimalSum*, StringExtrema&);
-void MergeExtended(const BoundExpr&, Accumulator&, DecimalSum*, StringExtrema&, const Accumulator&,
-                   const DecimalSum*, const StringExtrema&);
-Int128 FinishExtended(const BoundExpr&, const Accumulator&, const DecimalSum*);
+void AccumulateExtended(const BoundExpr&, const Vector&, uint64_t, Accumulator&, DecimalSum*, AggregateStorage&);
+void MergeExtended(const BoundExpr&, Accumulator&, DecimalSum*, AggregateStorage&, const Accumulator&,
+                   const DecimalSum*, const AggregateStorage&);
+inline bool AggregateValid(Op op, const Accumulator& a) {
+  return a.count > static_cast<uint64_t>(op == Op::VarSamp || op == Op::StddevSamp);
+}
+Int128 FinishExtended(const BoundExpr&, const Accumulator&, const DecimalSum*, std::span<const Moments>);
 }

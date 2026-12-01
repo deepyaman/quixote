@@ -165,7 +165,7 @@ class GroupState {
   }
   GroupScratch scratch;
   StringPool strings;
-  StringExtrema extrema;
+  AggregateStorage aggregate_storage;
   const BoundPlan& plan;
  private:
 #if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)

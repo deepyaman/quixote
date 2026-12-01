@@ -5,7 +5,7 @@ from collections.abc import Iterable
 from ._native import (
     Batch, CancelledError, Expr, Field, GroupedQuery, Query, ResourceLimitError, Result, Runtime,
     lit_int8, lit_int16, lit_uint8, lit_uint16, lit_uint32, lit_uint64,
-    Schema, Session, SortKey, Stream, Type, TypeId, __version__, coalesce, col, count_rows, dense_rank, if_else, lit, lit_float32, rank, row_number,
+    Schema, Session, SortKey, Stream, Type, TypeId, __version__, coalesce, col, count_rows, dense_rank, if_else, null_if, lit, lit_float32, rank, row_number,
 )
 
 int8 = Type.int8
@@ -19,7 +19,7 @@ float32 = Type.float32
 __all__ = [
     "Batch", "CancelledError", "Expr", "Field", "GroupedQuery", "Query", "ResourceLimitError", "Result",
     "int8", "lit_int8", "int16", "lit_int16", "uint8", "lit_uint8", "uint16", "lit_uint16", "uint32", "lit_uint32", "uint64", "lit_uint64",
-    "Runtime", "Schema", "Session", "SortKey", "Stream", "Type", "TypeId", "__version__", "coalesce", "col", "count_rows", "dense_rank", "if_else", "lit", "lit_float32", "float32", "rank", "row_number", "union_all",
+    "Runtime", "Schema", "Session", "SortKey", "Stream", "Type", "TypeId", "__version__", "coalesce", "col", "count_rows", "dense_rank", "if_else", "null_if", "lit", "lit_float32", "float32", "rank", "row_number", "union_all",
 ]
 
 

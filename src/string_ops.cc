@@ -150,6 +150,29 @@ std::string_view TrimSpaces(std::string_view text, bool left, bool right) {
   return text;
 }
 
+std::string_view SplitPart(std::string_view text, std::string_view delimiter, int64_t part) {
+  if (!part || text.empty()) return {};
+  if (delimiter.empty()) {
+    if (part < 0) {
+      for (unsigned char byte : text) part += (byte & 0xc0) != 0x80;
+      if (++part <= 0) return {};
+    }
+    return Substring(text, part, 1);
+  }
+  if (part < 0) {
+    // Count left-to-right: a reverse search would split overlapping delimiters differently.
+    ++part;
+    for (size_t pos = 0; (pos = text.find(delimiter, pos)) != text.npos; pos += delimiter.size()) ++part;
+    if (++part <= 0) return {};
+  }
+  while (--part) {
+    const auto pos = text.find(delimiter);
+    if (pos == text.npos) return {};
+    text.remove_prefix(pos + delimiter.size());
+  }
+  return text.substr(0, text.find(delimiter));
+}
+
 std::string_view Substring(std::string_view text, int64_t start, int64_t length) {
   // SQL intersects the requested one-based interval with the string.
   if (start <= 0) {

@@ -187,7 +187,8 @@ void VisitExpression(KernelScratch& scratch, const BoundExpr& expr, std::span<co
   if (expr.op == Op::Column || expr.op == Op::Literal || IsBooleanOperator(expr.op) || expr.op >= Op::IfElse || ExtendedOp(expr)) {
     const auto vector = Evaluate(scratch, expr, batch, begin, count, selection);
     if (AnyErrors(vector, {}, count, selection, false))
-      throw EngineError(ErrorCode::Invalid, "expression overflow");
+      throw EngineError(ErrorCode::Invalid, expr.op == Op::Modulo
+          ? "invalid modulo: division by zero or operand overflow" : "expression overflow");
     VisitTypedValues(expr.type, vector, [&](auto get) { VisitValidity(vector, [&](auto valid) { fn(get, valid); }); });
   } else {
     const auto left = Evaluate(scratch, *expr.left, batch, begin, count, selection);

@@ -81,6 +81,21 @@ void AggregateStages() {
     CHECK(static_cast<const uint16_t*>(int_array.children[0]->buffers[1])[1] == 2);
     CHECK(static_cast<const uint64_t*>(int_array.children[1]->buffers[1])[1] == UINT64_MAX);
     int_array.release(&int_array); int_schema.release(&int_schema);
+    auto value = NullIf(Col("x").Modulo(Lit(int64_t{2})), Lit(int64_t{0}));
+    auto word = LitUtf8("a/b").Replace("/", "::").SplitPart("::", -1);
+    auto summary = rows.Filter(word.Equal(LitUtf8("b"))).Select({
+        Col("x").StddevSamp(), value.AnyValue()}).Collect();
+    ArrowSchema summary_schema{}; ArrowArray summary_array{};
+    ExportArray(summary.batches()[0], &summary_schema, &summary_array);
+    CHECK(summary_array.length == 1);
+    for (int i = 0; i < 2; ++i) {
+      const auto* child = summary_array.children[i];
+      const auto* valid = static_cast<const uint8_t*>(child->buffers[0]);
+      CHECK(!valid || (valid[child->offset / 8] & (1U << (child->offset % 8))));
+    }
+    CHECK(*static_cast<const double*>(summary_array.children[0]->buffers[1]) == 1.);
+    CHECK(*static_cast<const int64_t*>(summary_array.children[1]->buffers[1]) == 1);
+    summary_array.release(&summary_array); summary_schema.release(&summary_schema);
     auto unique = rows.UnionAll(rows).Distinct();
     CHECK(unique.Collect().num_rows() == 3);
     auto counts = unique.GroupBy({}, {Col("x").CountDistinct()}).Collect();

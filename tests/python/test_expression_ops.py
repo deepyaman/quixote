@@ -296,3 +296,77 @@ def test_round_float64_exact_value_and_neighbors(digits):
         assert result.hex() == want.hex(), (x, digits, result, want)
     assert actual[-4:-2] == [math.inf, -math.inf]
     assert math.isnan(actual[-2]) and actual[-1] is None
+
+
+@pytest.mark.parametrize("dtype", [pa.int8(), pa.int16(), pa.int32(), pa.int64(),
+                                   pa.uint8(), pa.uint16(), pa.uint32(), pa.uint64()])
+def test_integer_modulo_boundaries_and_null_divisor(dtype):
+    signed = pa.types.is_signed_integer(dtype)
+    extreme = -(1 << (dtype.bit_width-1)) if signed else (1 << dtype.bit_width)-1
+    nums = [extreme, -7 if signed else 7, 7, None, 1]
+    divs = [-1 if signed else 2, 3, -3 if signed else 3, 0, None]
+    with make_runtime() as rt, qe.Session(rt) as s:
+        q = s.from_arrow(pa.table({"a": pa.array(nums, dtype), "b": pa.array(divs, dtype)}))
+        a, b = qe.col("a"), qe.col("b")
+        projected = pa.table(q.select((a % b).alias("op"), a.modulo(b).alias("fn")).collect())
+        want = pa.array([0 if signed else 1, -1 if signed else 1, 1, None, None], dtype)
+        assert all(column.combine_chunks().equals(want) for column in projected.columns)
+        small = s.from_arrow(pa.record_batch({"x": [3, -3]}))
+        assert pa.table(small.select(7 % qe.col("x")).collect())[0].to_pylist() == [1, 1]
+        with pytest.raises(ValueError, match="division by zero"):
+            small.select(qe.col("x") % 0).collect()
+
+
+def test_float_modulo_and_null_if_promotion():
+    with make_runtime() as rt, qe.Session(rt) as s:
+        q = s.from_arrow(pa.table({"a": pa.array([-5.5, float("nan"), -0., 4.], pa.float32()),
+                                   "b": pa.array([2., float("nan"), 0., None], pa.float32())}))
+        a, b = qe.col("a"), qe.col("b")
+        table = pa.table(q.select((a % b).alias("r"), (a % 2).alias("d"),
+                                  qe.null_if(a, b).alias("n"), qe.null_if(a, 4).alias("p")).collect())
+        assert table["r"].type == pa.float32() and table["d"].type == pa.float64()
+        remainder = table["r"].to_pylist()
+        assert remainder[0] == -1.5 and all(math.isnan(v) for v in remainder[1:3]) and remainder[3] is None
+        assert table["n"].to_pylist() == [-5.5, None, None, 4.]
+        assert table["p"].type == pa.float64() and table["p"].to_pylist()[-1] is None
+
+
+def test_replace_and_split_part_duckdb():
+    import duckdb
+    data = pa.table({"v": ["aaaaa", "étéé", "😀😀b😀", "", None, "a\x00b"]})
+    v = qe.col("v")
+    with make_runtime() as rt, qe.Session(rt) as s, duckdb.connect(config={"threads": 1}) as db:
+        db.register("t", data)
+        q = s.from_arrow(data.to_batches()[0])
+        for delim in ("aa", "é", "😀", "", "\x00"):
+            for new in ("x", "", "😀🌍"):
+                want = db.execute("select replace(v, ?, ?) from t", [delim, new]).fetchall()
+                assert pa.table(q.select(v.replace(delim, new)).collect())[0].to_pylist() == [r[0] for r in want]
+            for i in (-5, -2, -1, 0, 1, 2, 5):
+                want = db.execute("select split_part(v, ?, ?) from t", [delim, i]).fetchall()
+                result = pa.table(q.select(v.split_part(delim, i)).collect())[0]
+                assert result.to_pylist() == [r[0] for r in want]
+        assert pa.table(q.select(v.split_part("a", -(2**63))).collect())[0].to_pylist() == [""]*4 + [None, ""]
+        masked = pa.table(q.select(qe.null_if(v, "a\x00b")).collect())[0]
+        assert masked.to_pylist() == ["aaaaa", "étéé", "😀😀b😀", "", None, None]
+
+
+def test_modulo_errors_only_on_selected_valid_rows():
+    with make_runtime() as rt, qe.Session(rt) as s:
+        q = s.from_arrow(pa.record_batch({"a": [5, None, 7], "b": [0, 0, 2], "use": [False, True, True]}))
+        rem = qe.col("a") % qe.col("b")
+        result = pa.table(q.select(qe.if_else(qe.col("use"), rem, 42)).collect())
+        assert result[0].to_pylist() == [42, None, 1]
+        assert pa.table(q.filter(qe.col("use")).select(rem).collect())[0].to_pylist() == [None, 1]
+
+
+def test_null_if_compares_decimals_before_rescaling():
+    with make_runtime() as rt, qe.Session(rt) as s:
+        q = s.from_arrow(pa.record_batch({"v": pa.array([Decimal("1.20"), Decimal("-3.45"), None],
+                                                          pa.decimal128(7, 2))}))
+        result = pa.table(q.select(qe.null_if(qe.col("v"), Decimal("1.200"))).collect())[0]
+        assert result.type == pa.decimal128(8, 3)
+        assert result.to_pylist() == [None, Decimal("-3.450"), None]
+        mixed = pa.table(q.select(qe.col("v") % 2.0).collect())[0]
+        assert mixed.type == pa.float64()
+        assert mixed.to_pylist() == pytest.approx([1.2, -1.45, None])

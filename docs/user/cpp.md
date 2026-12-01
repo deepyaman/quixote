@@ -46,6 +46,11 @@ Use `query.Limit(rows, offset)` to page through a sorted query.
 `Coalesce({a, b})` picks the first non-null value. Numeric expressions support
 `Abs()`, `Floor()`, `Ceil()` and `Round(digits)`. Use
 `Col("time").DateTrunc("hour")` to group timestamps by hour.
+Use `NullIf(a, b)` to clear matching values and `a.Modulo(b)` for remainders.
+Call `Replace(old, replacement)` on text or `SplitPart(delimiter, part)` to
+extract a field. In `Select` or `GroupBy`, use `StddevSamp()`, `StddevPop()`,
+`VarSamp()` and `VarPop()` to measure spread. Use `AnyValue()` to keep one
+non-null value in its original type.
 See [Behavior and limits](semantics.md) for case and whitespace rules.
 
 `Query::Join` takes the right query, two lists of key names, a `JoinType`, an
@@ -89,4 +94,4 @@ to read the preceding Int64 sale, with zero for the first sale in each region.
 
 ## Disk spilling
 
-Set `RuntimeOptions::spill_directory` to a writable directory to let sorts write temporary runs. Set `max_spill_bytes` to limit their combined live size across queries.
+Set `RuntimeOptions::spill_directory` to a writable directory to let sorts and grouped aggregates write temporary runs. Set `max_spill_bytes` to limit their combined live size across queries.

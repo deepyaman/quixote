@@ -294,6 +294,9 @@ void Bind(nb::module_& module) {
     .def("__rsub__", [](const Expr& self, nb::handle other) { return Expression(other).Subtract(self); }, nb::is_operator())
     .def("__truediv__", [](const Expr& self, nb::handle other) { return self.Divide(Expression(other)); }, nb::is_operator())
     .def("__rtruediv__", [](const Expr& self, nb::handle other) { return Expression(other).Divide(self); }, nb::is_operator())
+    .def("modulo", [](const Expr& self, nb::handle other) { return self.Modulo(Expression(other)); }, "other"_a)
+    .def("__mod__", [](const Expr& self, nb::handle other) { return self.Modulo(Expression(other)); }, nb::is_operator())
+    .def("__rmod__", [](const Expr& self, nb::handle other) { return Expression(other).Modulo(self); }, nb::is_operator())
     .def("__neg__", &Expr::Negate, nb::is_operator())
     .def("cast", &Expr::Cast, "type"_a)
     .def("abs", &Expr::Abs)
@@ -353,6 +356,15 @@ void Bind(nb::module_& module) {
       }
       return self.IsIn(std::move(values));
     }, "values"_a)
+    .def("replace", &Expr::Replace, "old"_a, "new"_a)
+    .def("split_part", &Expr::SplitPart, "delimiter"_a, "part_number"_a)
+    .def("stddev_samp", &Expr::StddevSamp)
+    .def("stddev_pop", &Expr::StddevPop)
+    .def("var_samp", &Expr::VarSamp)
+    .def("var_pop", &Expr::VarPop)
+    .def("any_value", &Expr::AnyValue)
+    .def("stddev", &Expr::StddevSamp)
+    .def("variance", &Expr::VarSamp)
     .def("avg", &Expr::Avg)
     .def("min", &Expr::Min)
     .def("max", &Expr::Max)
@@ -388,6 +400,9 @@ void Bind(nb::module_& module) {
     for (auto arg : args) expressions.push_back(Expression(arg));
     return Coalesce(std::move(expressions));
   }, "Return the first non-null value from two or more arguments of identical type.");
+  module.def("null_if", [](nb::handle a, nb::handle b) {
+    return NullIf(Expression(a), Expression(b));
+  }, "a"_a, "b"_a);
   module.def("if_else", [](nb::handle cond, nb::handle then_expr, nb::handle else_expr) {
     return IfElse(Expression(cond), Expression(then_expr), Expression(else_expr));
   }, "cond"_a, "then_expr"_a, "else_expr"_a);

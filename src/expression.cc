@@ -72,11 +72,19 @@ Expr Expr::Multiply(Expr other) const {
 Expr Expr::Divide(Expr other) const {
   return detail::ExprAccess::Make({detail::Op::Divide, {}, 0, Type::Float64, node_, other.node_});
 }
+Expr Expr::Modulo(Expr other) const {
+  return detail::ExprAccess::Make({detail::Op::Modulo, {}, 0, Type::Int64, node_, other.node_});
+}
 Expr Expr::Greater(Expr other) const { return other.Less(*this); }
 Expr Expr::GreaterEqual(Expr other) const { return other.LessEqual(*this); }
 Expr Expr::Cast(Type type) const { return detail::ExprAccess::Make({detail::Op::Cast, {}, 0, type, node_}); }
 Expr Expr::Negate() const { return detail::ExprAccess::Make({detail::Op::Negate, {}, 0, Type::Int64, node_}); }
 Expr Expr::Avg() const { return detail::ExprAccess::Make({detail::Op::Avg, {}, 0, Type::Int64, node_}); }
+Expr Expr::StddevSamp() const { return detail::ExprAccess::Make({detail::Op::StddevSamp, {}, 0, Type::Int64, node_}); }
+Expr Expr::StddevPop() const { return detail::ExprAccess::Make({detail::Op::StddevPop, {}, 0, Type::Int64, node_}); }
+Expr Expr::VarSamp() const { return detail::ExprAccess::Make({detail::Op::VarSamp, {}, 0, Type::Int64, node_}); }
+Expr Expr::VarPop() const { return detail::ExprAccess::Make({detail::Op::VarPop, {}, 0, Type::Int64, node_}); }
+Expr Expr::AnyValue() const { return detail::ExprAccess::Make({detail::Op::AnyValue, {}, 0, Type::Int64, node_}); }
 Expr Expr::Min() const { return detail::ExprAccess::Make({detail::Op::Min, {}, 0, Type::Int64, node_}); }
 Expr Expr::Max() const { return detail::ExprAccess::Make({detail::Op::Max, {}, 0, Type::Int64, node_}); }
 Expr Expr::Less(Expr other) const {
@@ -100,6 +108,9 @@ Expr Expr::Or(Expr other) const {
 Expr Expr::Not() const { return detail::ExprAccess::Make({detail::Op::Not, {}, 0, Type::Boolean, node_}); }
 Expr Expr::IsNull() const { return detail::ExprAccess::Make({detail::Op::IsNull, {}, 0, Type::Boolean, node_}); }
 Expr Expr::IsNotNull() const { return detail::ExprAccess::Make({detail::Op::IsNotNull, {}, 0, Type::Boolean, node_}); }
+Expr NullIf(Expr a, Expr b) {
+  return detail::ExprAccess::Make({detail::Op::NullIf, {}, 0, Type::Int64, a.node_, b.node_});
+}
 Expr IfElse(Expr condition, Expr then_expr, Expr else_expr) {
   detail::ExprNode node{detail::Op::IfElse, {}, 0, Type::Int64, condition.node_, then_expr.node_};
   node.otherwise = else_expr.node_;
@@ -216,6 +227,12 @@ Expr Expr::Contains(std::string pattern) const {
 Expr Expr::Like(std::string pattern) const {
   return detail::ExprAccess::Make({detail::Op::Like, std::move(pattern), 0, Type::Boolean, node_});
 }
+Expr Expr::Replace(std::string from, std::string to) const {
+  return detail::ExprAccess::Make({detail::Op::Replace, std::move(from), 0, Type::Utf8, node_, LitUtf8(to).node_});
+}
+Expr Expr::SplitPart(std::string delimiter, int64_t part_number) const {
+  return detail::ExprAccess::Make({detail::Op::SplitPart, std::move(delimiter), part_number, Type::Utf8, node_});
+}
 Expr Expr::Substr(int64_t start, int64_t length) const {
   if (length < 0) throw EngineError(ErrorCode::Invalid, "substring length must be nonnegative");
   detail::ExprNode node{detail::Op::Substr, {}, start, Type::Utf8, node_};
@@ -281,8 +298,37 @@ void Promote(Binding& left, Binding& right, bool comparison = false) {
   Widen(right, target);
 }
 
+// C Data field names are NUL-terminated. Keep literal bytes intact in the
+// bound expression and escape embedded NUL only in its display name.
+std::string LiteralName(std::string name) {
+  for (auto pos = name.find('\0'); pos != name.npos; pos = name.find('\0', pos + 2))
+    name.replace(pos, 1, "\\0");
+  return name;
+}
+
+Type ConditionalType(Binding& yes, Binding& no) {
+  Promote(yes, no);
+  auto a = yes.field.type, b = no.field.type;
+  auto type = a;
+  if (a != b) {
+    auto decimal_type = [](const Binding& arm) {
+      if (arm.field.type.id() == TypeId::Decimal128) return arm.field.type;
+      if (arm.field.type.integer_bits() && arm.expr->op == Op::Literal)
+        return ParseDecimal(DecimalString(LiteralNumber(*arm.expr), 0)).type;
+      throw EngineError(ErrorCode::Type, "conditional expression requires compatible types");
+    };
+    if (a.id() == TypeId::Decimal128 || b.id() == TypeId::Decimal128) {
+      auto x = decimal_type(yes), y = decimal_type(no);
+      int scale = std::max(x.scale(), y.scale());
+      int precision = std::max(x.precision() - x.scale(), y.precision() - y.scale()) + scale;
+      type = Type::Decimal128(std::min(38, precision), scale);
+    } else throw EngineError(ErrorCode::Type, "conditional expression requires compatible types");
+  }
+  return type;
+}
+
 bool IsAggregate(Op op) {
-  return op == Op::Avg || op == Op::Min || op == Op::Max || op == Op::Sum ||
+  return IsVariance(op) || op == Op::AnyValue || op == Op::Avg || op == Op::Min || op == Op::Max || op == Op::Sum ||
          op == Op::Count || op == Op::CountRows || op == Op::CountDistinct;
 }
 
@@ -317,7 +363,10 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     binding.field.type = node.type;
     binding.field.name = node.type == Type::Boolean ? (node.value ? "true" : "false") : std::to_string(node.value);
     if (node.type == Type::UInt64) binding.field.name = std::to_string(static_cast<uint64_t>(node.value));
-    if (node.type == Type::Utf8) binding.field.name = result->text = node.name;
+    if (node.type == Type::Utf8) {
+      result->text = node.name;
+      binding.field.name = LiteralName(node.name);
+    }
     if (node.type == Type::Binary()) {
       result->text = node.name;
       binding.field.name = "binary";
@@ -334,44 +383,50 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     if (node.op == Op::CountRows) binding.field.name = "count_rows()";
     else {
       auto child = Bind(*node.left, input, false);
-      if ((node.op == Op::Avg || node.op == Op::Sum) && !Numeric(child.field.type)) {
-        throw EngineError(ErrorCode::Type, "sum and avg require numeric input");
+      if ((IsVariance(node.op) || node.op == Op::Avg || node.op == Op::Sum) && !Numeric(child.field.type)) {
+        throw EngineError(ErrorCode::Type, "aggregate requires numeric input");
       }
       if (node.op == Op::Sum && child.field.type.id() == TypeId::Decimal128)
         result->type = binding.field.type = Type::Decimal128(38, child.field.type.scale());
       if (node.op == Op::Sum && child.field.type.is_unsigned_integer()) result->type = binding.field.type = Type::UInt64;
-      if (node.op == Op::Avg || (node.op == Op::Sum && child.field.type.is_floating()))
+      if (IsVariance(node.op) || node.op == Op::Avg || (node.op == Op::Sum && child.field.type.is_floating()))
         result->type = binding.field.type = Type::Float64;
-      if (node.op == Op::Min || node.op == Op::Max) result->type = binding.field.type = child.field.type;
+      if (node.op == Op::Min || node.op == Op::Max || node.op == Op::AnyValue) result->type = binding.field.type = child.field.type;
       result->left = child.expr;
-      binding.field.name = (node.op == Op::Sum ? "sum(" : node.op == Op::Avg ? "avg(" : node.op == Op::Min ? "min(" : node.op == Op::Max ? "max(" : "count(") + child.field.name + ")";
+      const char* name;
+      switch (node.op) {
+        case Op::StddevSamp: name = "stddev_samp"; break;
+        case Op::StddevPop: name = "stddev_pop"; break;
+        case Op::VarSamp: name = "var_samp"; break;
+        case Op::VarPop: name = "var_pop"; break;
+        case Op::AnyValue: name = "any_value"; break;
+        case Op::Sum: name = "sum"; break;
+        case Op::Min: name = "min"; break;
+        case Op::Max: name = "max"; break;
+        case Op::Avg: name = "avg"; break;
+        case Op::Count: name = "count"; break;
+        default: throw EngineError(ErrorCode::Internal, "unknown reduction");
+      }
+      binding.field.name = std::string(name) + "(" + child.field.name + ")";
     }
     result->nullable = binding.field.nullable = node.op != Op::Count && node.op != Op::CountRows;
     return binding;
   }
   if (node.op == Op::Coalesce) return BindCoalesce(node, input, extract);
   auto left = Bind(*node.left, input, false, extract);
+  if (node.op == Op::NullIf) {
+    auto right = Bind(*node.right, input, false, extract);
+    result->type = ConditionalType(left, right);
+    result->nullable = true;
+    result->left = left.expr;
+    result->right = right.expr;
+    return {result, {"null_if(" + left.field.name + ", " + right.field.name + ")", result->type, true}};
+  }
   if (node.op == Op::IfElse) {
     if (left.field.type != Type::Boolean)
       throw EngineError(ErrorCode::Type, "if_else condition must be boolean");
     auto yes = Bind(*node.right, input, false, extract), no = Bind(*node.otherwise, input, false, extract);
-    Promote(yes, no);
-    auto a = yes.field.type, b = no.field.type;
-    auto type = a;
-    if (a != b) {
-      auto decimal_type = [](const Binding& arm) {
-        if (arm.field.type.id() == TypeId::Decimal128) return arm.field.type;
-        if (arm.field.type.integer_bits() && arm.expr->op == Op::Literal)
-          return ParseDecimal(DecimalString(LiteralNumber(*arm.expr), 0)).type;
-        throw EngineError(ErrorCode::Type, "if_else requires compatible branch types");
-      };
-      if (a.id() == TypeId::Decimal128 || b.id() == TypeId::Decimal128) {
-        auto x = decimal_type(yes), y = decimal_type(no);
-        int scale = std::max(x.scale(), y.scale());
-        int precision = std::max(x.precision() - x.scale(), y.precision() - y.scale()) + scale;
-        type = Type::Decimal128(std::min(38, precision), scale);
-      } else throw EngineError(ErrorCode::Type, "if_else requires compatible branch types");
-    }
+    const auto type = ConditionalType(yes, no);
     result->left = left.expr;
     result->right = yes.expr;
     result->otherwise = no.expr;
@@ -439,6 +494,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       case Op::EndsWith: name = "ends_with"; break;
       case Op::Contains: name = "contains"; break;
       case Op::Like: name = "like"; break;
+      case Op::Replace: name = "replace"; break;
+      case Op::SplitPart: name = "split_part"; break;
       case Op::Substr: name = "substr"; break;
       default: throw EngineError(ErrorCode::Internal, "unknown scalar operation");
     }
@@ -449,6 +506,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     if (node.op >= Op::StartsWith && node.op <= Op::Concat && type != Type::Utf8 &&
         !(node.op == Op::ByteLength && type == Type::Binary()))
       throw EngineError(ErrorCode::Type, name + " requires UTF-8");
+    if (node.op == Op::Replace || node.op == Op::SplitPart) arguments += ", '" + LiteralName(node.name) + "'";
+    if (node.op == Op::SplitPart) arguments += ", " + std::to_string(node.value);
     if (node.right) {
       auto right = Bind(*node.right, input, false, extract);
       const auto rhs = right.field.type;
@@ -514,9 +573,15 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     binding.field.name = "(" + left.field.name + (node.op == Op::And ? " & " : " | ") + right.field.name + ")";
     return binding;
   }
-  const bool arithmetic = node.op == Op::Divide || node.op == Op::Add || node.op == Op::Subtract || node.op == Op::Multiply;
-  Promote(left, right, !arithmetic);
+  const bool arithmetic = node.op == Op::Modulo || node.op == Op::Divide || node.op == Op::Add || node.op == Op::Subtract || node.op == Op::Multiply;
+  if (node.op == Op::Modulo && Numeric(left.field.type) && Numeric(right.field.type) &&
+      left.field.type != right.field.type && (left.field.type.is_floating() || right.field.type.is_floating())) {
+    Widen(left, Type::Float64);
+    Widen(right, Type::Float64);
+  } else Promote(left, right, !arithmetic);
   const bool decimals = left.field.type.id() == TypeId::Decimal128 && right.field.type.id() == TypeId::Decimal128;
+  if (node.op == Op::Modulo && (left.field.type.id() == TypeId::Decimal128 || right.field.type.id() == TypeId::Decimal128))
+    throw EngineError(ErrorCode::Type, "modulo requires integer or floating-point operands");
   if (!decimals && (left.field.type != right.field.type ||
       (arithmetic && !Numeric(left.field.type)) ||
       (!arithmetic && node.op != Op::Equal && node.op != Op::NotEqual &&
@@ -537,7 +602,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
   }
   result->nullable = binding.field.nullable = left.field.nullable || right.field.nullable;
   const auto* symbol = node.op == Op::Add ? " + " : node.op == Op::Subtract ? " - " :
-                       node.op == Op::Divide ? " / " : node.op == Op::Multiply ? " * " : node.op == Op::NotEqual ? " != " :
+                       node.op == Op::Modulo ? " % " : node.op == Op::Divide ? " / " : node.op == Op::Multiply ? " * " : node.op == Op::NotEqual ? " != " :
                        node.op == Op::Less ? " < " : node.op == Op::LessEqual ? " <= " : " == ";
   binding.field.name = "(" + left.field.name + symbol + right.field.name + ")";
   return binding;

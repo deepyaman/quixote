@@ -19,6 +19,10 @@ the averages. The second sort key breaks ties by region name.
 --8<-- "examples/grouped_averages.py"
 ```
 
+Use `qe.col("sale").stddev_samp()` or `.var_samp()` for a sample. Use
+`.stddev_pop()` or `.var_pop()` for the whole population. To keep an arbitrary
+non-null label per group, include `qe.col("label").any_value()` in `agg()`.
+
 You can also filter, select or aggregate again after grouping. Operations run
 in their written order. Filtering before a limit can give a different result
 from limiting before the filter.
@@ -51,7 +55,11 @@ the amount, then skip the first row in sort order.
   Extract calendar parts with `.month()` and `.day()`.
 - Use `qe.col("name").trim().lower()` to remove surrounding spaces and
   lowercase ASCII letters. Chain `.concat(other)` to append another string.
+  Use `.replace(old, new)` to replace literal text and `.split_part("/", -1)`
+  to take the last field of a path.
   See [Behavior and limits](semantics.md) for whitespace and length rules.
+- Use `qe.null_if(qe.col("amount"), 0)` to treat zero as missing. Use
+  `qe.col("amount") % 10` to compute a remainder.
 - Combine parenthesized comparisons with `&`, `|` and `~`.
 - Read `query.schema` or call `query.explain()` to inspect a plan before
   execution. Call `collect()` or `stream()` to read results. Use
@@ -84,7 +92,7 @@ same region. Chain another `window()` to change the partition or ordering.
 
 ## Disk spilling
 
-Pass `spill_directory` to `Runtime` to let sorts write temporary runs. For example, `Runtime(spill_directory=path, max_spill_bytes="16 GiB")` caps live runs across queries.
+Pass `spill_directory` to `Runtime` to let sorts and grouped aggregates write temporary runs. For example, `Runtime(spill_directory=path, max_spill_bytes="16 GiB")` caps live runs across queries.
 
 ## Count distinct values
 

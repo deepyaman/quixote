@@ -255,11 +255,30 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
     const auto row = selection ? (*selection)[j] : j;
     bool valid = Valid(left, row);
     bool failed = Failed(left, row);
-    if (expr.right && expr.op != Op::IfElse && expr.op != Op::Coalesce) {
+    if (expr.right && expr.op != Op::IfElse && expr.op != Op::Coalesce && expr.op != Op::NullIf) {
       valid = valid && Valid(right, row);
       failed = valid && (failed || Failed(right, row));
     }
-    if (expr.op == Op::IfElse || expr.op == Op::Coalesce) {
+    if (expr.op == Op::NullIf) {
+      if (valid && Valid(right, row)) {
+        failed |= Failed(right, row);
+        if (!failed) {
+          if (string) valid = text_at(row) != *ReadString(right, row);
+          else if (expr.type.is_floating())
+            valid = FloatCompare(FloatValue(ReadLane(left, row), expr.type),
+                                 FloatValue(ReadLane(right, row), expr.type)) != 0;
+          else if (decimal)
+            valid = CompareDecimal(ReadLane(left, row), expr.left->type.scale(),
+                                   ReadLane(right, row), expr.right->type.scale()) != 0;
+          else valid = ReadLane(left, row) != ReadLane(right, row);
+        }
+      }
+      if (valid && !failed) {
+        if (string) out.strings[row] = text_at(row);
+        else if (decimal) failed = !ConvertNumeric(ReadLane(left, row), expr.left->type, expr.type, out.decimals[row]);
+        else out.values[row] = static_cast<int64_t>(ReadLane(left, row));
+      }
+    } else if (expr.op == Op::IfElse || expr.op == Op::Coalesce) {
       const bool coalesce = expr.op == Op::Coalesce;
       const bool first = coalesce ? valid : !failed && valid && ReadLane(left, row);
       const auto& arm = coalesce ? (first ? left : right) : (first ? right : other);
@@ -408,6 +427,27 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
                                            : LikeString(text, expr.text, search);
           break;
         }
+        case Op::Replace: {
+          auto text = text_at(row);
+          const auto replacement = *ReadString(right, row);
+          auto& value = out.owned_strings[j];
+          auto append = [&](std::string_view bytes) {
+            if (bytes.size() > INT32_MAX - value.size())
+              throw EngineError(ErrorCode::ResourceLimit, "UTF-8 data exceeds 32-bit offsets");
+            value.append(bytes);
+          };
+          if (!expr.text.empty()) {
+            for (auto pos = text.find(expr.text); pos != text.npos; pos = text.find(expr.text)) {
+              append(text.substr(0, pos));
+              append(replacement);
+              text.remove_prefix(pos + expr.text.size());
+            }
+          }
+          append(text);
+          out.strings[row] = value;
+          break;
+        }
+        case Op::SplitPart: out.strings[row] = SplitPart(text_at(row), expr.text, expr.value); break;
         case Op::Substr: out.strings[row] = Substring(text_at(row), expr.value, expr.length); break;
         default: throw EngineError(ErrorCode::Internal, "unexpected scalar operation");
       }

@@ -8,13 +8,16 @@
 
 namespace quixote::detail {
 enum class Op { Column, Literal, Add, Multiply, Less, Equal, Sum, Count, CountRows, Alias, LessEqual,
-                Divide, Negate, Cast, Avg, Min, Max, Subtract, NotEqual, And, Or, Not, IsNull, IsNotNull,
-                IfElse, Year, Month, Day, DateAddDays, DateDiffDays, IsIn, StartsWith, EndsWith, Contains, Like, Substr,
-                Length, ByteLength, Lower, Upper, Trim, LTrim, RTrim, Concat, Coalesce, Abs, Floor, Ceil, Round, Hour, Minute, Second, DateTrunc,
-                ParseFloat32, FormatFloat32, ParseInteger, FormatInteger, CountDistinct, RowNumber, Rank, DenseRank, Lag, Lead };
+                Divide, Modulo, Negate, Cast, Avg, Min, Max, Subtract, NotEqual, And, Or, Not, IsNull, IsNotNull,
+                IfElse, NullIf, Year, Month, Day, DateAddDays, DateDiffDays, IsIn, StartsWith, EndsWith, Contains, Like, Substr,
+                Length, ByteLength, Lower, Upper, Trim, LTrim, RTrim, Replace, SplitPart, Concat, Coalesce, Abs, Floor, Ceil, Round, Hour, Minute, Second, DateTrunc,
+                ParseFloat32, FormatFloat32, ParseInteger, FormatInteger, CountDistinct, StddevSamp, StddevPop, VarSamp, VarPop, AnyValue, RowNumber, Rank, DenseRank, Lag, Lead };
 
+inline bool IsVariance(Op op) {
+  return op == Op::StddevSamp || op == Op::StddevPop || op == Op::VarSamp || op == Op::VarPop;
+}
 inline bool OwnsStringBytes(Op op) {
-  return op == Op::FormatInteger || op == Op::FormatFloat32 || op == Op::Lower || op == Op::Upper || op == Op::Concat;
+  return op == Op::Replace || op == Op::FormatInteger || op == Op::FormatFloat32 || op == Op::Lower || op == Op::Upper || op == Op::Concat;
 }
 enum class DateUnit { Year, Month, Day, Hour, Minute, Second };
 struct InList {

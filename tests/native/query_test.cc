@@ -1457,6 +1457,26 @@ int main() {
       CHECK(q.Select({rounded}).schema().fields[0].type == Type::Float32);
       CHECK(Values(q.Select({rounded.Cast(Type::Int64)}).Collect()) == (std::vector<Cell>{16777216}));
     }
+    {
+      auto runtime = MakeTestRuntime({2, 1, 8 << 20});
+      Session session(runtime, 4 << 20);
+      Schema schema{{{"x", Type::Int64, true}}};
+      auto q = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {{1000000001, {}, 1000000002, 1000000003}})}));
+      auto x = Col("x");
+      auto stats = q.Select({x.StddevSamp(), x.VarPop(), x.AnyValue()}).Collect();
+      CHECK(Values(stats, 0)[0] == std::bit_cast<int64_t>(1.));
+      CHECK(Values(stats, 1)[0] == std::bit_cast<int64_t>(2./3));
+      const auto pick = Values(stats, 2)[0].value();
+      CHECK(pick >= 1000000001 && pick <= 1000000003);
+      auto expr = NullIf(x.Modulo(Lit(int64_t{3})), Lit(int64_t{0}));
+      CHECK(Values(q.Select({expr}).Collect()) == (std::vector<Cell>{2, {}, {}, 1}));
+      Schema divisors{{{"n", Type::Int64, true}, {"d", Type::Int64, true}}};
+      auto extremes = session.FromTable(Table::FromBatches(divisors, {
+          FixtureBatch(divisors, {{INT64_MIN, {}, -7}, {-1, 0, 3}})}));
+      CHECK(Values(extremes.Select({Col("n").Modulo(Col("d"))}).Collect()) == (std::vector<Cell>{0, {}, -1}));
+      auto field = LitUtf8("α:β:β").Replace("β", "γ").SplitPart(":", -1);
+      CHECK(Values(q.Select({field.Equal(LitUtf8("γ"))}).Collect()) == (std::vector<Cell>{1, 1, 1, 1}));
+    }
     FixedWidthIntegers();
     DecimalFloat32Limits();
     DecimalQueries();

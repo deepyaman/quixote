@@ -68,7 +68,9 @@ uint64_t ReductionWorkingBytes(const BoundPlan& plan, uint64_t scan_bytes,
       slots = std::max(slots, ScratchSlots(*value->left, slot_cap));
   const auto has_decimals = std::any_of(plan.values.begin(), plan.values.end(),
       [](const auto& value) { return WideAggregate(*value); });
+  const auto moments = std::ranges::count_if(plan.values, [](const auto& e) { return IsVariance(e->op); });
   WorkingBound per_context(limit);
+  per_context.Add(moments, 3 * sizeof(Moments));
   per_context.Add(slots, slot_bytes);
   if (!plan.predicates.empty()) per_context.Add(rows, 3 * sizeof(uint32_t));
   per_context.Add(plan.values.size(), 3 * sizeof(Accumulator));
@@ -78,6 +80,7 @@ uint64_t ReductionWorkingBytes(const BoundPlan& plan, uint64_t scan_bytes,
   total.Add(plan.values.size(), 3 * sizeof(Accumulator) +
       6 * sizeof(Column) + sizeof(Int128) + 1);
   if (has_decimals) total.Add(plan.values.size(), 3 * sizeof(DecimalSum));
+  total.Add(moments, 3 * sizeof(Moments));
   total.Add(3, sizeof(Batch));
   return total.bytes();
 }
@@ -415,6 +418,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     for (std::size_t i = 0; i < contexts; ++i) locals_.emplace_back(resource_.get());
     if (!groups_.empty() && budget_->state()->ledger->spill) {
       spill_ = std::allocate_shared<GroupSpill>(ResourceAllocator<GroupSpill>(resource_), resource_.get(), contexts, budget_->state()->limit);
+      moment_bytes_per_group_ = sizeof(Moments) * std::ranges::count_if(plan_->values, [](const auto& e) { return IsVariance(e->op); });
       has_variable_groups_ = std::ranges::any_of(plan_->keys, [](const auto& expr) {
         return InternedGroupKey(expr->type);
       }) || std::ranges::any_of(plan_->values, [](const auto& expr) { return expr->type.has_byte_offsets(); });
@@ -1258,7 +1262,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
 
   bool MergeWouldExceedShare(size_t rows) const {
     const auto& state = *budget_->state();
-    const size_t row_bytes = 32 + 9 * plan_->keys.size() + sizeof(Accumulator) * plan_->values.size() +
+    const size_t row_bytes = 32 + moment_bytes_per_group_ + 9 * plan_->keys.size() + sizeof(Accumulator) * plan_->values.size() +
         (has_decimal_sums_ ? sizeof(DecimalSum) * plan_->values.size() : 0);
     std::lock_guard guard(state.ledger->mutex);
     return rows > (state.limit - state.used) / 2 / row_bytes;
@@ -1538,14 +1542,14 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       std::pmr::vector<Accumulator> merged(plan_->values.size(), resource_.get());
       std::pmr::vector<DecimalSum> decimals(resource_.get());
       if (has_decimal_sums_) decimals.resize(plan_->values.size());
-      StringExtrema extrema(resource_.get());
+      AggregateStorage aggregate_storage(resource_.get());
       for (const auto& local : locals_) {
         for (std::size_t c = 0; c < local.accumulators.size(); ++c) {
           const auto& expr = *plan_->values[c];
           if (ExtendedAggregate(expr)) {
-            MergeExtended(expr, merged[c], WideAggregate(expr) ? &decimals[c] : nullptr, extrema,
+            MergeExtended(expr, merged[c], WideAggregate(expr) ? &decimals[c] : nullptr, aggregate_storage,
                           local.accumulators[c], WideAggregate(expr) ? &local.decimals[c] : nullptr,
-                          local.scratch.extrema);
+                          local.scratch.aggregate_storage);
             continue;
           }
           merged[c].sum += local.accumulators[c].sum;
@@ -1560,7 +1564,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       // Final columns and their published descriptors overlap. Once all
       // partials are merged, their scratch and accumulators can be released.
       locals_.clear();
-      auto batch = Reduce(budget_, resource_.get(), *plan_, merged, decimals, extrema);
+      auto batch = Reduce(budget_, resource_.get(), *plan_, merged, decimals, aggregate_storage);
       if (collect_) collected_.push_back(std::move(batch));
       else output_->batch.emplace(std::move(batch));
     }
@@ -1578,6 +1582,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   std::shared_ptr<const BoundPlan> plan_;
   std::shared_ptr<OutputState> output_;
   bool collect_;
+  size_t moment_bytes_per_group_ = 0;
   bool has_variable_groups_ = false, prune_ranges_ = false;
   std::optional<SumFilter> sum_filter_;
   std::shared_ptr<const BoundPlan> prefix_;

@@ -1028,3 +1028,26 @@ def test_external_groups_mixed_key_widths(spill_path, id_type, number_type):
         assert rt.stats()["total_spilled_bytes"] > 0
         assert rt.stats()["spilled_bytes"] == 0
         assert not list(spill_path.iterdir())
+
+
+def test_spilled_statistics_and_any_value(spill_path):
+    n = 35000
+    data = pa.Table.from_batches([
+        pa.record_batch({"k": range(n), "v": [10**9+d]*n,
+                         "tag": pa.array([b"a\x00b" if d == 2 else None]*n, pa.binary())})
+        for d in (1, 2, 3)])
+    with qe.Runtime(cpu_threads=4, spill_directory=spill_path) as rt, qe.Session(rt) as s:
+        x = qe.col("v")
+        aggs = [x.var_pop().alias("p"), x.stddev().alias("s"), qe.col("tag").any_value().alias("tag")]
+        grouped = s.from_arrow(data).group_by("k").agg(*aggs)
+        result = pa.table(grouped.stream(memory_limit="8 MiB", max_contexts=4)).sort_by("k")
+        assert result["k"].to_pylist() == list(range(n))
+        assert result["p"].to_pylist() == pytest.approx([2/3]*n)
+        assert result["s"].to_pylist() == [1.]*n
+        assert result["tag"].to_pylist() == [b"a\x00b"]*n
+        assert rt.stats()["spilled_bytes"] == 0 < rt.stats()["total_spilled_bytes"]
+        with s.from_arrow(data).group_by("k").agg(*aggs).stream(memory_limit="8 MiB", max_contexts=4) as stream:
+            assert next(stream).num_rows and rt.stats()["spilled_bytes"] > 0
+            s.cancel()
+        assert rt.stats()["spilled_bytes"] == 0
+        assert list(spill_path.iterdir()) == []

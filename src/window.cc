@@ -222,7 +222,7 @@ class WindowState {
     if (fn.op == Op::Min || fn.op == Op::Max) return state.extremum;
     if (!state.acc.count) return {.valid = false};
     if (fn.op == Op::Avg || output == Type::Float64)
-      return {FinishExtended(*fn.aggregate, state.acc, &state.wide)};
+      return {FinishExtended(*fn.aggregate, state.acc, &state.wide, {})};
     Int128 sum;
     if (!state.wide.Get(output, sum)) throw EngineError(ErrorCode::Invalid, "window sum overflow");
     return {sum};

@@ -18,7 +18,7 @@ GroupState::GroupState(std::pmr::memory_resource* resource, const BoundPlan& pla
                        std::pmr::memory_resource* key_storage)
     : scratch(resource),
       strings(key_storage, resource),
-      extrema(resource),
+      aggregate_storage(resource),
       plan(plan),
       resource_(resource),
       key_count_(plan.keys.size()),
@@ -1251,8 +1251,8 @@ void GroupState::MergeRow(size_t id, const GroupState& other, size_t i) {
     const auto& source = other.accumulators_[i * aggregate_count_ + c];
     const auto& expr = *plan.values[c];
     if (ExtendedAggregate(expr)) {
-      MergeExtended(expr, target, WideAggregate(expr) ? &Decimal(id, c) : nullptr, extrema, source,
-                    WideAggregate(expr) ? &other.Decimal(i, c) : nullptr, other.extrema);
+      MergeExtended(expr, target, WideAggregate(expr) ? &Decimal(id, c) : nullptr, aggregate_storage, source,
+                    WideAggregate(expr) ? &other.Decimal(i, c) : nullptr, other.aggregate_storage);
       continue;
     }
     target.sum += source.sum;
@@ -1377,7 +1377,8 @@ Batch GroupState::EncodePartials(const std::shared_ptr<QueryBudget>& budget, siz
       }
 #endif
       record.Put(acc);
-      if (expr.type.has_byte_offsets() && acc.count) record.PutText(extrema[acc.sum]);
+      if (IsVariance(expr.op) && acc.count) record.Put(aggregate_storage.moments[acc.sum]);
+      if (expr.type.has_byte_offsets() && acc.count) record.PutText(aggregate_storage.strings[acc.sum]);
       if (WideAggregate(expr)) {
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
         if (compact_sums_) {
@@ -1489,15 +1490,20 @@ void GroupState::MergePartials(const Batch& batch) {
       Decimal(id, 0).Add(Take<int32_t>(record));
       continue;
     }
+    partial.aggregate_storage.moments.clear();
     for (size_t c = 0; c < aggregate_count_; ++c) {
       const auto& expr = *plan.values[c];
       auto& acc = partial.accumulators_[c];
       acc = Take<Accumulator>(record);
+      if (IsVariance(expr.op) && acc.count) {
+        acc.sum = partial.aggregate_storage.moments.size();
+        partial.aggregate_storage.moments.push_back(Take<Moments>(record));
+      }
       if (expr.type.has_byte_offsets() && acc.count) {
         // Compare the frame's bytes directly with the current winner. Only
         // the winning value needs owned storage while the frame is live.
         auto& target = accumulators_[id * aggregate_count_ + c];
-        AccumulateExtended(expr, Vector{.string_literal = TakeText(record)}, 0, target, nullptr, extrema);
+        AccumulateExtended(expr, Vector{.string_literal = TakeText(record)}, 0, target, nullptr, aggregate_storage);
         target.count += acc.count - 1;
         acc.count = 0;  // Already merged, including the other contributing rows.
       }
@@ -1523,7 +1529,7 @@ void GroupState::DropLookup() {
 
 void GroupState::Reset() {
   strings = StringPool(resource_, resource_);
-  StringExtrema(resource_).swap(extrema);
+  aggregate_storage = AggregateStorage(resource_);
   std::pmr::vector<int64_t>(resource_).swap(keys_);
   std::pmr::vector<uint8_t>(resource_).swap(valid_);
   std::pmr::vector<Accumulator>(resource_).swap(accumulators_);

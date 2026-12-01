@@ -33,11 +33,17 @@ class StringPool {
   std::pmr::unordered_map<std::pmr::string, int64_t, Hash, std::equal_to<>> ids_;
   std::pmr::vector<std::string_view> strings_;
 };
-// One owned string per non-null UTF-8 extrema accumulator. Its sum field holds the index.
-using StringExtrema = std::pmr::vector<std::pmr::string>;
+struct Moments { double mean, m2; };
+// A nonempty string or statistical accumulator indexes its own arena in sum.
+// Ordinary sums and counts keep their two-word group layout.
+struct AggregateStorage {
+  explicit AggregateStorage(std::pmr::memory_resource* resource) : strings(resource), moments(resource) {}
+  std::pmr::vector<std::pmr::string> strings;
+  std::pmr::vector<Moments> moments;
+};
 
 struct KernelScratch {
-  explicit KernelScratch(std::pmr::memory_resource* resource) : slots(resource), extrema(resource) {}
+  explicit KernelScratch(std::pmr::memory_resource* resource) : slots(resource), aggregate_storage(resource) {}
   struct Slot {
     explicit Slot(std::pmr::memory_resource* resource)
         : values(resource), decimals(resource), strings(resource), owned_strings(resource), validity(resource), errors(resource) {}
@@ -49,7 +55,7 @@ struct KernelScratch {
     std::pmr::vector<uint8_t> errors;
   };
   std::pmr::vector<Slot> slots;
-  StringExtrema extrema;
+  AggregateStorage aggregate_storage;
   std::size_t next = 0;
 };
 struct Accumulator { uint64_t sum = 0, count = 0; };
@@ -73,7 +79,7 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
     uint64_t begin, uint64_t count, Selection selection,
     std::span<Accumulator> state, std::span<DecimalSum> decimals);
 Batch Reduce(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
-    const BoundPlan& plan, std::span<const Accumulator> state, std::span<const DecimalSum> decimals, const StringExtrema& extrema);
+    const BoundPlan& plan, std::span<const Accumulator> state, std::span<const DecimalSum> decimals, const AggregateStorage& aggregate_storage);
 Column MarkDistinctRuns(const std::shared_ptr<QueryBudget>&, const Batch&,
                         const std::optional<Batch>& previous, std::span<const BoundPlan::OrderKey> keys);
 void AccumulateGroups(KernelScratch&, const BoundPlan&, std::span<const Column>,

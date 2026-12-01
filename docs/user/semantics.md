@@ -8,6 +8,14 @@ null when there are no non-null values. `count()` counts non-null values,
 including false. `count_rows()` counts every selected row. Both counts return
 zero on empty input.
 
+Variance and standard deviation ignore nulls and return nullable Float64.
+Sample functions (`variance()` or `var_samp()`, `stddev()` or `stddev_samp()`)
+need at least two values. Population functions (`var_pop()`, `stddev_pop()`)
+return null for no values and zero for one value, including NaN or infinity.
+With two or more values, any NaN or infinity gives NaN. `any_value()` returns
+one non-null input with its original type, or null if there is none. The
+chosen value can vary with execution order.
+
 | Type | Operations and limits |
 | --- | --- |
 | Int8, Int16, Int32, Int64 | Addition, subtraction, multiplication and negation wrap at the result width. Scalar and grouped sums return Int64. |
@@ -25,6 +33,8 @@ signedness it uses the smallest signed type that can hold both ranges. Combining
 UInt64 with a signed integer requires an explicit cast for arithmetic, conditional
 branches and coalesce. Integer comparisons are exact across all widths. Integer
 division returns Float64. Integer window sums return Decimal128(38, 0).
+Integer remainder (`%` or `modulo`) truncates the quotient toward zero.
+A zero integer divisor raises an error. A zero floating-point divisor gives NaN.
 Integer casts check the destination range. Cast to Utf8 for base-ten text.
 
 Two Float32 operands produce Float32 for addition, subtraction, multiplication and
@@ -43,6 +53,10 @@ argument can fail the query.
 `if_else(condition, yes, no)` selects `yes` for true and `no` for false or null.
 Decimal branches use a common scale and can include integer literals. A selected
 value that needs more than 38 digits at that scale raises an overflow error.
+
+`null_if(a, b)` returns null when the operands compare equal, including two
+NaNs. Otherwise it returns `a`, including when `b` is null. Its operands
+follow the type rules for conditional branches.
 
 `coalesce(a, b, ...)` returns the first non-null value per row. Supply at least
 two arguments. Mixing Float32 with another numeric type promotes both to Float64.
@@ -81,6 +95,12 @@ String expressions support `starts_with`, `ends_with`, and `contains`.
 `like(pattern)` matches the whole string. Use `%` for any sequence and `_` for one
 Unicode code point. `substr(start_1based, length)` counts code points starting
 at one. These operations preserve nulls and match case exactly.
+
+`replace(old, new)` replaces non-overlapping matches from left to right. An
+empty search string leaves the input unchanged. `split_part(delimiter, part)`
+counts fields from one, or from the end for negative positions. Zero and
+out-of-range positions return an empty string. An empty delimiter splits on
+Unicode code points. Both functions preserve nulls.
 
 `s.length()` counts Unicode code points, including combining marks.
 `s.byte_length()` counts UTF-8 bytes. Both return Int64.
@@ -244,6 +264,6 @@ release all exported objects.
 
 ## Disk spilling
 
-Sorts can use temporary files when the runtime has a spill directory. An empty directory setting disables spilling. A zero spill byte limit allows unlimited disk use. The working memory limit still applies to input, each merge, and collected output. Stream results to consume an output larger than the query budget.
+Sorts and grouped aggregates can use temporary files when the runtime has a spill directory. An empty directory setting disables spilling. A zero spill byte limit allows unlimited disk use. The working memory limit still applies to input, each merge, and collected output. Stream results to consume an output larger than the query budget.
 
 Runtime statistics report live disk use (`spilled_bytes`), its lifetime peak (`peak_spilled_bytes`), and all bytes written including intermediate merges (`total_spilled_bytes`). Closing or cancelling the query releases its files.

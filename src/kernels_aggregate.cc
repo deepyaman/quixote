@@ -22,7 +22,7 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
       if (AnyErrors(v, {}, count, selection, false)) throw EngineError(ErrorCode::Invalid, "aggregate operand overflow");
       for (size_t r = 0; r < rows; ++r)
         AccumulateExtended(expr,v,selection ? (*selection)[r] : r, accumulator,
-                           WideAggregate(expr) ? &decimals[c] : nullptr, scratch.extrema);
+                           WideAggregate(expr) ? &decimals[c] : nullptr, scratch.aggregate_storage);
       continue;
     }
     VisitRows(filtered, selection.value_or(std::span<const uint32_t>{}), [&](auto index) {
@@ -55,7 +55,7 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
 }
 
 Batch Reduce(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
-    const BoundPlan& plan, std::span<const Accumulator> state, std::span<const DecimalSum> decimals, const StringExtrema& extrema) {
+    const BoundPlan& plan, std::span<const Accumulator> state, std::span<const DecimalSum> decimals, const AggregateStorage& aggregate_storage) {
   std::pmr::vector<Column> columns(resource);
   columns.reserve(plan.values.size());
   for (std::size_t c = 0; c < plan.values.size(); ++c) {
@@ -65,14 +65,14 @@ Batch Reduce(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resourc
     const auto& expr = *plan.values[c];
     if (expr.type.has_byte_offsets()) {
       columns.push_back(MakeStrings(budget,1,[&](size_t) -> StringValue {
-        return state[c].count ? StringValue(extrema[state[c].sum]) : std::nullopt;
+        return state[c].count ? StringValue(aggregate_storage.strings[state[c].sum]) : std::nullopt;
       }));
       continue;
     }
     OutputColumn output(budget, plan.schema.fields[c], 1);
     if (ExtendedAggregate(expr)) {
-      auto result = FinishExtended(expr,state[c],WideAggregate(expr) ? &decimals[c] : nullptr);
-      Write(output,expr.type,1,[](auto r){return r;},[&](auto){return result;},[&](auto){return state[c].count != 0;});
+      auto result = FinishExtended(expr,state[c],WideAggregate(expr) ? &decimals[c] : nullptr, aggregate_storage.moments);
+      Write(output,expr.type,1,[](auto r){return r;},[&](auto){return result;},[&](auto){return AggregateValid(expr.op, state[c]);});
       columns.push_back(output.Finish());
       continue;
     }

@@ -27,11 +27,17 @@ class QUIXOTE_EXPORT Expr {
   Expr Add(Expr other) const;
   Expr Subtract(Expr other) const;
   Expr Divide(Expr other) const;
+  Expr Modulo(Expr other) const;
   Expr Negate() const;
   Expr Cast(Type type) const;
   Expr Min() const;
   Expr Max() const;
   Expr Avg() const;
+  Expr StddevSamp() const;
+  Expr StddevPop() const;
+  Expr VarSamp() const;
+  Expr VarPop() const;
+  Expr AnyValue() const;
   Expr Greater(Expr other) const;
   Expr GreaterEqual(Expr other) const;
   Expr Multiply(Expr other) const;
@@ -70,6 +76,8 @@ class QUIXOTE_EXPORT Expr {
   Expr EndsWith(std::string suffix) const;
   Expr Contains(std::string needle) const;
   Expr Like(std::string pattern) const;
+  Expr Replace(std::string from, std::string to) const;
+  Expr SplitPart(std::string delimiter, int64_t part_number) const;
   Expr Substr(int64_t start_1based, int64_t length) const;
   Expr Sum() const;
   Expr Count() const;
@@ -79,6 +87,7 @@ class QUIXOTE_EXPORT Expr {
   Expr Alias(std::string name) const;
  private:
   friend QUIXOTE_EXPORT Expr IfElse(Expr, Expr, Expr);
+  friend QUIXOTE_EXPORT Expr NullIf(Expr, Expr);
   friend QUIXOTE_EXPORT Expr Coalesce(std::vector<Expr>);
   friend struct detail::ExprAccess;
   explicit Expr(std::shared_ptr<const detail::ExprNode> node);
@@ -101,6 +110,7 @@ QUIXOTE_EXPORT Expr Lit(bool value);
 QUIXOTE_EXPORT Expr Lit(std::chrono::sys_days value);
 QUIXOTE_EXPORT Expr LitDecimal(std::string_view value);
 QUIXOTE_EXPORT Expr IfElse(Expr condition, Expr then_expr, Expr else_expr);
+QUIXOTE_EXPORT Expr NullIf(Expr a, Expr b);
 QUIXOTE_EXPORT Expr CountRows();
 QUIXOTE_EXPORT Expr Coalesce(std::vector<Expr> expressions);
 QUIXOTE_EXPORT Expr RowNumber();
