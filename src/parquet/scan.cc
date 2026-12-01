@@ -601,12 +601,13 @@ uint64_t ReductionWorkingBytes(const Plan& plan,
       if (column.codec != Codec::Uncompressed) return cap;
       // Dictionary, current page, unread window and replacement can overlap.
       pages.Add(static_cast<uint64_t>(column.length), 4);
-      if (group.indexed && column.offset_index.valid(plan.Layout(group).footer_start)) {
+      if (!group.indexes.empty()) {
+        const auto& indexes = group.indexes[c];
         // Each compact location requires at least four bytes. Its statistics,
         // cursor and row-range storage may coexist with both wire blocks.
-        pages.Add(column.offset_index.length, 40);
-        if (column.column_index.valid(plan.Layout(group).footer_start))
-          pages.Add(column.column_index.length);
+        if (indexes.offsets.valid(plan.Layout(group).footer_start)) pages.Add(indexes.offsets.length, 40);
+        if (indexes.bounds.valid(plan.Layout(group).footer_start))
+          pages.Add(indexes.bounds.length);
       }
     }
     largest_group = std::max(largest_group, pages.bytes());
@@ -775,11 +776,10 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
               group.rows, column.codec, layout.encodings[c], cache, cache && plan_.save_pages)});
     }
     context.active = true;
-    if (group.indexed && (search_page_bounds_ || !work.runtime_filters.empty()) && !replay_ && !context.observe_keys &&
+    if (!group.indexes.empty() && (search_page_bounds_ || !work.runtime_filters.empty()) && !replay_ && !context.observe_keys &&
         std::ranges::any_of(std::span(selected_).first(eager_columns_), [&](size_t c) {
-          const auto& chunk = group.columns[c];
-          return chunk.type_order && chunk.column_index.valid(layout.footer_start) &&
-                 chunk.offset_index.valid(layout.footer_start);
+          const auto& indexes = group.indexes[c];
+          return indexes.bounds.valid(layout.footer_start) && indexes.offsets.valid(layout.footer_start);
         })) {
       context.interval = 0;
       const auto keys = work.runtime_filters;

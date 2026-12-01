@@ -44,12 +44,6 @@ PageInput::PageInput(std::shared_ptr<QueryBudget> budget, int64_t offset, int64_
     : budget_(std::move(budget)), offset_(offset), remaining_(length) {}
 
 void PageInput::Request(std::size_t bytes) {
-  if (!locations_.empty()) {
-    const auto& loc = locations_.front();
-    const auto available = offset_ == loc.offset ? loc.size : loc.offset - offset_;
-    if (available <= 0) Invalid("Parquet page index disagrees with data offset");
-    bytes = std::min<uint64_t>(available, bytes);
-  }
   bytes = std::min<uint64_t>(remaining_, bytes);
   if (bytes <= window_.size()) Invalid("truncated Parquet page");
   prefix_bytes_ = window_.size();
@@ -92,19 +86,32 @@ void PageInput::AdvanceRead(std::size_t bytes) {
 }
 
 bool PageInput::Prepare(uint64_t skip_rows) {
+  if (locations_.empty()) return PreparePage(skip_rows);
+  const auto& loc = locations_.front();
+  const bool data = offset_ == loc.offset;
+  // Bound every read (including lookahead) to the current indexed page.
+  remaining_ = data ? loc.size : loc.offset - offset_;
+  if (remaining_ <= 0) Invalid("Parquet page index disagrees with data offset");
+  if (data && skip_rows >= uint64_t(loc.rows)) {
+    page_ = {};
+    page_.skipped = true;
+    page_.num_values = loc.rows;
+    page_bytes_ = loc.size;
+    return true;
+  }
+  if (data && !window_.size()) { Request(loc.size); return false; }
+  if (!PreparePage(skip_rows)) return false;
+  if (page_bytes_ != remaining_ ||
+      (data ? page_.num_values != loc.rows || (page_.type != parquet_format::PageType::DATA_PAGE &&
+                                              page_.type != parquet_format::PageType::DATA_PAGE_V2)
+            : page_.type != parquet_format::PageType::DICTIONARY_PAGE))
+    Invalid("Parquet page disagrees with offset index");
+  return true;
+}
+
+bool PageInput::PreparePage(uint64_t skip_rows) {
   if (pending()) throw EngineError(ErrorCode::Internal, "page input resumed before read completion");
   if (!header_bytes_) {
-    if (!locations_.empty() && locations_.front().offset == offset_) {
-      const auto& loc = locations_.front();
-      if (skip_rows >= uint64_t(loc.rows)) {
-        page_ = {};
-        page_.skipped = true;
-        page_.num_values = loc.rows;
-        page_bytes_ = loc.size;
-        return true;
-      }
-      if (!window_.size()) { Request(loc.size); return false; }
-    }
     if (!window_.size()) { Request(kLookahead); return false; }
     const auto bytes = std::min(window_.size(), kMaxHeader);
     auto input = std::make_shared<Transport>(
@@ -156,16 +163,6 @@ bool PageInput::Prepare(uint64_t skip_rows) {
       }
       default: break;  // Unknown/index page bodies are skipped by the column cursor.
     }
-  }
-  if (!locations_.empty()) {
-    const auto& loc = locations_.front();
-    if (offset_ == loc.offset) {
-      if (page_bytes_ != uint32_t(loc.size) || page_.num_values != loc.rows ||
-          (page_.type != parquet_format::PageType::DATA_PAGE && page_.type != parquet_format::PageType::DATA_PAGE_V2))
-        Invalid("Parquet data page disagrees with offset index");
-    } else if (page_.type != parquet_format::PageType::DICTIONARY_PAGE ||
-               loc.offset - offset_ != int64_t(page_bytes_))
-      Invalid("Parquet dictionary disagrees with offset index");
   }
   // Flat data pages carry their logical row count in the header. A payload
   // page entirely before the first surviving row needs no body read.

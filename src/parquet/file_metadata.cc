@@ -349,13 +349,13 @@ bool ReadIndex(const File& file, IndexBlock block, int64_t end, WireBytes& bytes
   }
 }
 
-bool ReadLocations(const File& file, const ColumnRange& chunk, int64_t end,
-                   int64_t rows, Locations& pages) {
+bool ReadLocations(const File& file, const ColumnRange& chunk, const ColumnIndexes& indexes,
+                   int64_t end, int64_t rows, Locations& pages) {
   WireBytes bytes(pages.get_allocator().resource());
   const auto finish = chunk.offset + chunk.length; // validated at group open
-  int64_t pos = chunk.data_offset;
+  int64_t pos = indexes.data_offset;
   if (pos < chunk.offset || pos >= finish) return false;
-  const bool valid = ReadIndex(file, chunk.offset_index, end, bytes, [&](IndexProtocol& p, int id, TType type) {
+  const bool valid = ReadIndex(file, indexes.offsets, end, bytes, [&](IndexProtocol& p, int id, TType type) {
     if (type != T_LIST) return false;
     TType item;
     uint32_t n;
@@ -396,11 +396,11 @@ struct FilterIndex {
   size_t page = 0;
 };
 
-bool ReadBounds(const File& file, const ColumnRange& chunk, int64_t end, Type type,
+bool ReadBounds(const File& file, const ColumnRange& chunk, IndexBlock bounds, int64_t end, Type type,
                 ValueEncoding encoding, std::span<const PageLocation> pages, FilterIndex& dest) {
   unsigned fields = 0;
   dest.stats.resize(pages.size());
-  bool valid = ReadIndex(file, chunk.column_index, end, dest.bytes, [&](IndexProtocol& p, int id, TType wire) {
+  bool valid = ReadIndex(file, bounds, end, dest.bytes, [&](IndexProtocol& p, int id, TType wire) {
     if (id < 1 || id > 8 || (fields & (1U << id))) return false;
     fields |= 1U << id;
     if (id == 4) {
@@ -467,9 +467,10 @@ void SelectPages(const File& file, const FileLayout& layout, const RowGroup& gro
     const auto c = selected[i];
     const auto& chunk = group.columns[c];
     auto& f = filters.emplace_back(resource);
-    if (chunk.type_order && chunk.column_index.valid(layout.footer_start) &&
-        ReadLocations(file, chunk, layout.footer_start, group.rows, out.locations[i]) &&
-        ReadBounds(file, chunk, layout.footer_start, layout.schema.fields[c].type,
+    const auto& indexes = group.indexes[c];
+    if (indexes.bounds.valid(layout.footer_start) &&
+        ReadLocations(file, chunk, indexes, layout.footer_start, group.rows, out.locations[i]) &&
+        ReadBounds(file, chunk, indexes.bounds, layout.footer_start, layout.schema.fields[c].type,
                    layout.encodings[c], out.locations[i], f)) indexed = true;
     else f.stats.clear();
   }
@@ -532,7 +533,7 @@ void SelectPages(const File& file, const FileLayout& layout, const RowGroup& gro
   if (out.ranges.empty()) return;
   for (size_t i = 0; i < selected.size(); ++i)
     if (out.locations[i].empty())
-      ReadLocations(file, group.columns[selected[i]], layout.footer_start, group.rows, out.locations[i]);
+      ReadLocations(file, group.columns[selected[i]], group.indexes[selected[i]], layout.footer_start, group.rows, out.locations[i]);
 }
 
 bool ContradictoryRanges(const ScanProjection& projection) {
@@ -710,17 +711,18 @@ FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std:
       out.columns.push_back({offset, column.total_compressed_size, column.num_values, codec,
           !chunk.file_path.empty(), encrypted, supported});
       auto& range = out.columns.back();
-      range.data_offset = column.data_page_offset;
-      if (chunk.__isset.offset_index_offset && chunk.__isset.offset_index_length)
-        range.offset_index = {chunk.offset_index_offset, chunk.offset_index_length};
-      if (chunk.__isset.column_index_offset && chunk.__isset.column_index_length)
-        range.column_index = {chunk.column_index_offset, chunk.column_index_length};
-      range.type_order = parsed.column_orders.size() == positions.size() &&
+      const bool type_order = parsed.column_orders.size() == positions.size() &&
           parsed.column_orders[index].__isset.TYPE_ORDER &&
           !parsed.column_orders[index].__isset.IEEE_754_TOTAL_ORDER &&
           !parsed.column_orders[index].__isset.INT96_TIMESTAMP_ORDER;
-      out.indexed |= range.type_order && range.column_index.valid(result.footer_start) &&
-                     range.offset_index.valid(result.footer_start);
+      if (chunk.__isset.offset_index_offset && chunk.__isset.offset_index_length) {
+        if (out.indexes.empty()) out.indexes.resize(selected.size());
+        auto& indexes = out.indexes[out.columns.size() - 1];
+        indexes.data_offset = column.data_page_offset;
+        indexes.offsets = {chunk.offset_index_offset, chunk.offset_index_length};
+        if (type_order && chunk.__isset.column_index_offset && chunk.__isset.column_index_length)
+          indexes.bounds = {chunk.column_index_offset, chunk.column_index_length};
+      }
       range.uncompressed_bytes = column.total_uncompressed_size;
       if (column.__isset.size_statistics && column.size_statistics.__isset.unencoded_byte_array_data_bytes) {
         range.logical_string_bytes = column.size_statistics.unencoded_byte_array_data_bytes;
@@ -744,7 +746,7 @@ FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std:
       if (type.is_floating() && stats.__isset.nan_count &&
           stats.nan_count >= 0 && stats.nan_count <= group.num_rows - std::max<int64_t>(range.null_count, 0))
         range.nan_count = stats.nan_count;
-      if (range.type_order && (stats.__isset.min_value || stats.__isset.max_value)) {
+      if (type_order && (stats.__isset.min_value || stats.__isset.max_value)) {
         if (stats.__isset.min_value) range.lower = stats.min_value;
         if (stats.__isset.max_value) range.upper = stats.max_value;
         range.exact_bounds = stats.__isset.min_value && stats.__isset.max_value &&

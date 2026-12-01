@@ -65,6 +65,7 @@ class PageInput {
   void AdvanceRead(std::size_t bytes);
   void CompleteRead();
  private:
+  bool PreparePage(uint64_t skip_rows);
   void Request(std::size_t bytes);
   std::shared_ptr<QueryBudget> budget_;
   int64_t offset_, remaining_;

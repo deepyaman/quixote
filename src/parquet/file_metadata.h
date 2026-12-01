@@ -27,17 +27,18 @@ struct ColumnRange {
   int64_t nan_count = -1;
   bool exact_bounds = false;
   int64_t uncompressed_bytes = -1, logical_string_bytes = -1;
-  IndexBlock offset_index, column_index;
-  int64_t data_offset = 0;
-  bool type_order = false;
   void Validate(int64_t rows, int64_t footer_start) const;
+};
+struct ColumnIndexes {
+  IndexBlock offsets, bounds;
+  int64_t data_offset = 0;
 };
 struct RowGroup {
   int64_t rows;
   uint64_t ordinal;
   std::vector<ColumnRange> columns;
   size_t file_index = 0;
-  bool indexed = false;
+  std::vector<ColumnIndexes> indexes; // Empty for unindexed files.
 };
 struct FileLayout {
   Schema schema;

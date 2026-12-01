@@ -558,6 +558,17 @@ def test_page_indexes_streamed_groups(tmp_path):
     rows_arrow = pq.read_table(path).to_pylist()
     with duckdb.connect() as conn:
         rows_duck = conn.read_parquet(str(path)).to_arrow_table().to_pylist()
+        pages = conn.sql("select row_group_id, path_in_schema, first_row_index, num_rows, "
+                         "min_value, max_value, null_count, boundary_order "
+                         "from parquet_page_index(?) where path_in_schema in ('n', 'u', 's')",
+                         params=[str(path)]).fetchall()
+        assert len(pages) == 24
+        for group, name, first, count, lo, hi, nulls, order in pages:
+            values = source[name].slice(group * 20 + first, count).to_pylist()
+            present = [v for v in values if v is not None]
+            assert (lo, hi) == ((str(min(present)), str(max(present))) if present else (None, None))
+            assert nulls == len(values) - len(present)
+            assert order == ("DESCENDING" if name == "u" else "ASCENDING")
     import math
     for actual in (rows_arrow, rows_duck):
         assert math.isnan(actual[2]["f"])

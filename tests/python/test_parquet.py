@@ -1473,17 +1473,32 @@ def test_indexed_float_comparisons(tmp_path, dtype):
         assert [math.copysign(1, x) for x in zeros] == [-1., 1.]
 
 
-def test_duckdb_copy_page_index_fallback(tmp_path):
+@pytest.mark.parametrize("indexed", [False, True])
+def test_duckdb_copy_page_indexes(tmp_path, indexed):
     import duckdb
     path = tmp_path / "duck.parquet"
     with duckdb.connect() as conn:
-        conn.execute("copy (select i as k, i%7 as v from range(17000) t(i)) to ? "
-                     "(format parquet, row_group_size 4096)", [str(path)])
+        options = ", write_page_index true, data_page_size_limit 1024" if indexed else ""
+        conn.execute("copy (select i as k, (17000-i)::bigint as v from range(17000) t(i)) to ? "
+                     f"(format parquet, row_group_size 4096{options})", [str(path)])
+        if indexed:
+            # Damage a page in the surviving group of each column. The row
+            # at 9001 lives later in the same group.
+            doomed = conn.sql("select page_offset from parquet_page_index(?) "
+                              "where row_group_id=2 and page_id=0", params=[str(path)]).fetchall()
+            assert len(doomed) == 2
+            with path.open("r+b") as f:
+                for (offset,) in doomed:
+                    f.seek(offset)
+                    f.write(b"\0" * 12)
     meta = pq.read_metadata(path)
     for g in range(meta.num_row_groups):
         for c in range(meta.num_columns):
             chunk = meta.row_group(g).column(c)
-            assert not chunk.has_offset_index and not chunk.has_column_index
+            # DuckDB can omit indexes for a final single-page chunk.
+            if g < meta.num_row_groups - 1 or not indexed:
+                assert chunk.has_offset_index == indexed
+                assert chunk.has_column_index == indexed
     with make_runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as session:
         q = session.scan_parquet(str(path)).filter(qe.col("k") == 9001)
-        assert pa.table(q.collect()).to_pydict() == {"k": [9001], "v": [9001 % 7]}
+        assert pa.table(q.collect()).to_pydict() == {"k": [9001], "v": [7999]}

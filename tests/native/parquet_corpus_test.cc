@@ -147,13 +147,14 @@ void IndexedPageReads() {
   std::vector<format::OffsetIndex> offsets(2);
   for (size_t c = 0; c < 2; ++c) {
     const auto& col = columns[c];
+    const auto& indexes = metadata.groups.front().indexes[c];
     format::ColumnIndex bounds;
-    CHECK(col.column_index.offset >= columns.back().offset + columns.back().length);
-    read(bounds, col.column_index.offset, col.column_index.length);
-    read(offsets[c], col.offset_index.offset, col.offset_index.length);
+    CHECK(indexes.bounds.offset >= columns.back().offset + columns.back().length);
+    read(bounds, indexes.bounds.offset, indexes.bounds.length);
+    read(offsets[c], indexes.offsets.offset, indexes.offsets.length);
     CHECK(bounds.boundary_order == (c ? format::BoundaryOrder::DESCENDING : format::BoundaryOrder::ASCENDING));
     CHECK(bounds.null_pages.size() == 10 && offsets[c].page_locations.size() == 10);
-    auto pos = col.data_offset;
+    auto pos = indexes.data_offset;
     for (size_t i = 0; i < 10; ++i) {
       const auto& loc = offsets[c].page_locations[i];
       CHECK(loc.first_row_index == i * 16 && loc.offset == pos && loc.compressed_page_size > 0);
