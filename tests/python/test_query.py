@@ -40,7 +40,14 @@ def test_sparse_filtered_table_collect_fits_small_budget():
     stats = runtime.stats()
     assert stats["working_live_bytes"] == stats["active_reserved_bytes"] == 0
     assert stats["imported_logical_bytes"] == 0
-    assert stats["held_bytes"] < 64 * 1024
+    assert 0 < stats["held_bytes"] < 64 * 1024
+    assert stats["peak_held_bytes"] >= stats["held_bytes"]
+    assert 0 < stats["peak_working_bytes"] <= stats["peak_reserved_bytes"] <= 64 * 1024
+    del result
+    released = runtime.stats()
+    assert released["held_bytes"] == 0
+    for key in ("peak_working_bytes", "peak_reserved_bytes", "peak_held_bytes"):
+        assert released[key] == stats[key]
 
 
 @pytest.mark.parametrize("streaming", [False, True], ids=["collect", "stream"])

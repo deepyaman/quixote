@@ -25,6 +25,8 @@ void ConcurrentWorkingCeilings() {
     auto ledger = std::make_shared<MemoryLedger>();
     std::array budgets{std::make_shared<QueryBudget>(ledger, 128),
                        std::make_shared<QueryBudget>(ledger, 128)};
+    CHECK(ledger->stats().peak_working_bytes == 0);
+    CHECK(ledger->stats().peak_reserved_bytes == 256);
     std::array<bool, 8> accepted{};
     std::barrier phases(9);
     std::vector<std::thread> workers;
@@ -57,6 +59,7 @@ void ConcurrentWorkingCeilings() {
     phases.arrive_and_wait();
     CHECK(int(accepted[0]) + accepted[1] + accepted[2] + accepted[3] == 1);
     CHECK(int(accepted[4]) + accepted[5] + accepted[6] + accepted[7] == 1);
+    CHECK(ledger->stats().peak_held_bytes == 0);
     CHECK(ledger->stats().working_live_bytes == 256);
     CHECK(ledger->stats().active_reserved_bytes == 256);
     phases.arrive_and_wait();
@@ -68,8 +71,17 @@ void ConcurrentWorkingCeilings() {
     CHECK(ledger->stats().working_live_bytes == 0);
     CHECK(ledger->stats().held_bytes == 0);
     budgets = {};
+    {
+      auto smaller = std::make_shared<QueryBudget>(ledger, 64);
+      auto output = MutableBuffer::Allocate(smaller, 32).Freeze();
+      output.Export();
+    }
     CHECK(ledger->stats().active_reserved_bytes == 0);
     CHECK(ledger->stats().metadata_logical_bytes == 0);
+    const auto stats = ledger->stats();
+    CHECK(stats.peak_working_bytes == 256);
+    CHECK(stats.peak_reserved_bytes == 256);
+    CHECK(stats.peak_held_bytes == 256);
   }
 }
 

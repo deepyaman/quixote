@@ -53,6 +53,11 @@ Set `memory_limit` on an execution to override the session's query budget.
 Byte limits accept integers or strings such as `"64 MiB"`. Set `max_contexts=1`
 to run with one execution context. The wheel includes typed Python signatures.
 
+Read `runtime.stats()` after collection to see how much memory the query used.
+`peak_working_bytes`, `peak_reserved_bytes` and `peak_held_bytes` give the
+maximum working, reserved and caller-held bytes over the runtime's lifetime.
+Use a fresh runtime to measure one query.
+
 ## Window functions
 
 Rank sales within each region and show the cumulative total on every sale.

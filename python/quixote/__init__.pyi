@@ -74,6 +74,9 @@ class _RuntimeStats(TypedDict):
     active_reserved_bytes: int
     working_live_bytes: int
     held_bytes: int
+    peak_working_bytes: int
+    peak_reserved_bytes: int
+    peak_held_bytes: int
     imported_logical_bytes: int
     metadata_logical_bytes: int
 

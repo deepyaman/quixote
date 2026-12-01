@@ -25,7 +25,10 @@ int main() {
       rejected = error.code() == quixote::ErrorCode::Invalid;
     }
     CHECK(rejected);
-    CHECK(runtime->stats().active_reserved_bytes == 0);
+    const auto stats = runtime->stats();
+    CHECK(stats.active_reserved_bytes == 0 && stats.working_live_bytes == 0);
+    CHECK(stats.peak_working_bytes > 0 && stats.peak_working_bytes <= stats.peak_reserved_bytes);
+    CHECK(stats.held_bytes > 0 && stats.held_bytes <= stats.peak_held_bytes);
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

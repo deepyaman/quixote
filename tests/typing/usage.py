@@ -53,3 +53,6 @@ def inspect_query(input: object, output: Path) -> None:
             summary = summary.filter(qe.col("rows") > 0).select("x", (qe.col("rows") + 1).alias("n"))
             assert_type(summary, qe.Query)
             assert_type(runtime.stats()["held_bytes"], int)
+            assert_type(runtime.stats()["peak_working_bytes"], int)
+            assert_type(runtime.stats()["peak_reserved_bytes"], int)
+            assert_type(runtime.stats()["peak_held_bytes"], int)
