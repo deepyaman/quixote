@@ -49,7 +49,7 @@ class ByteBuffer {
   std::byte* data_ = nullptr;
   std::size_t size_ = 0, capacity_ = 0;
 };
-enum ValueEncoding : uint8_t { Plain = 1, Delta = 2, Dictionary = 4, DeltaLength = 8, DeltaBytes = 16 };
+enum ValueEncoding : uint8_t { Plain = 1, Delta = 2, Dictionary = 4, DeltaLength = 8, DeltaBytes = 16, ByteStreamSplit = 32 };
 struct ColumnSummary {
   int64_t offset, compressed = 0, uncompressed = 0;
   uint8_t encodings = Plain;

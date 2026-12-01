@@ -482,3 +482,53 @@ def test_encoder_storage_fits_late_binary_groups(tmp_path):
         assert pq.read_table(path).equals(pa.Table.from_batches([source]))
         # Leave room for allocator and codec workspace differences across hosts.
         assert rt.stats()["peak_working_bytes"] <= 11 << 20
+
+
+@pytest.mark.parametrize("codec", ["uncompressed", "snappy", "zstd", "gzip", "lz4"])
+def test_split_float_sink_interop(tmp_path, codec):
+    import duckdb
+
+    values = [None if i % 19 == 0 else (i - 2000) / 32 for i in range(8193)]
+    source = pa.table({"f": pa.array(values, pa.float32()), "d": pa.array(values, pa.float64())})
+    path = tmp_path / "floats.parquet"
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        session.from_arrow(source).sink_parquet(path, compression=codec, page_rows=1024)
+        assert pa.table(session.scan_parquet(path).collect()).equals(source)
+    group = pq.read_metadata(path).row_group(0)
+    for i in range(2):
+        col = group.column(i)
+        assert ("BYTE_STREAM_SPLIT" in col.encodings) == (codec != "uncompressed")
+        if codec != "uncompressed":
+            assert col.total_compressed_size < col.total_uncompressed_size / 2
+    assert pq.read_table(path).equals(source)
+    with duckdb.connect(config={"threads": 1}) as db:
+        assert db.read_parquet(str(path)).to_arrow_table().equals(source)
+
+
+def test_split_and_plain_pages_preserve_ieee_bits(tmp_path):
+    import duckdb
+    import random
+    import struct
+
+    rng = random.Random(723)
+    arrays = []
+    expected = []
+    for width, dtype, word_type in [(4, pa.float32(), pa.uint32()), (8, pa.float64(), pa.uint64())]:
+        fmt = "<f" if width == 4 else "<d"
+        words = [int.from_bytes(struct.pack(fmt, i * .25), "little") for i in range(2048)]
+        words[:3] = ([0x80000000, 0x7fc00011, 0xff800000] if width == 4 else
+                     [0x8000000000000000, 0x7ff8000000000011, 0xfff0000000000000])
+        words += [rng.getrandbits(width * 8) for _ in range(2048)]
+        expected.append(pa.array(words, word_type))
+        arrays.append(expected[-1].view(dtype))
+    source = pa.Table.from_arrays(arrays, names=["f", "d"])
+    path = tmp_path / "mixed.parquet"
+    with make_runtime() as rt, qe.Session(rt) as s, duckdb.connect(config={"threads": 1}) as db:
+        s.from_arrow(source).sink_parquet(path, compression="zstd", page_rows=2048)
+        for i, bits in enumerate(expected):
+            col = pq.read_metadata(path).row_group(0).column(i)
+            assert {"PLAIN", "BYTE_STREAM_SPLIT"} <= set(col.encodings)
+        for result in (pa.table(s.scan_parquet(path).collect()), pq.read_table(path),
+                       db.read_parquet(str(path)).to_arrow_table()):
+            for i, bits in enumerate(expected):
+                assert result[i].combine_chunks().view(bits.type).equals(bits)

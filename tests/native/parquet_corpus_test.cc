@@ -6,6 +6,7 @@
 #include "parquet/file.h"
 #include "parquet/file_metadata.h"
 #include "parquet/page.h"
+#include "parquet/column.h"
 #include <random>
 #include <thread>
 #include "utf8.h"
@@ -242,6 +243,79 @@ void FilteredReadPairs() {
   ColdChunkReads(dir, session, values);
 }
 
+// Two present INT32 words, 127 and -2, around a null. Exercise exact
+// stream lengths even when the error is a whole word rather than one byte.
+void SplitPageLengths() {
+  namespace format = parquet_format;
+  namespace thrift = quixote_thrift::thrift;
+  using Transport = thrift::transport::TMemoryBuffer;
+  for (bool v2 : {false, true}) for (int extra : {-4, -1, 0, 1, 4}) {
+    std::vector<uint8_t> body;
+    if (!v2) body = {2, 0, 0, 0};
+    body.insert(body.end(), {3, 5, 127, 254, 0, 255, 0, 255, 0, 255});
+    body.resize(body.size() + extra);
+    format::PageHeader header;
+    header.__set_compressed_page_size(body.size());
+    header.__set_uncompressed_page_size(body.size());
+    if (v2) {
+      header.__set_type(format::PageType::DATA_PAGE_V2);
+      format::DataPageHeaderV2 page;
+      page.__set_num_rows(3);
+      page.__set_num_values(3);
+      page.__set_num_nulls(1);
+      page.__set_encoding(format::Encoding::BYTE_STREAM_SPLIT);
+      page.__set_definition_levels_byte_length(2);
+      header.__set_data_page_header_v2(page);
+    } else {
+      header.__set_type(format::PageType::DATA_PAGE);
+      format::DataPageHeader page;
+      page.__set_num_values(3);
+      page.__set_encoding(format::Encoding::BYTE_STREAM_SPLIT);
+      page.__set_definition_level_encoding(format::Encoding::RLE);
+      page.__set_repetition_level_encoding(format::Encoding::RLE);
+      header.__set_data_page_header(page);
+    }
+    auto wire = std::make_shared<Transport>();
+    thrift::protocol::TCompactProtocolT<Transport> protocol(wire);
+    // A zero-row page must advance to the next page without reading a stream.
+    auto empty = header;
+    if (v2) {
+      empty.data_page_header_v2.num_rows = empty.data_page_header_v2.num_values =
+          empty.data_page_header_v2.num_nulls = empty.data_page_header_v2.definition_levels_byte_length = 0;
+    } else empty.data_page_header.num_values = 0;
+    empty.compressed_page_size = empty.uncompressed_page_size = v2 ? 0 : 4;
+    empty.write(&protocol);
+    const uint8_t zero_length[4]{};
+    if (!v2) wire->write(zero_length, sizeof(zero_length));
+    header.write(&protocol);
+    wire->write(body.data(), body.size());
+    uint8_t* data;
+    uint32_t size;
+    wire->getBuffer(&data, &size);
+    for (auto type : {Type::Int8, Type::UInt8}) {
+      auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+      PageInput input(budget, 0, size);
+      ZstdDecoder decoder(budget);
+      ColumnReader reader(budget, decoder, type, true, 3, Codec::Uncompressed, {4, false});
+      size_t quantum = SIZE_MAX;
+      try {
+        while (!reader.Prepare(input, quantum)) {
+          auto range = input.read_buffer();
+          std::memcpy(range.data(), data + input.read_offset(), range.size());
+          input.CompleteRead();
+        }
+        std::pmr::vector<int16_t> levels;
+        auto column = reader.Read(3, levels);
+        CHECK(extra == 0 && type == Type::Int8);
+        CHECK(column.values.size() == 3 && column.validity.data()[0] == std::byte{5});
+        CHECK(column.values.data()[0] == std::byte{127} && column.values.data()[2] == std::byte{254});
+      } catch (const EngineError& error) {
+        CHECK(error.code() == ErrorCode::Invalid && (extra != 0 || type == Type::UInt8));
+      }
+    }
+  }
+}
+
 void BlockCodecRoundtrip() {
   using namespace quixote;
   using namespace quixote::detail;
@@ -470,6 +544,7 @@ int main(int argc, char** argv) {
     CHECK(Values(result, 2) == (std::vector<Cell>{11}));
   }
   FilteredReadPairs();
+  SplitPageLengths();
   BlockCodecRoundtrip();
   CheckStatisticsOrdering(root.parent_path() / "tpch_q6.parquet");
   std::ifstream cases(root / "cases.txt");

@@ -54,6 +54,8 @@ format::Encoding::type WireEncoding(ValueEncoding encoding) {
       return format::Encoding::RLE_DICTIONARY;
     case DeltaLength:
       return format::Encoding::DELTA_LENGTH_BYTE_ARRAY;
+    case ByteStreamSplit:
+      return format::Encoding::BYTE_STREAM_SPLIT;
     case DeltaBytes:
       return format::Encoding::DELTA_BYTE_ARRAY;
     default:
@@ -187,7 +189,7 @@ void AppendFooter(ByteBuffer& bytes, const Schema& schema, ParquetCompression co
       I32(p, 1, PhysicalType(schema.fields[c].type));
       const unsigned encoding_count = std::popcount(column.encodings);
       p.writeFieldBegin("encodings", T_LIST, 2); p.writeListBegin(T_I32, encoding_count + schema.fields[c].nullable);
-      for (auto encoding : {Plain, Delta, Dictionary, DeltaLength, DeltaBytes})
+      for (auto encoding : {Plain, Delta, Dictionary, DeltaLength, DeltaBytes, ByteStreamSplit})
         if (column.encodings & encoding) p.writeI32(WireEncoding(encoding));
       if (schema.fields[c].nullable) p.writeI32(format::Encoding::RLE);
       p.writeListEnd();
@@ -198,15 +200,15 @@ void AppendFooter(ByteBuffer& bytes, const Schema& schema, ParquetCompression co
       I64(p, 9, column.offset + column.dictionary_bytes);
       if (column.dictionary_bytes) I64(p, 11, column.offset);
       const auto type = schema.fields[c].type;
-      if (NeedsIntegerAnnotation(type) || type == Type::Float32 || type == Type::Binary() || type.id() == TypeId::Timestamp) {
+      if (NeedsIntegerAnnotation(type) || type.is_floating() || type == Type::Binary() || type.id() == TypeId::Timestamp) {
         p.writeFieldBegin("statistics", T_STRUCT, 12);
         p.writeStructBegin("Statistics");
         I64(p, 3, column.null_count);
-        if (type == Type::Float32 ? !column.lower.empty() : rows[r] > column.null_count) {
+        if (type.is_floating() ? !column.lower.empty() : rows[r] > column.null_count) {
           p.Bound(5, column.upper);
           p.Bound(6, column.lower);
         }
-        if (type == Type::Float32) I64(p, 9, column.nan_count);
+        if (type.is_floating()) I64(p, 9, column.nan_count);
         End(p);
       }
       if (type.has_byte_offsets()) {
@@ -223,7 +225,7 @@ void AppendFooter(ByteBuffer& bytes, const Schema& schema, ParquetCompression co
   }
   p.writeListEnd(); String(p, 6, "Quixote");
   if (std::ranges::any_of(schema.fields, [](const Field& field) {
-        return NeedsIntegerAnnotation(field.type) || field.type == Type::Float32 || field.type == Type::Binary() || field.type.id() == TypeId::Timestamp;
+        return NeedsIntegerAnnotation(field.type) || field.type.is_floating() || field.type == Type::Binary() || field.type.id() == TypeId::Timestamp;
       })) {
     p.writeFieldBegin("column_orders", T_LIST, 7);
     p.writeListBegin(T_STRUCT, fields);

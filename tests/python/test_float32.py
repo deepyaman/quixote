@@ -151,7 +151,7 @@ def test_parquet(session, tmp_path, codec, dictionary):
     for i in range(footer.num_row_groups):
         plain = footer.row_group(i).column(1)
         assert plain.physical_type == "FLOAT" and not plain.has_dictionary_page
-        assert "PLAIN" in plain.encodings
+        assert ("PLAIN" if codec == "uncompressed" else "BYTE_STREAM_SPLIT") in plain.encodings
         assert plain.statistics.min == i * 128 and plain.statistics.max == (i + 1) * 128 - 1
     chunk = footer.row_group(0).column(0)
     assert chunk.physical_type == "FLOAT" and "RLE_DICTIONARY" in chunk.encodings

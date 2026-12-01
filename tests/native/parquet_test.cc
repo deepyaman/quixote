@@ -385,12 +385,16 @@ void ColumnProjection() {
   CHECK(Values(count_only.Select({CountRows()}).Collect({{}, 1})) == (std::vector<Cell>{8}));
   CHECK(file->data_reads == reads);
   file->planned = false;
-  for (const auto& columns : std::vector<std::vector<std::string>>{{"note"}, {"unused"}, {"missing"}, {"x", "x"}}) {
+  for (auto [name, type] : {std::pair{"note", Type::Utf8}, std::pair{"unused", Type::Int32}}) {
+    auto plan = parquet_scan::MakeScan(file, ledger, std::vector<std::string>{name});
+    auto projected = QueryAccess::Make(session, std::make_shared<Input>(plan));
+    CHECK(projected.schema().fields.size() == 1 && projected.schema().fields[0].type == type);
+  }
+  for (const auto& columns : std::vector<std::vector<std::string>>{{"missing"}, {"x", "x"}}) {
     bool rejected = false;
     try { (void)parquet_scan::MakeScan(file, ledger, columns); }
     catch (const EngineError& error) {
-      rejected = error.code() == (columns[0] == "note" || columns[0] == "unused" ?
-                                  ErrorCode::NotImplemented : ErrorCode::Invalid);
+      rejected = error.code() == ErrorCode::Invalid;
     }
     CHECK(rejected);
   }
@@ -436,11 +440,13 @@ void DateMetadata() {
       auto plan = parquet_scan::MakeScan(file, RuntimeAccess::Ledger(RuntimeAccess::Bind(session)));
       auto query = QueryAccess::Make(session, std::make_shared<Input>(plan));
       auto result = query.Collect();
-      CHECK(mode < 3 && result.num_rows() == 0 && result.schema().fields[0].type == Type::Date32);
+      CHECK(mode <= 3 && result.num_rows() == 0);
+      CHECK(result.schema().fields[0].type == (mode == 3 ? Type::Int32 : Type::Date32));
     } catch (const EngineError& error) {
-      rejected = error.code() == (mode == 6 ? ErrorCode::Invalid : ErrorCode::NotImplemented);
+      CHECK(error.code() == ErrorCode::Invalid);
+      rejected = true;
     }
-    CHECK(rejected == (mode >= 3));
+    CHECK(rejected == (mode >= 4));
   }
 }
 
@@ -1630,7 +1636,10 @@ void NullableReadPayloadBudget() {
       for (uint32_t row = 0; row < rows; row += 2) selection.push_back(row);
       auto column = selected ? reader.ReadSelected(rows, selection, levels, indices) : reader.Read(rows, levels);
       CHECK(column.values.size() == count * 8);
-      CHECK(budget->state()->used == count * 8 + (has_null ? (count + 7) / 8 : 0));
+      // An all-present RLE run can borrow the PLAIN input for a full read.
+      // Legacy packed levels and a sparse selection both materialize values.
+      const bool borrowed = std::endian::native == std::endian::little && !selected && !has_null && mode != 1;
+      CHECK(budget->state()->used == (borrowed ? 0 : count * 8 + (has_null ? (count + 7) / 8 : 0)));
       for (uint32_t i = 0; i < count; ++i) {
         const auto row = selected ? selection[i] : i;
         int64_t actual; std::memcpy(&actual, column.values.data() + i * 8, 8);
@@ -1809,16 +1818,15 @@ void FooterInterpretation() {
       case 7: field.__isset.repetition_type = false; expected = ErrorCode::Invalid; break;
       case 8: metadata.row_groups[0].num_rows = -1; expected = ErrorCode::Invalid; break;
       case 9: chunk.num_values = 4; expected = ErrorCode::Invalid; break;
-      case 10: field.__set_converted_type(format::ConvertedType::UINT_64); expected = ErrorCode::NotImplemented; break;
+      case 10: field.__set_converted_type(format::ConvertedType::UINT_64); break;
       case 11: field.__set_repetition_type(format::FieldRepetitionType::REPEATED); expected = ErrorCode::NotImplemented; break;
-      case 12: field.__set_converted_type(format::ConvertedType::TIMESTAMP_MICROS); expected = ErrorCode::NotImplemented; break;
+      case 12: field.__set_converted_type(format::ConvertedType::TIMESTAMP_MICROS); break;
       case 13: metadata.schema[0].num_children = 2; expected = ErrorCode::Invalid; break;
       case 14: metadata.version = 3; expected = ErrorCode::NotImplemented; break;
       case 15: {
         format::IntType integer; integer.__set_bitWidth(64); integer.__set_isSigned(false);
         format::LogicalType logical; logical.__set_INTEGER(integer);
         field.__set_logicalType(logical);
-        expected = ErrorCode::NotImplemented;
         break;
       }
       case 16: metadata.row_groups[0].columns[0].__isset.meta_data = false; expected = ErrorCode::Invalid; break;
@@ -1848,6 +1856,8 @@ void FooterInterpretation() {
       auto plan = parquet_scan::MakeScan(file, RuntimeAccess::Ledger(RuntimeAccess::Bind(session)));
       file->planned = true;
       auto result = QueryAccess::Make(session, std::make_shared<Input>(plan)).Collect({{}, 1});
+      const auto type = test == 10 || test == 15 ? Type::UInt64 : test == 12 ? Type::TimestampUtc() : Type::Int64;
+      CHECK(result.schema().fields[0].type == type);
       CHECK(Values(result) == (std::vector<Cell>{1, 2, 3}));
     } catch (const EngineError& error) { actual = error.code(); }
     if (actual != expected)

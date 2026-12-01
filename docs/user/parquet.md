@@ -48,6 +48,7 @@ prevents the scan.
 | Decimal128 | Annotated INT32, INT64 or fixed-length bytes (1 to 16) | Chooses physical storage by precision |
 | Boolean encoding | PLAIN and RLE | PLAIN |
 | PLAIN and dictionary | Reads both for the other supported types, including dictionary fallback | PLAIN for all supported types. Dictionary for Int8, Int16, Int32, all unsigned integers, Float32, Float64, Utf8, Binary and Timestamp when smaller |
+| BYTE_STREAM_SPLIT | FLOAT, DOUBLE, INT32, INT64 and fixed-length decimal bytes | For Float32 and Float64 pages without dictionary encoding, uses BYTE_STREAM_SPLIT when it compresses smaller than PLAIN |
 | DELTA_BINARY_PACKED | INT32 and INT64 storage, including dates and integer-backed decimals | Can choose delta for integer storage |
 | DELTA_BYTE_ARRAY and DELTA_LENGTH_BYTE_ARRAY | Utf8 and Binary | Can choose either |
 | Data pages | V1 and V2 | V2 |
@@ -62,8 +63,10 @@ files are unsupported.
 
 - Row-group null counts and usable min/max bounds can rule out entire groups
   before the scan reads their pages. For example, a date range can exclude a
-  group whose latest date is too early. The scan does not use Float64 min/max
-  bounds or page-level statistics. Quixote writes row-group min/max and null counts for narrow and unsigned integers, Binary, Timestamp and Float32. Unsigned pruning uses type-ordered modern statistics. Float32 bounds exclude NaNs. The NaN count lets the reader keep groups where NaNs satisfy a filter.
+  group whose latest date is too early. Quixote writes these statistics for
+  narrow and unsigned integers, Binary, Timestamp, Float32 and Float64.
+  Unsigned pruning uses type-ordered bounds. Floating-point bounds exclude
+  NaNs. The scan keeps groups that may contain a NaN matching the filter.
 - On dictionary-encoded Utf8 pages, the scan can test dictionary entries for
   equality, membership or a string pattern and filter rows by dictionary ID.
   It can still evaluate the predicate when a later page uses plain encoding.

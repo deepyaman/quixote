@@ -240,6 +240,29 @@ void ColumnReader::LoadPage(Page page) {
   FinishPage(std::move(page));
 }
 
+// Split streams use the non-null count as their stride. Check the levels
+// before transposing or publishing any subset of the page.
+uint32_t ColumnReader::CountPresent(uint32_t rows) const {
+  if (!nullable_ || !rows) return rows;
+  uint32_t present = 0;
+  if (legacy_levels_) {
+    for (uint32_t i = 0; i < rows; ++i)
+      present += (legacy_levels_[i / 8] >> (7 - i % 8)) & 1;
+  } else {
+    auto levels = definitions_;
+    if (levels.ConsumeRepeated(1, rows)) return rows;
+    if (levels.ConsumeRepeated(0, rows)) return 0;
+    std::array<int16_t, 256> block;
+    while (rows) {
+      auto part = std::span(block).first(std::min<size_t>(rows, block.size()));
+      levels.Read(part);
+      for (auto level : part) present += level;
+      rows -= part.size();
+    }
+  }
+  return present;
+}
+
 void ColumnReader::FinishPage(Page page) {
   const bool dictionary = page.type == format::PageType::DICTIONARY_PAGE;
   const bool v2 = page.type == format::PageType::DATA_PAGE_V2;
@@ -353,6 +376,41 @@ void ColumnReader::FinishPage(Page page) {
     return;
   }
   switch (page.encoding) {
+    case format::Encoding::BYTE_STREAM_SPLIT: {
+      const auto present = CountPresent(page_left_);
+      plain_bytes_ = bytes - levels_bytes;
+      if ((v2 && present != page.num_values - page.num_nulls) ||
+          uint64_t(present) * encoding_.bytes != static_cast<uint32_t>(plain_bytes_))
+        Invalid("Parquet BYTE_STREAM_SPLIT size disagrees with definition levels");
+      plain_ = data + levels_bytes;
+      if (!present) break;
+      auto words = MutableBuffer::Allocate(budget_, bytes);
+      auto* dest = words.data();
+      // Keep levels and transposed values on one lease, so a nullable page
+      // can release its split input as soon as the transpose completes.
+      if (levels_bytes) std::memcpy(dest, data, levels_bytes);
+      const auto* split = plain_;
+      dest += levels_bytes;
+      auto transpose = [&](auto width) {
+        for (size_t i = 0; i < present; ++i)
+          for (size_t lane = 0; lane < width; ++lane)
+            dest[i * width + lane] = std::byte(split[lane * present + i]);
+      };
+      if (encoding_.bytes == 4) transpose(std::integral_constant<size_t, 4>{});
+      else if (encoding_.bytes == 8) transpose(std::integral_constant<size_t, 8>{});
+      else transpose(encoding_.bytes);
+      page_ = std::move(words).Freeze();
+      data = reinterpret_cast<const uint8_t*>(page_.data());
+      plain_ = data + levels_bytes;
+      if (nullable_) {
+        if (legacy_levels_) legacy_levels_ = data;
+        else {
+          const auto prefix = v2 ? page.repetition_bytes : 4;
+          definitions_.Reset({data + prefix, size_t(levels_bytes - prefix)}, 1);
+        }
+      }
+      break;
+    }
     case format::Encoding::DELTA_BINARY_PACKED:
       if (type_.is_floating() || encoding_.big_endian || encoding_.bytes > 8)
         Invalid("Parquet delta encoding requires integer storage");

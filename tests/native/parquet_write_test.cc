@@ -166,6 +166,31 @@ void DeltaEncoding() {
     CHECK(rejected.capacity() == 0 && ledger->stats().working_live_bytes == 0);
   }
 }
+void FloatPageEncoding(const std::filesystem::path& dir) {
+  auto runtime = MakeTestRuntime({1, 1, 32 << 20});
+  Session session(runtime, 8 << 20);
+  const Schema schema{{{"x", Type::Int64, true, {}}}, {}};
+  std::vector<Cell> values;
+  for (int i = 0; i < 4096; ++i) values.push_back(i % 17 ? Cell(i) : Cell{});
+  auto query = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {values})}));
+  const auto path = dir / "floats.parquet";
+  for (auto type : {Type::Float32, Type::Float64}) {
+    for (auto codec : {ParquetCompression::Uncompressed, ParquetCompression::Zstd}) {
+      WriteParquet(query.Select({Col("x").Cast(type)}), path.string(),
+                   {.compression=codec, .page_rows=1024, .overwrite=true});
+      auto file = parquet::ParquetFileReader::OpenFile(path.string());
+      auto pages = file->RowGroup(0)->GetColumnPageReader(0);
+      for (int i = 0; i < 4; ++i) {
+        auto page = pages->NextPage();
+        CHECK(page && page->type() == parquet::PageType::DATA_PAGE_V2);
+        CHECK(static_cast<const parquet::DataPageV2&>(*page).encoding() ==
+              (codec == ParquetCompression::Zstd ? parquet::Encoding::BYTE_STREAM_SPLIT : parquet::Encoding::PLAIN));
+      }
+      CHECK(!pages->NextPage());
+    }
+  }
+  std::filesystem::remove(path);
+}
 void AdaptiveEncoding(const std::filesystem::path& dir) {
   for (auto type : {Type::Int64, Type::Date32}) {
     const Schema schema{{{"x", type, true, {}}}, {}};
@@ -940,6 +965,7 @@ int main() {
   EncodeAcrossBlockedWrite(dir);
   CompactDecimalTranscode(dir);
   SelectedDecimalTranscode(dir);
+  FloatPageEncoding(dir);
   AdaptiveEncoding(dir);
   RequiredPagesWithinBudget(dir);
   NullablePagesWithinBudget(dir);

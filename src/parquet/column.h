@@ -77,6 +77,7 @@ class ColumnReader {
   bool AdvanceDecoder(size_t& quantum);
   void LoadPage(Page);
   void FinishPage(Page);
+  uint32_t CountPresent(uint32_t rows) const;
   template <class Word> void ReadValues(Word* out, int count);
   template <class Word> Column ReadTyped(uint32_t count, std::pmr::vector<int16_t>& levels,
                                          ReadBuffers& buffers);

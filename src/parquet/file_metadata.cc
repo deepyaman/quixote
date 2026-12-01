@@ -211,7 +211,7 @@ std::optional<bool> Matches(const BoundExpr& expr, const FileLayout& file,
   if (comparison && !operand) return {};
   if (stats.null_count == group.rows) return false;
   const auto type = column->type;
-  if (type == Type::Float32 && comparison) {
+  if (type.is_floating() && comparison) {
     const double literal = operand->type == Type::Float32
         ? std::bit_cast<float>(static_cast<int32_t>(operand->value)) : std::bit_cast<double>(operand->value);
     // Scalar comparisons put every NaN after +inf. TYPE_ORDER bounds omit
@@ -224,9 +224,11 @@ std::optional<bool> Matches(const BoundExpr& expr, const FileLayout& file,
     if (stats.null_count >= 0 && stats.nan_count == group.rows - stats.null_count) return false;
     if (nan_literal) return expr.op == Op::NotEqual ||
         (!reversed && (expr.op == Op::Less || expr.op == Op::LessEqual));
-    auto bound = [](const std::optional<std::string>& bytes, double fallback) -> double {
-      if (!bytes || bytes->size() != 4) return fallback;
-      const float x = std::bit_cast<float>(static_cast<uint32_t>(DecodeBound(*bytes, false)));
+    auto bound = [type](const std::optional<std::string>& bytes, double fallback) {
+      if (!bytes || bytes->size() != (type == Type::Float32 ? 4 : 8)) return fallback;
+      const auto bits = DecodeBound(*bytes, false);
+      const double x = type == Type::Float32 ? std::bit_cast<float>(static_cast<uint32_t>(bits))
+                                             : std::bit_cast<double>(static_cast<uint64_t>(bits));
       return std::isnan(x) ? fallback : x;
     };
     const double lo = bound(stats.lower, -std::numeric_limits<double>::infinity());
@@ -445,6 +447,10 @@ FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std:
                    encoding == format::Encoding::BIT_PACKED ||
                    encoding == format::Encoding::RLE_DICTIONARY ||
                    encoding == format::Encoding::PLAIN_DICTIONARY ||
+                   (encoding == format::Encoding::BYTE_STREAM_SPLIT &&
+                    (column.type == format::Type::FLOAT || column.type == format::Type::DOUBLE ||
+                     column.type == format::Type::INT32 || column.type == format::Type::INT64 ||
+                     column.type == format::Type::FIXED_LEN_BYTE_ARRAY)) ||
                    ((encoding == format::Encoding::DELTA_LENGTH_BYTE_ARRAY ||
                      encoding == format::Encoding::DELTA_BYTE_ARRAY) &&
                     column.type == format::Type::BYTE_ARRAY) ||
@@ -478,7 +484,7 @@ FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std:
       const auto type = result.schema.fields[out.columns.size() - 1].type;
       const bool legacy = !type.is_unsigned_integer() &&
           (column.type == format::Type::BOOLEAN || column.type == format::Type::INT32 || column.type == format::Type::INT64);
-      if (column.type == format::Type::FLOAT && stats.__isset.nan_count &&
+      if (type.is_floating() && stats.__isset.nan_count &&
           stats.nan_count >= 0 && stats.nan_count <= group.num_rows - std::max<int64_t>(range.null_count, 0))
         range.nan_count = stats.nan_count;
       if (ordered && (stats.__isset.min_value || stats.__isset.max_value)) {

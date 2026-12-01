@@ -381,6 +381,24 @@ class ColumnEncoder {
     return FinishPage(rows, count, present, Plain, raw_, options.compression, encoded_);
   }
 
+  template <class Float>
+  void UpdateFloatBounds(std::span<const std::string_view> values) {
+    static constexpr Float lower_zero = -Float{0}, upper_zero = Float{0};
+    const auto number = [](std::string_view bytes) {
+      Float result;
+      std::memcpy(&result, bytes.data(), sizeof(result));
+      return result;
+    };
+    for (auto value : values) {
+      const Float x = number(value);
+      if (std::isnan(x)) { ++nan_count; continue; }
+      if (!minimum || x < number(*minimum))
+        minimum = x == 0 ? std::string_view(reinterpret_cast<const char*>(&lower_zero), sizeof(Float)) : value;
+      if (!maximum || x > number(*maximum))
+        maximum = x == 0 ? std::string_view(reinterpret_cast<const char*>(&upper_zero), sizeof(Float)) : value;
+    }
+  }
+
   bool EncodeDictionaryOrDelta(std::span<const Slice> slices, uint64_t rows, const Field& field,
                                const ParquetWriteOptions& options) {
     const auto count = std::min<uint64_t>(options.page_rows, rows - column_rows_);
@@ -412,22 +430,10 @@ class ColumnEncoder {
         slice_offset_ = 0;
       }
     }
-    if (field.type == Type::Float32) {
+    if (field.type.is_floating()) {
       null_count += count - valid_rows;
-      static constexpr float lower_zero = -0.f, upper_zero = 0.f;
-      const auto number = [](std::string_view bytes) {
-        float result;
-        std::memcpy(&result, bytes.data(), sizeof(result));
-        return result;
-      };
-      for (auto value : values) {
-        const float x = number(value);
-        if (std::isnan(x)) { ++nan_count; continue; }
-        if (!minimum || x < number(*minimum))
-          minimum = x == 0 ? std::string_view(reinterpret_cast<const char*>(&lower_zero), 4) : value;
-        if (!maximum || x > number(*maximum))
-          maximum = x == 0 ? std::string_view(reinterpret_cast<const char*>(&upper_zero), 4) : value;
-      }
+      if (field.type == Type::Float32) UpdateFloatBounds<float>(values);
+      else UpdateFloatBounds<double>(values);
     } else if (NeedsIntegerAnnotation(field.type) || field.type == Type::Binary() || field.type.id() == TypeId::Timestamp) {
       null_count += count - valid_rows;
       auto less = [type = field.type](std::string_view a, std::string_view b) {
@@ -454,11 +460,12 @@ class ColumnEncoder {
       dictionary_bytes = chunk.size();
       encodings |= Plain;
     }
-    return FinishPage(rows, count, valid_rows, encoding, raw_, options.compression, encoded_);
+    return FinishPage(rows, count, valid_rows, encoding, raw_, options.compression, encoded_,
+                      field.type.is_floating() && encoding == Plain ? ValueBitWidth(field.type) / 8 : 0);
   }
 
   bool FinishPage(uint64_t rows, size_t count, size_t valid_rows, ValueEncoding encoding,
-                  std::span<const std::byte> values, ParquetCompression compression, Bytes& scratch) {
+                  std::span<const std::byte> values, ParquetCompression compression, Bytes& scratch, size_t split_width = 0) {
     if (values.size() > size_t(INT32_MAX) - levels_.size())
       throw EngineError(ErrorCode::ResourceLimit, "Parquet data page exceeds format size limit");
     const auto raw_values = values.size();
@@ -466,7 +473,28 @@ class ColumnEncoder {
     if (compression != ParquetCompression::Uncompressed && !values.empty()) {
       // Delta consumed the native words. Reuse their owned buffer for compression.
       auto encoded = compressor_.Encode(compression, values, scratch);
+      const auto plain = values;
       if (encoded.size() < values.size()) { values = encoded; compressed = true; }
+      if (split_width) {
+        // An optional trial must fit the current query grant. Keep the PLAIN
+        // result available until we know which representation is smaller.
+        auto* resource = scratch.get_allocator().resource();
+        try {
+          Bytes split(plain.size(), resource), trial(resource);
+          for (size_t lane = 0; lane < split_width; ++lane)
+            for (size_t i = 0; i < valid_rows; ++i)
+              split[lane * valid_rows + i] = plain[i * split_width + lane];
+          auto candidate = compressor_.Encode(compression, split, trial);
+          if (candidate.size() < values.size()) {
+            scratch.swap(trial);
+            values = candidate;
+            encoding = ByteStreamSplit;
+            compressed = true;
+          }
+        } catch (const EngineError& error) {
+          if (error.code() != ErrorCode::ResourceLimit) throw;
+        }
+      }
     }
     const auto before = chunk.size();
     AppendPageHeader(chunk, count, count - valid_rows, levels_.size(), raw_values, values.size(), compressed, encoding);

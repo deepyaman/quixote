@@ -1323,3 +1323,84 @@ def test_unsigned_pruning_crosses_sign_bit(tmp_path, bits):
         out = q.filter((x >= lit(middle-1)) & (x <= lit(middle)))
         assert pa.table(out.collect())[0].to_pylist() == values[1:3]
         assert pa.table(q.filter(x.is_in(values[1:3])).collect())[0].to_pylist() == values[1:3]
+
+
+@pytest.mark.parametrize("codec", ["NONE", "snappy", "zstd", "gzip", "lz4"])
+@pytest.mark.parametrize("version", ["1.0", "2.0"])
+def test_byte_stream_split_physical_types(tmp_path, codec, version):
+    types = [pa.float32(), pa.float64(), pa.int8(), pa.int16(), pa.int32(), pa.int64(),
+             pa.uint8(), pa.uint16(), pa.uint32(), pa.uint64(), pa.date32(), pa.timestamp("us"),
+             pa.decimal128(9, 0), pa.decimal128(18, 0), pa.decimal128(38, 0)]
+    n = 1603
+    columns = {}
+    for t in types:
+        def value(i):
+            if i < 257 or i % 17 == 0:
+                return None
+            if pa.types.is_unsigned_integer(t):
+                return 2**t.bit_width - 1 - i % 123
+            if pa.types.is_decimal(t):
+                return (-1 if i % 2 else 1) * (10**(t.precision - 1) - i % 97)
+            if pa.types.is_floating(t):
+                return (i - 700) / 16
+            return i % 251 - 125
+        columns[str(t)] = pa.array([value(i) for i in range(n)], type=t)
+    source = pa.table(columns)
+    path = tmp_path / "split.parquet"
+    pq.write_table(source, path, use_dictionary=False, use_byte_stream_split=True,
+                   compression=codec, data_page_version=version, store_decimal_as_integer=True,
+                   row_group_size=257, data_page_size=128, write_batch_size=31)
+    group = pq.read_metadata(path).row_group(1)
+    assert all("BYTE_STREAM_SPLIT" in group.column(i).encodings for i in range(group.num_columns))
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        scan = session.scan_parquet(path)
+        assert pa.table(scan.collect()).equals(source)
+        selected = scan.filter(qe.col("int32") == 7)
+        assert pa.table(selected.collect()).equals(source.filter(pc.equal(source["int32"], 7)))
+
+
+@pytest.mark.parametrize(("predicate", "expected"), [
+    (lambda x: x == 0., [4, 5]), (lambda x: x != 0., [0, 1, 2, 3, 6, 7]),
+    (lambda x: x < 0., [0, 1]), (lambda x: x <= 0., [0, 1, 4, 5]),
+    (lambda x: x > float("inf"), [3, 6, 7]), (lambda x: x >= 2., [2, 3, 6, 7]),
+    (lambda x: x == float("nan"), [3, 6, 7]), (lambda x: x != float("nan"), [0, 1, 2, 4, 5]),
+    (lambda x: x.is_null(), [8, 9]), (lambda x: x.is_not_null(), list(range(8))),
+])
+def test_double_statistics_skip_damaged_groups(tmp_path, predicate, expected):
+    import math
+
+    path = tmp_path / "stats.parquet"
+    source = pa.table({"x": [-3., -1., 2., math.nan, 0., -0., math.nan, math.nan, None, None],
+                       "id": range(10)})
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        session.from_arrow(source).sink_parquet(path, row_group_rows=2, page_rows=1)
+        meta = pq.read_metadata(path)
+        zero = meta.row_group(2).column(0).statistics
+        assert zero and math.copysign(1., zero.min) == -1 and math.copysign(1., zero.max) == 1
+        mixed = meta.row_group(1).column(0).statistics
+        assert mixed.min == mixed.max == 2.
+        assert not meta.row_group(3).column(0).statistics.has_min_max
+        assert meta.row_group(4).column(0).statistics.null_count == 2
+        for group in range(5):
+            if not any(i // 2 == group for i in expected):
+                with path.open("r+b") as f:
+                    f.seek(meta.row_group(group).column(0).data_page_offset)
+                    f.write(b"\xff" * 8)
+        result = session.scan_parquet(path).filter(predicate(qe.col("x"))).select("id")
+        assert pa.table(result.collect())[0].to_pylist() == expected
+
+
+def test_split_fixed_decimal_widths(tmp_path):
+    # Each precision selects a different FIXED_LEN_BYTE_ARRAY width, 1..16.
+    precisions = [2, 4, 6, 9, 11, 14, 16, 18, 21, 23, 26, 28, 31, 33, 35, 38]
+    columns = {}
+    for precision in precisions:
+        limit = 10**precision - 1
+        columns[f"d{precision}"] = pa.array(
+            [None, -limit, 0, limit] * 257, pa.decimal128(precision, 0))
+    source = pa.table(columns)
+    path = tmp_path / "split_decimals.parquet"
+    pq.write_table(source, path, use_dictionary=False, use_byte_stream_split=True,
+                   store_decimal_as_integer=False, data_page_size=1024, write_batch_size=31)
+    with make_runtime() as rt, qe.Session(rt) as s:
+        assert pa.table(s.scan_parquet(path).collect()).equals(source)
