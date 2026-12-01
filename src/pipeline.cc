@@ -1176,20 +1176,22 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     return rows > (state.limit - state.used) / 2 / row_bytes;
   }
 
-  bool GroupMemoryPressure(const GroupState& group) const {
+  bool GroupMemoryPressure([[maybe_unused]] const GroupState& group) const {
     const auto& state = *budget_->state();
     std::lock_guard guard(state.ledger->mutex);
     // Other stages (notably join builds and collected output) can stay live
     // across the entire disk pass. Repartition only when the table itself
     // consumes its share of the remaining space.
-    auto threshold = state.limit - state.used;
-    // Variable-width arenas may need to serialize an oversized key before
-    // they can release it. An accumulator vector keeps its old allocation
-    // while reserving up to twice its capacity. Dense counts have no such
-    // vector: their domain-sized array stays fixed until materialization.
-    if (has_variable_groups_) threshold /= 3;
-    else if (!group.accumulators().empty()) threshold /= 2;
-    return spill_->memory.size() >= threshold;
+    const auto free = state.limit - state.used;
+    const auto used = spill_->memory.size();
+    // Variable-width arenas may need to serialize an oversized key before release.
+    if (has_variable_groups_) return used >= free / 3;
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+    // Dense membership and count arrays keep their capacity until materialization.
+    if (group.DistinctWords()) return used >= free;
+#endif
+    // Growing tables can hold an old vector and its double-sized replacement at once.
+    return used >= free / 2;
   }
 
   InvokeResult FlushContext(QueryState& query, size_t index, std::unique_lock<std::mutex>& lock) {

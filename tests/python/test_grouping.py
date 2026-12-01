@@ -813,6 +813,19 @@ def test_parallel_fixed_key_flush_combines_sources(spill_path):
         assert list(spill_path.iterdir()) == []
 
 
+def test_external_distinct_leaves_room_for_hash_table_growth(spill_path):
+    n = 300_000
+    keys = pa.array([(i ^ 1) << 32 for i in range(n)], pa.int64())
+    with qe.Runtime(cpu_threads=1, spill_directory=spill_path) as rt, qe.Session(rt) as session:
+        distinct = session.from_arrow(pa.table({"k": keys})).group_by("k").agg()
+        actual = pa.table(distinct.stream(memory_limit="14 MiB", max_contexts=1)).sort_by("k")
+        assert actual["k"].to_pylist() == [i << 32 for i in range(n)]
+        stats = rt.stats()
+        assert stats["peak_working_bytes"] <= 14 * 2**20
+        assert stats["spilled_bytes"] == 0 < stats["total_spilled_bytes"]
+        assert list(spill_path.iterdir()) == []
+
+
 def test_external_counts_leave_room_for_accumulator_growth(spill_path):
     n = 65_536
     data = pa.table({"k": pa.array([i ^ 1 for i in range(n)], pa.int32())})
