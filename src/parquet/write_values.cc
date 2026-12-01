@@ -46,8 +46,9 @@ ValueEncoding EncodePageValues(Type type, std::span<const std::string_view> valu
   ValueEncoding best = Plain;
   output.clear();
   dictionary_page.clear();
-  for (auto value : values) AppendValue(type, value, output);
   if (values.empty()) return best;
+  if (!type.has_byte_offsets())
+    for (auto value : values) AppendValue(type, value, output);
   Bytes trial(resource);
   if (type == Type::Int32) {
     if constexpr (std::endian::native == std::endian::little) {
@@ -59,23 +60,25 @@ ValueEncoding EncodePageValues(Type type, std::span<const std::string_view> valu
   } else if (type.has_byte_offsets()) {
     std::pmr::vector<int32_t> lengths(resource), prefixes(resource);
     std::string_view previous;
-    size_t data_size = 0, prefix_size = 0;
+    size_t plain_size = 0, prefix_size = 0;
     lengths.reserve(values.size());
     prefixes.reserve(values.size());
     for (auto v : values) {
+      if (v.size() + 4 > size_t(INT32_MAX) - plain_size)
+        throw EngineError(ErrorCode::ResourceLimit, "Parquet page exceeds format limit");
+      plain_size += 4 + v.size();
       lengths.push_back(v.size());
       const auto prefix = std::mismatch(v.begin(), v.end(), previous.begin(), previous.end()).first - v.begin();
       prefixes.push_back(prefix);
-      data_size += v.size();
       prefix_size += prefix;
       previous = v;
     }
-    EncodeDelta(std::as_bytes(std::span(lengths)), 32, trial);
-    size_t best_size = output.size();
-    if (trial.size() + data_size < best_size) {
+    const auto data_size = plain_size - 4 * values.size();
+    EncodeDelta(std::as_bytes(std::span(lengths)), 32, output);
+    size_t best_size = plain_size;
+    if (output.size() + data_size < best_size) {
       best = DeltaLength;
-      best_size = trial.size() + data_size;
-      output.swap(trial);
+      best_size = output.size() + data_size;
     }
     for (size_t i = 0; i < lengths.size(); ++i) lengths[i] -= prefixes[i];
     EncodeDelta(std::as_bytes(std::span(prefixes)), 32, trial);
@@ -85,12 +88,17 @@ ValueEncoding EncodePageValues(Type type, std::span<const std::string_view> valu
     if (suffix_size < best_size) {
       best = DeltaBytes;
       best_size = suffix_size;
-      output.swap(trial);
-      output.insert(output.end(), suffix_lengths.begin(), suffix_lengths.end());
     }
-    // Both delta payload sizes are known from their length streams. Copy the
-    // selected string bytes once, directly after the winning page header.
-    if (best != Plain) {
+    // The length streams determine the winner before we copy any string data.
+    output.reserve(best_size);
+    if (best == Plain) {
+      output.clear();
+      for (auto value : values) AppendValue(type, value, output);
+    } else {
+      if (best == DeltaBytes) {
+        output.assign(trial.begin(), trial.end());
+        output.insert(output.end(), suffix_lengths.begin(), suffix_lengths.end());
+      }
       const size_t header = output.size();
       output.resize(best_size);
       auto* dst = output.data() + header;
@@ -102,29 +110,35 @@ ValueEncoding EncodePageValues(Type type, std::span<const std::string_view> valu
       }
     }
   }
+  size_t dictionary_bytes = 0;
   if (first_page) {
+    // Keys borrow the input. A losing dictionary needs no payload buffer.
     for (auto v : values) {
-      if (dictionary.try_emplace(v, dictionary.size()).second) AppendValue(type, v, dictionary_page);
-      if (dictionary_page.size() >= output.size()) break;
+      if (dictionary.try_emplace(v, dictionary.size()).second)
+        dictionary_bytes += v.size() + (type.has_byte_offsets() ? 4 : 0);
+      if (dictionary_bytes >= output.size()) {
+        dictionary.clear();
+        return best;
+      }
     }
-    if (dictionary_page.size() >= output.size()) {
-      dictionary.clear();
-      dictionary_page.clear();
-      return best;
-    }
-  }
-  if (dictionary.empty() ||
-      std::any_of(values.begin(), values.end(), [&](auto v) { return !dictionary.contains(v); }))
+  } else if (dictionary.empty() || std::ranges::any_of(values, [&](auto v) { return !dictionary.contains(v); })) {
     return best;
+  }
   EncodeIds(values, dictionary, trial);
-  if (trial.size() + dictionary_page.size() < output.size()) {
+  if (trial.size() + dictionary_bytes < output.size()) {
+    if (first_page) {
+      dictionary_page.reserve(dictionary_bytes);
+      uint32_t next_id = 0;
+      for (auto v : values) {
+        if (dictionary.find(v)->second != next_id) continue;
+        AppendValue(type, v, dictionary_page);
+        if (++next_id == dictionary.size()) break;
+      }
+    }
     output.swap(trial);
     return Dictionary;
   }
-  if (first_page) {
-    dictionary.clear();
-    dictionary_page.clear();
-  }
+  if (first_page) dictionary.clear();
   return best;
 }
 }  // namespace quixote::detail::parquet_write

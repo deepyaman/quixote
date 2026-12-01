@@ -472,4 +472,5 @@ def test_encoder_storage_fits_late_binary_groups(tmp_path):
     with make_runtime(cpu_threads=8, io_threads=2) as rt, qe.Session(rt, query_memory_limit="12 MiB") as s:
         s.from_arrow(source).sink_parquet(path, compression="zstd", row_group_rows=8, page_rows=8)
         assert pq.read_table(path).equals(pa.Table.from_batches([source]))
-        assert rt.stats()["peak_working_bytes"] <= 12 << 20
+        # Leave room for allocator and codec workspace differences across hosts.
+        assert rt.stats()["peak_working_bytes"] <= 11 << 20
