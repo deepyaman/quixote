@@ -504,7 +504,7 @@ def main() -> None:
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--memory-limit", default="2 GiB", help="Quixote runtime memory limit")
     parser.add_argument("--query-memory-limit", default="1 GiB", help="Working memory budget per query")
-    parser.add_argument("--spill-dir", type=Path, help="Directory for external sort runs")
+    parser.add_argument("--spill-dir", type=Path, help="Directory for temporary files")
     parser.add_argument("--max-spill-bytes", help="Maximum live spill size, e.g. 16 GiB")
     parser.add_argument("--build-dir", type=Path, default=None)
     parser.add_argument("--skip-hash-check", action="store_true")
