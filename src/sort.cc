@@ -198,7 +198,7 @@ struct ExternalSort {
   std::pmr::vector<StringColumnView> text_keys;
   std::optional<SpillFile> destination;
   std::optional<Batch> remainder;
-  size_t merge_count = 0, output_chunk_rows = 32768;
+  size_t merge_count = 0, run_position = 0, output_chunk_rows = 32768;
   uint64_t emitted = 0, input_offset = 0, largest_frame = 0;
   bool flush = false, final_merge = false;
 };
@@ -357,7 +357,7 @@ class SortState {
       const auto count = std::min(chunk, output_rows - position_);
       std::optional<Batch> batch;
       try {
-        batch.emplace(Materialize(count));
+        batch.emplace(Materialize(std::span(order_.rows).subspan(position_, count)));
       } catch (const EngineError& error) {
         // A wide imported column can fit in the row index but exceed the
         // working budget when copied into one output batch.
@@ -465,22 +465,22 @@ class SortState {
   }
 
   InvokeResult WriteRun(QueryState& query) {
+    auto& ext = *external_;
     const auto end = std::min<uint64_t>(order_.rows.size(), plan_->row_limit.value_or(UINT64_MAX));
-    if (position_ < end) {
+    if (ext.run_position < end) {
       size_t count = 0;
       uint64_t bytes = 0;
-      while (position_ + count < end && count < ExternalSort::max_frame_rows) {
-        const auto row = order_.rows[position_ + count];
+      while (ext.run_position + count < end && count < ExternalSort::max_frame_rows) {
+        const auto row = order_.rows[ext.run_position + count];
         const auto size = RowBytes(batches_[row.batch], row.row);
         if (count && bytes + size > FrameBudget()) break;
         bytes += size;
         ++count;
       }
-      auto batch = Materialize(count);
-      position_ += count;
+      auto batch = Materialize(std::span(order_.rows).subspan(ext.run_position, count));
+      ext.run_position += count;
       return WriteFrame(query, std::move(batch));
     }
-    auto& ext = *external_;
     ext.runs.push_back({std::move(*ext.destination), 0, {}});
     ext.destination.reset();
     ext.flush = false;
@@ -488,7 +488,7 @@ class SortState {
     order_ = RowOrder(resource_.get());
     std::pmr::vector<Batch>(resource_.get()).swap(batches_);
     std::pmr::vector<uint64_t>(resource_.get()).swap(batch_numbers_);
-    position_ = 0;
+    ext.run_position = 0;
     sorted_ = false;
     ScheduleMerge();
     return InvokeResult::Ready;
@@ -558,11 +558,18 @@ class SortState {
         std::push_heap(heap.begin(), end, later);
       }
       if (!order_.rows.empty()) {
-        auto batch = Materialize(order_.rows.size());
+        auto rows = std::span(order_.rows);
+        // Intermediate runs keep the whole candidate prefix. Only a final
+        // merge knows which ranks belong before the requested page.
+        if (ext.final_merge && ext.emitted < plan_->row_offset)
+          rows = rows.subspan(std::min<uint64_t>(rows.size(), plan_->row_offset - ext.emitted));
+        std::optional<Batch> batch;
+        if (!rows.empty()) batch.emplace(Materialize(rows));
         ext.emitted += order_.rows.size();
         order_.rows.clear();
         batches_.clear();
-        return ext.final_merge ? Publish(std::move(batch)) : WriteFrame(query, std::move(batch));
+        if (!batch) return InvokeResult::Ready;
+        return ext.final_merge ? Publish(std::move(*batch)) : WriteFrame(query, std::move(*batch));
       }
     }
     const auto level = runs.front().level + 1;
@@ -679,7 +686,8 @@ class SortState {
     }
   }
 
-  Batch Materialize(std::size_t count) {
+  Batch Materialize(std::span<const SortRow> rows) {
+    const auto count = rows.size();
     std::pmr::vector<Column> columns(resource_.get());
     for (std::size_t c = 0; c < plan_->schema.fields.size(); ++c) {
       const auto& field = plan_->schema.fields[c];
@@ -690,7 +698,7 @@ class SortState {
           for (const auto& batch : batches_) views.emplace_back(Columns(batch)[c]);
         }
         columns.push_back(MakeStrings(budget_, count, [&](size_t i) {
-          const auto& row = order_.rows[position_ + i];
+          const auto& row = rows[i];
           return views.empty() ? StringAt(Columns(batches_[row.batch])[c], row.row)
                                : views[row.batch].Get(row.row);
         }));
@@ -708,7 +716,7 @@ class SortState {
       }
       auto* valid = validity.data();
       for (std::size_t i = 0; i < count; ++i) {
-        const auto& row = order_.rows[position_ + i];
+        const auto& row = rows[i];
         const auto& source = Columns(batches_[row.batch])[c];
         if (!Valid(source, row.row)) continue;
         if (valid) valid[i / 8] |= std::byte(1 << (i % 8));

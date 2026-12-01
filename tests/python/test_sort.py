@@ -368,3 +368,19 @@ def test_offset_heap_fits_budget_that_cannot_hold_full_index():
         assert result["k"].to_pylist() == list(range(130571, 130471, -1))
         with pytest.raises(qe.ResourceLimitError):
             ordered.collect(memory_limit="1 MiB")
+
+
+@pytest.mark.parametrize("rows,offset", [(1300, 32), (128, 1900)])
+def test_offset_applies_after_merging_spilled_topk_runs(tmp_path, rows, offset):
+    # A 128 KiB grant admits at most 1024 indexed rows per run. Feed small
+    # batches so a run ends before the larger offset. Ties cross run boundaries.
+    n = 32768
+    keys = [(i * 19) % 31 for i in range(n)]
+    table = pa.table({"key": keys, "id": range(n)})
+    expected = sorted(range(n), key=keys.__getitem__)[offset:offset + rows]
+    with qe.Runtime(cpu_threads=1, spill_directory=tmp_path) as rt, qe.Session(rt) as session:
+        query = session.from_arrow(table.to_reader(max_chunksize=128)).sort("key").limit(rows, offset)
+        actual = pa.table(query.stream(memory_limit="128 KiB"))
+        assert actual["id"].to_pylist() == expected
+        assert rt.stats()["total_spilled_bytes"] > rt.stats()["peak_spilled_bytes"] > 0
+        assert rt.stats()["spilled_bytes"] == 0

@@ -3,6 +3,8 @@
 #include "string_ops.h"
 #include "vendor/arrow/bit_util.h"
 #include <algorithm>
+#include <charconv>
+#include <cstdlib>
 
 namespace quixote::detail {
 namespace {
@@ -119,6 +121,22 @@ double FloatMath(Op op, double x, int64_t digits, double factor) {
   if (op == Op::Floor) return std::floor(x);
   if (op == Op::Ceil) return std::ceil(x);
   if (!digits || !std::isfinite(x)) return std::round(x);
+  if (digits > 308) {
+    // Below 1e-323 the quantum is smaller than half a binary64 ulp everywhere.
+    // At this precision it also cannot change a magnitude of 1e-292 or larger.
+    if (digits > 323 || std::abs(x) >= 1e-292) return x;
+    // Multiplying by two smaller powers can round twice near a boundary.
+    // Request exactly the desired decimal places. An exact halfway value
+    // would be an odd multiple of 2^(-digits-1), outside this magnitude range.
+    char text[336];  // "0.", at most 323 digits, exponent and terminator.
+    auto end = std::to_chars(text, text + sizeof(text), std::abs(x),
+                             std::chars_format::fixed, static_cast<int>(digits)).ptr;
+    *end++ = 'e';
+    end = std::to_chars(end, text + sizeof(text), -digits).ptr;
+    *end = '\0';
+    // Parse the integer coefficient and exponent without a locale-specific decimal point.
+    return std::copysign(std::strtod(text + 2, nullptr), x);
+  }
   if (!std::isfinite(factor)) return digits > 0 ? x : 0.;
   if (digits < 0) return std::round(x / factor) * factor;
   const double scaled = x * factor;
@@ -170,8 +188,9 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
   const auto search = NativeByteSearch();
   const auto literals = expr.op == Op::Like ? LikeLiterals::Parse(expr.text) : LikeLiterals{};
   const auto literal_search = literals.first.empty() ? nullptr : NativeLiteralSearch();
-  const auto factor = expr.op == Op::Round && expr.type == Type::Float64
-                          ? std::pow(10., std::abs(expr.value)) : 1.;
+  double factor = 1.;
+  if (expr.op == Op::Round && expr.type == Type::Float64 && expr.value <= 308)
+    factor = std::pow(10., std::abs(expr.value));
   for (size_t j = 0; j < (selection ? selection->size() : count); ++j) {
     const auto row = selection ? (*selection)[j] : j;
     bool valid = Valid(left, row);

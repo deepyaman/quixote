@@ -238,3 +238,32 @@ def test_round_requires_signed_integer_digits():
     for bad in [True, False, 1.5, "1", 1 << 31, -(1 << 31) - 1]:
         with pytest.raises((TypeError, OverflowError)):
             qe.col("v").round(bad)
+
+
+@pytest.mark.parametrize("digits", [309, 314, 323])
+def test_round_subnormal_float64(digits):
+    import math
+
+    # Construct each input directly from decimal text, including subnormals.
+    small = max(float(f"1e-{digits + 1}"), math.ulp(0.0))
+    halfway = float(f"8e-{digits + 1}")
+    unit = float(f"1e-{digits}")
+    values = [small, -small, halfway, -halfway, 1.0, 1e308, float("inf"), float("-inf"), float("nan"), None]
+    with make_runtime() as rt, qe.Session(rt) as session:
+        query = session.from_arrow(pa.record_batch({"x": pa.array(values, pa.float64())}))
+        actual = pa.table(query.select(qe.col("x").round(digits)).collect())[0].to_pylist()
+    assert actual[:8] == [0.0, -0.0, unit, -unit, 1.0, 1e308, float("inf"), float("-inf")]
+    assert math.copysign(1.0, actual[1]) == -1.0
+    assert math.isnan(actual[8]) and actual[9] is None
+
+
+
+@pytest.mark.parametrize("digits,value,expected", [
+    (309, 1.6044497325619615e-294, 1.604449732561961e-294),
+    (314, 3.717224755468287e-299, 3.717224755468287e-299),
+    (323, 4.3052648789141413e-308, 4.305264878914141e-308),
+])
+def test_round_preserves_precision_near_float64_decimal_boundary(digits, value, expected):
+    with make_runtime() as rt, qe.Session(rt) as session:
+        q = session.from_arrow(pa.record_batch({"x": [value, -value]}))
+        assert pa.table(q.select(qe.col("x").round(digits)).collect())[0].to_pylist() == [expected, -expected]
