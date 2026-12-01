@@ -51,7 +51,7 @@ bool SetRowCursor::Select(const Batch& groups, SetKind kind, uint64_t memory_lim
   const auto totals = ColumnVector(Type::Int64, columns[width + 1]);
   // Bounding the combined size keeps every string and binary column within
   // its signed 32-bit offsets, even when the query budget is much larger.
-  const auto byte_limit = std::clamp<uint64_t>(memory_limit / 16, 1, std::numeric_limits<int32_t>::max());
+  const auto byte_limit = std::min<uint64_t>(SetBatchByteTarget(memory_limit), std::numeric_limits<int32_t>::max());
   uint64_t bytes = 0;
   while (row_ < groups.num_rows() && rows.size() < 4096 && bytes < byte_limit) {
     if (!remaining_) {

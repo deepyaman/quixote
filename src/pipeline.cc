@@ -23,21 +23,38 @@
 #include "quixote/error.h"
 
 namespace quixote::detail {
-size_t SetCountBatchRows(const GroupState& groups, size_t begin, size_t count) {
-  // Each key has its own Arrow offsets. Shorten the common prefix for each
-  // variable-width column before ReduceGroups allocates any of its buffers.
-  constexpr size_t limit = std::numeric_limits<int32_t>::max();
-  for (size_t c = 0; c < groups.plan.keys.size() && count > 1; ++c) {
-    if (!groups.plan.keys[c]->type.has_byte_offsets()) continue;
-    size_t bytes = 0;
-    for (size_t r = 0; r < count; ++r) {
-      const auto id = begin + r;
+size_t SetCountBatchRows(const GroupState& groups, size_t begin, size_t count, uint64_t byte_target) {
+  if (count <= 1) return count;
+  struct ByteKey { size_t column, bytes; };
+  std::pmr::vector<ByteKey> keys(groups.scratch.ids.get_allocator().resource());
+  uint64_t row_bytes = 0;
+  const auto& fields = groups.plan.schema.fields;
+  for (size_t c = 0; c < fields.size(); ++c) {
+    const auto type = fields[c].type;
+    if (type.has_byte_offsets()) {
+      keys.push_back({c, 0});
+      row_bytes += sizeof(int32_t);
+    } else {
+      row_bytes += (ValueBitWidth(type) + 7) / 8;
+    }
+    ++row_bytes;  // Conservative allowance for validity, including the two count columns.
+  }
+  // Each offsets buffer also has a final entry. Even when a single group
+  // exceeds the target, its independently valid columns can form one batch.
+  const auto end_offsets = keys.size() * sizeof(int32_t);
+  uint64_t remaining = byte_target - std::min<uint64_t>(byte_target, end_offsets);
+  count = std::min<uint64_t>(count, std::max<uint64_t>(1, remaining / row_bytes));
+  if (keys.empty() || count == 1) return count;
+  for (size_t r = 0; r < count; ++r) {
+    if (row_bytes > remaining) return r;
+    remaining -= row_bytes;
+    const auto id = begin + r;
+    for (auto& [c, bytes] : keys) {
       if (!groups.Valid(id)[c]) continue;
       const auto length = groups.strings.Get(groups.Key(id)[c]).size();
-      if (length > limit - bytes) {
-        count = r;
-        break;
-      }
+      if (length > remaining || length > std::numeric_limits<int32_t>::max() - bytes)
+        return std::max<size_t>(1, r);
+      remaining -= length;
       bytes += length;
     }
   }
@@ -1241,7 +1258,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
 
   size_t GroupBatchRows(const GroupState& groups, size_t begin, size_t end, size_t max_rows = 32768) const {
     const auto count = std::min(max_rows, end - begin);
-    return output_->set_count_keys_have_offsets ? SetCountBatchRows(groups, begin, count) : count;
+    if (!output_->set_counts) return count;
+    const auto publishers = parallel_output_ ? locals_.size() : 1;
+    return SetCountBatchRows(groups, begin, count, SetBatchByteTarget(budget_->state()->limit / publishers));
   }
 
   // Claim disjoint ranges of the finalized groups. OrderedBatches bounds
@@ -1950,8 +1969,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
   if (input->set_op && input->set_op->kind != SetKind::UnionAll) {
     auto counts = CountSetInputs(*input->set_op, input->schema);
     auto groups = Channel(), rows = Channel();
-    groups->set_count_keys_have_offsets = std::ranges::any_of(input->schema.fields,
-        [](const Field& field) { return field.type.has_byte_offsets(); });
+    groups->set_counts = true;
     AppendStages(stages, counts.input, counts.plan, groups, false, contexts, limit);
     stages.push_back({EmitSetRows(input->set_op->kind, input->schema, groups, rows), rows, begin});
     input = std::make_shared<Input>(input->schema, rows);

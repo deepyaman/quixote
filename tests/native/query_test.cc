@@ -1499,11 +1499,14 @@ void SetCountGroupOffsetLimits() {
   // remaining text group and 2047 binary groups in independent offset buffers.
   size_t start = 0;
   for (size_t expected : {2047, 2048, 1}) {
-    const auto rows = SetCountBatchRows(groups, start, groups.size() - start);
+    const auto rows = SetCountBatchRows(groups, start, groups.size() - start, uint64_t{4} << 30);
     CHECK(rows == expected);
     start += rows;
   }
   CHECK(start == groups.size());
+  // These rows have their payloads in different columns but share one budget.
+  CHECK(SetCountBatchRows(groups, 2047, 3, 2 << 20) == 1);
+  CHECK(SetCountBatchRows(groups, 2047, 3, (2 << 20) + 1024) == 2);
   const auto tail = ReduceGroups(budget, &resource, plan, groups, start - 1, 1);
   CHECK(!StringAt(Columns(tail)[0], 0) && StringAt(Columns(tail)[1], 0) == large);
 }
@@ -1559,7 +1562,8 @@ void SetOperationOffsetLimits() {
   GroupState wide_groups(&resource, wide_plan, &resource);
   KernelScratch scratch(&resource);
   AccumulateGroups(scratch, wide_plan, columns, 0, 2, {}, wide_groups);
-  CHECK(wide_groups.size() == 2 && SetCountBatchRows(wide_groups, 0, 2) == 2);
+  CHECK(wide_groups.size() == 2 && SetCountBatchRows(wide_groups, 0, 2, uint64_t{4} << 30) == 2);
+  CHECK(SetCountBatchRows(wide_groups, 0, 2, 4 << 20) == 1);
   const auto counts = FixtureBatch(count_schema, {{2}, {2}});
   wide.fields.insert(wide.fields.end(), count_schema.fields.begin(), count_schema.fields.end());
   columns.insert(columns.end(), Columns(counts).begin(), Columns(counts).end());

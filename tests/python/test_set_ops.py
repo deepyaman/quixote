@@ -152,6 +152,25 @@ def test_cancel_while_spilling(tmp_path):
         assert not list(tmp_path.iterdir())
 
 
+@pytest.mark.parametrize("spill", [False, True])
+def test_except_streams_interned_keys_within_budget(tmp_path, spill):
+    schema = pa.schema([("id", pa.int64()), ("text", pa.string())])
+    text = "x" * (64 << 10)
+    strings = pa.array([text] * 8)
+    batches = (pa.record_batch([range(start, start + 8), strings], schema)
+               for start in range(0, 2000, 8))
+    with make_runtime(cpu_threads=1, memory_limit="64 MiB", spill_directory=tmp_path if spill else None) as rt:
+        with qe.Session(rt, query_memory_limit="64 MiB") as s:
+            left = s.from_arrow(pa.RecordBatchReader.from_batches(schema, batches))
+            empty = s.from_arrow(pa.Table.from_batches([], schema=schema))
+            ids = []
+            with left.except_(empty).stream(max_contexts=1) as stream:
+                for batch in pa.RecordBatchReader.from_stream(stream):
+                    ids.extend(batch.column(0).to_pylist())
+                    assert batch.column(1).unique().to_pylist() == [text]
+            assert sorted(ids) == list(range(2000))
+
+
 def test_repetitions_across_batches_and_nested_plans():
     with make_runtime(cpu_threads=4) as rt, qe.Session(rt) as s:
         left = s.from_arrow(pa.record_batch({"v": ["long" * 1000] * 10003}))

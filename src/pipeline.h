@@ -15,7 +15,7 @@ struct SetPlan;
 struct SourceReplay;
 struct OutputState;
 struct SharedResult;
-size_t SetCountBatchRows(const GroupState& groups, size_t begin, size_t count);
+size_t SetCountBatchRows(const GroupState& groups, size_t begin, size_t count, uint64_t byte_target);
 struct Input {
   explicit Input(Table value) : schema(value.schema()), table(std::move(value)) {}
   explicit Input(std::shared_ptr<BatchSource> value) : schema(value->schema()), source(std::move(value)) {}
@@ -50,7 +50,7 @@ struct OutputState {
   // Fixed before execution; private sink storage is never handed to a caller.
   bool internal_sink = false;
   // Internal set counts materialize one group per distinct input row.
-  bool set_count_keys_have_offsets = false;
+  bool set_counts = false;
   // Set during planning, before any task can release a private output slot.
   uint64_t retained_rows = 0;
   std::optional<SinkProducerBound> producer_bound;

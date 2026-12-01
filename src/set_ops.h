@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include <algorithm>
 #include "shared_subplan.h"
 
 namespace quixote::detail {
+inline uint64_t SetBatchByteTarget(uint64_t memory_limit) {
+  return std::max<uint64_t>(1, memory_limit / 16);
+}
+
 JoinChild CountSetInputs(const SetPlan& plan, const Schema& schema);
 // Select the next output batch's gather indices. Returns true when groups is exhausted.
 class SetRowCursor {
