@@ -5,12 +5,14 @@
 #include "group_hash.h"
 #include "simd_filter.h"
 #include "kernels_ext.h"
+#include "spill.h"
 #include "swiss_table.h"
 #include "utf8.h"
 #include "vendor/arrow/bit_util.h"
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <deque>
 #include <numeric>
 
 namespace quixote::detail {
@@ -83,6 +85,23 @@ uint64_t Mix(uint64_t word) {
   word ^= word >> 27;
   word *= UINT64_C(0x94d049bb133111eb);
   return word ^ (word >> 31);
+}
+
+uint64_t JoinHash(const Batch& batch, const std::vector<size_t>& keys, uint32_t row, uint8_t& valid) {
+  uint64_t hash = 0;
+  valid = true;
+  for (auto key : keys) {
+    const auto& col = Columns(batch)[key];
+    if (!Valid(col, row)) { valid = false; break; }
+    const auto type = batch.schema().fields[key].type;
+    const UInt128 value = type.has_byte_offsets()
+        ? std::hash<std::string_view>{}(*StringAt(col, row))
+        : static_cast<UInt128>(KeyValue(type, col, row));
+    hash = Mix(hash + UINT64_C(0x9e3779b97f4a7c15) + static_cast<uint64_t>(value));
+    if (type.id() == TypeId::Decimal128)
+      hash = Mix(hash + static_cast<uint64_t>(value >> 64));
+  }
+  return hash;
 }
 
 struct IntegerLanes {
@@ -844,19 +863,7 @@ class BuildStore {
     const auto& batch = input.input;
     const auto start = input.start;
     for (uint32_t i = 0; i < count; ++i) {
-      uint64_t hash = 0;
-      s.valid[i] = true;
-      for (auto key : input.keys) {
-        const auto& col = Columns(batch)[key];
-        if (!Valid(col, start + i)) { s.valid[i] = false; break; }
-        const auto type = batch.schema().fields[key].type;
-        const UInt128 value = type.has_byte_offsets()
-            ? std::hash<std::string_view>{}(*StringAt(col, start + i))
-            : static_cast<UInt128>(KeyValue(type, col, start + i));
-        hash = Mix(hash + UINT64_C(0x9e3779b97f4a7c15) + static_cast<uint64_t>(value));
-        if (type.id() == TypeId::Decimal128)
-          hash = Mix(hash + static_cast<uint64_t>(value >> 64));
-      }
+      const auto hash = JoinHash(batch, input.keys, start + i, s.valid[i]);
       s.hashes[i] = static_cast<uint32_t>(hash);
     }
     index_.early_filter(count, s.hashes.data(), s.matches.data(), s.slots.data());
@@ -885,6 +892,400 @@ struct ProbeContext {
   uint64_t ordinal = 0;
   uint32_t begin = 0, count = 0, lane = 0, probed = 0, next = missing;
   bool matched = false;
+};
+
+// One frame fits both gather and decode scratch. A partition that still exceeds
+// the budget is joined in build chunks. Probe matches survive chunk boundaries
+// in a sequential side file, so a hot key never needs an unbounded bitmap.
+class GraceJoin {
+  static constexpr size_t kPartitions = 16;
+  struct Partition {
+    std::optional<SpillFile> build, probe;
+    uint64_t build_rows = 0;
+    std::optional<uint64_t> first_hash;
+    bool different_hashes = false, null_keys = false;
+    uint8_t depth = 0;
+  };
+ public:
+  GraceJoin(const JoinPlan& plan, const std::shared_ptr<QueryBudget>& budget, BudgetResource* r)
+      : plan_(plan), budget_(budget), r_(r), staged_(r), parts_(r), left_hits_(r), right_hits_(r) {}
+
+  bool spilled() const { return spilled_; }
+  // Return no result once the ordinary build finalization can open the gate.
+  std::optional<InvokeResult> BuildInput(QueryState& q, size_t index, OutputState& right,
+                                         BuildStore& store, Lookup& lookup) {
+    if (io_) return InvokeResult::Waiting;
+    if (!staged_.empty() && (spilled_ || build_eof_)) {
+      if (spilled_) return WriteInput(q, index, true);
+      store.Append(staged_.front(), lookup, q);
+      staged_.pop_front();
+      return InvokeResult::Ready;
+    }
+    if (build_eof_) return {};
+    std::optional<Batch> batch;
+    {
+      std::lock_guard lock(right.mutex);
+      batch.swap(right.batch);
+      if (!batch && !right.finished) return InvokeResult::Waiting;
+    }
+    if (batch && batch->num_rows()) {
+      staged_.push_back(*batch);
+      if (!spilled_) {
+        // Include space for retained foreign keys, duplicate chains and index
+        // growth. Keep room for upstream scan buffers and probe output.
+        index_bytes_ += batch->num_rows() * index_row_bytes_;
+        for (auto key : plan_.right_keys) {
+          const auto& col = Columns(*batch)[key];
+          if (batch->schema().fields[key].type.has_byte_offsets() && !col.values.ChargedTo(*budget_))
+            index_bytes_ += StringOffset(col.offsets, col.offset + batch->num_rows()) -
+                            StringOffset(col.offsets, col.offset) + 4 * batch->num_rows();
+        }
+        spilled_ = Pressure(index_bytes_);
+        if (spilled_) AddPartitions(0);
+      }
+    } else if (!batch) build_eof_ = true;
+    q.Wake();
+    return InvokeResult::Ready;
+  }
+
+  InvokeResult Probe(QueryState& q, size_t index, OutputState& left, OutputState& out, ProbeContext& p) {
+    if (io_) return InvokeResult::Waiting;
+    if (p.pending) {
+      {
+        std::lock_guard lock(out.mutex);
+        if (out.batch) return InvokeResult::OutputBlocked;
+        out.batch.swap(p.pending);
+        out.Notify();
+      }
+      q.Wake();
+      return InvokeResult::Ready;
+    }
+    if (!probe_eof_) {
+      if (!staged_.empty()) return WriteInput(q, index, false);
+      std::optional<Batch> batch;
+      {
+        std::lock_guard lock(left.mutex);
+        batch.swap(left.batch);
+        if (!batch && !left.finished) return InvokeResult::Waiting;
+      }
+      if (!batch) probe_eof_ = true;
+      else if (batch->num_rows()) staged_.push_back(*batch);
+      q.Wake();
+      return InvokeResult::Ready;
+    }
+    if (split_) return SplitStep(q, index);
+    if (parts_.empty()) {
+      {
+        std::lock_guard lock(out.mutex);
+        out.finished = true;
+        out.Notify();
+      }
+      q.Wake();
+      return InvokeResult::Finished;
+    }
+    auto& part = parts_.back();
+    if (part.null_keys) return EmitNullKeys(q, index, part, p);
+    if (!chunk_ && part.depth < 3 && part.different_hashes &&
+        Pressure(part.build_rows * index_row_bytes_ + part.build->size())) {
+      split_.emplace(std::move(part));
+      parts_.pop_back();
+      AddPartitions(split_->depth + 1);
+      return InvokeResult::Ready;
+    }
+    if (!chunk_ready_) return BuildChunk(q, index, part, p);
+    if (p.left) return ProbeFrame(q, index, p);
+    if (!probe_done_ && part.probe) {
+      return IO(q, index, [&] {
+        p.left = probe_reader_.Next(*part.probe, plan_.left.plan->schema, budget_);
+        if (!p.left) { probe_done_ = true; return; }
+        // A single duplicate chain can repeat a wide payload thousands of times.
+        const auto width = build_width_ + MaxRowBytes(*p.left) + sizeof(Pair);
+        max_pairs_ = std::clamp<uint64_t>(budget_->state()->limit / 16 / width, 1, kPairs);
+        left_hits_.assign(p.left->num_rows(), std::byte{});
+        if (previous_hits_) previous_hits_->Read(hit_offset_, left_hits_);
+        hit_offset_ += left_hits_.size();
+        p.begin = p.count = p.lane = 0;
+      });
+    }
+    if (tail_ < right_hits_.size()) {
+      p.pending = chunk_->GatherUnmatched(budget_, right_hits_, tail_, p.selection);
+      return InvokeResult::Ready;
+    }
+    chunk_.reset();
+    chunk_ready_ = probe_done_ = false;
+    tail_ = hit_offset_ = 0;
+    probe_reader_ = {};
+    previous_hits_.reset();
+    if (next_hits_) {
+      previous_hits_.emplace(std::move(*next_hits_));
+      next_hits_.reset();
+    }
+    if (!part.build_rows) {
+      part.probe.reset();
+      build_reader_ = {};
+      parts_.pop_back();
+    }
+    return InvokeResult::Ready;
+  }
+
+ private:
+  void AddPartitions(uint8_t depth) {
+    partition_base_ = parts_.size();
+    parts_.resize(partition_base_ + kPartitions + 1);
+    for (auto& part : std::span(parts_).subspan(partition_base_)) part.depth = depth;
+    parts_[partition_base_].null_keys = true;
+  }
+
+  InvokeResult EmitNullKeys(QueryState& q, size_t index, Partition& part, ProbeContext& p) {
+    if (!part.probe && !part.build) {
+      parts_.pop_back();
+      return InvokeResult::Ready;
+    }
+    const bool build = !part.probe;
+    return IO(q, index, [this, &part, &p, build] {
+      auto& file = build ? part.build : part.probe;
+      auto& reader = build ? build_reader_ : probe_reader_;
+      const auto& input = (build ? plan_.right : plan_.left).plan->schema;
+      auto batch = reader.Next(*file, input, budget_);
+      if (!batch) {
+        file.reset();
+        reader = {};
+        return;
+      }
+      const size_t nleft = plan_.left.plan->schema.fields.size();
+      std::pmr::vector<Column> columns(r_);
+      for (size_t out = 0; out < plan_.schema.fields.size(); ++out) {
+        const auto source = plan_.output_columns.empty() ? out : plan_.output_columns[out];
+        if ((source >= nleft) == build) columns.push_back(Columns(*batch)[build ? source - nleft : source]);
+        else columns.push_back(NullColumn(budget_, plan_.schema.fields[out].type, batch->num_rows()));
+      }
+      p.pending = MakeSinkBatch(budget_, plan_.schema, batch->num_rows(), columns);
+    });
+  }
+
+  // Split only partitions with distinct hashes. Equal hashes, including a
+  // dominant key isolated by an earlier split, go straight to chunked probing.
+  InvokeResult SplitStep(QueryState& q, size_t index) {
+    if (!staged_.empty()) return WriteInput(q, index, splitting_build_);
+    if (!split_->build && !split_->probe) {
+      split_.reset();
+      return InvokeResult::Ready;
+    }
+    splitting_build_ = split_->build.has_value();
+    return IO(q, index, [this] {
+      auto& file = splitting_build_ ? split_->build : split_->probe;
+      const auto& schema = (splitting_build_ ? plan_.right : plan_.left).plan->schema;
+      if (auto batch = split_reader_.Next(*file, schema, budget_)) staged_.push_back(*batch);
+      else {
+        file.reset();
+        split_reader_ = {};
+      }
+    });
+  }
+
+  bool Pressure(uint64_t estimate) const {
+    const auto& state = *budget_->state();
+    std::lock_guard lock(state.ledger->mutex);
+    return state.used >= state.limit / 2 || estimate >= (state.limit - state.used) / 2;
+  }
+
+  template<class Work> InvokeResult IO(QueryState& q, size_t index, Work work) {
+    io_ = true;
+    q.StartIO(index, [this, &q, work = std::move(work)]() mutable {
+      work();
+      io_ = false;
+      q.Wake();
+    });
+    return InvokeResult::Ready;
+  }
+
+  InvokeResult WriteInput(QueryState& q, size_t index, bool build) {
+    const Batch batch = staged_.front();
+    const auto& keys = build ? plan_.right_keys : plan_.left_keys;
+    // Include varlen payload bytes when bounding the input to a gather.
+    const uint64_t first = input_offset_;
+    const uint64_t frame_bytes = std::min<uint64_t>(1 << 20, budget_->state()->limit / 32);
+    auto n = std::min<uint64_t>(32768, batch.num_rows() - first);
+    for (;;) {
+      uint64_t bytes = n * (sizeof(uint32_t) + 1);
+      for (size_t c = 0; c < Columns(batch).size(); ++c) {
+        auto type = batch.schema().fields[c].type;
+        const auto& col = Columns(batch)[c];
+        if (type.has_byte_offsets()) {
+          const auto row = col.offset + first;
+          bytes += n * 5 + StringOffset(col.offsets, row + n) - StringOffset(col.offsets, row);
+        } else bytes += n * (1 + ValueBitWidth(type) / 8);
+      }
+      if (n <= 1 || bytes <= frame_bytes) break;
+      n /= 2;
+    }
+    // Slice first so row indices remain representable for large imported batches.
+    std::pmr::vector<Column> columns(Columns(batch).begin(), Columns(batch).end(), r_);
+    for (auto& col : columns) col.offset += first;
+    auto slice = MakeSinkBatch(budget_, batch.schema(), n, columns);
+    input_offset_ += n;
+    if (input_offset_ == batch.num_rows()) {
+      staged_.pop_front();
+      input_offset_ = 0;
+    }
+    std::pmr::vector<std::pmr::vector<uint32_t>> rows(r_);
+    rows.resize(kPartitions + 1);
+    for (uint32_t i = 0; i < n; ++i) {
+      uint8_t valid;
+      auto hash = JoinHash(slice, keys, i, valid);
+      if (valid) {
+        const auto depth = parts_.back().depth;
+        const auto bucket = (depth ? Mix(hash + depth) : hash) % kPartitions;
+        rows[bucket].push_back(i);
+        if (build) {
+          auto& part = parts_[partition_base_ + kPartitions - bucket];
+          if (!part.first_hash) part.first_hash = hash;
+          else if (*part.first_hash != hash) part.different_hashes = true;
+        }
+      }
+      else if (build ? KeepUnmatchedRight(plan_.type) :
+               KeepUnmatchedLeft(plan_.type) || plan_.type == JoinType::LeftAnti)
+        rows[kPartitions].push_back(i);
+    }
+    return IO(q, index, [this, slice, build, rows = std::move(rows), &q] {
+      std::pmr::vector<Column> gathered(r_);
+      for (size_t i = 0; i < rows.size(); ++i) {
+        if (q.IsTerminal()) return;
+        if (rows[i].empty()) continue;
+        auto& part = parts_[partition_base_ + kPartitions - i];
+        auto& file = build ? part.build : part.probe;
+        if (!file) file.emplace(r_->ledger());
+        if (rows[i].size() == slice.num_rows()) SpillWriter::Write(*file, slice, budget_);
+        else {
+          gathered.clear();
+          for (size_t c = 0; c < Columns(slice).size(); ++c)
+            gathered.push_back(GatherColumn(budget_, slice.schema().fields[c], Columns(slice)[c], rows[i], true));
+          SpillWriter::Write(*file, MakeSinkBatch(budget_, slice.schema(), rows[i].size(), gathered), budget_);
+        }
+        if (build) part.build_rows += rows[i].size();
+      }
+    });
+  }
+
+  static uint64_t MaxRowBytes(const Batch& batch) {
+    uint64_t width = 0;
+    for (size_t c = 0; c < Columns(batch).size(); ++c) {
+      const auto type = batch.schema().fields[c].type;
+      if (type.has_byte_offsets()) {
+        const auto& col = Columns(batch)[c];
+        int32_t largest = 0;
+        for (uint64_t i = col.offset; i < col.offset + batch.num_rows(); ++i)
+          largest = std::max(largest, StringOffset(col.offsets, i + 1) - StringOffset(col.offsets, i));
+        width += 5 + uint64_t(largest);
+      } else width += 1 + (ValueBitWidth(type) + 7) / 8;
+    }
+    return width;
+  }
+
+  InvokeResult BuildChunk(QueryState& q, size_t index, Partition& part, ProbeContext& p) {
+    if (!chunk_) {
+      part.different_hashes = false;  // Subsequent chunks share one probe match history.
+      chunk_.emplace(plan_, r_);
+      build_width_ = 0;
+    }
+    if (frame_) {
+      build_width_ = std::max(build_width_, MaxRowBytes(*frame_));
+      chunk_->Append(*frame_, p.lookup, q);
+      part.build_rows -= frame_->num_rows();
+      chunk_rows_ += frame_->num_rows();
+      frame_.reset();
+    }
+    if (part.build_rows && (!chunk_rows_ || !Pressure(chunk_rows_ * index_row_bytes_))) {
+      return IO(q, index, [&] {
+        frame_ = build_reader_.Next(*part.build, plan_.right.plan->schema, budget_);
+        if (!frame_) throw EngineError(ErrorCode::IO, "missing join build frame");
+      });
+    }
+    if (!part.build_rows) part.build.reset();
+    const auto count = chunk_->Prepare(1, nullptr, q);
+    for (size_t i = 0; i < count && !q.IsTerminal(); ++i) chunk_->Build(i, p.lookup, q);
+    if (KeepUnmatchedRight(plan_.type)) right_hits_.assign(chunk_->row_count(), false);
+    if (part.build_rows && (KeepUnmatchedLeft(plan_.type) || LeftOnly(plan_.type)))
+      next_hits_.emplace(r_->ledger());
+    chunk_rows_ = 0;
+    chunk_ready_ = true;
+    return InvokeResult::Ready;
+  }
+
+  InvokeResult ProbeFrame(QueryState& q, size_t index, ProbeContext& p) {
+    if (p.lane == p.count) {
+      p.begin += p.count;
+      if (p.begin == p.left->num_rows()) {
+        // Outer and membership decisions are final only after the last chunk.
+        if (!parts_.back().build_rows && (KeepUnmatchedLeft(plan_.type) || LeftOnly(plan_.type))) {
+          p.result.clear();
+          for (uint32_t i = 0; i < left_hits_.size(); ++i)
+            if ((left_hits_[i] != std::byte{}) == (plan_.type == JoinType::LeftSemi))
+              p.result.push_back({i, missing});
+          if (!p.result.empty()) p.pending = chunk_->Gather(budget_, *r_, plan_.schema, *p.left, p.result);
+        }
+        p.left.reset();
+        if (next_hits_) return IO(q, index, [this] { next_hits_->Append(left_hits_); });
+        return InvokeResult::Ready;
+      }
+      p.count = std::min<uint64_t>(kLookup, p.left->num_rows() - p.begin);
+      p.lane = 0;
+      chunk_->Probe(*p.left, p.begin, p.count, p.lookup);
+      p.next = p.lookup.groups[0];
+    }
+    p.candidates.clear();
+    while (p.lane < p.count && p.candidates.size() < max_pairs_) {
+      auto row = p.begin + p.lane;
+      if (p.next != missing && LeftOnly(plan_.type) && (!plan_.filter || left_hits_[row] != std::byte{})) {
+        left_hits_[row] = std::byte{1};
+        p.next = missing;
+      }
+      if (p.next != missing) {
+        p.candidates.push_back({row, p.next});
+        p.next = chunk_->Next(p.next);
+      }
+      if (p.next == missing && ++p.lane < p.count) p.next = p.lookup.groups[p.lane];
+    }
+    if (p.candidates.empty()) return InvokeResult::Ready;
+    std::span<const Pair> pairs = p.candidates;
+    if (plan_.filter) {
+      auto batch = chunk_->Gather(budget_, *r_, plan_.combined, *p.left, pairs);
+      auto selected = SelectRows(p.scratch, *plan_.filter, Columns(batch), 0, pairs.size(), p.selection);
+      p.result.clear();
+      for (auto i : selected) p.result.push_back(pairs[i]);
+      pairs = p.result;
+    }
+    for (auto pair : pairs) {
+      left_hits_[pair.left] = std::byte{1};
+      if (!right_hits_.empty()) right_hits_[pair.right] = true;
+    }
+    if (!pairs.empty() && !LeftOnly(plan_.type))
+      p.pending = chunk_->Gather(budget_, *r_, plan_.schema, *p.left, pairs);
+    return InvokeResult::Ready;
+  }
+
+  const JoinPlan& plan_;
+  std::shared_ptr<QueryBudget> budget_;
+  BudgetResource* r_;
+  std::pmr::deque<Batch> staged_;
+  static constexpr size_t index_row_bytes_ = 56;
+  uint64_t index_bytes_ = 0, input_offset_ = 0, chunk_rows_ = 0, hit_offset_ = 0;
+  bool spilled_ = false, build_eof_ = false, probe_eof_ = false;
+  uint64_t build_width_ = 0, max_pairs_ = kPairs;
+  bool chunk_ready_ = false, probe_done_ = false;
+  std::atomic<bool> io_{false};
+  // Pop in bucket order. At most one fan-out per recursion level is live.
+  std::pmr::vector<Partition> parts_;
+  std::optional<Partition> split_;
+  SpillReader split_reader_;
+  bool splitting_build_ = true;
+  size_t partition_base_ = 0, tail_ = 0;
+  std::optional<BuildStore> chunk_;
+  std::optional<Batch> frame_;
+  SpillReader build_reader_, probe_reader_;
+  std::pmr::vector<std::byte> left_hits_;
+  std::pmr::vector<bool> right_hits_;
+  std::optional<SpillFile> previous_hits_, next_hits_;
 };
 
 class JoinState {
@@ -1021,6 +1422,7 @@ class JoinState {
   }
 
  private:
+  friend class SpillableJoinState;
   // Called with mutex_ held after all probe output has been published.
   InvokeResult FinishProbe(QueryState& query, ProbeContext& local, OutputState& output) {
     std::lock_guard lock(output.mutex);
@@ -1160,6 +1562,43 @@ class JoinState {
   uint32_t position_ = 0;
   uint64_t assigned_ = 0, publish_ = 0;
 };
+
+class SpillableJoinState final : public JoinState {
+ public:
+  SpillableJoinState(const std::shared_ptr<BudgetResource>& r, const std::shared_ptr<QueryBudget>& budget,
+                     const JoinPlan& plan, size_t contexts)
+      : JoinState(r, budget, plan, contexts), grace_(plan, budget, r.get()) {}
+
+  InvokeResult Invoke(QueryState& query, size_t index, OutputState& left, OutputState& right,
+                      OutputState& output, std::atomic<bool>& built, JoinFilters* filters) {
+    if (in_memory_) return JoinState::Invoke(query, index, left, right, output, built, filters);
+    std::unique_lock lock(mutex_, std::try_to_lock);
+    if (!lock) return InvokeResult::Waiting;
+    if (in_memory_) return InvokeResult::Ready;
+    if (built) return grace_.Probe(query, index, left, output, Local(0));
+    if (auto step = grace_.BuildInput(query, index, right, store_, Local(0).lookup)) return *step;
+    if (grace_.spilled()) {
+      // Bound Parquet probe scans dereference every binding when the gate
+      // opens. Keep an observed covering range, or admit all keys for replay.
+      if (filters && (!filters->probe_gate || !*filters->probe_gate)) {
+        auto all = std::allocate_shared<RuntimeFilter>(ResourceAllocator<RuntimeFilter>(resource_),
+            INT64_MIN, INT64_MAX, 0, 0, resource_.get());
+        for (auto& binding : filters->keys) binding.filter = all;
+      }
+      built = true;
+      if (filters && filters->probe_gate) *filters->probe_gate = true;
+    } else {
+      received_build_batch_ = true;
+      in_memory_ = true;
+    }
+    query.Wake();
+    return InvokeResult::Ready;
+  }
+
+ private:
+  GraceJoin grace_;
+  std::atomic<bool> in_memory_{false};
+};
 }  // namespace
 
 std::shared_ptr<const JoinPlan> BindJoin(JoinChild left, JoinChild right,
@@ -1199,13 +1638,23 @@ std::shared_ptr<const JoinPlan> BindJoin(JoinChild left, JoinChild right,
 Invocation MakeJoinPipeline(std::shared_ptr<const JoinPlan> plan, std::shared_ptr<OutputState> left,
     std::shared_ptr<OutputState> right, std::shared_ptr<OutputState> output,
     std::shared_ptr<std::atomic<bool>> built, std::size_t contexts, std::shared_ptr<JoinFilters> filters) {
-  struct Lazy { std::once_flag init; std::shared_ptr<JoinState> state; };
+  struct Lazy {
+    std::once_flag init;
+    std::shared_ptr<JoinState> state;
+    std::shared_ptr<SpillableJoinState> spill;
+  };
   return [=, lazy = std::make_shared<Lazy>()](QueryState& query, std::size_t index) {
     std::call_once(lazy->init, [&] {
       auto r = std::make_shared<BudgetResource>(query.budget());
+      if (r->ledger()->spill && !plan->right_keys.empty()) {
+        lazy->spill = std::allocate_shared<SpillableJoinState>(ResourceAllocator<SpillableJoinState>(r),
+            r, query.budget(), *plan, contexts);
+        return;
+      }
       lazy->state = std::allocate_shared<JoinState>(ResourceAllocator<JoinState>(r),
           r, query.budget(), *plan, contexts);
     });
+    if (lazy->spill) return lazy->spill->Invoke(query, index, *left, *right, *output, *built, filters.get());
     return lazy->state->Invoke(query, index, *left, *right, *output, *built, filters.get());
   };
 }

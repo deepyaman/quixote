@@ -607,3 +607,180 @@ def test_membership_probe_projects_sliced_nullable_payload(how):
         got = pa.table(joined.select("flag", "payload").collect()).to_pylist()
         assert got == [{"flag": r["flag"], "payload": r["payload"]} for r in batch.to_pylist()
                        if (r["k"] in matches) == (how == "semi")]
+
+
+@pytest.mark.parametrize("workers", [1, 8])
+@pytest.mark.parametrize("how", ["inner", "left", "right", "full", "semi", "anti"])
+@pytest.mark.parametrize("residual", [False, True])
+def test_partitioned_join_matches_duckdb(tmp_path, workers, how, residual):
+    duckdb = pytest.importorskip("duckdb")
+
+    # One key spans multiple build chunks. The probe has matches in its first
+    # and last chunks, an all-false residual, an absent key and a null key.
+    n = 64000
+    build = pa.table({"k": ["hot"] * n + [None, "cold"], "b": [b"x"] * (n + 2),
+                      "v": range(n + 2)})
+    probe = pa.table({"k": ["hot", "hot", "hot", None, "absent", "cold"],
+                      "b": [b"x"] * 5 + [b"y"], "u": [0, n - 1, n, 1, 2, 0]})
+    with duckdb.connect(config={"threads": 1}) as db:
+        db.register("p", probe)
+        db.register("r", build)
+        cols = "u" if how in ("semi", "anti") else "u, v"
+        cond = " AND u = v" if residual else ""
+        expected = db.sql(f"SELECT {cols} FROM p {how} JOIN r ON p.k=r.k AND p.b=r.b{cond} "
+                          f"ORDER BY {cols}").to_arrow_table()
+
+    for directory, limit in [(None, "64 MiB"), (tmp_path.resolve(), "4 MiB")]:
+        with make_runtime(cpu_threads=workers, spill_directory=directory) as rt, qe.Session(rt) as s:
+            q = s.from_arrow(probe).join(s.from_arrow(build), on=["k", "b"], how=how,
+                                         filter=qe.col("u") == qe.col("v") if residual else None)
+            out = pa.table(q.select(*expected.column_names).stream(memory_limit=limit))
+            assert out.sort_by([(c, "ascending") for c in expected.column_names]).equals(expected)
+            if directory:
+                stats = rt.stats()
+                assert stats["peak_working_bytes"] <= 4 << 20
+                assert stats["total_spilled_bytes"] >= stats["peak_spilled_bytes"] > 0
+                assert stats["spilled_bytes"] == 0
+                assert list(directory.iterdir()) == []
+
+
+def spill_key_cases():
+    from datetime import UTC, date, datetime
+    from decimal import Decimal
+
+    return {
+        "bool": (pa.bool_(), True, False),
+        "int32": (pa.int32(), -8, 4),
+        "int64": (pa.int64(), 2**54, -2**54),
+        "double": (pa.float64(), float("nan"), -0.0),
+        "date": (pa.date32(), date(1960, 1, 2), date(2001, 2, 3)),
+        "timestamp": (pa.timestamp("us"), datetime(1960, 1, 2), datetime(2001, 2, 3)),
+        "utc": (pa.timestamp("us", tz="UTC"), datetime(1960, 1, 2, tzinfo=UTC),
+                datetime(2001, 2, 3, tzinfo=UTC)),
+        "decimal": (pa.decimal128(27, 2), Decimal("-123456789012345678901.23"), Decimal("1.23")),
+        "utf8": (pa.string(), "雪", ""),
+        "binary": (pa.binary(), b"\x00\xff", b""),
+    }
+
+
+def test_spilled_composite_key_types(tmp_path):
+    cases = spill_key_cases()
+    keys = list(cases)
+    probe = pa.table({k: pa.array([0.0 if k == "double" else a, None], t) for k, (t, a, _) in cases.items()})
+    batch = pa.record_batch({k: pa.array([b if k == "double" else a] * 1024, t)
+                             for k, (t, a, b) in cases.items()})
+    build = pa.Table.from_batches([batch] * 64)
+    with make_runtime(cpu_threads=8, spill_directory=tmp_path.resolve()) as rt, qe.Session(rt) as s:
+        count = s.from_arrow(probe).join(s.from_arrow(build), on=keys).select(qe.count_rows())
+        assert pa.table(count.collect(memory_limit="8 MiB"))[0][0].as_py() == build.num_rows
+        assert rt.stats()["total_spilled_bytes"] > 0
+        assert rt.stats()["spilled_bytes"] == 0
+
+
+def test_join_spill_quota_and_small_build(tmp_path):
+    data = pa.table({"k": range(100_000)})
+    with make_runtime(cpu_threads=1, spill_directory=tmp_path.resolve(), max_spill_bytes="4 KiB") as rt, qe.Session(rt) as s:
+        left = s.from_arrow(pa.record_batch({"k": range(10)}))
+        assert left.join(left, on="k").collect().num_rows == 10
+        assert left.join(left.limit(0), on="k", how="full").collect().num_rows == 10
+        assert rt.stats()["total_spilled_bytes"] == 0
+        with pytest.raises(qe.ResourceLimitError, match="spill"):
+            next(left.join(s.from_arrow(data), on="k").stream(memory_limit="2 MiB"))
+        assert rt.stats()["spilled_bytes"] == 0
+        assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("phase", ["build", "probe", "output"])
+def test_cancel_spilled_join(tmp_path, phase):
+    import threading
+
+    entered, release = threading.Event(), threading.Event()
+    batch = pa.record_batch({"k": range(4096)})
+    data = pa.Table.from_batches([batch] * 64)
+    with make_runtime(cpu_threads=8, io_threads=2, spill_directory=tmp_path.resolve()) as rt, qe.Session(rt) as s:
+        def batches():
+            for _ in range(64):
+                yield batch
+                if rt.stats()["spilled_bytes"]:
+                    entered.set()
+                    assert release.wait(15)
+                    return
+
+        source = pa.RecordBatchReader.from_batches(batch.schema, batches())
+        left = s.from_arrow(source if phase == "probe" else data)
+        right = s.from_arrow(source if phase == "build" else data)
+        with left.join(right, "k").stream(memory_limit="8 MiB") as stream:
+            try:
+                if phase == "output":
+                    assert next(stream).num_rows > 0
+                else:
+                    assert entered.wait(15)
+                assert rt.stats()["spilled_bytes"] > 0
+                s.cancel()
+            finally:
+                release.set()
+            with pytest.raises(qe.CancelledError):
+                next(stream)
+        assert rt.stats()["spilled_bytes"] == 0
+        assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("how", ["inner", "semi"])
+def test_spilled_join_with_parquet_probe(tmp_path, how):
+    import os
+    import pyarrow.parquet as pq
+
+    if not os.environ.get("QUIXOTE_TEST_PARQUET"):
+        pytest.skip("Parquet component")
+
+    path = tmp_path / "probe.parquet"
+    keys = [None, 11, 201, 299_999, 300_000]
+    pq.write_table(pa.table({"k": keys}), path, compression="NONE")
+    directory = tmp_path.resolve() / "spill"
+    with make_runtime(cpu_threads=2, spill_directory=directory) as rt, qe.Session(rt) as s:
+        build = s.from_arrow(pa.record_batch({"k": range(300_000)}))
+        query = s.scan_parquet(path).join(build, on="k", how=how).select("k")
+        result = pa.table(query.stream(memory_limit="3 MiB"))
+        assert sorted(result["k"].to_pylist()) == [11, 201, 299_999]
+        assert rt.stats()["peak_spilled_bytes"] > 0 and rt.stats()["spilled_bytes"] == 0
+        assert list(directory.iterdir()) == []
+
+
+@pytest.mark.parametrize("kind", ["bool", "int32", "int64", "double", "date", "timestamp",
+                                  "utc", "decimal", "utf8", "binary"])
+def test_spilled_single_key_against_duckdb(tmp_path, kind):
+    duckdb = pytest.importorskip("duckdb")
+    dtype, a, b = spill_key_cases()[kind]
+    n = 75_000
+    build = pa.record_batch({"k": pa.array([a, b, None] * (n // 3), dtype), "v": range(n)})
+    probe = pa.record_batch({"k": pa.array([a, 0.0 if kind == "double" else b, None], dtype),
+                             "u": [n - 3, 1, 2]})
+    with duckdb.connect(config={"threads": 1}) as db:
+        db.register("p", probe)
+        db.register("r", build)
+        expected = db.sql("SELECT u,v FROM p FULL JOIN r ON p.k=r.k AND u=v ORDER BY u,v").to_arrow_table()
+    with make_runtime(cpu_threads=2, spill_directory=tmp_path.resolve()) as rt, qe.Session(rt) as s:
+        joined = s.from_arrow(probe).join(s.from_arrow(build), "k", how="full", filter=qe.col("u") == qe.col("v"))
+        got = pa.table(joined.select("u", "v").stream(memory_limit="4 MiB"))
+        assert got.sort_by([("u", "ascending"), ("v", "ascending")]).equals(expected)
+        assert rt.stats()["peak_spilled_bytes"] > 0 and not rt.stats()["spilled_bytes"]
+
+
+@pytest.mark.parametrize("side", ["build", "probe"])
+def test_spilled_join_preserves_source_error(tmp_path, side):
+    batch = pa.record_batch({"k": range(4096)})
+    table = pa.Table.from_batches([batch] * 32)
+    with make_runtime(cpu_threads=2, spill_directory=tmp_path.resolve()) as rt, qe.Session(rt) as session:
+        def fail_after_spill():
+            for _ in range(64):
+                yield batch
+                if rt.stats()["spilled_bytes"]:
+                    raise RuntimeError("join input stopped during spill")
+
+        source = pa.RecordBatchReader.from_batches(batch.schema, fail_after_spill())
+        left = session.from_arrow(source if side == "probe" else table)
+        right = session.from_arrow(source if side == "build" else table)
+        with pytest.raises(ValueError, match="join input stopped during spill"):
+            next(left.join(right, "k").stream(memory_limit="4 MiB"))
+        assert rt.stats()["total_spilled_bytes"] > 0 and rt.stats()["spilled_bytes"] == 0
+        assert list(tmp_path.iterdir()) == []

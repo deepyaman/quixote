@@ -15,6 +15,41 @@ existing query-builder suite separately passed all 22 SF 0.1 goldens.
 The installed SDK consumer exercised `Session::Sql`. A bare SQL NULL has
 nullable Int32 type in Quixote. Apple Silicon SQL qualification remains open.
 
+**Keyed joins on Linux x86-64.** With a spill directory, a large build can
+partition both inputs into anonymous files and replay one partition at a time.
+Partitions with distinct hashes can split again. A hot key uses bounded build
+chunks and carries probe matches between chunks, including residual matches
+for outer, semi and anti joins. Spilled output follows partition order.
+
+At a 64 MiB query limit, building on 15 million SF 10 orders and probing with
+customers exhausted memory with spilling disabled. With spilling enabled, all
+25 per-nation counts and order-key sums matched DuckDB 2.0.1 in 7.07 s. Working
+memory peaked at 10,196,703 bytes. The join wrote 527,865,280 bytes to disk.
+Live spill use peaked at 274,320,320 bytes and returned to zero.
+
+At 128 MiB with two CPU threads, Q09 also exhausted memory with spilling
+disabled. Its spilled result matched all 175 golden rows. Q10 matched its
+20-row golden in both modes. Q13, Q18 and Q21 still exceeded the limit.
+Allocation traces reached the group merge in Q13 and the grouped sum in Q18.
+Q21's late-supplier grouping subtree alone exceeded the limit at both one
+and two threads before writing any spill bytes. SF 100 and Apple Silicon
+spill qualification remain open.
+
+With spilling disabled, both the base and candidate matched all 22 DuckDB
+goldens in both run orders at each scale. The table sums query medians on
+eight CPU threads, five runs per SF 1 query and three per SF 10 query.
+
+| Scale | Base then candidate (ms) | Candidate then base (ms) |
+| --- | ---: | ---: |
+| SF 1 | 522.16 → 505.60 | 513.66 → 558.98 |
+| SF 10 | 5,390.96 → 5,694.20 | 5,088.76 → 5,301.25 |
+
+The SF 10 difference changed direction with run order. In the slower
+candidate run, Q06, which has no join, also rose from 110.8 to 134.7 ms.
+Fifteen-run repeats changed direction for SF 1 Q05 and Q13 and SF 10 Q10.
+SF 10 Q22 took 0.11 and 0.51 ms longer in the two repeats. These shared-host
+timings leave the per-query no-regression gate open.
+
 **External sort on Linux x86-64.** An opt-in spill directory lets a sort write
 stable runs and merge them within its query budget. Sorting all eight SF 10
 customer columns by nation key and descending customer key matched PyArrow
