@@ -671,6 +671,24 @@ void UnionSourceLifetime() {
   CHECK(runtime->stats().active_reserved_bytes == 0);
 }
 
+void UnionRejectsPreviouslyExecutedSource() {
+  const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
+  auto source = std::make_shared<Source>(FixtureBatch(schema, {{2, 3}}));
+  auto runtime = MakeTestRuntime({4, 2, 4 << 20});
+  Session session(runtime, 1 << 20);
+  auto input = session.FromSource(source);
+  CHECK(Values(input.Collect()) == (std::vector<Cell>{2, 3}));
+  try {
+    (void)input.UnionAll(input).Collect({.max_contexts = 4});
+    CHECK(false);
+  } catch (const EngineError& error) {
+    CHECK(error.code() == ErrorCode::Invalid);
+    CHECK(std::string_view(error.what()) == "stream input has already been executed");
+  }
+  CHECK(source->calls == 2 && source->cancel_calls == 0);
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+}
+
 void SchemaInspectionDoesNotConsumeSource() {
   const Schema schema{{{"x", Type::Int64, true, {{"unit", "items"}}}},
                       {{"source", std::string("a\0b", 3)}}};
@@ -1334,6 +1352,7 @@ int main() {
     SelectionGrowthBudget();
     ExpressionScratchBudget();
     UnionSourceLifetime();
+    UnionRejectsPreviouslyExecutedSource();
     SchemaInspectionDoesNotConsumeSource();
     SourcesBackpressureAndFailure();
     FailedCollectionIsConsumed();

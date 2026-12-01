@@ -41,8 +41,12 @@ size_t SourceReplay::AddReader(std::shared_ptr<OutputState> output) {
 void SourceReplay::Claim(Input& input, const std::shared_ptr<QueryBudget>& budget) {
   std::lock_guard lock(mutex_);
   if (claimed_) return;
-  resource_ = std::make_shared<BudgetResource>(budget);
-  batches_.emplace(resource_.get());
+  // A failed source claim can be retried by another execution context.
+  // Keep the allocator alive for the deque across those attempts.
+  if (!batches_) {
+    resource_ = std::make_shared<BudgetResource>(budget);
+    batches_.emplace(resource_.get());
+  }
   if (!input.ClaimSource()) throw EngineError(ErrorCode::Invalid, "stream input has already been executed");
   claimed_ = true;
 }
