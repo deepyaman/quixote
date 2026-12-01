@@ -203,6 +203,10 @@ struct GroupSpill {
     std::pmr::vector<std::pair<size_t, Batch>> parts(resource);
     for (size_t p = 0; p < fanout; ++p) {
       if (buckets[p].empty()) continue;
+      if (buckets[p].size() == frame.num_rows()) {
+        parts.emplace_back(p, frame);
+        break;
+      }
       const auto column = GatherColumn(budget, GroupState::SpillSchema().fields[0], Columns(frame)[0], buckets[p]);
       parts.emplace_back(p, MakeSinkBatch(budget, GroupState::SpillSchema(), buckets[p].size(), {&column, 1}));
     }
@@ -835,7 +839,10 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       if (input_->table || (spillable && replay_)) {
         const auto batches = spillable && replay_ ? replay_->batches() : input_->table->batches();
         if (table_index_ < batches.size()) current_ = batches[table_index_++];
-        else eof_ = true;
+        else {
+          if constexpr (spillable) replay_.reset();
+          eof_ = true;
+        }
       } else if (input_->channel) {
         auto& channel = *input_->channel;
         bool consumed = false;

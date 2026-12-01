@@ -590,6 +590,19 @@ def test_spill_configured_small_and_empty_groups_stay_in_memory(spill_path):
         assert rt.stats()["total_spilled_bytes"] == 0
 
 
+@pytest.mark.parametrize("spill", [False, True])
+def test_oversized_binary_distinct_key_fits(spill_path, spill):
+    key = b"x\x00y" * (512 * 1024)
+    data = pa.table({"k": pa.array([key], pa.binary())})
+    with qe.Runtime(cpu_threads=1, spill_directory=spill_path if spill else None) as rt, qe.Session(rt) as s:
+        result = s.from_arrow(data).group_by("k").agg().collect(memory_limit="4 MiB", max_contexts=1)
+        assert pa.table(result).equals(data)
+        stats = rt.stats()
+        assert (stats["total_spilled_bytes"] > 0) == spill
+        assert stats["spilled_bytes"] == 0
+        assert stats["peak_working_bytes"] <= 4 * 2**20
+
+
 def test_external_groups_large_binary_keys(spill_path):
     keys = [i.to_bytes(4, "little") + bytes(2048) for i in range(4000)]
     batch = pa.record_batch({"k": pa.array(keys, pa.binary())})

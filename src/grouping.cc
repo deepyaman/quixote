@@ -1112,16 +1112,21 @@ void GroupState::MergeRow(size_t id, const GroupState& other, size_t i) {
 // length prefix separates the key so repartition never needs to interpret the
 // payload. Intern IDs and extrema indices are meaningful only in their arena.
 namespace {
-using Record = std::pmr::vector<std::byte>;
-template<class T> void Put(Record& out, const T& value) {
-  const auto bytes = std::as_bytes(std::span(&value, 1));
-  out.insert(out.end(), bytes.begin(), bytes.end());
-}
-void PutText(Record& out, std::string_view text) {
-  Put(out, uint64_t(text.size()));
-  const auto bytes = std::as_bytes(std::span(text));
-  out.insert(out.end(), bytes.begin(), bytes.end());
-}
+// A null destination measures the record before its final buffer is allocated.
+struct Record {
+  std::byte* data;
+  size_t size = 0;
+
+  void Append(std::span<const std::byte> bytes) {
+    if (data && !bytes.empty()) std::memcpy(data + size, bytes.data(), bytes.size());
+    size += bytes.size();
+  }
+  template<class T> void Put(const T& value) { Append(std::as_bytes(std::span(&value, 1))); }
+  void PutText(std::string_view text) {
+    Put(uint64_t(text.size()));
+    Append(std::as_bytes(std::span(text)));
+  }
+};
 template<class T> T Take(std::string_view& record) {
   if (record.size() < sizeof(T)) throw EngineError(ErrorCode::IO, "short grouped spill record");
   T value;
@@ -1152,11 +1157,8 @@ size_t GroupState::SpillExtent() const {
 
 Batch GroupState::EncodePartials(const std::shared_ptr<QueryBudget>& budget, size_t& position,
                                  size_t max_rows, size_t byte_target, size_t prefix) const {
-  Record data(resource_);
-  std::pmr::vector<int32_t> offsets(1, 0, resource_);
-  const size_t end = std::min(SpillExtent(), position + max_rows);
-  for (; position < end && data.size() < byte_target; ++position) {
-    const size_t row = position;
+  auto encode = [&](size_t row, std::byte* destination) -> size_t {
+    Record record{destination};
     std::span<const int64_t> keys;
     std::span<const uint8_t> valid;
     Accumulator dense;
@@ -1164,7 +1166,7 @@ Batch GroupState::EncodePartials(const std::shared_ptr<QueryBudget>& budget, siz
     std::array<uint8_t, 4> presence;
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
     if (!distinct_bits_.empty()) {
-      if (!(distinct_bits_[row / 64] & (uint64_t{1} << (row % 64)))) continue;
+      if (!(distinct_bits_[row / 64] & (uint64_t{1} << (row % 64)))) return 0;
       decoded[0] = static_cast<int64_t>(uint64_t(distinct_base_) + row);
       keys = std::span(decoded).first(1);
       if (!dense_counts_.empty()) dense.count = dense_counts_[row];
@@ -1182,38 +1184,56 @@ Batch GroupState::EncodePartials(const std::shared_ptr<QueryBudget>& budget, siz
       keys = Key(row);
       valid = Valid(row);
     }
-    const auto start = data.size();
-    Put(data, uint64_t{0});
+    record.Put(uint64_t{0});
     for (size_t c = 0; c < (prefix ? prefix : key_count_); ++c) {
       const bool present = valid.empty() || valid[c];
-      Put(data, uint8_t(present));
+      record.Put(uint8_t(present));
       if (!present) continue;
-      if (plan.keys[c]->type.has_byte_offsets()) PutText(data, strings.Get(keys[c]));
-      else Put(data, keys[c]);
+      if (plan.keys[c]->type.has_byte_offsets()) record.PutText(strings.Get(keys[c]));
+      else record.Put(keys[c]);
     }
-    const uint64_t key_bytes = data.size() - start - sizeof(uint64_t);
-    std::memcpy(data.data() + start, &key_bytes, sizeof(key_bytes));
-    if (prefix && !aggregate_count_) Put(data, Accumulator{.count = 1});
+    const uint64_t key_bytes = record.size - sizeof(uint64_t);
+    if (destination) std::memcpy(destination, &key_bytes, sizeof(key_bytes));
+    if (prefix && !aggregate_count_) record.Put(Accumulator{.count = 1});
     else for (size_t c = 0; c < aggregate_count_; ++c) {
       auto acc = accumulators_.empty() ? dense : accumulators_[row * aggregate_count_ + c];
       const auto& expr = *plan.values[c];
-      Put(data, acc);
-      if (expr.type.has_byte_offsets() && acc.count) PutText(data, extrema[acc.sum]);
+      record.Put(acc);
+      if (expr.type.has_byte_offsets() && acc.count) record.PutText(extrema[acc.sum]);
       if (WideAggregate(expr)) {
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
         if (compact_sums_) {
           DecimalSum sum;
           sum.Add(OrderedSum(row));
-          Put(data, sum);
+          record.Put(sum);
         } else
 #endif
-        Put(data, Decimal(row, c));
+        record.Put(Decimal(row, c));
       }
     }
-    if (data.size() > INT32_MAX) throw EngineError(ErrorCode::ResourceLimit, "group spill record exceeds binary offset range");
-    offsets.push_back(static_cast<int32_t>(data.size()));
+    return record.size;
+  };
+
+  // Give an oversized row its own frame. The partition writer can forward
+  // it intact, keeping just the arena and the serialized payload live.
+  std::pmr::vector<int32_t> offsets(1, 0, resource_);
+  const auto begin = position;
+  const auto end = std::min(SpillExtent(), begin + max_rows);
+  for (; position < end; ++position) {
+    const auto bytes = encode(position, nullptr);
+    if (!bytes) continue;
+    const size_t used = offsets.back();
+    if (used && (used >= byte_target || bytes > byte_target - used)) break;
+    if (bytes > INT32_MAX - used)
+      throw EngineError(ErrorCode::ResourceLimit, "group spill record exceeds binary offset range");
+    offsets.push_back(static_cast<int32_t>(used + bytes));
   }
-  Column column{Buffer::Copy(budget, data), {}, 0, 0, Buffer::Copy(budget, std::as_bytes(std::span(offsets)))};
+  auto data = MutableBuffer::Allocate(budget, offsets.back());
+  if (data.size()) {
+    auto* out = data.data();
+    for (size_t row = begin; row < position; ++row) out += encode(row, out);
+  }
+  Column column{std::move(data).Freeze(), {}, 0, 0, Buffer::Copy(budget, std::as_bytes(std::span(offsets)))};
   return MakeSinkBatch(budget, SpillSchema(), offsets.size() - 1, {&column, 1});
 }
 

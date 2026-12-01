@@ -450,10 +450,48 @@ void NarrowDecimalBoundaries() {
   CHECK(!TryDecimal64(expr, left, right, 4, slot));
 }
 
+void SharedInputReleasedBeforeGroupedOutput(const std::filesystem::path& path) {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
+  const size_t limit = 1 << 20;
+  auto runtime = MakeTestRuntime({1, 1, 8 << 20, path});
+  Session session(runtime, limit);
+  auto shared = std::make_shared<SharedResult>();
+  shared->readers = 1;
+  auto input = std::make_shared<Input>(schema, shared);
+  auto plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()}));
+  auto output = std::make_shared<OutputState>();
+  auto invoke = MakePipeline(input, plan, output, false, 1, limit).invoke;
+  std::weak_ptr<std::pmr::memory_resource> key_storage;
+  auto running = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
+    if (!shared->output->finished) {
+      // Publish a sealed table on the consuming query's budget. Only its
+      // keys retain the upstream allocator once this scope exits.
+      auto storage = std::make_shared<std::pmr::monotonic_buffer_resource>();
+      key_storage = storage;
+      constexpr size_t rows = 32768;
+      auto keys = MutableBuffer::Allocate(state.budget(), rows * sizeof(int64_t), 64, storage);
+      auto* data = reinterpret_cast<int64_t*>(keys.data());
+      for (size_t i = 0; i < rows; ++i) data[i] = int64_t(i) << 32;
+      Column column{std::move(keys).Freeze(), {}};
+      shared->output->table = Table::FromBatches(schema, {MakeBatch(state.budget(), schema, rows, {&column, 1})});
+      shared->output->finished = true;
+    }
+    const auto result = invoke(state, index);
+    if (!output->batch) return result;
+    CHECK(runtime->stats().spilled_bytes > 0);
+    CHECK(key_storage.expired());
+    return InvokeResult::Finished;
+  });
+  running->Wait();
+  CHECK(output->batch && output->batch->num_rows() > 0);
+}
+
 void SpilledCountsAndCancellation() {
   char name[] = "/tmp/quixote-grouping-XXXXXX";
   CHECK(mkdtemp(name));
   const auto path = std::filesystem::canonical(name);
+  SharedInputReleasedBeforeGroupedOutput(path);
   const Schema schema{{{"k", Type::Int64, true, {}}}, {}};
   std::vector<Cell> keys(48001);
   for (size_t i = 1; i < keys.size(); ++i) keys[i] = static_cast<int64_t>(i) << 20;
