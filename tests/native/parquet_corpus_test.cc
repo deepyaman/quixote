@@ -113,6 +113,138 @@ struct CountingFile : VectoredFile {
   }
 };
 
+void IndexedPageReads() {
+  namespace format = parquet_format;
+  namespace thrift = quixote_thrift::thrift;
+  using Transport = thrift::transport::TMemoryBuffer;
+  using Protocol = thrift::protocol::TCompactProtocolT<Transport>;
+  char dir[] = "quixote-page-index-XXXXXX";
+  CHECK(mkdtemp(dir));
+  struct Cleanup { const char* dir; ~Cleanup() { std::filesystem::remove_all(dir); } } cleanup{dir};
+  const auto path = (std::filesystem::path(dir) / "index.parquet").string();
+  const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, false, {}}}, {}};
+  std::vector<Cell> keys, values;
+  for (int i = 0; i < 160; ++i) {
+    keys.emplace_back(i >= 32 && i < 48 ? Cell{} : Cell{i});
+    values.emplace_back(1000 - i);
+  }
+  auto runtime = MakeTestRuntime({1, 1, 8 << 20});
+  Session session(runtime, 4 << 20);
+  WriteParquet(session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {keys, values})})),
+               path, {.row_group_rows=160, .page_rows=16});
+  auto file = std::make_shared<CountingFile>();
+  file->source = OpenFile(path);
+  const auto metadata = ReadMetadata(*file->source, {});
+  const auto& columns = metadata.groups.front().columns;
+  auto read = [&](auto& value, int64_t offset, size_t size) {
+    std::vector<uint8_t> buffer(size);
+    file->source->Read(offset, std::as_writable_bytes(std::span(buffer)));
+    auto input = std::make_shared<Transport>(buffer.data(), size, Transport::OBSERVE);
+    Protocol p(input);
+    value.read(&p);
+    CHECK(!input->available_read());
+  };
+  std::vector<format::OffsetIndex> offsets(2);
+  for (size_t c = 0; c < 2; ++c) {
+    const auto& col = columns[c];
+    format::ColumnIndex bounds;
+    CHECK(col.column_index.offset >= columns.back().offset + columns.back().length);
+    read(bounds, col.column_index.offset, col.column_index.length);
+    read(offsets[c], col.offset_index.offset, col.offset_index.length);
+    CHECK(bounds.boundary_order == (c ? format::BoundaryOrder::DESCENDING : format::BoundaryOrder::ASCENDING));
+    CHECK(bounds.null_pages.size() == 10 && offsets[c].page_locations.size() == 10);
+    auto pos = col.data_offset;
+    for (size_t i = 0; i < 10; ++i) {
+      const auto& loc = offsets[c].page_locations[i];
+      CHECK(loc.first_row_index == i * 16 && loc.offset == pos && loc.compressed_page_size > 0);
+      pos += loc.compressed_page_size;
+      CHECK(bounds.null_counts[i] == (!c && i == 2 ? 16 : 0));
+      CHECK(bounds.null_pages[i] == (!c && i == 2));
+      if (bounds.null_pages[i]) {
+        CHECK(bounds.min_values[i].empty() && bounds.max_values[i].empty());
+      } else {
+        CHECK(bounds.min_values[i].size() == 8 && bounds.max_values[i].size() == 8);
+        auto unpack = [](const std::string& bytes) {
+          uint64_t n = 0;
+          for (int j = 7; j >= 0; --j) n = (n << 8) | uint8_t(bytes[j]);
+          return n;
+        };
+        CHECK(unpack(bounds.min_values[i]) == (c ? 985 - i*16 : i*16));
+        CHECK(unpack(bounds.max_values[i]) == (c ? 1000 - i*16 : i*16 + 15));
+      }
+    }
+    CHECK(pos == col.offset + col.length);
+  }
+  auto scan = [&] {
+    auto plan = MakeScan(file, RuntimeAccess::Ledger(RuntimeAccess::Bind(session)));
+    return QueryAccess::Make(session, std::make_shared<Input>(plan));
+  };
+  auto query = scan();
+  file->reads.clear();
+  CHECK(Values(query.Collect(), 1) == values);
+  for (auto [pos, size] : file->reads)
+    CHECK(pos + static_cast<int64_t>(size) <= columns.back().offset + columns.back().length);
+  file->reads.clear();
+  auto filter = [](const Query& q) { return q.Filter(Col("k").Equal(Lit(int64_t{85}))).Select({Col("v")}); };
+  CHECK(Values(filter(query).Collect()) == std::vector<Cell>{915});
+  for (const auto& index : offsets) {
+    for (size_t i = 0; i < 10; ++i) {
+      const auto& loc = index.page_locations[i];
+      bool touched = std::ranges::any_of(file->reads, [&](const auto& r) {
+        return r.first < loc.offset + loc.compressed_page_size && loc.offset < r.first + int64_t(r.second);
+      });
+      CHECK(touched == (i == 5));
+    }
+  }
+  const Schema rhs{{{"key", Type::Int64, false, {}}}, {}};
+  auto build = session.FromTable(Table::FromBatches(rhs, {FixtureBatch(rhs, {{85}})}));
+  file->reads.clear();
+  CHECK(Values(query.Join(build, {"k"}, {"key"}, JoinType::LeftSemi).Select({Col("v")}).Collect()) ==
+        std::vector<Cell>{915});
+  for (const auto& idx : offsets)
+    for (const auto& page : idx.page_locations)
+      if (page.first_row_index != 80)
+        for (auto [off, len] : file->reads)
+          CHECK(off >= page.offset + page.compressed_page_size || off + int64_t(len) <= page.offset);
+  CHECK(Values(query.Filter(Col("k").IsNull()).Select({Col("v")}).Collect()) ==
+        std::vector<Cell>(values.begin() + 32, values.begin() + 48));
+
+  format::FileMetaData footer;
+  read(footer, metadata.footer_start, metadata.footer_bytes);
+  for (int mode = 0; mode < 5; ++mode) {
+    auto altered = footer;
+    auto& field = altered.row_groups.front().columns.front();
+    if (mode == 0) field.offset_index_offset = INT64_MAX;
+    if (mode == 1) field.column_index_length = -1;
+    if (mode == 2) --field.column_index_length;
+    if (mode >= 3) {
+      auto bad = offsets.front();
+      if (mode == 3) bad.page_locations.back().first_row_index = 0;
+      else bad.page_locations.front().compressed_page_size = INT32_MAX;
+      auto encoded = std::make_shared<Transport>();
+      Protocol p(encoded);
+      bad.write(&p);
+      field.offset_index_offset = metadata.footer_start;
+      field.offset_index_length = encoded->available_read();
+      std::ofstream out(path, std::ios::in | std::ios::binary);
+      out.seekp(metadata.footer_start);
+      out << encoded->getBufferAsString();
+    }
+    auto encoded = std::make_shared<Transport>();
+    Protocol p(encoded);
+    altered.write(&p);
+    const int64_t start = mode >= 3 ? field.offset_index_offset + field.offset_index_length : metadata.footer_start;
+    std::filesystem::resize_file(path, start);
+    std::ofstream out(path, std::ios::binary | std::ios::app);
+    out << encoded->getBufferAsString();
+    for (unsigned shift = 0; shift < 32; shift += 8) out.put(char(encoded->available_read() >> shift));
+    out << "PAR1";
+    out.close();
+    file->source = OpenFile(path);
+    CHECK(Values(filter(scan()).Collect()) == std::vector<Cell>{915});
+  }
+}
+
 void ColdChunkReads(const char* dir, Session& session, const std::vector<Cell>& values) {
   // A partly compressible column separates the two filter chunks. A match
   // on the second row of every group requires a fresh payload read.
@@ -543,6 +675,7 @@ int main(int argc, char** argv) {
                       .GroupBy({Col("l_returnflag"), Col("l_linestatus")}, {CountRows()}).Collect();
     CHECK(Values(result, 2) == (std::vector<Cell>{11}));
   }
+  IndexedPageReads();
   FilteredReadPairs();
   SplitPageLengths();
   BlockCodecRoundtrip();

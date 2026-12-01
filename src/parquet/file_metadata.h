@@ -1,12 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include <optional>
-#include "expression.h"
+#include "scan.h"
 
 namespace quixote::detail::parquet_scan {
 class File;
 enum class Codec { Uncompressed, Zstd, Snappy, Lz4Raw, Gzip, Unsupported };
 struct ValueEncoding { uint8_t bytes; bool big_endian; };
+struct IndexBlock {
+  int64_t offset = 0;
+  int32_t length = 0;
+  bool valid(int64_t end) const {
+    return offset >= 4 && offset < end && length > 0 && length <= end - offset;
+  }
+};
+struct PageLocation {
+  int64_t offset, first_row;
+  int32_t size, rows;
+};
 struct ColumnRange {
   int64_t offset, length, values;
   Codec codec;
@@ -16,6 +27,9 @@ struct ColumnRange {
   int64_t nan_count = -1;
   bool exact_bounds = false;
   int64_t uncompressed_bytes = -1, logical_string_bytes = -1;
+  IndexBlock offset_index, column_index;
+  int64_t data_offset = 0;
+  bool type_order = false;
   void Validate(int64_t rows, int64_t footer_start) const;
 };
 struct RowGroup {
@@ -23,6 +37,7 @@ struct RowGroup {
   uint64_t ordinal;
   std::vector<ColumnRange> columns;
   size_t file_index = 0;
+  bool indexed = false;
 };
 struct FileLayout {
   Schema schema;
@@ -33,6 +48,15 @@ struct FileMetadata : FileLayout {
   std::vector<RowGroup> groups;
   uint32_t footer_bytes;
 };
+struct PageSelection {
+  explicit PageSelection(std::pmr::memory_resource* resource) : ranges(resource), locations(resource) {}
+  // Half-open intervals in source-row order. Only retained when some rows are excluded.
+  std::pmr::vector<std::pair<int64_t, int64_t>> ranges;
+  std::pmr::vector<std::pmr::vector<PageLocation>> locations;
+};
+void SelectPages(const File&, const FileLayout&, const RowGroup&, std::span<const size_t> columns,
+                 size_t eager, std::span<const std::shared_ptr<const BoundExpr>> predicates,
+                 std::span<const ScanKeyFilter>, PageSelection&);
 bool ContradictoryRanges(const ScanProjection&);
 std::optional<std::pair<int64_t, int64_t>> IntegerBounds(const ColumnRange&, ValueEncoding);
 bool MayMatch(const FileLayout&, const RowGroup&, std::span<const size_t> filters,

@@ -532,3 +532,36 @@ def test_split_and_plain_pages_preserve_ieee_bits(tmp_path):
                        db.read_parquet(str(path)).to_arrow_table()):
             for i, bits in enumerate(expected):
                 assert result[i].combine_chunks().view(bits.type).equals(bits)
+
+
+def test_page_indexes_streamed_groups(tmp_path):
+    import duckdb
+    path = tmp_path / "indexed.parquet"
+    rows = 37
+    source = pa.table({
+        "n": range(rows),
+        "amount": pa.array([Decimal(i - 12) for i in range(rows)], pa.decimal128(25, 0)),
+        "u": pa.array([2**64 - i - 1 for i in range(rows)], pa.uint64()),
+        "s": [None if i < 5 else f"key{i:02}" for i in range(rows)],
+        "f": [-0., 0., float("nan")] + [float(i) for i in range(3, rows)],
+        "blob": [b"x" * 8192] + [b"y"] * (rows - 1),
+    })
+    with make_runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as session:
+        session.from_arrow(source).sink_parquet(str(path), row_group_rows=20, page_rows=5)
+    meta = pq.read_metadata(path)
+    assert meta.num_row_groups == 2
+    for g in range(2):
+        for i, name in enumerate(source.column_names):
+            chunk = meta.row_group(g).column(i)
+            assert chunk.has_offset_index
+            assert chunk.has_column_index == (g == 1 or name not in {"f", "blob"})
+    rows_arrow = pq.read_table(path).to_pylist()
+    with duckdb.connect() as conn:
+        rows_duck = conn.read_parquet(str(path)).to_arrow_table().to_pylist()
+    import math
+    for actual in (rows_arrow, rows_duck):
+        assert math.isnan(actual[2]["f"])
+        actual[2]["f"] = None
+        expected = source.to_pylist()
+        expected[2]["f"] = None
+        assert actual == expected

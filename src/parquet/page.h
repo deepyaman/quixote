@@ -3,6 +3,7 @@
 #include <chrono>
 #include "memory.h"
 #include "file.h"
+#include "file_metadata.h"
 
 namespace quixote::detail::parquet_scan {
 // Optional storage operation for two pending page reads. The gap belongs
@@ -47,6 +48,7 @@ class PageInput {
   PageInput(std::shared_ptr<QueryBudget> budget, int64_t offset, Buffer column)
       : PageInput(std::move(budget), offset, column.size()) { window_ = std::move(column); }
 #endif
+  void UseLocations(std::span<const PageLocation> pages) { locations_ = pages; }
   bool Prepare(uint64_t skip_rows = 0);
   Page Take();
   int64_t page_offset() const { return offset_; }
@@ -66,6 +68,7 @@ class PageInput {
   void Request(std::size_t bytes);
   std::shared_ptr<QueryBudget> budget_;
   int64_t offset_, remaining_;
+  std::span<const PageLocation> locations_;
   Buffer window_;
   size_t backing_bytes_ = 0;
   MutableBuffer pending_;

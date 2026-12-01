@@ -28,6 +28,9 @@ class Compact : public TCompactProtocolT<Output> {
   using TCompactProtocolT<Output>::TCompactProtocolT;
   void Bound(int16_t field, std::string_view value) {
     writeFieldBegin("", T_STRING, field);
+    Binary(value);
+  }
+  void Binary(std::string_view value) {
     writeVarint32(static_cast<uint32_t>(value.size()));
     trans_->write(reinterpret_cast<const uint8_t*>(value.data()), value.size());
   }
@@ -107,10 +110,87 @@ void AppendPageHeader(ByteBuffer& bytes, int32_t rows, int32_t nulls, int32_t le
   header.write(&protocol);
 }
 
+// Bounds are already in their physical wire representation.
+int CompareBounds(Type type, std::string_view a, std::string_view b) {
+  if (type.has_byte_offsets()) return a.compare(b);
+  const bool big = type.id() == TypeId::Decimal128 && type.precision() > 18;
+  auto word = [&](std::string_view bytes) {
+    __uint128_t bits = 0;
+    for (size_t i = 0; i < bytes.size(); ++i)
+      bits = bits << 8 | uint8_t(bytes[big ? i : bytes.size() - 1 - i]);
+    return bits;
+  };
+  auto x = word(a), y = word(b);
+  auto cmp = [](auto lhs, auto rhs) { return (lhs > rhs) - (lhs < rhs); };
+  if (type == Type::Float32) return cmp(std::bit_cast<float>(uint32_t(x)), std::bit_cast<float>(uint32_t(y)));
+  if (type == Type::Float64) return cmp(std::bit_cast<double>(uint64_t(x)), std::bit_cast<double>(uint64_t(y)));
+  if (!type.is_unsigned_integer() && type != Type::Boolean) {
+    const auto sign = __uint128_t{1} << (a.size() * 8 - 1);
+    x ^= sign;
+    y ^= sign;
+  }
+  return cmp(x, y);
+}
+
+void AppendIndexes(ByteBuffer& bytes, Type type, std::span<const PageSummary> pages, std::string_view values, bool bounds,
+                   ColumnSummary& c) {
+  Compact p(std::make_shared<Output>(bytes));
+  const auto begin = bytes.size();
+  // Most locations use two or three varint bytes per field. Reserve their
+  // usual wire size once to avoid holding two index buffers under small grants.
+  bytes.Reserve(begin + (bounds ? values.size() : 0) + 24 * pages.size() + 32);
+  if (bounds) {
+    p.writeStructBegin("ColumnIndex");
+    const auto count = pages.size();
+    p.writeFieldBegin("", T_LIST, 1); p.writeListBegin(T_BOOL, count);
+    for (const auto& page : pages) p.writeBool(page.all_null);
+    p.writeListEnd();
+    for (int id : {2, 3}) {
+      p.writeFieldBegin("", T_LIST, id); p.writeListBegin(T_STRING, count);
+      for (const auto& page : pages) p.Binary(id == 2 ? page.Lower(values) : page.Upper(values));
+      p.writeListEnd();
+    }
+    bool ascending = true, descending = true;
+    const PageSummary* prev = nullptr;
+    for (const auto& page : pages) {
+      if (page.all_null) continue;
+      if (prev) {
+        int lo = CompareBounds(type, prev->Lower(values), page.Lower(values));
+        int hi = CompareBounds(type, prev->Upper(values), page.Upper(values));
+        ascending &= lo <= 0 && hi <= 0;
+        descending &= lo >= 0 && hi >= 0;
+      }
+      prev = &page;
+    }
+    I32(p, 4, ascending ? format::BoundaryOrder::ASCENDING :
+              descending ? format::BoundaryOrder::DESCENDING : format::BoundaryOrder::UNORDERED);
+    p.writeFieldBegin("", T_LIST, 5); p.writeListBegin(T_I64, count);
+    for (const auto& page : pages) p.writeI64(page.nulls);
+    p.writeListEnd(); End(p);
+    if (bytes.size() - begin > INT32_MAX) throw EngineError(ErrorCode::ResourceLimit, "Parquet column index too large");
+    c.bounds_size = bytes.size() - begin;
+  }
+  {
+    const auto start = bytes.size();
+    p.writeStructBegin("OffsetIndex");
+    p.writeFieldBegin("", T_LIST, 1); p.writeListBegin(T_STRUCT, pages.size());
+    int64_t pos = c.offset + c.dictionary_bytes;
+    for (const auto& page : pages) {
+      p.writeStructBegin("PageLocation");
+      I64(p, 1, pos); I32(p, 2, page.size); I64(p, 3, page.first_row);
+      End(p);
+      pos += page.size;
+    }
+    p.writeListEnd(); End(p);
+    if (bytes.size() - start > INT32_MAX) throw EngineError(ErrorCode::ResourceLimit, "Parquet offset index too large");
+    c.locations_size = bytes.size() - start;
+  }
+}
+
 // Stream the supported footer fields through the vendored protocol. The field
 // layout follows the pinned generated types; summaries and bytes are PMR-owned.
 void AppendFooter(ByteBuffer& bytes, const Schema& schema, ParquetCompression codec,
-                  std::span<const int64_t> rows, std::span<const ColumnSummary> columns) {
+                  std::span<const int64_t> rows, std::span<const ColumnSummary> columns, int64_t index_offset) {
   if (rows.size() > INT32_MAX) throw EngineError(ErrorCode::ResourceLimit, "too many Parquet row groups");
   const auto begin = bytes.size(), fields = schema.fields.size();
   Compact p(std::make_shared<Output>(bytes));
@@ -204,9 +284,9 @@ void AppendFooter(ByteBuffer& bytes, const Schema& schema, ParquetCompression co
         p.writeFieldBegin("statistics", T_STRUCT, 12);
         p.writeStructBegin("Statistics");
         I64(p, 3, column.null_count);
-        if (type.is_floating() ? !column.lower.empty() : rows[r] > column.null_count) {
-          p.Bound(5, column.upper);
-          p.Bound(6, column.lower);
+        if (column.bounds) {
+          p.Bound(5, column.bounds->upper);
+          p.Bound(6, column.bounds->lower);
         }
         if (type.is_floating()) I64(p, 9, column.nan_count);
         End(p);
@@ -218,15 +298,22 @@ void AppendFooter(ByteBuffer& bytes, const Schema& schema, ParquetCompression co
         End(p);
       }
       End(p);
+      if (column.locations_size) {
+        I64(p, 4, index_offset + column.bounds_size);
+        I32(p, 5, column.locations_size);
+      }
+      if (column.bounds_size) {
+        I64(p, 6, index_offset);
+        I32(p, 7, column.bounds_size);
+      }
+      index_offset += int64_t(column.bounds_size) + column.locations_size;
       End(p);
     }
     p.writeListEnd(); I64(p, 2, uncompressed); I64(p, 3, rows[r]);
     I64(p, 5, columns[r * fields].offset); I64(p, 6, compressed); End(p);
   }
   p.writeListEnd(); String(p, 6, "Quixote");
-  if (std::ranges::any_of(schema.fields, [](const Field& field) {
-        return NeedsIntegerAnnotation(field.type) || field.type.is_floating() || field.type == Type::Binary() || field.type.id() == TypeId::Timestamp;
-      })) {
+  {
     p.writeFieldBegin("column_orders", T_LIST, 7);
     p.writeListBegin(T_STRUCT, fields);
     format::ColumnOrder order;

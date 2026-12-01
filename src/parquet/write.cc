@@ -21,6 +21,7 @@
 #include <cstring>
 #include <cmath>
 #include <mutex>
+#include <numeric>
 
 #if defined(__aarch64__) && defined(__ARM_NEON)
 #include <arm_neon.h>
@@ -198,19 +199,24 @@ class ColumnEncoder {
  public:
   using allocator_type = std::pmr::polymorphic_allocator<std::byte>;
   explicit ColumnEncoder(allocator_type allocator)
-      : chunk(allocator.resource()), raw_(allocator), levels_(allocator), encoded_(allocator),
+      : chunk(allocator.resource()), pages(allocator.resource()), bounds(allocator.resource()), lower_(allocator.resource()), upper_(allocator.resource()), raw_(allocator), levels_(allocator), encoded_(allocator),
         compressor_(allocator.resource()), dictionary_(allocator) {}
   void Start(std::size_t index) {
     dictionary_.clear();
     dictionary_bytes = 0;
-    minimum.reset();
-    maximum.reset();
+    pages.clear();
+    bounds.clear();
+    column_index_usable = true;
     null_count = nan_count = 0;
     byte_array_data_bytes = 0;
     column_index = index; ready = false; uncompressed = 0; encodings = 0;
     column_rows_ = slice_index_ = slice_offset_ = 0;
   }
   bool Encode(std::span<const Slice> slices, uint64_t rows, const Schema& schema, const ParquetWriteOptions& options) {
+    if (pages.empty()) pages.reserve((rows - 1) / options.page_rows + 1);
+    pages.push_back({static_cast<int64_t>(column_rows_)});
+    lower_.clear();
+    upper_.clear();
     const auto type = schema.fields[*column_index].type;
     if (type == Type::Boolean)
       return EncodeBooleans(slices, rows, schema.fields[*column_index].nullable, options);
@@ -228,6 +234,38 @@ class ColumnEncoder {
   bool EncodeValues(std::span<const Slice> slices, uint64_t rows, const Schema& schema, const ParquetWriteOptions& options) {
     const auto count = std::min<uint64_t>(options.page_rows, rows - column_rows_);
     const auto& field = schema.fields[*column_index];
+    // This path can encode directly from borrowed native words or a delta cursor.
+    // Reduce each source slice without materializing a second values buffer.
+    Int128 low = 0, high = 0;
+    bool any = false;
+    uint64_t left = count, begin = slice_offset_;
+    for (size_t i = slice_index_; left; ++i, begin = 0) {
+      const auto& slice = slices[i];
+      const auto& col = Columns(slice.batch)[*column_index];
+      const auto at = col.offset + slice.begin + begin;
+      const auto n = std::min(left, slice.count - begin);
+      auto reduce = [&]<class T>() {
+        const auto* values = col.values.data() + at * sizeof(T);
+        const auto* valid = reinterpret_cast<const uint8_t*>(col.validity.data());
+        for (uint64_t j = 0; j < n; ++j) {
+          if (col.validity.size() && !bits::GetBit(valid, at + j)) continue;
+          T x;
+          std::memcpy(&x, values + j * sizeof(T), sizeof(x));
+          if (!any || x < low) low = x;
+          if (!any || x > high) high = x;
+          any = true;
+        }
+      };
+      const auto width = Decimal ? (col.value_width ? col.value_width : 16) : sizeof(Word);
+      if (width == 4) reduce.template operator()<int32_t>();
+      else if (width == 8) reduce.template operator()<int64_t>();
+      else reduce.template operator()<Int128>();
+      left -= n;
+    }
+    if (any) {
+      IntegerBound(lower_, low, sizeof(Word));
+      IntegerBound(upper_, high, sizeof(Word));
+    }
     const bool nullable = field.nullable;
     const auto level_prefix = StartLevels(count, nullable);
     uint64_t row = 0, valid_rows = 0;
@@ -337,12 +375,19 @@ class ColumnEncoder {
   int64_t uncompressed = 0, dictionary_bytes = 0;
   uint8_t encodings = 0;
   ByteBuffer chunk;
-  // Views borrow row-group slices until Write copies both bounds into the footer summary.
-  std::optional<std::string_view> minimum, maximum;
+  std::pmr::vector<PageSummary> pages;
+  std::pmr::string bounds;
+  bool column_index_usable = true;
   int64_t null_count = 0, nan_count = 0;
   int64_t byte_array_data_bytes = 0;
 
  private:
+  std::pmr::string lower_, upper_;
+  static void IntegerBound(std::pmr::string& result, Int128 x, size_t width) {
+    result.resize(width);
+    for (size_t i = 0; i < width; ++i)
+      result[width == 16 ? width - i - 1 : i] = char(static_cast<UInt128>(x) >> (8 * i));
+  }
   size_t StartLevels(size_t count, bool nullable) {
     levels_.clear();
     if (nullable) {
@@ -377,6 +422,12 @@ class ColumnEncoder {
       slice_offset_ += length;
       if (slice_offset_ == slice.count) { ++slice_index_; slice_offset_ = 0; }
     }
+    if (present) {
+      const auto ones = std::accumulate(raw_.begin(), raw_.end(), size_t{},
+          [](size_t total, std::byte b) { return total + std::popcount(uint8_t(b)); });
+      lower_.assign(1, ones == present);
+      upper_.assign(1, ones != 0);
+    }
     raw_.resize((present + 7) / 8);
     return FinishPage(rows, count, present, Plain, raw_, options.compression, encoded_);
   }
@@ -389,6 +440,7 @@ class ColumnEncoder {
       std::memcpy(&result, bytes.data(), sizeof(result));
       return result;
     };
+    std::optional<std::string_view> minimum, maximum;
     for (auto value : values) {
       const Float x = number(value);
       if (std::isnan(x)) { ++nan_count; continue; }
@@ -396,6 +448,14 @@ class ColumnEncoder {
         minimum = x == 0 ? std::string_view(reinterpret_cast<const char*>(&lower_zero), sizeof(Float)) : value;
       if (!maximum || x > number(*maximum))
         maximum = x == 0 ? std::string_view(reinterpret_cast<const char*>(&upper_zero), sizeof(Float)) : value;
+    }
+    if (minimum) {
+      lower_.assign(*minimum);
+      upper_.assign(*maximum);
+      if constexpr (std::endian::native == std::endian::big) {
+        std::ranges::reverse(lower_);
+        std::ranges::reverse(upper_);
+      }
     }
   }
 
@@ -431,18 +491,26 @@ class ColumnEncoder {
       }
     }
     if (field.type.is_floating()) {
-      null_count += count - valid_rows;
       if (field.type == Type::Float32) UpdateFloatBounds<float>(values);
       else UpdateFloatBounds<double>(values);
-    } else if (NeedsIntegerAnnotation(field.type) || field.type == Type::Binary() || field.type.id() == TypeId::Timestamp) {
-      null_count += count - valid_rows;
-      auto less = [type = field.type](std::string_view a, std::string_view b) {
-        if (type == Type::Binary()) return a < b;
-        return IntegerValue(type, a) < IntegerValue(type, b);
+    } else if (!values.empty()) {
+      const auto type = field.type;
+      auto less = [type](std::string_view a, std::string_view b) {
+        return type.has_byte_offsets() ? a < b : IntegerValue(type, a) < IntegerValue(type, b);
       };
-      for (auto value : values) {
-        if (!minimum || less(value, *minimum)) minimum = value;
-        if (!maximum || less(*maximum, value)) maximum = value;
+      const auto [lo, hi] = std::ranges::minmax_element(values, less);
+      if (type.has_byte_offsets()) {
+        // Omit long bounds as a pair. Cutting UTF-8 or an inclusive maximum
+        // at an arbitrary byte could exclude a value from its own page.
+        if (lo->size() > 256 || hi->size() > 256) column_index_usable = false;
+        else {
+          lower_.assign(*lo);
+          upper_.assign(*hi);
+        }
+      } else {
+        const size_t width = std::max<size_t>(4, lo->size());
+        IntegerBound(lower_, IntegerValue(type, *lo), width);
+        IntegerBound(upper_, IntegerValue(type, *hi), width);
       }
     }
     Bytes dictionary(raw_.get_allocator().resource());
@@ -502,6 +570,17 @@ class ColumnEncoder {
     encodings |= encoding;
     chunk.Append(levels_);
     chunk.Append(values);
+    auto& page = pages.back();
+    if (chunk.size() - before > INT32_MAX)
+      throw EngineError(ErrorCode::ResourceLimit, "Parquet indexed page exceeds format limit");
+    page.start = bounds.size();
+    page.lower_size = lower_.size();
+    page.upper_size = upper_.size();
+    bounds.append(lower_).append(upper_);
+    page.size = static_cast<int32_t>(chunk.size() - before);
+    page.nulls = count - valid_rows;
+    page.all_null = !valid_rows;
+    null_count += page.nulls;
     column_rows_ += count;
     return column_rows_ == rows;
   }
@@ -543,6 +622,7 @@ uint64_t WriterWorkingBytes(const Schema& schema, const ParquetWriteOptions& opt
     WorkingBound footer(limit);
     footer.Add(4, sizeof(ColumnSummary) + 256);
     footer.Add(4, field.name.size());
+    total.Add(pages, 4 * sizeof(PageSummary) + 128);
     total.Add(groups, footer.bytes());
     total.Add(footer.bytes());
   }
@@ -563,7 +643,7 @@ class Writer final : public QuerySink {
     if (cancelled_) return InvokeResult::Cancelled;
     std::unique_lock lock(mutex_);
     if (footer_ready_) return InvokeResult::Finished;
-    if (preparing_footer_) return InvokeResult::Waiting;
+    if (preparing_footer_ || wait_for_chunk_) return InvokeResult::Waiting;
     if (index >= encoders_.size()) return InvokeResult::Finished;
     // Only sealed groups are visible to encoders. A slot is not recycled until
     // every encoded column, including its borrowed statistics, has moved to I/O.
@@ -599,6 +679,8 @@ class Writer final : public QuerySink {
       if (group.rows == options_.row_group_rows || (eof_ && group.rows)) {
         group.overlap = encoders_.size() > 1 && output.producer_bound &&
                         CanOverlap(output.producer_bound->working_bytes, group, 0);
+        if (encoders_.size() == 1 && summaries_.size() + schema_.fields.size() > summaries_.capacity())
+          summaries_.reserve(std::max(2 * summaries_.size(), summaries_.size() + schema_.fields.size()));
         ++sealed_;
         lock.unlock(); query.Wake(); return InvokeResult::Ready;
       }
@@ -612,7 +694,9 @@ class Writer final : public QuerySink {
     if (eof_ && !sealed_) {
       preparing_footer_ = true;
       lock.unlock();
-      AppendFooter(encoders_[0].chunk, schema_, options_.compression, group_rows_, summaries_);
+      if (index_bytes_ > INT64_MAX - offset_)
+        throw EngineError(ErrorCode::ResourceLimit, "Parquet indexes exceed format limit");
+      AppendFooter(encoders_[0].chunk, schema_, options_.compression, group_rows_, summaries_, offset_);
       lock.lock(); footer_ready_ = true; lock.unlock();
       query.Wake(); return InvokeResult::Finished;
     }
@@ -651,26 +735,31 @@ class Writer final : public QuerySink {
         ColumnSummary summary{offset_, static_cast<int64_t>(found->chunk.size()),
                                     found->uncompressed, found->encodings, found->dictionary_bytes, found->null_count,
                                     found->byte_array_data_bytes,
-                                    std::pmr::string(resource_.get()), std::pmr::string(resource_.get()), found->nan_count};
-        if (found->minimum) {
-          const auto type = schema_.fields[next_write_].type;
-          if (type.integer_bits() && type.integer_bits() < 32) {
-            auto lo = static_cast<int32_t>(IntegerValue(type, *found->minimum));
-            auto hi = static_cast<int32_t>(IntegerValue(type, *found->maximum));
-            summary.lower.assign(reinterpret_cast<const char*>(&lo), sizeof(lo));
-            summary.upper.assign(reinterpret_cast<const char*>(&hi), sizeof(hi));
-          } else {
-            summary.lower.assign(*found->minimum);
-            summary.upper.assign(*found->maximum);
-          }
-          if constexpr (std::endian::native == std::endian::big) {
-            if (!schema_.fields[next_write_].type.has_byte_offsets()) {
-              std::ranges::reverse(summary.lower);
-              std::ranges::reverse(summary.upper);
+                                    {}, found->nan_count};
+        const auto type = schema_.fields[next_write_].type;
+        if (found->column_index_usable && (NeedsIntegerAnnotation(type) || type.is_floating() ||
+            type == Type::Binary() || type.id() == TypeId::Timestamp)) {
+          for (const auto& page : found->pages) {
+            auto lo = page.Lower(found->bounds), hi = page.Upper(found->bounds);
+            if (page.all_null || (type.is_floating() && lo.empty())) continue;
+            if (!summary.bounds) {
+              summary.bounds = std::allocate_shared<ChunkBounds>(ResourceAllocator<ChunkBounds>(resource_), resource_.get());
+              summary.bounds->lower = lo;
+              summary.bounds->upper = hi;
+            } else {
+              if (CompareBounds(type, lo, summary.bounds->lower) < 0) summary.bounds->lower = lo;
+              if (CompareBounds(type, hi, summary.bounds->upper) > 0) summary.bounds->upper = hi;
             }
           }
         }
         chunk = TakeChunk(found->chunk, false);
+        AppendIndexes(chunk->indexes, type, found->pages, found->bounds, found->column_index_usable && !found->nan_count, summary);
+        if (chunk->indexes.size() > uint64_t(INT64_MAX - index_bytes_))
+          throw EngineError(ErrorCode::ResourceLimit, "Parquet indexes exceed format limit");
+        index_bytes_ += chunk->indexes.size();
+        // A grant too small for overlapping groups must also retire the
+        // previous I/O buffers before starting another column.
+        wait_for_chunk_ = encoders_.size() == 1 && budget_->limit < EncoderAllowance(options_);
         summaries_.push_back(std::move(summary)); found->column_index.reset(); found->ready = false;
         if (++next_write_ == schema_.fields.size()) {
           auto& group = groups_[front_];
@@ -682,17 +771,32 @@ class Writer final : public QuerySink {
         }
       } else return InvokeResult::Waiting;
     }
-    query.StartIO(index, [this, chunk = std::move(chunk), &query] {
+    query.StartIO(index, [this, chunk = std::move(chunk), &query]() mutable {
       if (!started_) { file_->Write(std::as_bytes(std::span("PAR1", 4))); started_ = true; }
+      if (chunk->final) spool_.CopyTo(*file_);
+      else spool_.Append(chunk->indexes.view());
       file_->Write(chunk->bytes.view());
       if (chunk->final) { file_->Finish(); written_ = true; }
+      chunk.reset();
+      {
+        std::lock_guard lock(mutex_);
+        wait_for_chunk_ = false;
+      }
       query.Wake();
     });
     query.Wake(); return InvokeResult::Waiting;
   }
   void RequestCancel() noexcept override { cancelled_ = true; file_->RequestCancel(); }
  private:
-  struct Chunk { ByteBuffer bytes; bool final; Chunk(ByteBuffer value, bool last) : bytes(std::move(value)), final(last) {} };
+  struct Chunk {
+    ByteBuffer bytes, indexes;
+    bool final;
+    Chunk(ByteBuffer value, bool last, std::pmr::memory_resource* resource)
+        : bytes(std::move(value)), indexes(resource), final(last) {}
+  };
+  bool wait_for_chunk_ = false;
+  IndexSpool spool_;
+  int64_t index_bytes_ = 0;
   struct Group {
     explicit Group(std::pmr::memory_resource* resource) : slices(resource) {}
     std::pmr::vector<Slice> slices;
@@ -742,10 +846,10 @@ class Writer final : public QuerySink {
     return need.bytes() < budget_->reservation - budget_->used;
   }
   std::shared_ptr<Chunk> TakeChunk(ByteBuffer& bytes, bool final) {
-    if (bytes.size() > uint64_t(INT64_MAX - offset_))
+    if (index_bytes_ > INT64_MAX - offset_ || bytes.size() > uint64_t(INT64_MAX - offset_ - index_bytes_))
       throw EngineError(ErrorCode::ResourceLimit, "Parquet file exceeds format size limit");
     offset_ += bytes.size();
-    return std::allocate_shared<Chunk>(ResourceAllocator<Chunk>(resource_), std::move(bytes), final);
+    return std::allocate_shared<Chunk>(ResourceAllocator<Chunk>(resource_), std::move(bytes), final, resource_.get());
   }
   std::shared_ptr<BudgetResource> resource_;
   std::shared_ptr<BudgetState> budget_;

@@ -169,6 +169,8 @@ struct Context {
   uint32_t filter_rows = 0, filter_offset = 0, advance = 0;
   std::span<uint32_t> matches;
   size_t slice = 0, saved_offset = 0;
+  std::optional<PageSelection> selection;
+  size_t interval = 0;
   bool observe_keys = false;
   bool dictionary_filter = false, fused = false;
   bool pair_filters = false, allow_chunk_read = false;
@@ -228,6 +230,7 @@ class State final : public ScanState {
   std::pmr::vector<size_t> saved_columns_{&resource_};
   DecodedPages* pages_ = nullptr;
   bool preserve_storage_;
+  bool search_page_bounds_ = false;
   std::atomic<std::size_t> next_group_{0};
 #if defined(__APPLE__)
   bool adaptive_io_ = false;
@@ -556,6 +559,17 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
     for (const auto& expr : predicates_.subspan(dictionary_filters_.size()))
       need_strings(need_strings, expr.get());
   }
+  // A comparison between required columns has no literal bound or null
+  // page to test. Preserve the normal coalesced reads for that scan.
+  auto uses_bounds = [&](auto&& self, const BoundExpr& expr) -> bool {
+    if (expr.op == Op::And || expr.op == Op::Or)
+      return self(self, *expr.left) || self(self, *expr.right);
+    if (expr.left && expr.right && expr.left->op == Op::Column && expr.right->op == Op::Column)
+      return plan.schema().fields[selected_[expr.left->column]].nullable ||
+             plan.schema().fields[selected_[expr.right->column]].nullable;
+    return true;
+  };
+  search_page_bounds_ = std::ranges::any_of(predicates_, [&](const auto& e) { return uses_bounds(uses_bounds, *e); });
   if (ContradictoryRanges(projection)) next_group_ = plan.metadata.groups.size();
   contexts_.reserve(contexts);
   const auto* vectored = dynamic_cast<const VectoredFile*>(plan.file.get());
@@ -587,6 +601,13 @@ uint64_t ReductionWorkingBytes(const Plan& plan,
       if (column.codec != Codec::Uncompressed) return cap;
       // Dictionary, current page, unread window and replacement can overlap.
       pages.Add(static_cast<uint64_t>(column.length), 4);
+      if (group.indexed && column.offset_index.valid(plan.Layout(group).footer_start)) {
+        // Each compact location requires at least four bytes. Its statistics,
+        // cursor and row-range storage may coexist with both wire blocks.
+        pages.Add(column.offset_index.length, 40);
+        if (column.column_index.valid(plan.Layout(group).footer_start))
+          pages.Add(column.column_index.length);
+      }
     }
     largest_group = std::max(largest_group, pages.bytes());
   }
@@ -706,6 +727,7 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
   context.output.clear();
   if (context.active && context.row == plan_.metadata.groups[context.group].rows) {
     context.columns.clear();
+    context.selection.reset();
     context.active = false;
   }
   if (!context.active) {
@@ -737,6 +759,7 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
     context.slice = 0;
     context.row = context.payload_row = 0;
 #if defined(__APPLE__)
+    context.group_bytes = 0;
     context.initial_prepare = true;
     context.range_read = false;
 #endif
@@ -752,6 +775,31 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
               group.rows, column.codec, layout.encodings[c], cache, cache && plan_.save_pages)});
     }
     context.active = true;
+    if (group.indexed && (search_page_bounds_ || !work.runtime_filters.empty()) && !replay_ && !context.observe_keys &&
+        std::ranges::any_of(std::span(selected_).first(eager_columns_), [&](size_t c) {
+          const auto& chunk = group.columns[c];
+          return chunk.type_order && chunk.column_index.valid(layout.footer_start) &&
+                 chunk.offset_index.valid(layout.footer_start);
+        })) {
+      context.interval = 0;
+      const auto keys = work.runtime_filters;
+      query.StartIO(index, [this, &context, &layout, &group, keys] {
+        context.OpenForRead();
+        auto& selection = context.selection.emplace(&resource_);
+        try {
+          SelectPages(*context.file, layout, group, selected_, eager_columns_, predicates_, keys, selection);
+        } catch (const EngineError& e) {
+          if (e.code() != ErrorCode::ResourceLimit) throw;
+          context.selection.reset();
+          return;
+        }
+        if (selection.locations.empty()) context.selection.reset();
+        else
+          for (size_t i = 0; i < selected_.size(); ++i)
+            context.columns[i].input.UseLocations(selection.locations[i]);
+      });
+      return {ScanStatus::Waiting, {}, 0};
+    }
 #if defined(__APPLE__)
     context.group_bytes = 0;
     if (!work.filter_plan) PlanReadGroup(context);
@@ -807,6 +855,27 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
     for (const auto& c : columns) count = std::min<uint64_t>(count, c.reader.BatchSize());
     return static_cast<uint32_t>(count);
   };
+  if (context.selection && !context.filter_rows) {
+    const auto& ranges = context.selection->ranges;
+    if (context.interval < ranges.size() && context.row == ranges[context.interval].second)
+      ++context.interval;
+    if (context.interval == ranges.size()) {
+      const auto begin = context.row;
+      context.row = group.rows;
+      return {ScanStatus::Skipped, {}, static_cast<uint64_t>(group.rows - begin), group.ordinal + begin};
+    }
+    const auto [start, end] = ranges[context.interval];
+    if (context.row < start) {
+      auto eager = deferred ? filters : cursors;
+      auto status = Prepare(query, context, index, eager, work, start - context.row);
+      if (status != ScanStatus::Ready) return {status, {}, 0};
+      const auto count = page_rows(eager, std::min<uint64_t>(start - context.row, max_rows));
+      for (auto& c : eager) c.reader.Skip(count, context.levels, context.indices);
+      context.row += count;
+      return {ScanStatus::Skipped, {}, count, group.ordinal + context.row - count};
+    }
+    max_rows = std::min<uint64_t>(max_rows, end - context.row);
+  }
   std::optional<uint32_t> first_match;
   if (!context.filter_rows && replay_) {
     const auto& slices = replay_->groups[context.group];
@@ -1061,7 +1130,8 @@ void State::ReadPending(Context& context) {
   // the existing adjacent filter-body pairs, which need no extra storage.
   const bool allow_gap = chunk_limit && context.columns.size() <= 16;
   size_t pair_end = 0;
-  if (context.vectored && allow_gap) pair_end = context.columns.size();
+  if (context.selection) pair_end = 0; // A gap may contain an excluded page.
+  else if (context.vectored && allow_gap) pair_end = context.columns.size();
   else if (context.vectored && context.pair_filters) pair_end = eager_columns_;
   for (size_t a = 0; a < context.columns.size(); ++a) {
     if (context.io_query->IsTerminal()) return;

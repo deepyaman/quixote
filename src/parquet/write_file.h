@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include <cstddef>
+#include <cstdio>
 #include <memory>
 #include <span>
 #include <string>
@@ -14,6 +15,16 @@ class WriteFile {
   virtual void Write(std::span<const std::byte>) = 0;
   virtual void Finish() = 0;
   virtual void RequestCancel() noexcept = 0;
+};
+// Data chunks are published in order. Spool their compact indexes so only
+// one column's page statistics need to fit in the writer's working grant.
+class IndexSpool {
+ public:
+  void Append(std::span<const std::byte>);
+  void CopyTo(WriteFile&);
+ private:
+  struct Close { void operator()(std::FILE* f) const { std::fclose(f); } };
+  std::unique_ptr<std::FILE, Close> file_;
 };
 std::shared_ptr<WriteFile> OpenWriteFile(const std::string& path, bool overwrite);
 }  // namespace quixote::detail::parquet_write

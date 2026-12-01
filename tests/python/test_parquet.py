@@ -1404,3 +1404,86 @@ def test_split_fixed_decimal_widths(tmp_path):
                    store_decimal_as_integer=False, data_page_size=1024, write_batch_size=31)
     with make_runtime() as rt, qe.Session(rt) as s:
         assert pa.table(s.scan_parquet(path).collect()).equals(source)
+
+
+@pytest.mark.parametrize("codec", ["NONE", "snappy", "gzip", "lz4", "zstd"])
+@pytest.mark.parametrize("encoding", ["PLAIN", "RLE_DICTIONARY", "BYTE_STREAM_SPLIT"])
+def test_indexed_reads_skip_damaged_filter_and_payload(tmp_path, codec, encoding):
+    n = 16384
+    # A fixed-width key, a variable-width descending key, and repeating
+    # payloads hit the byte-size page limit at different row boundaries.
+    source = pa.table({"a": list(range(n)), "b": [f"{n-i-1:05}:" + "z" * (i % 37) for i in range(n)],
+                       "payload": [str(i % 19) * (1 + i % 64) for i in range(n)]})
+    path = tmp_path / "misaligned.parquet"
+    options = {"use_dictionary": encoding == "RLE_DICTIONARY"}
+    if encoding == "BYTE_STREAM_SPLIT":
+        options["column_encoding"] = {"a": encoding}
+    pq.write_table(source, path, compression=codec, write_page_index=True,
+                   data_page_size=1024, write_batch_size=32, max_rows_per_page=256, **options)
+    group = pq.read_metadata(path).row_group(0)
+    with path.open("r+b") as f:
+        for c in range(3):
+            chunk = group.column(c)
+            assert chunk.has_column_index and chunk.has_offset_index
+            f.seek(chunk.data_page_offset)
+            if codec == "gzip":
+                # V1 compresses the entire body. Leave its Thrift header intact.
+                prefix = f.read(min(chunk.total_compressed_size, 512))
+                body = prefix.index(b"\x1f\x8b\x08")
+                f.seek(chunk.data_page_offset + body)
+            f.write(b"\x00" * 12)
+    with make_runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as session:
+        query = session.scan_parquet(str(path))
+        with pytest.raises(ValueError):
+            query.collect()
+        lo, hi = 8001, 8103
+        filtered = query.filter((qe.col("a") >= lo) & (qe.col("b") >= f"{n-hi:05}:")).select(qe.col("payload"))
+        assert pa.table(filtered.collect()).to_pydict() == source.select(["payload"]).slice(lo, hi-lo).to_pydict()
+        assert pa.table(filtered.limit(3).collect()).to_pydict() == source.select(["payload"]).slice(lo, 3).to_pydict()
+
+
+@pytest.mark.parametrize("dtype", [pa.uint8(), pa.uint16(), pa.uint32(), pa.uint64()])
+def test_unsigned_indexed_multifile_ranges(tmp_path, dtype):
+    midpoint = 1 << (dtype.bit_width - 1)
+    values = [0, 1, midpoint - 1, midpoint, midpoint + 1, 2*midpoint - 1]
+    paths = [str(tmp_path / f"part{i}.parquet") for i in range(2)]
+    for path in paths:
+        pq.write_table(pa.table({"u": pa.array(values, dtype)}), path,
+                       max_rows_per_page=2, write_batch_size=2, write_page_index=True)
+    with make_runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as session:
+        q = session.scan_parquet(paths)
+        expr = (qe.col("u") < 1) | qe.col("u").is_in([midpoint, 2*midpoint - 1])
+        assert pa.table(q.filter(expr).collect()).column("u").to_pylist() == [0, midpoint, 2*midpoint - 1] * 2
+        assert pa.table(session.scan_parquet(paths, columns=[]).collect()).num_rows == 12
+
+
+@pytest.mark.parametrize("dtype", [pa.float32(), pa.float64()])
+def test_indexed_float_comparisons(tmp_path, dtype):
+    import math
+    values = [-10., -9., -0., +0., 4., float("nan"), 8., 9.]
+    source = pa.table({"f": pa.array(values, dtype), "row": range(len(values))})
+    path = tmp_path / "floats.parquet"
+    pq.write_table(source, path, max_rows_per_page=2, write_batch_size=2, write_page_index=True)
+    with make_runtime(cpu_threads=1, io_threads=1) as runtime, qe.Session(runtime) as session:
+        query = session.scan_parquet(str(path))
+        for expr, expected in [(qe.col("f") == 0., [2, 3]), (qe.col("f") > 8., [5, 7]),
+                               (qe.col("f") == float("nan"), [5])]:
+            assert pa.table(query.filter(expr).collect()).column("row").to_pylist() == expected
+        zeros = pa.table(query.filter(qe.col("f") == 0.).collect()).column("f").to_pylist()
+        assert [math.copysign(1, x) for x in zeros] == [-1., 1.]
+
+
+def test_duckdb_copy_page_index_fallback(tmp_path):
+    import duckdb
+    path = tmp_path / "duck.parquet"
+    with duckdb.connect() as conn:
+        conn.execute("copy (select i as k, i%7 as v from range(17000) t(i)) to ? "
+                     "(format parquet, row_group_size 4096)", [str(path)])
+    meta = pq.read_metadata(path)
+    for g in range(meta.num_row_groups):
+        for c in range(meta.num_columns):
+            chunk = meta.row_group(g).column(c)
+            assert not chunk.has_offset_index and not chunk.has_column_index
+    with make_runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as session:
+        q = session.scan_parquet(str(path)).filter(qe.col("k") == 9001)
+        assert pa.table(q.collect()).to_pydict() == {"k": [9001], "v": [9001 % 7]}

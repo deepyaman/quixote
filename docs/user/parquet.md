@@ -67,6 +67,11 @@ files are unsupported.
   narrow and unsigned integers, Binary, Timestamp, Float32 and Float64.
   Unsigned pruning uses type-ordered bounds. Floating-point bounds exclude
   NaNs. The scan keeps groups that may contain a NaN matching the filter.
+- Quixote writes a page offset index for each column and a column index with
+  per-page bounds and null counts. It omits the column index when a bound
+  exceeds 256 bytes or the column chunk contains a NaN. A selective filter
+  can use these indexes to skip pages in the filter and projected columns,
+  even when their page boundaries differ. Unfiltered scans skip the indexes.
 - On dictionary-encoded Utf8 pages, the scan can test dictionary entries for
   equality, membership or a string pattern and filter rows by dictionary ID.
   It can still evaluate the predicate when a later page uses plain encoding.

@@ -16,6 +16,7 @@
 #include <parquet/arrow/writer.h>
 #include <parquet/file_reader.h>
 #include <parquet/size_statistics.h>
+#include <parquet/page_index.h>
 #include <parquet/encoding.h>
 #include <parquet/column_page.h>
 #include <parquet/column_reader.h>
@@ -272,6 +273,22 @@ void ByteArraySizeStatistics(const std::filesystem::path& dir) {
     CHECK(metadata->num_row_groups() == 4);
     for (int r = 0; r < 4; ++r) {
       auto group = metadata->RowGroup(r);
+      auto indexes = file->GetPageIndexReader()->RowGroup(r);
+      for (int c = 0; c < 3; ++c) {
+        auto locations = indexes->GetOffsetIndex(c);
+        auto bounds = indexes->GetColumnIndex(c);
+        CHECK(locations && bounds && bounds->has_null_counts());
+        const auto& pages = locations->page_locations();
+        CHECK(pages.size() == (r == 3 ? 1 : 4) && bounds->null_pages().size() == pages.size());
+        for (size_t i = 0; i < pages.size(); ++i) {
+          CHECK(pages[i].first_row_index == int64_t(i * 64));
+          CHECK(bounds->null_pages()[i] == (r == 2 && c == 0));
+          if (r == 1 && c == 1) {
+            CHECK(bounds->encoded_min_values()[i] == bytes[i * 64]);
+            CHECK(bounds->encoded_max_values()[i] == bytes[i * 64 + 63]);
+          }
+        }
+      }
       for (int c = 0; c < 2; ++c) {
         auto stats = group->ColumnChunk(c)->size_statistics();
         CHECK(stats && stats->unencoded_byte_array_data_bytes == expected[r][c]);

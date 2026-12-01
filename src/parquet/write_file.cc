@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "write_file.h"
 #include "quixote/error.h"
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
@@ -69,6 +70,25 @@ class LocalWriteFile final : public WriteFile {
   int fd_ = -1;
   std::atomic<bool> cancelled_{false};
 };
+}
+void IndexSpool::Append(std::span<const std::byte> bytes) {
+  if (!file_) {
+    file_.reset(std::tmpfile());
+    if (!file_) IOError("create Parquet index spool");
+    std::setbuf(file_.get(), nullptr);
+  }
+  if (std::fwrite(bytes.data(), 1, bytes.size(), file_.get()) != bytes.size())
+    IOError("write Parquet index spool");
+}
+
+void IndexSpool::CopyTo(WriteFile& out) {
+  if (!file_) return;
+  if (std::fseek(file_.get(), 0, SEEK_SET)) IOError("rewind Parquet index spool");
+  std::array<std::byte, 8192> buffer;
+  while (auto n = std::fread(buffer.data(), 1, buffer.size(), file_.get()))
+    out.Write(std::span(buffer).first(n));
+  if (std::ferror(file_.get())) IOError("read Parquet index spool");
+  file_.reset();
 }
 std::shared_ptr<WriteFile> OpenWriteFile(const std::string& path, bool overwrite) {
   return std::make_shared<LocalWriteFile>(path, overwrite);
