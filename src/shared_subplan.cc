@@ -71,13 +71,14 @@ bool HasSharedWork(const QueryData& node) {
 
 uint64_t InputRowsNeeded(const QueryData& node, uint64_t output_rows) {
   if (node.right || !node.left) return UINT64_MAX;
-  // A logical operator can introduce several physical stages. In particular,
-  // BindWindow exposes a projection over the partition-consuming window.
-  for (auto stage = node.plan.get(); stage != node.left->plan->upstream.get();
-       stage = stage->upstream.get()) {
-    if (!stage || !stage->predicates.empty() || stage->aggregate || !stage->order.empty() ||
-        stage->window) return UINT64_MAX;
-    output_rows = std::min(output_rows, stage->row_limit.value_or(UINT64_MAX));
+  if (node.plan->row_limit) return std::min(output_rows, *node.plan->row_limit);
+  if (output_rows == UINT64_MAX) return UINT64_MAX;
+  // Bind just this operator to its parent's output schema. The fused plan
+  // can contain a copy of the parent's filter, sort or reduction as well.
+  const auto local = node.bind(BindInput(node.left->plan->schema));
+  for (auto stage = &local; stage; stage = stage->upstream.get()) {
+    if (!stage->predicates.empty() || stage->aggregate || !stage->order.empty() || stage->window)
+      return UINT64_MAX;
   }
   return output_rows;
 }
@@ -89,7 +90,7 @@ bool NeedsValues(const QueryData& parent, const QueryData& child) {
   if (parent.right || child.plan->aggregate || !child.plan->order.empty()) return true;
   const auto& next = *parent.plan;
   const bool reduces_rows = next.aggregate && next.predicates == child.plan->predicates;
-  if (!reduces_rows && !std::ranges::all_of(child.plan->predicates,
+  if (!next.row_limit && !reduces_rows && !std::ranges::all_of(child.plan->predicates,
       [](const auto& e) { return IsNonThrowingScanExpr(*e); })) return false;
   // Materializing a fused file scan can decode columns its consumers prune.
   // Even a plain column reference can fail when its Parquet page is corrupt.

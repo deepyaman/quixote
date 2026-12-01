@@ -131,6 +131,18 @@ bool Aggregate(const E& e) {
          (e.text == "sum" || e.text == "avg" || e.text == "min" || e.text == "max" ||
           e.text == "count");
 }
+// Only result arms participate in type inference. The predicates still have to
+// bind and execute, even when every possible result is an untyped NULL.
+bool UntypedNull(const E& e) {
+  if (e.kind == Kind::Null) return true;
+  if (e.kind == Kind::Case) {
+    for (size_t i = 1; i < e.args.size(); i += 2)
+      if (!UntypedNull(e.args[i])) return false;
+    return UntypedNull(e.args.back());
+  }
+  return e.kind == Kind::Call && !e.window && e.text == "coalesce" &&
+         std::ranges::all_of(e.args, UntypedNull);
+}
 bool Same(const Scope& scope, const E& a, const E& b) {
   if (a.kind != b.kind || bool(a.window) != bool(b.window) || a.args.size() != b.args.size())
     return false;
@@ -203,7 +215,10 @@ class Binder {
     // An untyped NULL takes its type from each use, even when it is also a group key.
     if (e.kind != Kind::Null)
       for (auto& r : replacements_)
-        if (&e == r.expr || Same(scope_, e, *r.expr)) return Col(r.name);
+        if (&e == r.expr || Same(scope_, e, *r.expr)) {
+          // A grouping key has already evaluated its conditions.
+          return UntypedNull(e) ? Null(null_type) : Col(r.name);
+        }
     if (e.window) Fail(e.pos, "window function is not allowed here");
     switch (e.kind) {
       case Kind::Column: {
@@ -232,24 +247,13 @@ class Binder {
         return SqlCast(Bind(e.args[0], type), type);
       }
       case Kind::Case: {
-        std::optional<Type> common;
-        std::vector<std::optional<Expr>> arms;
-        auto bind_arm = [&](const E& arm) {
-          if (arm.kind == Kind::Null) {
-            arms.emplace_back();
-          } else {
-            auto value = Get(arm);
-            common = common ? CommonType(*common, value.type, arm.pos) : value.type;
-            arms.emplace_back(std::move(value.expr));
-          }
-        };
-        for (size_t i = 1; i < e.args.size(); i += 2) bind_arm(e.args[i]);
-        bind_arm(e.args.back());
-        auto type = common.value_or(null_type);
-        auto typed_arm = [&](size_t i) { return arms[i] ? arms[i]->Cast(type) : Null(type); };
-        auto result = typed_arm(arms.size() - 1);
-        for (size_t i = arms.size() - 1; i > 0; --i)
-          result = IfElse(Bind(e.args[2 * (i - 1)], Type::Boolean), typed_arm(i - 1), result);
+        std::vector<const E*> arms;
+        for (size_t i = 1; i < e.args.size(); i += 2) arms.push_back(&e.args[i]);
+        arms.push_back(&e.args.back());
+        auto values = BindCommon(arms, null_type);
+        auto result = values.back().expr;
+        for (size_t i = values.size() - 1; i > 0; --i)
+          result = IfElse(Bind(e.args[2 * (i - 1)], Type::Boolean), values[i - 1].expr, result);
         return result;
       }
       case Kind::Unary: {
@@ -263,14 +267,14 @@ class Binder {
         return e.text == "-" ? x.Negate() : x;
       }
       case Kind::Call:
-        return Function(e);
+        return Function(e, nullptr, null_type);
       case Kind::Binary:
         return Binary(e);
     }
     Fail(e.pos, "invalid expression");
   }
-  Value Get(const E& e) const {
-    auto expr = Bind(e);
+  Value Get(const E& e, Type null_type = Type::Int32) const {
+    auto expr = Bind(e, null_type);
     // COALESCE already bound its operands to determine their common type.
     const auto& node = detail::ExprAccess::Get(expr);
     if (node.op == detail::Op::Coalesce) return {expr, node.type};
@@ -281,7 +285,7 @@ class Binder {
       Fail(e.pos, error.what());
     }
   }
-  Expr Function(const E& e, const Session* window = nullptr) const {
+  Expr Function(const E& e, const Session* window = nullptr, Type null_type = Type::Int32) const {
     const auto& f = e.text;
     if (window && (f == "row_number" || f == "rank" || f == "dense_rank")) {
       Arity(e, 0, 0);
@@ -321,16 +325,12 @@ class Binder {
       return result;
     }
     if (f == "coalesce") {
-      std::optional<Type> common;
-      std::vector<Value> args;
-      for (const auto& a : e.args) {
-        auto arg = Get(a);
-        common = common ? CommonType(*common, arg.type, a.pos) : arg.type;
-        args.push_back(std::move(arg));
-      }
-      auto result = args.back().expr.Cast(*common);
-      for (size_t i = args.size() - 1; i > 0; --i)
-        result = detail::ExprAccess::Coalesce(args[i - 1].expr.Cast(*common), result, *common);
+      std::vector<const E*> args;
+      for (const auto& a : e.args) args.push_back(&a);
+      auto values = BindCommon(args, null_type);
+      auto result = values.back().expr;
+      for (size_t i = values.size() - 1; i > 0; --i)
+        result = detail::ExprAccess::Coalesce(values[i - 1].expr, result, values[i - 1].type);
       return result;
     }
     if (f == "date_add_days" || f == "date_diff_days") {
@@ -379,6 +379,24 @@ class Binder {
   }
 
  private:
+  std::vector<Value> BindCommon(const std::vector<const E*>& args, Type fallback) const {
+    std::optional<Type> common;
+    std::vector<std::optional<Value>> inferred;
+    for (const auto* arg : args) {
+      if (UntypedNull(*arg)) {
+        inferred.emplace_back();
+      } else {
+        auto value = Get(*arg);
+        common = common ? CommonType(*common, value.type, arg->pos) : value.type;
+        inferred.emplace_back(std::move(value));
+      }
+    }
+    const Type type = common.value_or(fallback);
+    std::vector<Value> values;
+    for (size_t i = 0; i < args.size(); ++i)
+      values.push_back({inferred[i] ? inferred[i]->expr.Cast(type) : Bind(*args[i], type), type});
+    return values;
+  }
   static bool IsNullPattern(const E& e) {
     return e.kind == Kind::Null ||
            (e.kind == Kind::Cast && e.args[0].kind == Kind::Null && CastType(e) == Type::Utf8);
@@ -403,7 +421,7 @@ class Binder {
       if (item.kind == Kind::Boolean) literals |= item.text == "true" ? 2 : 1;
       else if (item.kind == Kind::Null) literals |= 4;
       else {
-        auto value = Get(item);
+        auto value = Get(item, Type::Boolean);
         if (value.type != Type::Boolean) Fail(item.pos, "expression operand types do not match");
         candidates.push_back(std::move(value.expr));
       }
@@ -444,28 +462,39 @@ class Binder {
       if (b.kind != Kind::String) Fail(b.pos, "expected literal LIKE pattern");
       return x.Like(b.text);
     }
+    // A NULL result on the left takes its type from a concrete operand on the
+    // right. Keep that operand's expression so it binds only once.
+    size_t first_typed = 1;
+    std::optional<Value> hint;
+    if (UntypedNull(a)) {
+      while (first_typed < e.args.size() && UntypedNull(e.args[first_typed])) ++first_typed;
+      if (first_typed < e.args.size()) hint = Get(e.args[first_typed]);
+    }
+    auto x = Get(a, hint ? hint->type : Type::Int32);
+    auto operand = [&](size_t i) {
+      return hint && i == first_typed ? *hint : Get(e.args[i], x.type);
+    };
     if (op == "in") {
-      auto probe = Get(a);
-      if (probe.type == Type::Boolean) return BooleanIn(e, probe.expr);
+      if (!hint && x.type == Type::Boolean) return BooleanIn(e, x.expr);
       std::vector<InValue> values;
       for (size_t i = 1; i < e.args.size(); ++i) {
         const auto& item = e.args[i];
-        if (item.kind == Kind::String && probe.type == Type::Utf8)
+        if (item.kind == Kind::String && x.type == Type::Utf8)
           values.emplace_back(item.text);
         else if (item.kind == Kind::Null)
           values.emplace_back(std::monostate{});
-        else if ((probe.type == Type::Int32 || probe.type == Type::Int64) &&
+        else if ((x.type == Type::Int32 || x.type == Type::Int64) &&
                  item.kind == Kind::Number && item.text.find_first_of(".eE") == std::string::npos)
           values.emplace_back(Integer(item));
         else
           break;
       }
       if (values.size() == e.args.size() - 1 &&
-          (probe.type == Type::Utf8 || probe.type == Type::Int32 || probe.type == Type::Int64))
-        return probe.expr.IsIn(std::move(values));
+          (x.type == Type::Utf8 || x.type == Type::Int32 || x.type == Type::Int64))
+        return x.expr.IsIn(std::move(values));
       std::vector<Expr> predicates;
       for (size_t i = 1; i < e.args.size(); ++i) {
-        auto lhs = probe, rhs = Get(e.args[i]);
+        auto lhs = x, rhs = operand(i);
         Coerce(lhs, rhs, a, e.args[i]);
         predicates.push_back(lhs.expr.Equal(rhs.expr));
       }
@@ -478,9 +507,9 @@ class Binder {
       }
       return predicates.front();
     }
-    auto x = Get(a), y = Get(b);
+    auto y = operand(1);
     if (op == "between") {
-      auto z = Get(e.args[2]), upper = x;
+      auto z = operand(2), upper = x;
       Coerce(x, y, a, b);
       Coerce(upper, z, a, e.args[2]);
       return x.expr.GreaterEqual(y.expr).And(upper.expr.LessEqual(z.expr));

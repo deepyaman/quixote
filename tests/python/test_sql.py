@@ -347,6 +347,32 @@ def test_all_null_coalesce():
             session.sql("select coalesce(cast(null as int), 'x')")
 
 
+def test_contextual_null_case(tables):
+    inner = "case when id = 1 then null end"
+    sql = (f"select case when id = 1 then {inner} else 'x' end as s, "
+           f"case when id = 2 then 1.25 else {inner} end as d, "
+           f"lower({inner}) as lowered, {inner} as n, "
+           f"coalesce({inner}, 'fallback') as c, {inner} = 'x' as eq, "
+           f"(id > 0) in ({inner}, false) as member from t order by id, v")
+    with make_runtime() as rt, qe.Session(rt) as session, duckdb.connect() as db:
+        db.register("t", tables["t"])
+        result = pa.table(session.sql(sql, tables=tables).collect())
+        assert result.schema.types == [
+            pa.string(), pa.decimal128(3, 2), pa.string(), pa.int32(), pa.string(), pa.bool_(), pa.bool_(),
+        ]
+        assert result.schema.field("n").nullable
+        assert result.to_pylist() == db.sql(sql).to_arrow_table().to_pylist()
+
+
+def test_null_case_evaluates_selected_conditions():
+    inner = "case when cast(1e100 as integer) = 0 then null end"
+    with make_runtime() as rt, qe.Session(rt) as session:
+        guarded = f"case when false then {inner} else 'ok' end"
+        assert pa.table(session.sql(f"select {guarded} as s").collect()).to_pydict() == {"s": ["ok"]}
+        with pytest.raises(ValueError, match="overflow"):
+            session.sql(f"select lower({inner})").collect()
+
+
 @pytest.mark.parametrize("cte", [False, True])
 @pytest.mark.parametrize("limit", ["", " limit 3"])
 def test_shared_one_shot_stream(cte, limit):

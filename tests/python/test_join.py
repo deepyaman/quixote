@@ -387,6 +387,24 @@ def test_shared_one_shot_filter_below_pruned_projection():
     assert result.to_pydict() == {"k": [1, 2]}
 
 
+@pytest.mark.parametrize("predicate", [qe.col("v") >= 10, qe.col("v") + 1 >= 11])
+def test_shared_filtered_stream_reads_largest_output_prefix(predicate):
+    schema = pa.schema([("v", pa.int64())])
+    reads = []
+
+    def batches():
+        for i in range(1000):
+            reads.append(i)
+            yield pa.record_batch([[i]], schema=schema)
+
+    with make_runtime(cpu_threads=1) as rt, qe.Session(rt) as session:
+        source = session.from_arrow(pa.RecordBatchReader.from_batches(schema, batches()))
+        q = source.filter(predicate)
+        joined = q.limit(2).join(q.limit(3), "v")
+        assert pa.table(joined.collect()).to_pydict() == {"v": [10, 11], "v_right": [10, 11]}
+        assert reads == list(range(13))
+
+
 def test_shared_projection_preserves_validity_only_count():
     from decimal import Decimal
 
