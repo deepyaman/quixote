@@ -4,6 +4,7 @@
 #include "kernels_ext.h"
 
 #include <algorithm>
+#include <functional>
 #include <limits>
 #include "quixote/error.h"
 
@@ -170,6 +171,9 @@ Expr Expr::Substr(int64_t start, int64_t length) const {
 }
 Expr Expr::Sum() const { return detail::ExprAccess::Make({detail::Op::Sum, {}, 0, Type::Int64, node_}); }
 Expr Expr::Count() const { return detail::ExprAccess::Make({detail::Op::Count, {}, 0, Type::Int64, node_}); }
+Expr Expr::CountDistinct() const {
+  return detail::ExprAccess::Make({detail::Op::CountDistinct, {}, 0, Type::Int64, node_});
+}
 Expr Expr::Alias(std::string name) const {
   return detail::ExprAccess::Make({detail::Op::Alias, std::move(name), 0, Type::Int64, node_});
 }
@@ -179,7 +183,18 @@ namespace quixote::detail {
 namespace {
 struct Binding { std::shared_ptr<const BoundExpr> expr; Field field; bool aggregate = false; };
 
-Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction) {
+bool IsAggregate(Op op) {
+  return op == Op::Avg || op == Op::Min || op == Op::Max || op == Op::Sum ||
+         op == Op::Count || op == Op::CountRows || op == Op::CountDistinct;
+}
+
+using BindReduction = std::function<Binding(const ExprNode&)>;
+
+Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
+             const BindReduction* extract = nullptr) {
+  if (extract && IsAggregate(node.op)) return (*extract)(node);
+  if (node.op == Op::CountDistinct)
+    throw EngineError(ErrorCode::Invalid, "count_distinct requires a group_by aggregate");
   if (node.op >= Op::RowNumber)
     throw EngineError(ErrorCode::Invalid, "Pass window functions to Window()/window().");
   if (node.op == Op::Column) {
@@ -189,7 +204,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction) {
     throw EngineError(ErrorCode::Invalid, "unknown field: " + node.name);
   }
   if (node.op == Op::Alias) {
-    auto bound = Bind(*node.left, input, reduction);
+    auto bound = Bind(*node.left, input, reduction, extract);
     bound.field.name = node.name;
     return bound;
   }
@@ -212,7 +227,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction) {
     return binding;
   }
   const auto numeric = [](Type t) { return t == Type::Int32 || t == Type::Int64 || t == Type::Float64 || t.id() == TypeId::Decimal128; };
-  if (node.op == Op::Avg || node.op == Op::Min || node.op == Op::Max || node.op == Op::Sum || node.op == Op::Count || node.op == Op::CountRows) {
+  if (IsAggregate(node.op)) {
     if (!reduction) throw EngineError(ErrorCode::Invalid, "reductions must be top-level select expressions");
     binding.aggregate = true;
     if (node.op == Op::CountRows) binding.field.name = "count_rows()";
@@ -232,11 +247,11 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction) {
     result->nullable = binding.field.nullable = node.op != Op::Count && node.op != Op::CountRows;
     return binding;
   }
-  auto left = Bind(*node.left, input, false);
+  auto left = Bind(*node.left, input, false, extract);
   if (node.op == Op::IfElse) {
     if (left.field.type != Type::Boolean)
       throw EngineError(ErrorCode::Type, "if_else condition must be boolean");
-    auto yes = Bind(*node.right, input, false), no = Bind(*node.otherwise, input, false);
+    auto yes = Bind(*node.right, input, false, extract), no = Bind(*node.otherwise, input, false, extract);
     auto a = yes.field.type, b = no.field.type;
     auto type = a;
     if (a != b) {
@@ -310,7 +325,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction) {
         !(node.op == Op::ByteLength && type == Type::Binary()))
       throw EngineError(ErrorCode::Type, name + " requires UTF-8");
     if (node.right) {
-      auto right = Bind(*node.right, input, false);
+      auto right = Bind(*node.right, input, false, extract);
       const auto rhs = right.field.type;
       if (node.op == Op::DateAddDays && rhs != Type::Int32 && rhs != Type::Int64)
         throw EngineError(ErrorCode::Type, "date_add_days requires Int32 or Int64 days");
@@ -350,7 +365,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction) {
     binding.field.name = name + left.field.name + ")";
     return binding;
   }
-  auto right = Bind(*node.right, input, false);
+  auto right = Bind(*node.right, input, false, extract);
   if (node.op == Op::And || node.op == Op::Or) {
     if (left.field.type != Type::Boolean || right.field.type != Type::Boolean)
       throw EngineError(ErrorCode::Type, "and/or require boolean operands");
@@ -442,9 +457,133 @@ BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expression
   CheckNames(plan.schema);
   return plan;
 }
+BoundPlan BindDistinct(const BoundPlan& input) {
+  if (input.schema.fields.empty()) {
+    auto groups = BindGroupBy(input, {Lit(true)}, {});
+    groups.distinct = BoundPlan::Distinct::Rows;
+    return BindSelect(groups, {});
+  }
+  if (input.aggregate || input.row_limit || !input.order.empty())
+    return BindDistinct(StageInput(input));
+  auto plan = input;
+  plan.aggregate = true;
+  plan.distinct = BoundPlan::Distinct::Rows;
+  plan.keys.swap(plan.values);
+  return plan;
+}
+
+namespace {
+bool ContainsDistinct(const ExprNode& node) {
+  return node.op == Op::CountDistinct || (node.left && ContainsDistinct(*node.left)) ||
+         (node.right && ContainsDistinct(*node.right)) || (node.otherwise && ContainsDistinct(*node.otherwise));
+}
+
+auto ColumnRef(size_t index, Type type, bool nullable) {
+  return std::make_shared<BoundExpr>(BoundExpr{Op::Column, type, nullable, index});
+}
+
+// Bind the scalar result expressions separately from their aggregate leaves.
+// The input projection computes each operand before a sort can rearrange rows.
+BoundPlan BindDistinctAggregates(const BoundPlan& input, const std::vector<Expr>& keys,
+                                 const std::vector<Expr>& expressions) {
+  BoundPlan operands{{{}, input.schema.metadata}, {}, input.predicates};
+  operands.upstream = input.upstream;
+  BoundPlan group{{{}, input.schema.metadata}, {}, {}, true};
+  BoundPlan result{{{}, input.schema.metadata}};
+  auto append_operand = [&](const Binding& binding) {
+    size_t i = operands.values.size();
+    operands.values.push_back(binding.expr);
+    operands.schema.fields.push_back({"v" + std::to_string(i), binding.field.type, binding.field.nullable, {}});
+    return ColumnRef(i, binding.field.type, binding.field.nullable);
+  };
+  for (const auto& key : keys) {
+    auto binding = Bind(ExprAccess::Get(key), input, false);
+    group.keys.push_back(append_operand(binding));
+    result.values.push_back(ColumnRef(result.values.size(), binding.field.type, binding.field.nullable));
+    result.schema.fields.push_back(binding.field);
+    group.schema.fields.push_back(operands.schema.fields.back());
+  }
+
+  std::vector<size_t> distinct_columns;
+  std::vector<std::shared_ptr<const BoundExpr>> distinct_inputs;
+  BindReduction extract = [&](const ExprNode& node) -> Binding {
+    // COUNT and COUNT DISTINCT have the same public type and nullability.
+    auto aggregate = node;
+    if (node.op == Op::CountDistinct) aggregate.op = Op::Count;
+    auto binding = Bind(aggregate, input, true);
+    auto reduction = std::make_shared<BoundExpr>(*binding.expr);
+    if (reduction->left) {
+      auto value = reduction->left;
+      auto found = std::ranges::find(distinct_inputs, value);
+      if (node.op == Op::CountDistinct && found != distinct_inputs.end()) {
+        reduction->left = ColumnRef(distinct_columns[found - distinct_inputs.begin()], value->type, value->nullable);
+      } else {
+        reduction->left = append_operand({value, {"", value->type, value->nullable, {}}});
+        if (node.op == Op::CountDistinct) {
+          distinct_inputs.push_back(value);
+          distinct_columns.push_back(reduction->left->column);
+        }
+      }
+    }
+    if (node.op == Op::CountDistinct) binding.field.name.insert(5, "_distinct");
+    reduction->op = node.op;
+    size_t column = group.schema.fields.size();
+    group.schema.fields.push_back({"a" + std::to_string(column), reduction->type, reduction->nullable, {}});
+    group.values.push_back(reduction);
+    return {ColumnRef(column, reduction->type, reduction->nullable), binding.field};
+  };
+  for (const auto& expression : expressions) {
+    const auto before = group.values.size();
+    auto binding = Bind(ExprAccess::Get(expression), {}, false, &extract);
+    if (before == group.values.size())
+      throw EngineError(ErrorCode::Invalid, "grouped values must be reductions");
+    result.values.push_back(binding.expr);
+    result.schema.fields.push_back(std::move(binding.field));
+  }
+  CheckNames(result.schema);
+
+  // A single distinct operand needs only unique (keys, operand) tuples.
+  // COUNT then drops the null suffix but retains its group.
+  const bool unique_tuples = distinct_columns.size() == 1 && std::ranges::all_of(group.values,
+      [](const auto& value) { return value->op == Op::CountDistinct; });
+  if (unique_tuples) {
+    operands = BindDistinct(operands);
+  } else {
+    for (auto c : distinct_columns) {
+      auto sorted = StageInput(operands);
+      for (size_t i = 0; i < keys.size(); ++i) sorted.order.push_back({i});
+      sorted.order.push_back({c});
+      auto marked = StageInput(sorted);
+      marked.distinct = BoundPlan::Distinct::Mark;
+      marked.order = sorted.order;
+      marked.schema.fields[c].type = Type::Boolean;
+      marked.schema.fields[c].nullable = true;
+      marked.values[c] = ColumnRef(c, Type::Boolean, true);
+      operands = std::move(marked);
+    }
+  }
+  for (auto& value : group.values) {
+    if (value->op != Op::CountDistinct) continue;
+    auto count = std::make_shared<BoundExpr>(*value);
+    count->op = Op::Count;
+    if (!unique_tuples) count->left = ColumnRef(count->left->column, Type::Boolean, true);
+    else if (!count->left->nullable) {
+      count->op = Op::CountRows;
+      count->left.reset();
+    }
+    value = std::move(count);
+  }
+  group.upstream = std::make_shared<BoundPlan>(std::move(operands));
+  result.upstream = std::make_shared<BoundPlan>(std::move(group));
+  return result;
+}
+}  // namespace
+
 BoundPlan BindGroupBy(const BoundPlan& input, const std::vector<Expr>& keys,
                       const std::vector<Expr>& aggregates) {
   if (input.aggregate || input.row_limit || !input.order.empty()) return BindGroupBy(StageInput(input), keys, aggregates);
+  if (std::ranges::any_of(aggregates, [](const Expr& expr) { return ContainsDistinct(ExprAccess::Get(expr)); }))
+    return BindDistinctAggregates(input, keys, aggregates);
   if (keys.empty()) throw EngineError(ErrorCode::Invalid, "group_by requires at least one key");
   BoundPlan plan{{{}, input.schema.metadata}, {}, input.predicates, true};
   plan.upstream = input.upstream;

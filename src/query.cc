@@ -78,6 +78,9 @@ Query Query::Select(std::vector<Expr> expressions) const {
     return detail::BindSelect(plan, expressions);
   }));
 }
+Query Query::Distinct() const {
+  return Query(detail::QueryData::Derive(data_, detail::BindDistinct));
+}
 Query Query::GroupBy(std::vector<Expr> keys, std::vector<Expr> aggregates) const {
   return Query(detail::QueryData::Derive(data_, [keys = std::move(keys), aggregates = std::move(aggregates)](const auto& plan) {
     return detail::BindGroupBy(plan, keys, aggregates);
@@ -157,6 +160,10 @@ std::string ExplainPlan(const detail::Input& input, const detail::BoundPlan& pla
       result += " -> window";
       continue;
     }
+    if (stage.distinct == detail::BoundPlan::Distinct::Mark) {
+      result += " -> mark distinct";
+      continue;
+    }
     if (!stage.order.empty()) {
       result += " -> sort [";
       for (std::size_t i = 0; i < stage.order.size(); ++i) {
@@ -174,7 +181,8 @@ std::string ExplainPlan(const detail::Input& input, const detail::BoundPlan& pla
       continue;
     }
     if (!stage.predicates.empty()) result += " -> filter";
-    result += !stage.keys.empty() ? " -> group [" :
+    result += stage.distinct == detail::BoundPlan::Distinct::Rows ? " -> distinct [" :
+              !stage.keys.empty() ? " -> group [" :
               (stage.aggregate ? " -> reduce [" : " -> select [");
     for (std::size_t i = 0; i < stage.schema.fields.size(); ++i) {
       if (i != 0) result += ", ";

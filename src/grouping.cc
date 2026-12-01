@@ -616,7 +616,7 @@ bool GroupState::PackDistinct(const GroupState& source, std::span<const uint32_t
   size_t text_count = 0;
   uint64_t text_mask = 0;
   for (size_t c = 0; c < key_count_; ++c) {
-    if (plan.keys[c]->type.has_byte_offsets()) {
+    if (InternedGroupKey(plan.keys[c]->type)) {
       text_columns[text_count++] = c;
       text_mask |= layout.masks[c] << layout.shifts[c];
     }
@@ -1052,7 +1052,7 @@ void GroupState::AddDecimals(size_t aggregate, const Vector& v, std::span<const 
 
 void GroupState::Partition(std::size_t begin, std::size_t count, Buckets& buckets, size_t prefix) const {
   const bool strings_in_key = std::ranges::any_of(plan.keys,
-      [](const auto& key) { return key->type.has_byte_offsets(); });
+      [](const auto& key) { return InternedGroupKey(key->type); });
   std::array<uint32_t, 256> text_hashes;
   std::bitset<256> known;
   const auto width = prefix ? prefix : key_count_;
@@ -1069,7 +1069,7 @@ void GroupState::Partition(std::size_t begin, std::size_t count, Buckets& bucket
       const auto key = keys[c];
       const bool valid = presence[c];
       uint32_t part;
-      if (!plan.keys[c]->type.has_byte_offsets() || !valid) part = HashNumericGroupKey(key, valid);
+      if (!InternedGroupKey(plan.keys[c]->type) || !valid) part = HashNumericGroupKey(key, valid);
       else if (uint64_t(key) < known.size() && known[key]) part = text_hashes[key];
       else {
         part = static_cast<uint32_t>(std::hash<std::string_view>{}(strings.Get(key)));
@@ -1128,7 +1128,7 @@ void GroupState::Merge(const GroupState& other, std::size_t begin, std::size_t c
   MaterializeDistinct();
 #endif
   const bool remap = std::any_of(plan.keys.begin(), plan.keys.end(),
-                                 [](const auto& key) { return key->type.has_byte_offsets(); });
+                                 [](const auto& key) { return InternedGroupKey(key->type); });
   // Low-cardinality UTF-8 keys repeatedly visit the same source intern IDs.
   // Cache the translation only for this source and destination.
   std::array<int64_t, 256> translated;
@@ -1136,7 +1136,7 @@ void GroupState::Merge(const GroupState& other, std::size_t begin, std::size_t c
   auto remap_strings = [&](std::span<int64_t> key, std::span<const uint8_t> valid) {
     GroupHash hash = 0;
     for (size_t c = 0; c < key_count_; ++c) {
-      if (valid[c] && plan.keys[c]->type.has_byte_offsets()) {
+      if (valid[c] && InternedGroupKey(plan.keys[c]->type)) {
         const auto local = static_cast<size_t>(key[c]);
         if (local >= translated.size()) key[c] = strings.Intern(other.strings.Get(local));
         else {
@@ -1347,7 +1347,7 @@ Batch GroupState::EncodePartials(const std::shared_ptr<QueryBudget>& budget, siz
     for (size_t c = 0; c < (prefix ? prefix : key_count_); ++c) {
       if (!valid.empty() && !valid[c]) {
         record.Put(uint8_t{0});
-      } else if (plan.keys[c]->type.has_byte_offsets()) {
+      } else if (InternedGroupKey(plan.keys[c]->type)) {
         record.Put(uint8_t{1});
         record.PutText(strings.Get(keys[c]));
       } else if (std::in_range<int32_t>(keys[c])) {
@@ -1449,7 +1449,7 @@ void GroupState::MergePartials(const Batch& batch) {
       const auto tag = Take<uint8_t>(key);
       const bool valid = tag != 0;
       int64_t value = 0;
-      if (valid && plan.keys[c]->type.has_byte_offsets()) {
+      if (valid && InternedGroupKey(plan.keys[c]->type)) {
         if (tag != 1) throw EngineError(ErrorCode::IO, "invalid grouped spill string tag");
 #if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
         value = strings.Intern(TakeText(key));

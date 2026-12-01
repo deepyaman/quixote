@@ -73,3 +73,13 @@ same region. Chain another `window()` to change the partition or ordering.
 ## Disk spilling
 
 Pass `spill_directory` to `Runtime` to let sorts write temporary runs. For example, `Runtime(spill_directory=path, max_spill_bytes="16 GiB")` caps live runs across queries.
+
+## Count distinct values
+
+Use `distinct()` to keep one copy of each row. Use `count_distinct()` to count
+different non-null values in a group. Omit the keys in `group_by().agg(...)`
+to count across the whole input.
+
+```python
+--8<-- "examples/distinct_suppliers.py"
+```

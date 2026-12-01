@@ -58,6 +58,7 @@ class QUIXOTE_EXPORT Expr {
   Expr Substr(int64_t start_1based, int64_t length) const;
   Expr Sum() const;
   Expr Count() const;
+  Expr CountDistinct() const;
   Expr Lag(int64_t offset = 1, std::optional<Expr> fallback = {}) const;
   Expr Lead(int64_t offset = 1, std::optional<Expr> fallback = {}) const;
   Expr Alias(std::string name) const;
