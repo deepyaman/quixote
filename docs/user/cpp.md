@@ -53,6 +53,10 @@ extract a field. In `Select` or `GroupBy`, use `StddevSamp()`, `StddevPop()`,
 non-null value in its original type.
 See [Behavior and limits](semantics.md) for case and whitespace rules.
 
+Use `left.Intersect(right)` to keep common rows or `left.Except(right)` to keep
+rows found only on the left. Both return one copy per distinct row. Pass
+`true` as the second argument to intersect or subtract duplicate counts.
+
 `Query::Join` takes the right query, two lists of key names, a `JoinType`, an
 optional filter and a suffix for duplicate names. Use `JoinType::Right` to
 keep unmatched right rows or `JoinType::Full` to keep unmatched rows from

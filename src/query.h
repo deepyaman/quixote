@@ -5,6 +5,7 @@
 
 namespace quixote::detail {
 struct Input;
+enum class SetKind;
 // Private completion handle: Python polls the same collecting sink used by C++.
 class Collection {
  public:
@@ -20,6 +21,7 @@ class Collection {
   std::unique_ptr<StreamData> data_;
 };
 struct QueryAccess {
+  static Query SetOperation(const Query& left, const Query& right, SetKind);
   static Query Make(const Session&, std::shared_ptr<Input>);
   static Collection StartCollect(const Query&, ExecutionOptions = {});
   static const Schema& OutputSchema(const Query&);

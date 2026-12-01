@@ -4,8 +4,10 @@
 #include "join.h"
 
 namespace quixote::detail {
-struct UnionPlan {
+enum class SetKind { UnionAll, Intersect, IntersectAll, Except, ExceptAll };
+struct SetPlan {
   JoinChild left, right;
+  SetKind kind;
 };
 
 // Independent cursors over one physical BatchSource in this execution.

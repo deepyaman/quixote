@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "shared_subplan.h"
+#include "set_ops.h"
 #include "window.h"
 #include "sort.h"
 #include "runtime_filter.h"
@@ -1854,9 +1854,9 @@ bool IsIdentityProjection(const BoundPlan& plan, const Schema& schema) {
 // Flatten adjacent unions before creating channels. Unary plans between two
 // unions stay in place (a filter, limit or sort belongs to that branch).
 void UnionLeaves(const JoinChild& child, std::vector<JoinChild>& leaves) {
-  if (child.input->union_all && IsIdentityProjection(*child.plan, child.input->schema)) {
-    UnionLeaves(child.input->union_all->left, leaves);
-    UnionLeaves(child.input->union_all->right, leaves);
+  if (child.input->set_op && child.input->set_op->kind == SetKind::UnionAll && IsIdentityProjection(*child.plan, child.input->schema)) {
+    UnionLeaves(child.input->set_op->left, leaves);
+    UnionLeaves(child.input->set_op->right, leaves);
   } else {
     leaves.push_back(child);
   }
@@ -1920,10 +1920,16 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
   std::vector<std::shared_ptr<const BoundPlan>> plans;
   for (auto stage = plan; stage; stage = stage->upstream) plans.push_back(stage);
   const auto begin = stages.size();
-  if (input->union_all) {
+  if (input->set_op && input->set_op->kind != SetKind::UnionAll) {
+    auto counts = CountSetInputs(*input->set_op, input->schema);
+    auto groups = Channel(), rows = Channel();
+    AppendStages(stages, counts.input, counts.plan, groups, false, contexts, limit);
+    stages.push_back({EmitSetRows(input->set_op->kind, input->schema, groups, rows), rows, begin});
+    input = std::make_shared<Input>(input->schema, rows);
+  } else if (input->set_op) {
     std::vector<JoinChild> leaves;
-    UnionLeaves(input->union_all->left, leaves);
-    UnionLeaves(input->union_all->right, leaves);
+    UnionLeaves(input->set_op->left, leaves);
+    UnionLeaves(input->set_op->right, leaves);
     // Count rows after a fused filter/project and before opening the next
     // branch. Other workers may still be delivering the prefix to Limit.
     std::optional<uint64_t> quota;
@@ -2058,7 +2064,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
 PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,
     std::span<const SharedProducer> producers) {
-  if (producers.empty() && !plan->upstream && !input->join && !input->union_all) {
+  if (producers.empty() && !plan->upstream && !input->join && !input->set_op) {
     auto pipeline = MakeStagePipeline(input, std::move(plan), output, collect, contexts, limit, true);
     if (input->source) pipeline.cancel_sources = [source = input->source, output] {
       if (output->source_claimed) source->RequestCancel();

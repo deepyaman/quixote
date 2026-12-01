@@ -1450,8 +1450,67 @@ void NonfiniteStatisticalPartials() {
   }
 }
 
+void SetOperations() {
+  const Schema schema{{{"x", Type::Int64, true}}};
+  auto runtime = MakeTestRuntime({2, 1, 16 << 20});
+  Session session(runtime, 8 << 20);
+  auto input = [&](std::vector<Cell> values) {
+    return session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {values})}));
+  };
+  auto l = input({{}, {}, 7, 7, 7, 9, 9});
+  auto r = input({{}, 7, 7, 10});
+  auto sorted = [](const Query& q) {
+    auto values = Values(q.Collect());
+    std::ranges::sort(values);
+    return values;
+  };
+  CHECK(sorted(l.Intersect(r)) == (std::vector<Cell>{{}, 7}));
+  CHECK(sorted(l.Intersect(r, true)) == (std::vector<Cell>{{}, 7, 7}));
+  CHECK(sorted(l.Except(r)) == (std::vector<Cell>{9}));
+  CHECK(sorted(l.Except(r, true)) == (std::vector<Cell>{{}, 7, 9, 9}));
+}
+
+void SetOperationSpill() {
+  const Schema schema{{{"x", Type::Int64, false}}};
+  auto directory = (std::filesystem::temp_directory_path() / "quixote-set-test-XXXXXX").string();
+  CHECK(mkdtemp(directory.data()));
+  auto runtime = MakeTestRuntime({1, 1, 16 << 20, directory});
+  Session session(runtime, 4 << 20);
+  std::vector<Cell> values(100000);
+  for (size_t i = 0; i < values.size(); ++i) values[i] = i;
+  auto rows = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {values})}));
+  auto right = rows.Filter(Col("x").Less(Lit(int64_t{100})));
+  for (bool all : {false, true}) {
+    for (bool intersect : {false, true}) {
+      auto stream = (intersect ? right.Intersect(rows, all) : rows.Except(right, all)).Stream();
+      size_t count = 0;
+      while (auto b = stream.Next()) count += b->num_rows();
+      CHECK(count == (intersect ? 100 : 99900));
+      CHECK(runtime->stats().spilled_bytes == 0);
+    }
+  }
+  CHECK(runtime->stats().total_spilled_bytes > 0);
+  {
+    auto paused = std::make_shared<Source>(FixtureBatch(schema, {{1}}), true);
+    auto stream = rows.Intersect(session.FromSource(paused), true).Stream();
+    paused->entered.wait();
+    const auto live = runtime->stats().spilled_bytes;
+    session.Cancel();
+    bool cancelled = false;
+    try { (void)stream.Next(); }
+    catch (const EngineError& error) { cancelled = error.code() == ErrorCode::Cancelled; }
+    stream.Close();
+    CHECK(live > 0 && cancelled);
+  }
+  CHECK(runtime->stats().spilled_bytes == 0);
+  CHECK(std::filesystem::is_empty(directory));
+  CHECK(std::filesystem::remove(directory));
+}
+
 int main() {
   try {
+    SetOperations();
+    SetOperationSpill();
     NonfiniteStatisticalPartials();
     ConditionalStringScratchAcrossBatches();
     ConditionalProjection();

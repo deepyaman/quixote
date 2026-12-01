@@ -35,6 +35,8 @@ def inspect_query(input: object, output: Path) -> None:
             assert_type(query.join(selected, on="x", how="semi", filter=qe.col("x") > qe.col("previous")), qe.Query)
             assert_type(selected.window(qe.row_number().alias("n"), qe.col("x").lag(default=0).alias("prev"),
                                         partition_by="x", order_by=[qe.SortKey("previous", descending=True)]), qe.Query)
+            assert_type(selected.intersect(selected), qe.Query)
+            assert_type(selected.except_(selected, all=True), qe.Query)
             assert_type(selected.limit(3), qe.Query)
             assert_type(selected.sort("x", descending=True), qe.Query)
             assert_type(selected.sort("x", "previous", descending=[False, True]), qe.Query)

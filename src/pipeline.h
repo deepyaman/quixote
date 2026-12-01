@@ -11,7 +11,7 @@
 
 namespace quixote::detail {
 struct JoinPlan;
-struct UnionPlan;
+struct SetPlan;
 struct SourceReplay;
 struct OutputState;
 struct SharedResult;
@@ -25,8 +25,8 @@ struct Input {
       : schema(std::move(value)), join(std::move(plan)) {}
   Input(Schema value, std::shared_ptr<SharedResult> replay)
       : schema(std::move(value)), shared(std::move(replay)) {}
-  Input(Schema value, std::shared_ptr<const UnionPlan> plan)
-      : schema(std::move(value)), union_all(std::move(plan)) {}
+  Input(Schema value, std::shared_ptr<const SetPlan> plan)
+      : schema(std::move(value)), set_op(std::move(plan)) {}
   std::shared_ptr<SharedResult> shared;
   std::shared_ptr<const JoinPlan> join;
   bool ClaimSource() { return !source->used_.exchange(true); }
@@ -35,7 +35,7 @@ struct Input {
   std::shared_ptr<BatchSource> source;
   std::shared_ptr<ScanPlan> scan;
   std::shared_ptr<OutputState> channel;
-  std::shared_ptr<const UnionPlan> union_all;
+  std::shared_ptr<const SetPlan> set_op;
   std::shared_ptr<SourceReplay> source_replay;
   size_t replay_reader = 0;
 };

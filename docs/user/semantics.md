@@ -166,6 +166,23 @@ Independent inputs stream in sequence. When branches read the same one-shot
 source, they share one cursor on the source. The query budget must cover the
 batches that later branches still need to read.
 
+## Intersecting and subtracting queries
+
+`left.intersect(right)` returns each row that occurs in both inputs once.
+`left.except_(right)` returns each row that occurs only in the left input once.
+Pass `all=True` to count copies. For a row that appears five times on the left
+and twice on the right, intersection returns two copies and subtraction returns three.
+
+Both operations use the same session and positional schema rules as
+`union_all`. They keep the left field names, field metadata and schema metadata.
+A field is nullable if either input allows nulls. Equality compares every column.
+Nulls match nulls, NaNs match NaNs, and signed zeros match. Text and binary
+values compare byte for byte. With zero columns, all rows compare equal.
+
+Quixote counts both inputs before emitting results. Set a spill directory for
+counts larger than the working memory limit. Stream large results and use
+`sort()` when row order matters.
+
 ## Joining queries
 
 Both inputs must come from the same session. Use `left.join(right, on="id")`
@@ -266,6 +283,6 @@ release all exported objects.
 
 ## Disk spilling
 
-Sorts and grouped aggregates can use temporary files when the runtime has a spill directory. An empty directory setting disables spilling. A zero spill byte limit allows unlimited disk use. The working memory limit still applies to input, each merge, and collected output. Stream results to consume an output larger than the query budget.
+Sorts, grouped aggregates, intersections and differences can use temporary files when the runtime has a spill directory. An empty directory setting disables spilling. A zero spill byte limit allows unlimited disk use. The working memory limit still applies to input, each merge, and collected output. Stream results to consume an output larger than the query budget.
 
 Runtime statistics report live disk use (`spilled_bytes`), its lifetime peak (`peak_spilled_bytes`), and all bytes written including intermediate merges (`total_spilled_bytes`). Closing or cancelling the query releases its files.

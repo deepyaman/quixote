@@ -96,7 +96,12 @@ void AggregateStages() {
     CHECK(*static_cast<const double*>(summary_array.children[0]->buffers[1]) == 1.);
     CHECK(*static_cast<const int64_t*>(summary_array.children[1]->buffers[1]) == 1);
     summary_array.release(&summary_array); summary_schema.release(&summary_schema);
-    auto unique = rows.UnionAll(rows).Distinct();
+    auto twice = rows.UnionAll(rows);
+    CHECK(twice.Intersect(twice).Collect().num_rows() == 3);
+    CHECK(twice.Intersect(twice, true).Collect().num_rows() == 6);
+    CHECK(twice.Except(rows.Limit(1)).Collect().num_rows() == 2);
+    CHECK(twice.Except(rows.Limit(1), true).Collect().num_rows() == 5);
+    auto unique = twice.Distinct();
     CHECK(unique.Collect().num_rows() == 3);
     auto counts = unique.GroupBy({}, {Col("x").CountDistinct()}).Collect();
     ArrowSchema count_schema{}; ArrowArray count_array{};

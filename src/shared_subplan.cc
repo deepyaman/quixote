@@ -179,7 +179,7 @@ std::shared_ptr<Input> ReuseGroupedProbePages(const std::shared_ptr<Input>& inpu
 }
 
 bool HasSharedWork(const QueryData& node) {
-  if (node.input->join || node.input->union_all) return true;
+  if (node.input->join || node.input->set_op) return true;
   for (auto stage = node.plan.get(); stage; stage = stage->upstream.get()) {
     if (stage->window || stage->aggregate || !stage->predicates.empty() || !stage->order.empty() ||
         std::ranges::any_of(stage->values, [](const auto& e) { return e->op != Op::Column; }))
@@ -252,7 +252,8 @@ class SharedPlanner {
         // A union can emit a prefix before either branch finishes. Keep its
         // inputs pull-based through unary stages and the probe side of joins.
         // A join build still consumes its full input and can reuse a producer.
-        if ((node.right && node.input->union_all) || (use.streams_to_union && input == node.left.get()))
+        const bool union_branch = node.right && node.input->set_op && node.input->set_op->kind == SetKind::UnionAll;
+        if (union_branch || (use.streams_to_union && input == node.left.get()))
           upstream.streams_to_union = true;
       }
     }
@@ -263,8 +264,8 @@ class SharedPlanner {
         auto left = uses_.at(node->left.get()).result;
         auto right = uses_.at(node->right.get()).result;
         if (left.input != node->left->input || right.input != node->right->input) {
-          if (node->input->union_all) {
-            auto branches = std::make_shared<UnionPlan>(std::move(left), std::move(right));
+          if (node->input->set_op) {
+            auto branches = std::make_shared<SetPlan>(std::move(left), std::move(right), node->input->set_op->kind);
             result.input = std::make_shared<Input>(node->input->schema, std::move(branches));
           } else {
             auto join = std::make_shared<JoinPlan>(*node->input->join);

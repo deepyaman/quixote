@@ -59,6 +59,8 @@ class QUIXOTE_EXPORT Query {
   Query Distinct() const;
   Query GroupBy(std::vector<Expr> keys, std::vector<Expr> aggregates) const;
   Query UnionAll(Query other) const;
+  Query Intersect(Query other, bool all = false) const;
+  Query Except(Query other, bool all = false) const;
   Query Join(Query right, std::vector<std::string> left_keys, std::vector<std::string> right_keys,
              JoinType type = JoinType::Inner, std::optional<Expr> residual_filter = std::nullopt,
              std::string right_suffix = "_right") const;

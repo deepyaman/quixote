@@ -97,24 +97,36 @@ Query Query::Join(Query right, std::vector<std::string> left_keys, std::vector<s
   return Query(std::make_shared<detail::QueryData>(data_->binding, std::move(input), std::move(plan), data_, right.data_));
 }
 Query Query::UnionAll(Query other) const {
-  if (data_->binding.session != other.data_->binding.session)
-    throw EngineError(ErrorCode::Invalid, "union inputs must belong to the same session");
-  auto schema = this->schema();
+  return detail::QueryAccess::SetOperation(*this, other, detail::SetKind::UnionAll);
+}
+Query Query::Intersect(Query other, bool all) const {
+  const auto kind = all ? detail::SetKind::IntersectAll : detail::SetKind::Intersect;
+  return detail::QueryAccess::SetOperation(*this, other, kind);
+}
+Query Query::Except(Query other, bool all) const {
+  const auto kind = all ? detail::SetKind::ExceptAll : detail::SetKind::Except;
+  return detail::QueryAccess::SetOperation(*this, other, kind);
+}
+Query detail::QueryAccess::SetOperation(const Query& left, const Query& other, SetKind kind) {
+  const auto& data = left.data_;
+  if (data->binding.session != other.data_->binding.session)
+    throw EngineError(ErrorCode::Invalid, "set operation inputs must belong to the same session");
+  auto schema = left.schema();
   const auto& fields = other.schema().fields;
   if (schema.fields.size() != fields.size())
-    throw EngineError(ErrorCode::Invalid, "union inputs must have the same column count");
+    throw EngineError(ErrorCode::Invalid, "set operation inputs must have the same column count");
   for (size_t i = 0; i < fields.size(); ++i) {
     auto& field = schema.fields[i];
     if (field.type != fields[i].type)
-      throw EngineError(ErrorCode::Invalid, "union column type mismatch at " + field.name);
+      throw EngineError(ErrorCode::Invalid, "set operation column type mismatch at " + field.name);
     field.nullable |= fields[i].nullable;
   }
-  auto branches = std::make_shared<detail::UnionPlan>(
-      detail::JoinChild{data_->input, data_->plan}, detail::JoinChild{other.data_->input, other.data_->plan});
+  auto branches = std::make_shared<detail::SetPlan>(
+      JoinChild{data->input, data->plan}, JoinChild{other.data_->input, other.data_->plan}, kind);
   auto plan = std::make_shared<detail::BoundPlan>(detail::BindInput(schema));
   auto input = std::make_shared<detail::Input>(std::move(schema), std::move(branches));
-  return Query(std::make_shared<detail::QueryData>(data_->binding, std::move(input), std::move(plan),
-                                                   data_, other.data_));
+  return Query(std::make_shared<detail::QueryData>(data->binding, std::move(input), std::move(plan),
+                                                   data, other.data_));
 }
 
 Query Query::Limit(uint64_t rows, uint64_t offset) const {
@@ -139,9 +151,10 @@ const Schema& Query::schema() const noexcept { return data_->plan->schema; }
 namespace {
 std::string ExplainPlan(const detail::Input& input, const detail::BoundPlan& plan) {
   std::string result;
-  if (input.union_all) {
-    const auto& [left, right] = *input.union_all;
-    result = "union all (" + ExplainPlan(*left.input, *left.plan) + ", " +
+  if (input.set_op) {
+    const auto& [left, right, kind] = *input.set_op;
+    constexpr std::string_view names[] = {"union all", "Intersect", "IntersectAll", "Except", "ExceptAll"};
+    result = std::string(names[static_cast<size_t>(kind)]) + " (" + ExplainPlan(*left.input, *left.plan) + ", " +
              ExplainPlan(*right.input, *right.plan) + ")";
   } else if (input.join) {
     const auto& join = *input.join;

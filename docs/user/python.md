@@ -92,7 +92,14 @@ same region. Chain another `window()` to change the partition or ordering.
 
 ## Disk spilling
 
-Pass `spill_directory` to `Runtime` to let sorts and grouped aggregates write temporary runs. For example, `Runtime(spill_directory=path, max_spill_bytes="16 GiB")` caps live runs across queries.
+Pass `spill_directory` to `Runtime` to let sorts, grouped aggregates and set operations write temporary runs. For example, `Runtime(spill_directory=path, max_spill_bytes="16 GiB")` caps live runs across queries.
+
+## Compare two query results
+
+Use `left.intersect(right)` for rows in both queries and `left.except_(right)`
+for rows found only on the left. To compare counts as well, pass `all=True`.
+For example, `actual.except_(expected, all=True)` returns the extra copies
+in `actual`.
 
 ## Count distinct values
 

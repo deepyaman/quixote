@@ -454,6 +454,14 @@ void Bind(nb::module_& module) {
     .def("union_all", [](const PyQuery& self, const PyQuery& other) {
       return std::make_unique<PyQuery>(self.value->UnionAll(*other.value), self.session);
     }, "other"_a, "Append the rows of another query from the same session in input order.")
+    .def("intersect", [](const PyQuery& self, const PyQuery& other, bool all) {
+      return std::make_unique<PyQuery>(self.value->Intersect(*other.value, all), self.session);
+    }, "other"_a, nb::kw_only(), "all"_a = false,
+       "Keep rows in both queries. With all=True, keep the smaller number of copies.")
+    .def("except_", [](const PyQuery& self, const PyQuery& other, bool all) {
+      return std::make_unique<PyQuery>(self.value->Except(*other.value, all), self.session);
+    }, "other"_a, nb::kw_only(), "all"_a = false,
+       "Keep rows absent from the other query. With all=True, subtract its copies.")
     .def("join", [](const PyQuery& self, const PyQuery& other, nb::object on, nb::object left_on,
                     nb::object right_on, std::string how, std::optional<Expr> filter, std::string suffix) {
       if (!on.is_none() && (!left_on.is_none() || !right_on.is_none()))
