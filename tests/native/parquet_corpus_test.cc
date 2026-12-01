@@ -90,8 +90,15 @@ void FilteredReadPairs() {
     mutable std::vector<std::pair<int64_t, size_t>> reads;
     mutable size_t pairs = 0;
     int64_t size() const override { return source->size(); }
-    bool CanReadAvailable() const noexcept override { return false; }
-    size_t ReadAvailable(int64_t, std::span<std::byte>) const override { return 0; }
+    bool partial = false;
+    bool CanReadAvailable() const noexcept override { return partial; }
+    size_t ReadAvailable(int64_t pos, std::span<std::byte> bytes) const override {
+      if (bytes.size() <= PageInput::kLookahead) return 0;
+      // Linux can satisfy the rest of the cached filesystem page before
+      // the outstanding body read moves to an I/O worker.
+      source->Read(pos, bytes.first(1024));
+      return 1024;
+    }
     void Read(int64_t pos, std::span<std::byte> bytes) const override {
       reads.emplace_back(pos, bytes.size());
       source->Read(pos, bytes);
@@ -125,7 +132,8 @@ void FilteredReadPairs() {
   const auto metadata = ReadMetadata(*file->source, {});
   const auto& columns = metadata.groups.at(0).columns;
   uint64_t scalar_peak = 0;
-  for (bool adjacent : {false, true}) {
+  for (bool partial : {false, true}) for (bool adjacent : {false, true}) {
+    file->partial = partial;
     auto read_runtime = MakeTestRuntime({1, 1, 4 << 20});
     Session read_session(read_runtime, 2 << 20);
     auto plan = MakeScan(file, RuntimeAccess::Ledger(RuntimeAccess::Bind(read_session)));

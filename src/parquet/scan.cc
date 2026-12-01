@@ -868,9 +868,10 @@ bool State::TryReadPair(Context& context, size_t a, size_t b) {
   auto& second = context.columns[b].input;
   if (first.read_offset() + static_cast<int64_t>(first.read_size()) != right.offset) return false;
   const auto gap = static_cast<size_t>(second.read_offset() - right.offset);
-  // The gap lies inside the second eager chunk. Repeat at most one probe
-  // of its prefix using storage already required for the second read.
-  if (gap > PageInput::kLookahead || gap > second.read_size()) return false;
+  // A cached read may extend the header probe to a filesystem page boundary.
+  // Repeat only eager bytes, with at most one extra byte per eight useful bytes.
+  if (gap > 2 * PageInput::kLookahead ||
+      gap > std::min(first.read_size(), second.read_size()) / 4) return false;
   vectored_->ReadPair(first.read_offset(), first.read_buffer(), gap, second.read_buffer());
   first.CompleteRead();
   second.CompleteRead();
