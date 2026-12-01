@@ -4,6 +4,7 @@
 #include <latch>
 #include <limits>
 #include <semaphore>
+#include <unistd.h>
 #include <utility>
 #include "array_fixture.h"
 #include "join.h"
