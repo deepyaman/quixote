@@ -16,6 +16,7 @@
 #include <cstring>
 #include <unordered_map>
 #include <numeric>
+#include <ranges>
 #include "batch.h"
 #include "quixote/error.h"
 
@@ -1676,6 +1677,17 @@ static PreparedPipeline MakeStagePipeline(std::shared_ptr<Input> input, std::sha
 }
 
 namespace {
+struct UnionWork {
+  std::vector<Invocation> invocations;
+  std::function<void()> on_retire;
+  ~UnionWork() {
+    if (on_retire) {
+      invocations.clear();
+      on_retire();
+    }
+  }
+};
+
 // A subtree occupies a contiguous range ending at its consumer. This lets a
 // limit stop exactly its own inputs, including either branch of a nested join.
 struct Stage {
@@ -1685,7 +1697,8 @@ struct Stage {
   std::shared_ptr<Input> source_input;
   std::vector<std::shared_ptr<std::atomic<bool>>> build_gates;
   std::shared_ptr<SharedResult> producer;
-  bool union_branch = false;
+  std::vector<std::weak_ptr<UnionWork>> branches;  // innermost first
+  size_t branch_offset = 0;
 };
 std::shared_ptr<OutputState> Channel() {
   auto channel = std::make_shared<OutputState>();
@@ -1754,7 +1767,7 @@ struct UnionBranch {
   std::shared_ptr<std::atomic<bool>> open = std::make_shared<std::atomic<bool>>(false);
   // Invocations in flight own their reference until they return. At EOF the
   // union drops this branch's execution state before opening its successor.
-  std::shared_ptr<std::vector<Invocation>> work = std::make_shared<std::vector<Invocation>>();
+  std::shared_ptr<UnionWork> work = std::make_shared<UnionWork>();
 };
 
 Invocation Concatenate(std::vector<UnionBranch> branches,
@@ -1762,10 +1775,12 @@ Invocation Concatenate(std::vector<UnionBranch> branches,
                        std::optional<uint64_t> quota) {
   return [branches = std::move(branches), schema = std::move(schema), output,
           index = size_t{0}, quota](QueryState& query, size_t) mutable {
-    std::shared_ptr<std::vector<Invocation>> retired;
+    // Drop the owning reference after releasing both channel locks.
+    std::shared_ptr<UnionWork> retired;
     std::lock_guard lock(output->mutex);
     if (output->stopped || output->finished) return InvokeResult::Finished;
     if (output->batch || quota == 0) return InvokeResult::OutputBlocked;
+    if (index == branches.size() || !*branches[index].open) return InvokeResult::Waiting;
     auto& branch = branches[index];
     std::lock_guard input_lock(branch.channel->mutex);
     auto& batch = branch.channel->batch;
@@ -1779,11 +1794,18 @@ Invocation Concatenate(std::vector<UnionBranch> branches,
     } else if (branch.channel->finished) {
       *branch.open = false;
       retired = std::move(branch.work);
-      if (++index == branches.size()) {
-        output->finished = true;
-      } else {
-        *branches[index].open = true;
-      }
+      auto next = ++index == branches.size() ? nullptr : branches[index].open;
+      retired->on_retire = [next, output, &query] {
+        if (query.IsTerminal()) return;
+        if (next) {
+          *next = true;
+        } else {
+          std::lock_guard lock(output->mutex);
+          output->finished = true;
+          output->Notify();
+        }
+        query.Wake();
+      };
     } else {
       return InvokeResult::Waiting;
     }
@@ -1825,16 +1847,15 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
         auto prepared = MakeStagePipeline(rows, projection, branch.channel, false, contexts, limit, false);
         stages.push_back({std::move(prepared.invoke), branch.channel, first});
       }
-      branch.work->reserve(stages.size() - first);
       for (auto j = first; j < stages.size(); ++j) {
         auto& stage = stages[j];
-        branch.work->push_back(std::move(stage.invoke));
-        stage.invoke = [work = std::weak_ptr(branch.work), offset = j - first](QueryState& query, size_t context) {
-          auto active = work.lock();
-          return active ? (*active)[offset](query, context) : InvokeResult::Finished;
-        };
+        if (stage.branches.empty()) {
+          stage.branch_offset = branch.work->invocations.size();
+          branch.work->invocations.push_back(std::move(stage.invoke));
+          stage.invoke = {};
+        }
+        stage.branches.push_back(branch.work);
         stage.build_gates.push_back(branch.open);
-        stage.union_branch = true;
       }
     }
     *branches.front().open = true;
@@ -1943,7 +1964,7 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
     stages->back().producer = producer.result;
   }
   AppendStages(*stages, input, plan, output, collect, contexts, limit);
-  if (std::ranges::any_of(*stages, &Stage::union_branch)) {
+  if (std::ranges::any_of(*stages, [](const Stage& stage) { return !stage.branches.empty(); })) {
     std::unordered_map<BatchSource*, std::vector<Stage*>> uses;
     for (auto& stage : *stages)
       if (stage.source_input) uses[stage.source_input->source.get()].push_back(&stage);
@@ -1965,7 +1986,14 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       else if (stage.output->source_claimed) stage.source_input->source->RequestCancel();
     }
   };
-  return {[stages](QueryState& query, std::size_t index) {
+  return {[stages, active = std::vector<std::shared_ptr<UnionWork>>{}](QueryState& query, std::size_t index) mutable {
+    // Each execution context gets its own copy of this invocation. The
+    // runtime re-enters it only after its previous CPU and I/O calls return.
+    auto release = [&] {
+      // Drop inner work before an outer retirement can open its successor.
+      while (!active.empty()) active.pop_back();
+    };
+    release();
     if (query.IsTerminal()) return InvokeResult::Cancelled;
     for (auto i = stages->size(); i-- > 0;) {
       const auto& stage = (*stages)[i];
@@ -1981,7 +2009,16 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
           continue;
         }
       }
-      const auto result = stage.invoke(query, index);
+      for (const auto& branch : std::views::reverse(stage.branches)) {
+        if (auto owner = branch.lock()) active.push_back(std::move(owner));
+        else break;
+      }
+      if (active.size() != stage.branches.size()) {
+        release();
+        continue;
+      }
+      const auto& invoke = active.empty() ? stage.invoke : active.back()->invocations[stage.branch_offset];
+      const auto result = invoke(query, index);
       if (stage.producer) {
         std::lock_guard lock(stage.output->mutex);
         if (stage.output->table && !stage.output->finished) {
@@ -2012,6 +2049,14 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
         query.Wake();
       }
       if (!last && stage.output->sink_wake.exchange(false)) query.Wake();
+      if (!active.empty() && query.HasOutstandingIO(index)) {
+        // Replay reads belong to all readers and own their state independently.
+        // The next branch can consume cached rows while that read is pending.
+        const auto replay = stage.source_input ? stage.source_input->source_replay : nullptr;
+        if (replay && replay->ReadingOn(index)) release();
+        return InvokeResult::Waiting;
+      }
+      release();
       if (result == InvokeResult::Ready || result == InvokeResult::Cancelled) return result;
       if (last && result == InvokeResult::Finished) return result;
       if (query.IsTerminal()) return InvokeResult::Cancelled;

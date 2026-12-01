@@ -689,6 +689,76 @@ void UnionRejectsPreviouslyExecutedSource() {
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
 
+// One scan context holds its working set while a sibling supplies the row
+// that satisfies Limit. Each scan fits the grant, but two live scans do not.
+struct UnionBudgetScan final : quixote::detail::ScanPlan {
+  Batch row;
+  std::shared_future<void> release;
+  bool async_tail;
+  mutable std::promise<uint64_t> opening_bytes;
+  UnionBudgetScan(Batch row, std::shared_future<void> release = {}, bool async_tail = false)
+      : row(std::move(row)), release(std::move(release)), async_tail(async_tail) {}
+  const Schema& schema() const override { return row.schema(); }
+
+  struct State final : quixote::detail::ScanState {
+    const UnionBudgetScan& plan;
+    MutableBuffer storage;
+    std::atomic<bool> paused{false}, emitted{false};
+    State(const UnionBudgetScan& plan, const std::shared_ptr<QueryBudget>& budget)
+        : plan(plan), storage(MutableBuffer::Allocate(budget, 768 << 10)) {}
+    ScanResult Next(QueryState& query, size_t context, uint64_t, ScanWork&) override {
+      if (plan.release.valid() && !paused.exchange(true)) {
+        auto wait = [release = plan.release] { CHECK(release.wait_for(3s) == std::future_status::ready); };
+        if (plan.async_tail) query.StartIO(context, std::move(wait));
+        else wait();
+        return {plan.async_tail ? ScanStatus::Waiting : ScanStatus::Finished, {}, 0};
+      }
+      if (emitted.exchange(true)) return {ScanStatus::Finished, {}, 0};
+      return {ScanStatus::Ready, Columns(plan.row), 1, 0};
+    }
+    std::optional<std::span<const Column>> BorrowOutput(size_t, uint32_t) override { return {}; }
+    ScanOutput Hydrate(size_t, uint32_t, std::span<const uint32_t>) override {
+      throw std::logic_error("unexpected filtered scan");
+    }
+  };
+  std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget> budget, const ScanProjection&,
+                                  size_t, std::span<const ScanKeyFilter>) const override {
+    opening_bytes.set_value(budget->state()->ledger->stats().working_live_bytes);
+    return std::make_unique<State>(*this, budget);
+  }
+};
+
+void UnionDrainsBranchBeforeOpeningSuccessor(bool async_tail, bool cancel, bool nested) {
+  const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
+  auto runtime = MakeTestRuntime({4, 2, 4 << 20});
+  Session session(runtime, 1 << 20);
+  std::promise<void> release;
+  auto first = std::make_shared<UnionBudgetScan>(FixtureBatch(schema, {{1}}), release.get_future().share(), async_tail);
+  auto second = std::make_shared<UnionBudgetScan>(FixtureBatch(schema, {{2}}));
+  auto opened = second->opening_bytes.get_future();
+  auto scan = [&](const auto& plan) { return QueryAccess::Make(session, std::make_shared<Input>(plan)); };
+  auto prefix = scan(first);
+  if (nested) prefix = prefix.UnionAll(session.FromTable(Table::FromBatches(schema, {})));
+  auto stream = prefix.Limit(1).UnionAll(scan(second)).Stream({.max_contexts = 4});
+  auto row = stream.Next();
+  CHECK(row && Values(Table::FromBatches(schema, {*row})) == (std::vector<Cell>{1}));
+  const bool premature = opened.wait_for(50ms) == std::future_status::ready;
+  if (cancel) session.Cancel();
+  release.set_value();
+  CHECK(!premature);
+  if (cancel) {
+    CHECK(stream.WaitFor(2s));
+    try { (void)stream.Next(); CHECK(false); }
+    catch (const EngineError& error) { CHECK(error.code() == ErrorCode::Cancelled); }
+    CHECK(opened.wait_for(0s) == std::future_status::timeout);
+  } else {
+    row = stream.Next();
+    CHECK(row && Values(Table::FromBatches(schema, {*row})) == (std::vector<Cell>{2}));
+    CHECK(!stream.Next() && opened.get() < (256 << 10));
+  }
+  CHECK(runtime->stats().working_live_bytes == 0);
+}
+
 void SchemaInspectionDoesNotConsumeSource() {
   const Schema schema{{{"x", Type::Int64, true, {{"unit", "items"}}}},
                       {{"source", std::string("a\0b", 3)}}};
@@ -1352,6 +1422,9 @@ int main() {
     SelectionGrowthBudget();
     ExpressionScratchBudget();
     UnionSourceLifetime();
+    for (bool nested : {false, true})
+      for (bool async_tail : {false, true})
+        for (bool cancel : {false, true}) UnionDrainsBranchBeforeOpeningSuccessor(async_tail, cancel, nested);
     UnionRejectsPreviouslyExecutedSource();
     SchemaInspectionDoesNotConsumeSource();
     SourcesBackpressureAndFailure();

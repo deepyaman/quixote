@@ -93,6 +93,26 @@ def test_join_streams_repeated_union_branch_before_source_eof():
             assert [pa.record_batch(b).to_pydict() for b in stream] == [expected]
 
 
+def test_limited_branch_can_replay_while_shared_source_waits_for_eof():
+    batch = pa.record_batch({"v": [11]})
+    allow_eof = Event()
+
+    def batches():
+        yield batch
+        if not allow_eof.wait(timeout=5):
+            raise RuntimeError("cached row did not reach the second branch")
+
+    with make_runtime(cpu_threads=4) as runtime, qe.Session(runtime) as session:
+        q = session.from_arrow(pa.RecordBatchReader.from_batches(batch.schema, batches()))
+        with q.limit(1).union_all(q).stream() as stream:
+            try:
+                for _ in range(2):
+                    assert pa.record_batch(next(stream)).to_pydict() == {"v": [11]}
+            finally:
+                allow_eof.set()
+            assert list(stream) == []
+
+
 @pytest.mark.skipif(os.environ.get("QUIXOTE_TEST_PARQUET") != "1", reason="needs Parquet")
 def test_union_files_and_memory_to_parquet(tmp_path):
     with make_runtime(cpu_threads=4) as runtime, qe.Session(runtime) as session:
@@ -180,3 +200,17 @@ def test_limited_replay_releases_budget_for_next_sort():
         combined = qe.union_all([stream, stream.limit(1), tail])
         result = combined.select(qe.count_rows()).collect(memory_limit="1 MiB")
         assert pa.table(result)[0][0].as_py() == 4096 * 16 + 1 + 30000
+
+
+def test_limited_windows_share_one_working_memory_grant():
+    batch = pa.record_batch({"v": range(100_000)})
+    with make_runtime(cpu_threads=4) as runtime, qe.Session(runtime, query_memory_limit="2 MiB") as session:
+        rows = session.from_arrow(batch)
+
+        def first_row(offset):
+            projected = rows.select((qe.col("v") + offset).alias("v"))
+            return projected.window(qe.count_rows().alias("n")).limit(1)
+
+        result = first_row(1).union_all(first_row(2)).collect()
+        assert pa.table(result).to_pydict() == {"v": [1, 2], "n": [100_000, 100_000]}
+        assert runtime.stats()["working_live_bytes"] == 0
