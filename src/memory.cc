@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "memory.h"
 
+#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <utility>
@@ -37,9 +38,11 @@ void ReserveLocked(BudgetState& state, uint64_t bytes) {
   if (bytes > state.reservation - state.used) {
     throw EngineError(ErrorCode::Internal, "prepared plan exceeded its working memory bound");
   }
-  auto total = Add(state.ledger->counters.working_live_bytes, bytes);
+  auto& counters = state.ledger->counters;
+  auto total = Add(counters.working_live_bytes, bytes);
   state.used += bytes;
-  state.ledger->counters.working_live_bytes = total;
+  counters.working_live_bytes = total;
+  counters.peak_working_bytes = std::max(counters.peak_working_bytes, total);
 }
 
 void ReleaseLocked(BudgetState& state, uint64_t bytes, bool exported) noexcept {
@@ -52,10 +55,12 @@ void ReleaseLocked(BudgetState& state, uint64_t bytes, bool exported) noexcept {
 }
 
 void ExportLocked(BudgetState& state, uint64_t bytes) {
-  auto held = Add(state.ledger->counters.held_bytes, bytes);
+  auto& counters = state.ledger->counters;
+  auto held = Add(counters.held_bytes, bytes);
   state.used -= bytes;
-  state.ledger->counters.working_live_bytes -= bytes;
-  state.ledger->counters.held_bytes = held;
+  counters.working_live_bytes -= bytes;
+  counters.held_bytes = held;
+  counters.peak_held_bytes = std::max(counters.peak_held_bytes, held);
 }
 
 }  // namespace
@@ -93,8 +98,9 @@ QueryBudget::QueryBudget(std::shared_ptr<MemoryLedger> ledger, uint64_t limit,
   }
   state_ = std::make_shared<BudgetState>(std::move(ledger), limit, grant);
   std::lock_guard lock(state_->ledger->mutex);
-  auto& active = state_->ledger->counters.active_reserved_bytes;
-  active = Add(active, grant);
+  auto& counters = state_->ledger->counters;
+  counters.active_reserved_bytes = Add(counters.active_reserved_bytes, grant);
+  counters.peak_reserved_bytes = std::max(counters.peak_reserved_bytes, counters.active_reserved_bytes);
 }
 
 QueryBudget::~QueryBudget() { Close(); }

@@ -12,7 +12,9 @@ Usage:
     python benchmarks/tpch/generate.py build/tpch-data/sf0.01 --scale 0.01
 
 DuckDB and PyArrow are used strictly to generate input data, golden answers, and
-Arrow-materialized reference timings.
+Arrow-materialized reference timings. For a larger dataset, use e.g. --scale 10
+--memory-limit 16GB. Allow disk space under output_dir for DuckDB spill files
+as well as the finished dataset.
 """
 from __future__ import annotations
 
@@ -42,11 +44,25 @@ def _sql_string_literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
+def _duckdb_config(scratch: str, threads: int, memory_limit: str | None) -> dict[str, str]:
+    config = {
+        "extension_directory": str(Path(scratch) / "extensions"),
+        "temp_directory": str(Path(scratch) / "spill"),
+        "autoload_known_extensions": "false",
+        "autoinstall_known_extensions": "false",
+        "threads": str(threads),
+    }
+    if memory_limit is not None:
+        config["memory_limit"] = memory_limit
+    return config
+
+
 def generate_dataset(
     output_dir: Path,
     scale: Decimal,
     *,
     threads: int = 4,
+    memory_limit: str | None = None,
     timing_runs: int = 3,
     force: bool = False,
 ) -> dict:
@@ -66,16 +82,9 @@ def generate_dataset(
     table_info: dict[str, dict] = {}
     query_info: dict[str, dict] = {}
 
-    with tempfile.TemporaryDirectory(prefix="tpch-duckdb-ext-", dir=output_dir) as ext_dir:
-        with duckdb.connect(
-            ":memory:",
-            config={
-                "extension_directory": ext_dir,
-                "autoload_known_extensions": "false",
-                "autoinstall_known_extensions": "false",
-                "threads": str(threads),
-            },
-        ) as con:
+    with tempfile.TemporaryDirectory(prefix="tpch-duckdb-", dir=output_dir) as scratch:
+        config = _duckdb_config(scratch, threads, memory_limit)
+        with duckdb.connect(":memory:", config=config) as con:
             con.install_extension("tpch")
             con.load_extension("tpch")
             con.execute("CALL dbgen(sf=?)", [float(scale)])
@@ -103,15 +112,7 @@ def generate_dataset(
 
         # Execute every golden query directly over the written Parquet files so DuckDB
         # sees the exact same inputs and Parquet encodings as Quixote.
-        with duckdb.connect(
-            ":memory:",
-            config={
-                "extension_directory": ext_dir,
-                "autoload_known_extensions": "false",
-                "autoinstall_known_extensions": "false",
-                "threads": str(threads),
-            },
-        ) as pq_con:
+        with duckdb.connect(":memory:", config=config) as pq_con:
             for table in TPCH_TABLES:
                 parquet_lit = _sql_string_literal((tables_dir / f"{table}.parquet").as_posix())
                 pq_con.execute(f"CREATE VIEW {table} AS SELECT * FROM read_parquet({parquet_lit})")
@@ -154,6 +155,7 @@ def generate_dataset(
         "scale": str(scale),
         "row_group_size": row_group_size,
         "threads": threads,
+        "duckdb_memory_limit": memory_limit,
         "duckdb_package": duckdb.__version__,
         "duckdb_engine": duckdb_engine,
         "tables": table_info,
@@ -167,6 +169,7 @@ def retime_dataset(
     output_dir: Path,
     *,
     threads: int = 4,
+    memory_limit: str | None = None,
     timing_runs: int = 3,
 ) -> dict:
     """Re-measure DuckDB timings on an existing dataset without rewriting Parquet files."""
@@ -207,16 +210,9 @@ def retime_dataset(
 
     import duckdb
 
-    with tempfile.TemporaryDirectory(prefix="tpch-duckdb-ext-", dir=output_dir) as ext_dir:
-        with duckdb.connect(
-            ":memory:",
-            config={
-                "extension_directory": ext_dir,
-                "autoload_known_extensions": "false",
-                "autoinstall_known_extensions": "false",
-                "threads": str(threads),
-            },
-        ) as con:
+    with tempfile.TemporaryDirectory(prefix="tpch-duckdb-", dir=output_dir) as scratch:
+        config = _duckdb_config(scratch, threads, memory_limit)
+        with duckdb.connect(":memory:", config=config) as con:
             con.install_extension("tpch")
             con.load_extension("tpch")
             queries = dict(
@@ -224,15 +220,7 @@ def retime_dataset(
             )
             duckdb_engine = con.execute("SELECT * FROM pragma_version()").fetchall()
 
-        with duckdb.connect(
-            ":memory:",
-            config={
-                "extension_directory": ext_dir,
-                "autoload_known_extensions": "false",
-                "autoinstall_known_extensions": "false",
-                "threads": str(threads),
-            },
-        ) as pq_con:
+        with duckdb.connect(":memory:", config=config) as pq_con:
             for table in TPCH_TABLES:
                 parquet_lit = _sql_string_literal(table_paths[table].as_posix())
                 pq_con.execute(f"CREATE VIEW {table} AS SELECT * FROM read_parquet({parquet_lit})")
@@ -258,6 +246,7 @@ def retime_dataset(
                 entry["duckdb_samples_ms"] = [round(s, 3) for s in samples_ms]
 
     manifest["threads"] = threads
+    manifest["duckdb_memory_limit"] = memory_limit
     manifest["duckdb_package"] = duckdb.__version__
     manifest["duckdb_engine"] = duckdb_engine
     tmp_path = manifest_path.with_suffix(".json.tmp")
@@ -271,6 +260,7 @@ def main() -> None:
     parser.add_argument("output_dir", type=Path)
     parser.add_argument("--scale", type=Decimal, default=Decimal("0.01"))
     parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--memory-limit", help="DuckDB memory limit for generation and reference runs, e.g. 16GB")
     parser.add_argument("--timing-runs", type=int, default=3)
     parser.add_argument("--force", action="store_true")
     parser.add_argument(
@@ -285,6 +275,7 @@ def main() -> None:
         manifest = retime_dataset(
             args.output_dir,
             threads=args.threads,
+            memory_limit=args.memory_limit,
             timing_runs=args.timing_runs,
         )
         total_ms = sum(q["duckdb_median_ms"] for q in manifest["queries"].values())
@@ -299,6 +290,7 @@ def main() -> None:
         args.output_dir,
         args.scale,
         threads=args.threads,
+        memory_limit=args.memory_limit,
         timing_runs=args.timing_runs,
         force=args.force,
     )

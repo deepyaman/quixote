@@ -37,8 +37,8 @@ def run_query(tmp_path, monkeypatch):
             path = tmp_path / f"{name}.parquet"
             pq.write_table(pa.table(columns), path, compression="zstd")
             paths.add(path)
-        result, _, _ = _execute_query(TPCH_QUERIES[query_id], tmp_path, paths, cpu_threads=1,
-                                      io_threads=1, memory_limit="64 MiB", query_memory_limit="32 MiB")
+        result, _ = _execute_query(TPCH_QUERIES[query_id], tmp_path, paths, cpu_threads=1,
+                                   io_threads=1, memory_limit="64 MiB", query_memory_limit="32 MiB")
         return result.to_pydict()
 
     return run

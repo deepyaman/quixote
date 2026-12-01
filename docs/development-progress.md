@@ -15,6 +15,15 @@ existing query-builder suite separately passed all 22 SF 0.1 goldens.
 The installed SDK consumer exercised `Session::Sql`. A bare SQL NULL has
 nullable Int32 type in Quixote. Apple Silicon SQL qualification remains open.
 
+**Peak memory in TPC-H runs.** The harness reports peak working and reserved
+bytes for each query at the selected runtime and query limits. DuckDB can use
+a separate memory limit and spill to the dataset volume during generation and
+reference runs. On Linux x86-64, DuckDB 2.0.1 generated 59,986,052 SF 10
+line items with a 1,536 MB limit and 8.35 GiB of spill files after generation.
+All 22 SF 0.1 queries matched fresh DuckDB 2.0.1 goldens in correctness and
+benchmark modes with a 512 MiB runtime limit and a 256 MiB query limit.
+SF 100 and the 24 GiB Apple Silicon configuration still need qualification.
+
 **Microsecond timestamps and binary values.** C++ and Python queries preserve
 naive and UTC timestamps and opaque bytes across Arrow streams and Parquet.
 The writer records signed timestamp bounds, bytewise binary bounds and null

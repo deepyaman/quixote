@@ -4,6 +4,7 @@ from __future__ import annotations
 import datetime as dt
 from decimal import Decimal
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -264,6 +265,49 @@ def test_execute_query_rejects_from_arrow_golden_mutation_and_discarded_scan(tmp
         )
 
 
+@pytest.mark.skipif(not os.getenv("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
+@pytest.mark.parametrize(("runtime_limit", "query_limit", "expected_status"), [
+    ("64 MiB", "16 MiB", "pass"),
+    ("1 KiB", "16 MiB", "fail"),
+    ("64 MiB", "1 KiB", "fail"),
+])
+def test_eval_cli_reports_memory_for_timed_q6(tmp_path, monkeypatch, capsys,
+                                             runtime_limit, query_limit, expected_status):
+    pa, _, _, _, _ = _require_eval()
+    import pyarrow.parquet as pq
+    from benchmarks.tpch import eval as tpch_eval
+
+    tables = tmp_path / "tables"
+    tables.mkdir()
+    fixture = REPO_ROOT / "tests/fixtures/tpch_q6.parquet"
+    (tables / "lineitem.parquet").write_bytes(fixture.read_bytes())
+    revenue = pa.array([Decimal("19.0000")], type=pa.decimal128(38, 4))
+    pq.write_table(pa.table({"revenue": revenue}), tmp_path / "q06.parquet")
+    manifest = {"scale": "fixture", "tables": {"lineitem": {"file": "tables/lineitem.parquet"}},
+                "queries": {"Q06": {"file": "q06.parquet"}}}
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest))
+    out = tmp_path / "report.json"
+    monkeypatch.setattr(sys, "argv", [
+        "eval.py", "--data-dir", str(tmp_path), "--queries", "6", "--threads", "1",
+        "--mode", "benchmark", "--runs", "2", "--skip-hash-check", "--json-out", str(out),
+        "--memory-limit", runtime_limit, "--query-memory-limit", query_limit,
+    ])
+    # Without compiled objects the independent SIMD gate exits nonzero after writing the report.
+    with pytest.raises(SystemExit) as exit_info:
+        tpch_eval.main()
+    assert exit_info.value.code == 1
+    report = json.loads(out.read_text())
+    assert report["memory_limit"] == runtime_limit
+    assert report["query_memory_limit"] == query_limit
+    record, = report["queries"]
+    assert record["status"] == expected_status, record["error"]
+    if expected_status == "pass":
+        assert 0 < record["peak_working_bytes"] <= record["peak_reserved_bytes"] <= 16 * 1024**2
+    else:
+        assert "ResourceLimitError" in record["error"]
+    assert "Peak MiB" in capsys.readouterr().out
+
+
 def test_manifest_requires_selected_tables_and_matching_paths(tmp_path: Path):
     _, _, _, _verified_table_paths, verify_manifest = _require_eval()
     tables = tmp_path / "tables"
@@ -424,8 +468,8 @@ def test_q1_cutoff_nulls_and_decimal_scales(tmp_path):
     })
     lineitem = tmp_path / "lineitem.parquet"
     pq.write_table(data, lineitem, compression="zstd")
-    result, _, _ = execute(q01, tmp_path, {lineitem.resolve()}, cpu_threads=1, io_threads=1,
-                           memory_limit="64 MiB", query_memory_limit="32 MiB")
+    result, _ = execute(q01, tmp_path, {lineitem.resolve()}, cpu_threads=1, io_threads=1,
+                        memory_limit="64 MiB", query_memory_limit="32 MiB")
     assert result.to_pydict() == {
         "l_returnflag": ["R"], "l_linestatus": ["O"], "sum_qty": [Decimal("2")],
         "sum_base_price": [Decimal("30")], "sum_disc_price": [Decimal("9.50")],
@@ -460,7 +504,7 @@ def test_q11_strict_inventory_threshold(tmp_path):
     }
     for name, fields in tables.items():
         pq.write_table(pa.table(fields), tmp_path / f"{name}.parquet", compression="zstd")
-    result, _, _ = execute(
+    result, _ = execute(
         TPCH_QUERIES[11], tmp_path, set(tmp_path.glob("*.parquet")), cpu_threads=1,
         io_threads=1, memory_limit="64 MiB", query_memory_limit="32 MiB",
     )

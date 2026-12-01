@@ -53,6 +53,12 @@ Use `query.Sort({{"key"}, {"total", true}})` to sort by ascending key and then
 descending total. Call `Collect()` for a table or `Stream()` for a move-only
 cursor. Both accept `ExecutionOptions` with `memory_limit` and `max_contexts`.
 
+Read `Runtime::stats()` after a query finishes. In the returned `MemoryStats`,
+`peak_working_bytes` is the most working memory in use at once,
+`peak_reserved_bytes` is the largest total of active query reservations, and
+`peak_held_bytes` is the most memory held by callers. Each peak covers the
+lifetime of the runtime.
+
 ## Exchange Arrow data
 
 On success, `ImportArray` and `ImportStream` take ownership of the C structs

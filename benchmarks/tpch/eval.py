@@ -5,6 +5,9 @@ Usage:
     --data-dir build/tpch-data/sf0.01 --mode correctness --build-dir build/dev
   uv run --no-sync python benchmarks/tpch/eval.py \\
     --data-dir build/tpch-data/sf0.1 --mode benchmark --runs 5 --threads 4 --build-dir build/dev
+
+For larger datasets, set --memory-limit and --query-memory-limit to suit the host.
+Peak MiB shows the largest working-memory charge among the reported runs.
 """
 from __future__ import annotations
 
@@ -32,6 +35,14 @@ from benchmarks.tpch.spec import TPCH_SPECS, TPCH_TABLES
 
 
 @dataclass
+class QuerySample:
+    wall_ms: float
+    cpu_ms: float
+    peak_working_bytes: int
+    peak_reserved_bytes: int
+
+
+@dataclass
 class QueryEvalRecord:
     query: str
     status: str  # "pass" | "fail" | "unimplemented"
@@ -39,6 +50,8 @@ class QueryEvalRecord:
     median_ms: float | None = None
     min_ms: float | None = None
     cpu_ms: float | None = None
+    peak_working_bytes: int | None = None
+    peak_reserved_bytes: int | None = None
     duckdb_ms: float | None = None
     duckdb_threads: int | None = None
     ratio_vs_duckdb: float | None = None
@@ -218,7 +231,7 @@ def _execute_query(
     io_threads: int,
     memory_limit: str,
     query_memory_limit: str,
-) -> tuple[pa.Table, float, float]:
+) -> tuple[pa.Table, QuerySample]:
     with (
         qe.Runtime(
             cpu_threads=cpu_threads,
@@ -243,7 +256,7 @@ def _execute_query(
                 f"memory accounting leak after collect: active_reserved={stats['active_reserved_bytes']} "
                 f"working_live={stats['working_live_bytes']}"
             )
-    return table, wall_ms, cpu_ms
+    return table, QuerySample(wall_ms, cpu_ms, stats["peak_working_bytes"], stats["peak_reserved_bytes"])
 
 
 def run_eval(
@@ -281,7 +294,7 @@ def run_eval(
         allowed_paths = _verified_table_paths(data_dir, manifest, spec.tables)
 
         try:
-            table, wall_ms, cpu_ms = _execute_query(
+            table, sample = _execute_query(
                 builder,
                 tables_dir,
                 allowed_paths,
@@ -291,6 +304,7 @@ def run_eval(
                 query_memory_limit=query_memory_limit,
             )
             cmp_res = compare_tables(table, golden_table, spec)
+            del table
             if not cmp_res.ok:
                 records.append(
                     QueryEvalRecord(
@@ -305,7 +319,7 @@ def run_eval(
                 continue
 
             if mode == "correctness" and threads > 1:
-                table_1t, _, _ = _execute_query(
+                table_1t, _ = _execute_query(
                     builder,
                     tables_dir,
                     allowed_paths,
@@ -315,6 +329,7 @@ def run_eval(
                     query_memory_limit=query_memory_limit,
                 )
                 cmp_1t = compare_tables(table_1t, golden_table, spec)
+                del table_1t
                 if not cmp_1t.ok:
                     records.append(
                         QueryEvalRecord(
@@ -328,13 +343,11 @@ def run_eval(
                     )
                     continue
 
-            wall_samples = [wall_ms]
-            cpu_samples = [cpu_ms]
+            samples = [sample]
             if mode == "benchmark":
-                wall_samples = []
-                cpu_samples = []
+                samples = []
                 for _ in range(runs):
-                    t_res, w_ms, c_ms = _execute_query(
+                    t_res, sample = _execute_query(
                         builder,
                         tables_dir,
                         allowed_paths,
@@ -344,14 +357,15 @@ def run_eval(
                         query_memory_limit=query_memory_limit,
                     )
                     c_chk = compare_tables(t_res, golden_table, spec)
+                    del t_res
                     if not c_chk.ok:
                         raise RuntimeError(f"non-deterministic failure on timed run: {c_chk.error}")
-                    wall_samples.append(w_ms)
-                    cpu_samples.append(c_ms)
+                    samples.append(sample)
 
+            wall_samples = [s.wall_ms for s in samples]
             med_ms = round(statistics.median(wall_samples), 3)
             min_ms = round(min(wall_samples), 3)
-            med_cpu = round(statistics.median(cpu_samples), 3)
+            med_cpu = round(statistics.median(s.cpu_ms for s in samples), 3)
             # Only report a Quixote/DuckDB ratio when thread counts match.
             ratio = (
                 round(med_ms / duckdb_ms, 3)
@@ -366,6 +380,8 @@ def run_eval(
                     median_ms=med_ms,
                     min_ms=min_ms,
                     cpu_ms=med_cpu,
+                    peak_working_bytes=max(s.peak_working_bytes for s in samples),
+                    peak_reserved_bytes=max(s.peak_reserved_bytes for s in samples),
                     duckdb_ms=duckdb_ms,
                     duckdb_threads=duckdb_threads,
                     ratio_vs_duckdb=ratio,
@@ -399,6 +415,8 @@ def run_eval(
     return {
         "scale": manifest["scale"],
         "mode": mode,
+        "memory_limit": memory_limit,
+        "query_memory_limit": query_memory_limit,
         "threads": threads,
         "duckdb_threads": duckdb_threads,
         "duckdb_package": manifest.get("duckdb_package"),
@@ -432,15 +450,16 @@ def _print_report(report: dict) -> None:
         f"{s['passed']}/{s['total']} passed, {s['failed']} failed, {s['unimplemented']} unimplemented | "
         f"SIMD audit: {simd_label}"
     )
-    print(f"{'Query':<6} {'Status':<14} {'Rows':>6} {'Med ms':>9} {'CPU ms':>9} {'DuckDB':>9} {'Ratio':>7}  Detail")
+    print(f"{'Query':<6} {'Status':<14} {'Rows':>6} {'Med ms':>9} {'CPU ms':>9} {'Peak MiB':>9} {'DuckDB':>9} {'Ratio':>7}  Detail")
     for r in report["queries"]:
         rows = "-" if r["rows"] is None else str(r["rows"])
         med = "-" if r["median_ms"] is None else f"{r['median_ms']:.2f}"
         cpu = "-" if r["cpu_ms"] is None else f"{r['cpu_ms']:.2f}"
         ddb = "-" if r["duckdb_ms"] is None else f"{r['duckdb_ms']:.2f}"
         rat = "-" if r["ratio_vs_duckdb"] is None else f"{r['ratio_vs_duckdb']:.2f}x"
+        peak = "-" if r["peak_working_bytes"] is None else f"{r['peak_working_bytes'] / 1024**2:.2f}"
         detail = r["error"] or ""
-        print(f"{r['query']:<6} {r['status']:<14} {rows:>6} {med:>9} {cpu:>9} {ddb:>9} {rat:>7}  {detail}")
+        print(f"{r['query']:<6} {r['status']:<14} {rows:>6} {med:>9} {cpu:>9} {peak:>9} {ddb:>9} {rat:>7}  {detail}")
     simd = report["simd"]
     if not simd["ok"]:
         print("\nSIMD audit issues:")
@@ -458,6 +477,8 @@ def main() -> None:
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--io-threads", type=int, default=2)
     parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--memory-limit", default="2 GiB", help="Quixote runtime memory limit")
+    parser.add_argument("--query-memory-limit", default="1 GiB", help="Working memory budget per query")
     parser.add_argument("--build-dir", type=Path, default=None)
     parser.add_argument("--skip-hash-check", action="store_true")
     parser.add_argument("--json-out", type=Path, default=None)
@@ -472,6 +493,8 @@ def main() -> None:
         threads=args.threads,
         io_threads=args.io_threads,
         runs=args.runs,
+        memory_limit=args.memory_limit,
+        query_memory_limit=args.query_memory_limit,
         build_dir=args.build_dir,
         skip_hash_check=args.skip_hash_check,
     )

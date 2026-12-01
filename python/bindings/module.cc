@@ -250,10 +250,13 @@ void Bind(nb::module_& module) {
       out["active_reserved_bytes"] = stats.active_reserved_bytes;
       out["working_live_bytes"] = stats.working_live_bytes;
       out["held_bytes"] = stats.held_bytes;
+      out["peak_working_bytes"] = stats.peak_working_bytes;
+      out["peak_reserved_bytes"] = stats.peak_reserved_bytes;
+      out["peak_held_bytes"] = stats.peak_held_bytes;
       out["imported_logical_bytes"] = stats.imported_logical_bytes;
       out["metadata_logical_bytes"] = stats.metadata_logical_bytes;
       return out;
-    }, "Current reserved, working, held, imported and metadata byte counts.")
+    }, "Current byte counts and lifetime peaks for reserved, working and caller-held memory.")
     .def("__enter__", [](PyRuntime& self) -> PyRuntime& { return self; }, nb::rv_policy::reference_internal)
     .def("__exit__", [](PyRuntime& self, nb::handle, nb::handle, nb::handle) { WithoutGil unlock; self.value->Close(); }, nb::arg().none(), nb::arg().none(), nb::arg().none());
   nb::class_<PySession>(module, "Session", nb::type_slots(session_slots), "Build queries on an explicit Runtime. query_memory_limit is the per-query default.\n\nClose cancels and drains this session's work. Retained results stay usable.")
