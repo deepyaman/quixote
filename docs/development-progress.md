@@ -13,16 +13,19 @@ was 2/3. A separate spill check preserved all 16 input types with `any_value()`.
 The scalar APIs also support `null_if`, remainder, literal text replacement and
 UTF-8 field extraction.
 
-Linux passed 45 native tests, the GCC ASan/UBSan query suite, 1,251 installed
+Variance and standard deviation now return NaN when a singleton infinity
+and a second value meet in different worker or spill partials. Linux passed
+45 native tests, the GCC ASan/UBSan query suite, 1,264 installed
 Python tests and 319 tooling tests. Both relocated SDKs passed all 16 consumer
-checks. Five alternating SF 1 pairs against `447a215` at eight CPU and two
-I/O threads matched all 110 goldens per revision. The median paired total
-increased 4.07 ms (+0.63%) with one run per query and 1.23 ms (+0.19%) with
-seven. In a six-query repeat with 19 runs, Q11 was 0.47 ms slower at the
-paired median. In six further Q11 blocks with 31 runs and two identical base
-images, the candidate was 0.03 ms faster than the mean of the controls at the
-median. The controls differed by 0.35 ms at the absolute median. Strict
-per-query zero regression remains unverified.
+checks. The earlier revision `77b6879` passed the Apple M4 and Linux PR
+verifier. Five alternating SF 1 pairs comparing that revision with `447a215`
+at eight CPU and two I/O threads matched all 110 goldens per revision. The
+median paired total increased 4.07 ms (+0.63%) with one run per query and
+1.23 ms (+0.19%) with seven. In a six-query repeat with 19 runs, Q11 was
+0.47 ms slower at the paired median. In six further Q11 blocks with 31 runs
+and two identical base images, the candidate was 0.03 ms faster than the mean
+of the controls at the median. The controls differed by 0.35 ms at the
+absolute median. Strict per-query zero regression remains unverified.
 
 **Fixed-width integers on Linux x86-64.** C++ and Python now support signed
 and unsigned 8-, 16-, 32- and 64-bit integers. PyArrow 26.0.0 and DuckDB

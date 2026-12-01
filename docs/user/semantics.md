@@ -12,9 +12,11 @@ Variance and standard deviation ignore nulls and return nullable Float64.
 Sample functions (`variance()` or `var_samp()`, `stddev()` or `stddev_samp()`)
 need at least two values. Population functions (`var_pop()`, `stddev_pop()`)
 return null for no values and zero for one value, including NaN or infinity.
-With two or more values, any NaN or infinity gives NaN. `any_value()` returns
-one non-null input with its original type, or null if there is none. The
-chosen value can vary with execution order.
+With two or more values, any NaN or infinity gives NaN. The result is also
+NaN if the Float64 calculation overflows.
+
+`any_value()` returns one non-null input with its original type, or null if
+there is none. The chosen value can vary with execution order.
 
 | Type | Operations and limits |
 | --- | --- |

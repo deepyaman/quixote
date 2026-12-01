@@ -2,6 +2,7 @@
 #include "kernels_ext.h"
 #include "string_ops.h"
 #include "vendor/arrow/bit_util.h"
+#include <cmath>
 #include <limits>
 
 namespace quixote::detail {
@@ -9,6 +10,25 @@ namespace {
 double Number(Int128 v, Type t) {
   if (t.is_floating()) return FloatValue(v, t);
   return static_cast<double>(v) / static_cast<double>(DecimalPower(t.scale()));
+}
+
+constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+constexpr Moments kUndefinedMoments{kNaN, kNaN};
+
+bool FiniteMoments(const Moments& m) {
+  return std::isfinite(m.mean) && std::isfinite(m.m2);
+}
+
+// Chan's merge for two nonempty partials. A singleton infinity has zero m2
+// until a second observation makes both moments undefined.
+Moments MergeMoments(Moments left, uint64_t left_count, const Moments& right, uint64_t right_count) {
+  if (!FiniteMoments(left) || !FiniteMoments(right)) return kUndefinedMoments;
+  const double delta = right.mean - left.mean;
+  if (!std::isfinite(delta)) return kUndefinedMoments;
+  const double weight = double(right_count) / (left_count + right_count);
+  left.mean += delta * weight;
+  left.m2 += right.m2 + delta * (delta * weight) * left_count;
+  return FiniteMoments(left) ? left : kUndefinedMoments;
 }
 
 bool Float32ToDecimal(uint32_t bits, Type to, Int128& result) {
@@ -234,6 +254,7 @@ void AccumulateExtended(const BoundExpr& e, const Vector& v, uint64_t row, Accum
         const auto delta = x - m.mean;
         m.mean += delta / (a.count + 1);
         m.m2 += delta * (x - m.mean);
+        if (!FiniteMoments(m)) m = kUndefinedMoments;
       }
     } else if (e.op == Op::AnyValue) {
       if (!a.count) Store(e, value, a, wide);
@@ -257,12 +278,8 @@ void MergeExtended(const BoundExpr& e, Accumulator& a, DecimalSum* wide, Aggrega
       a.sum = aggregate_storage.moments.size();
       aggregate_storage.moments.push_back(from);
     } else {
-      // Chan's parallel merge includes the variation between partial means.
       auto& m = aggregate_storage.moments[a.sum];
-      const double delta = from.mean - m.mean;
-      const double weight = double(b.count) / (a.count + b.count);
-      m.mean += delta * weight;
-      m.m2 += from.m2 + delta * (delta * weight) * a.count;
+      m = MergeMoments(m, a.count, from, b.count);
     }
   } else if (e.op == Op::AnyValue) {
     if (!a.count) Store(e, Stored(e, b, other), a, wide);

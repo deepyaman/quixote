@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <array>
+#include <cmath>
 #include <iostream>
 #include <latch>
 #include <limits>
@@ -1432,8 +1433,26 @@ void FixedWidthIntegers() {
   }
 }
 
+void NonfiniteStatisticalPartials() {
+  auto runtime = MakeTestRuntime({2, 1, 16 << 20});
+  Session session(runtime, 8 << 20);
+  const Schema schema{{{"d", Type::Int64, true}}};
+  std::vector<Cell> divisors(32768);
+  divisors.front() = 0;
+  const auto data = Table::FromBatches(schema, {FixtureBatch(schema, {divisors}),
+      FixtureBatch(schema, {std::vector<Cell>(32768, 2)})});
+  const auto x = Lit(-1.).Divide(Col("d").Cast(Type::Float64));
+  auto query = session.FromTable(data).Select({x.VarPop(), x.StddevPop(), x.VarSamp(), x.StddevSamp()});
+  for (size_t contexts : {1, 2}) {
+    auto result = query.Collect({.max_contexts = contexts});
+    for (size_t c = 0; c < 4; ++c)
+      CHECK(std::isnan(std::bit_cast<double>(Values(result, c).at(0).value())));
+  }
+}
+
 int main() {
   try {
+    NonfiniteStatisticalPartials();
     ConditionalStringScratchAcrossBatches();
     ConditionalProjection();
     DateAndStringExpressions();

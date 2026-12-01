@@ -70,6 +70,40 @@ def test_statistics_nonfinite_and_empty(session, values):
             assert got == want
 
 
+@pytest.mark.parametrize("left,right", [
+    (math.inf, 1.), (1., -math.inf), (math.inf, -math.inf), (-math.inf, -math.inf),
+    (1e308, -1e308), (1e200, 0.),
+])
+@pytest.mark.parametrize("contexts", [1, 2])
+def test_undefined_statistics_across_workers(session, left, right, contexts):
+    # Each 32K-row morsel has exactly one non-null observation.
+    padding = [None] * 32767
+    batch = pa.record_batch({"v": [left, *padding, right, *padding]})
+    stats = [getattr(qe.col("v"), name)().alias(name) for name in STATISTICS]
+    row, = pa.table(session.from_arrow(batch).select(*stats).collect(max_contexts=contexts)).to_pylist()
+    for name in STATISTICS:
+        assert math.isnan(row[name]), (name, row[name])
+
+
+def test_nonfinite_statistics_across_spill_runs(tmp_path):
+    # The first observations spill before any key recurs, even with one worker.
+    n = 32768
+    first = [math.inf, -math.inf, math.inf, -math.inf, math.inf, -math.inf, math.nan]
+    second = [3., 3., -math.inf, -math.inf, None, None, None]
+    batches = [pa.record_batch({"k": range(n), "v": values + [1.] * (n - len(values))})
+               for values in (first, second)]
+    stats = [getattr(qe.col("v"), name)().alias(name) for name in STATISTICS]
+    with make_runtime(cpu_threads=1, spill_directory=tmp_path) as rt, qe.Session(rt) as s:
+        groups = s.from_arrow(pa.Table.from_batches(batches)).group_by("k").agg(*stats)
+        result = pa.table(groups.stream(max_contexts=1, memory_limit="4 MiB")).sort_by("k")
+        assert rt.stats()["spilled_bytes"] == 0 < rt.stats()["total_spilled_bytes"]
+    assert result.num_rows == n
+    for name in STATISTICS:
+        values = result[name].slice(0, len(first)).to_pylist()
+        assert all(math.isnan(x) for x in values[:4]), (name, values)
+        assert values[4:] == ([None] * 3 if name.endswith("_samp") else [0.] * 3)
+
+
 @pytest.mark.parametrize("contexts", [1, 4])
 def test_large_offset_across_morsels(session, contexts):
     # Constant morsels force the merge to account for differences between means.
