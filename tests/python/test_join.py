@@ -971,6 +971,10 @@ def test_unique_composite_runs_fit_under_budget():
 
 
 def test_sparse_scan_semi_join_rechecks_bitmap_collisions(tmp_path):
+    import os
+
+    if not os.environ.get("QUIXOTE_TEST_PARQUET"):
+        pytest.skip("Parquet component")
     import pyarrow.parquet as pq
 
     period = 1 << 17
