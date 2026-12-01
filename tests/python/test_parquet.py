@@ -1129,3 +1129,19 @@ def test_date_pair_after_integer_membership(tmp_path):
         assert pa.table(query.collect())["row"].to_pylist() == [
             i for i in rows if keys[i] in (1, 3) and left[i] is not None
             and right[i] is not None and left[i] < right[i] and i != 8]
+
+
+def test_rejected_row_group_leaves_damaged_payload_unread(tmp_path):
+    rows = 8192
+    path = tmp_path / "deferred.parquet"
+    values = list(range(rows))
+    pq.write_table(pa.table({"x": values, "payload": values, "z": values[:rows // 2] + [-1] * (rows // 2)}),
+                   path, row_group_size=rows // 2, data_page_size=2048, write_batch_size=256,
+                   write_statistics=False, use_dictionary=False, compression="NONE")
+    corrupt_data_page(path, 0, 1)
+    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        scan = session.scan_parquet(str(path))
+        selected = scan.filter(qe.col("z") < qe.col("x")).select("payload")
+        assert pa.table(selected.collect(max_contexts=1)).column(0).to_pylist() == values[rows // 2:]
+        with pytest.raises(ValueError):
+            scan.select("payload").collect(max_contexts=1)

@@ -61,6 +61,15 @@ std::span<std::byte> PageInput::read_buffer() {
   return {pending_.data() + prefix_bytes_, read_bytes_ - prefix_bytes_};
 }
 
+// Only widen a fresh header probe. A partially cached prefix has already
+// made progress and follows the ordinary continuation path.
+void PageInput::WidenProbe(uint32_t chunk_limit) {
+  if (read_bytes_ != kLookahead || prefix_bytes_ || header_bytes_ ||
+      remaining_ <= int64_t(kLookahead) || uint64_t(remaining_) > chunk_limit) return;
+  pending_ = {};  // A NOWAIT miss can leave an empty destination allocated.
+  Request(static_cast<size_t>(remaining_));
+}
+
 void PageInput::CompleteRead() {
   if (pending()) {
     backing_bytes_ = pending_.size();

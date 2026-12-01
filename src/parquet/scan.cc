@@ -133,11 +133,11 @@ struct Context {
   size_t slice = 0, saved_offset = 0;
   bool observe_keys = false;
   bool dictionary_filter = false, fused = false;
-  ReadAheadPolicy filter_io;
+  bool pair_filters = false, allow_chunk_read = false;
+  ReadAheadPolicy blocking_io;
   QueryState* io_query = nullptr;
   bool active = false, reading = false;
 #if defined(__APPLE__)
-  ReadAheadPolicy read_ahead;
   bool initial_prepare = true, range_read = false, has_body = false;
   MutableBuffer group_buffer;
   int64_t group_begin = 0;
@@ -156,14 +156,13 @@ class State final : public ScanState {
   uint64_t ReductionWorkingBytes(uint64_t cap) const override;
 #if defined(__APPLE__)
   void EnableAdaptiveIO() override {
-    // Linux cold throughput regressed in the matched screen; retain its policy.
+    // The reduction planner qualified a complete contiguous Apple range.
     adaptive_io_ = true;
-    vectored_ = nullptr;  // Use the qualified scalar reduction policy.
   }
 #endif
  private:
-  void ReadFilterPages(Context&);
-  bool TryReadPair(Context&, size_t, size_t);
+  void ReadPending(Context&);
+  bool TryReadPair(Context&, size_t, size_t, bool allow_gap);
   SelectedPrefix SelectScanRows(Context&, uint32_t count, ScanWork&);
   ScanStatus Prepare(QueryState&, Context&, std::size_t index, std::span<ColumnCursor>, ScanWork&, uint64_t skip_rows = 0);
   std::span<const Column> ReadOutput(Context&, uint32_t rows, std::span<ColumnReader::ReadBuffers> = {});
@@ -518,8 +517,8 @@ void State::StartRead(QueryState& query, std::size_t index) {
       const auto before = adaptive_io_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
       plan_.file->Read(column.input.read_offset(), bytes);
       if (adaptive_io_) {
-        context.read_ahead.Observe(std::chrono::steady_clock::now() - before);
-        if (context.read_ahead.preferred()) prefer_range_.store(true, std::memory_order_relaxed);
+        context.blocking_io.Observe(std::chrono::steady_clock::now() - before);
+        if (context.blocking_io.preferred()) prefer_range_.store(true, std::memory_order_relaxed);
       }
     }
     // Complete tiny columns already fit in their probes; do not reread them.
@@ -587,7 +586,6 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
     context.slice = 0;
     context.row = context.payload_row = 0;
 #if defined(__APPLE__)
-    context.read_ahead = {};
     context.initial_prepare = true;
     context.range_read = false;
 #endif
@@ -629,7 +627,7 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
       for (auto& column : context.columns) {
         column.input.CompleteRead();
 #if defined(__APPLE__)
-        if (context.read_ahead.preferred()) column.input.EnableReadAhead();
+        if (adaptive_io_ && context.blocking_io.preferred()) column.input.EnableReadAhead();
 #endif
       }
     }
@@ -858,41 +856,78 @@ SelectedPrefix State::SelectScanRows(Context& context, uint32_t count, ScanWork&
   return {prefix, matches};
 }
 
-bool State::TryReadPair(Context& context, size_t a, size_t b) {
+bool State::TryReadPair(Context& context, size_t a, size_t b, bool allow_gap) {
   const auto& chunks = plan_.metadata.groups[context.group].columns;
   if (chunks[selected_[b]].offset < chunks[selected_[a]].offset) std::swap(a, b);
   const auto& left = chunks[selected_[a]];
   const auto& right = chunks[selected_[b]];
-  if (left.offset + left.length != right.offset) return false;
+  const auto left_end = left.offset + left.length;
+  if (left_end > right.offset || (left_end != right.offset && !allow_gap)) return false;
   auto& first = context.columns[a].input;
   auto& second = context.columns[b].input;
-  if (first.read_offset() + static_cast<int64_t>(first.read_size()) != right.offset) return false;
-  const auto gap = static_cast<size_t>(second.read_offset() - right.offset);
-  // A cached read may extend the header probe to a filesystem page boundary.
-  // Repeat only eager bytes, with at most one extra byte per eight useful bytes.
-  if (gap > 2 * PageInput::kLookahead ||
-      gap > std::min(first.read_size(), second.read_size()) / 4) return false;
+  if (first.read_offset() + static_cast<int64_t>(first.read_size()) != left_end) return false;
+  const auto gap = static_cast<size_t>(second.read_offset() - left_end);
+  if (left_end == right.offset) {
+    // Preserve the smaller overlap allowance for an already-consumed prefix.
+    if (gap > 2 * PageInput::kLookahead ||
+        gap > std::min(first.read_size(), second.read_size()) / 4) return false;
+  } else {
+    // Cross a physical gap only for complete chunks. The scratch vector
+    // aliases the second destination, so even a short second chunk bounds it.
+    if (first.read_offset() != left.offset || second.read_offset() != right.offset ||
+        static_cast<int64_t>(second.read_size()) != right.length ||
+        gap > (64U << 10) || gap > second.read_size() ||
+        gap > (first.read_size() + second.read_size()) / 2) return false;
+    // A deferred payload must stay unread even if it fits in the gap.
+    for (auto c : selected_) {
+      const auto& other = chunks[c];
+      if (other.offset < right.offset && other.offset + other.length > left_end) return false;
+    }
+  }
   vectored_->ReadPair(first.read_offset(), first.read_buffer(), gap, second.read_buffer());
   first.CompleteRead();
   second.CompleteRead();
   return true;
 }
 
-void State::ReadFilterPages(Context& context) {
-  for (size_t a = 0; a < eager_columns_; ++a) {
+void State::ReadPending(Context& context) {
+  if (context.io_query->IsTerminal()) return;
+  uint32_t chunk_limit = 0;
+  if (context.allow_chunk_read && context.blocking_io.preferred()) {
+    const auto& state = *budget_->state();
+    std::lock_guard lock(state.ledger->mutex);
+    const auto share = (state.reservation - state.used) / contexts_.size();
+    // Leave room for decoding, held filter pages and downstream operators.
+    // Divide one eighth of the remaining grant across contexts and columns.
+    if (share >= (8U << 20))
+      chunk_limit = std::min<uint64_t>(512U << 10, share / 8 / context.columns.size());
+  }
+  if (chunk_limit)
+    for (auto& column : context.columns) column.input.WidenProbe(chunk_limit);
+
+  // Only the active phase has pending cursors. Under a tight grant retain
+  // the existing adjacent filter-body pairs, which need no extra storage.
+  const bool allow_gap = chunk_limit && context.columns.size() <= 16;
+  size_t pair_end = 0;
+  if (vectored_ && allow_gap) pair_end = context.columns.size();
+  else if (vectored_ && context.pair_filters) pair_end = eager_columns_;
+  for (size_t a = 0; a < context.columns.size(); ++a) {
     if (context.io_query->IsTerminal()) return;
     auto& input = context.columns[a].input;
     if (!input.pending()) continue;
-    if (context.filter_io.preferred()) {
-      for (size_t b = a + 1; b < eager_columns_; ++b) {
-        if (context.columns[b].input.pending() && TryReadPair(context, a, b)) break;
+    if (context.blocking_io.preferred()) {
+      for (size_t b = a + 1; b < pair_end; ++b) {
+        if (context.columns[b].input.pending() && TryReadPair(context, a, b, allow_gap)) break;
       }
       if (input.pending()) plan_.file->Read(input.read_offset(), input.read_buffer());
     } else {
       auto bytes = input.read_buffer();
       const auto start = std::chrono::steady_clock::now();
       plan_.file->Read(input.read_offset(), bytes);
-      context.filter_io.Observe(std::chrono::steady_clock::now() - start);
+      context.blocking_io.Observe(std::chrono::steady_clock::now() - start);
+#if defined(__APPLE__)
+      if (adaptive_io_ && context.blocking_io.preferred()) prefer_range_.store(true, std::memory_order_relaxed);
+#endif
     }
   }
 }
@@ -922,30 +957,21 @@ ScanStatus State::Prepare(QueryState& query, Context& context, std::size_t index
     if (query.IsTerminal()) return ScanStatus::Waiting;
     if (pending) {
       if (!blocked) return ScanStatus::Yield;
-      // Look for a pair only among explicitly eager filters. Bound the
-      // search for wide predicates. Cached Linux reads never reach this path.
-      if (work.filter_plan && vectored_ && eager_columns_ >= 2 && eager_columns_ <= 16 &&
-          cursors.data() == context.columns.data() && cursors.size() == eager_columns_) {
-        context.reading = true;
-        context.io_query = &query;
-        query.StartIO(index, [this, &context] { ReadFilterPages(context); });
+#if defined(__APPLE__)
+      if (context.group_bytes) {
+        StartRead(query, index);
         return ScanStatus::Waiting;
       }
-#if defined(__APPLE__)
-      StartRead(query, index);
-#else
-      context.reading = true;
-      // Accepted I/O retains the query and context; keep this callback small.
-      context.io_query = &query;
-      query.StartIO(index, [this, &context] {
-        for (auto& column : context.columns) {
-          if (column.input.pending()) {
-            if (context.io_query->IsTerminal()) return;
-            plan_.file->Read(column.input.read_offset(), column.input.read_buffer());
-          }
-        }
-      });
 #endif
+      context.pair_filters = work.filter_plan && eager_columns_ >= 2 && eager_columns_ <= 16 &&
+          cursors.data() == context.columns.data() && cursors.size() == eager_columns_;
+      // An early survivor in this batch will hydrate the payload. Preserve
+      // page-level skipping when whole filter batches or a long prefix failed.
+      context.allow_chunk_read = !skip_rows ||
+          (context.row == context.payload_row && skip_rows <= context.filter_rows / 8);
+      context.reading = true;
+      context.io_query = &query;
+      query.StartIO(index, [this, &context] { ReadPending(context); });
       return ScanStatus::Waiting;
     }
 #if defined(__APPLE__)

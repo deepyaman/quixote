@@ -6,7 +6,7 @@
 
 namespace quixote::detail::parquet_scan {
 // Optional storage operation for two pending page reads. The gap belongs
-// to the second column's previously consumed prefix and fits in its buffer.
+// to a consumed prefix or an unprojected interval and fits in the second buffer.
 class VectoredFile : public File {
  public:
   virtual void ReadPair(int64_t offset, std::span<std::byte> first,
@@ -59,6 +59,7 @@ class PageInput {
   int64_t read_offset() const { return offset_ + prefix_bytes_; }
   size_t read_size() const { return read_bytes_ - prefix_bytes_; }
   std::span<std::byte> read_buffer();
+  void WidenProbe(uint32_t chunk_limit);
   void AdvanceRead(std::size_t bytes);
   void CompleteRead();
  private:
@@ -69,8 +70,10 @@ class PageInput {
   size_t backing_bytes_ = 0;
   MutableBuffer pending_;
   Page page_;
-  std::size_t header_bytes_ = 0, page_bytes_ = 0;
-  std::size_t prefix_bytes_ = 0, read_bytes_ = 0;
+  // A signed 32-bit Parquet page body plus the bounded header and lookahead
+  // fits in a 32-bit window. File offsets and remaining chunk lengths are 64-bit.
+  uint32_t header_bytes_ = 0, page_bytes_ = 0;
+  uint32_t prefix_bytes_ = 0, read_bytes_ = 0;
 #if defined(__APPLE__)
   bool read_ahead_ = false;
 #endif

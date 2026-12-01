@@ -79,38 +79,116 @@ void CancelBetweenColumnReads(const std::string& path,
   }
 }
 
+using namespace quixote;
+using namespace quixote::detail;
+using namespace parquet_scan;
+
+struct CountingFile : VectoredFile {
+  std::shared_ptr<File> source;
+  mutable std::vector<std::pair<int64_t, size_t>> reads;
+  mutable size_t pairs = 0;
+  int64_t size() const override { return source->size(); }
+  bool partial = false;
+  std::function<void(int64_t)> on_pair;
+  bool CanReadAvailable() const noexcept override { return partial; }
+  size_t ReadAvailable(int64_t pos, std::span<std::byte> bytes) const override {
+    if (bytes.size() <= PageInput::kLookahead) return 0;
+    // Linux can satisfy the rest of the cached filesystem page before
+    // the outstanding body read moves to an I/O worker.
+    source->Read(pos, bytes.first(1024));
+    return 1024;
+  }
+  void Read(int64_t pos, std::span<std::byte> bytes) const override {
+    reads.emplace_back(pos, bytes.size());
+    source->Read(pos, bytes);
+    std::this_thread::sleep_for(std::chrono::microseconds(100));
+  }
+  void ReadPair(int64_t pos, std::span<std::byte> a, size_t gap,
+                std::span<std::byte> b) const override {
+    ++pairs;
+    if (on_pair) on_pair(pos + static_cast<int64_t>(a.size() + gap));
+    reads.emplace_back(pos, a.size() + gap + b.size());
+    dynamic_cast<const VectoredFile&>(*source).ReadPair(pos, a, gap, b);
+  }
+};
+
+void ColdChunkReads(const char* dir, Session& session, const std::vector<Cell>& values) {
+  // A partly compressible column separates the two filter chunks. A match
+  // on the second row of every group requires a fresh payload read.
+  const Schema spaced{{{"x", Type::Int64, false, {}}, {"gap", Type::Int64, false, {}},
+                       {"z", Type::Int64, false, {}}, {"payload", Type::Int64, false, {}}}, {}};
+  const auto spaced_path = (std::filesystem::path(dir) / "spaced.parquet").string();
+  std::vector<Cell> gap(values.size(), 7), z = values, matching;
+  for (size_t i = 0; i < values.size(); ++i) {
+    if (i % 3 == 0) gap[i] = values[i];
+    if (i % 4096 == 0) z[i] = INT64_MAX;
+    else matching.push_back(values[i]);
+  }
+  auto batch = FixtureBatch(spaced, {values, gap, z, values});
+  WriteParquet(session.FromTable(Table::FromBatches(spaced, {batch})), spaced_path,
+               {.row_group_rows=4096, .page_rows=1024});
+  auto file = std::make_shared<CountingFile>();
+  file->source = OpenFile(spaced_path);
+
+  const auto layout = ReadMetadata(*file->source, {});
+  CHECK(layout.groups.size() == 4);
+  for (bool tight : {false, true}) for (bool match : {false, true}) {
+    auto read_runtime = MakeTestRuntime({1, 1, 64 << 20});
+    Session read_session(read_runtime, tight ? 2 << 20 : 32 << 20);
+    auto plan = MakeScan(file, RuntimeAccess::Ledger(RuntimeAccess::Bind(read_session)));
+    auto scan = QueryAccess::Make(read_session, std::make_shared<Input>(plan));
+    file->reads.clear();
+    auto pred = match ? Col("z").Equal(Col("x")) : Col("z").Less(Col("x"));
+    auto result = scan.Filter(pred).Select({Col("payload")}).Collect({{}, 1});
+    if (match) CHECK(Values(result) == matching);
+    else CHECK(!result.num_rows());
+    for (size_t g = 1; g < layout.groups.size(); ++g) {
+      const auto& chunks = layout.groups[g].columns;
+      CHECK(chunks[1].length > chunks[0].length / 4);
+      size_t calls = 0;
+      for (auto [offset, bytes] : file->reads) {
+        if (offset < chunks.front().offset || offset >= chunks.back().offset + chunks.back().length) continue;
+        ++calls;
+        if (!match) CHECK(offset + static_cast<int64_t>(bytes) <= chunks.back().offset);
+        if (!tight && offset != chunks.back().offset) {
+          CHECK(offset == chunks.front().offset);
+          CHECK(offset + static_cast<int64_t>(bytes) == chunks[2].offset + chunks[2].length);
+        }
+      }
+      CHECK(tight ? calls > (match ? 2u : 1u) : calls == (match ? 2u : 1u));
+    }
+    CHECK(read_runtime->stats().working_live_bytes == 0);
+  }
+  auto read_runtime = MakeTestRuntime({1, 1, 64 << 20});
+  Session read_session(read_runtime, 32 << 20);
+  auto plan = MakeScan(file, RuntimeAccess::Ledger(RuntimeAccess::Bind(read_session)));
+  auto scan = QueryAccess::Make(read_session, std::make_shared<Input>(plan));
+  auto rejected = scan.Filter(Col("z").Less(Col("x")));
+  file->reads.clear();
+  CHECK(!rejected.Select({Col("gap")}).Collect({{}, 1}).num_rows());
+  for (const auto& group : layout.groups) {
+    const auto& gap = group.columns[1];
+    for (auto [offset, bytes] : file->reads)
+      CHECK(offset + static_cast<int64_t>(bytes) <= gap.offset || offset >= gap.offset + gap.length);
+  }
+  file->on_pair = [&](int64_t) { read_session.Cancel(); };
+  bool cancelled = false;
+  try { (void)rejected.Select({Col("payload")}).Collect({{}, 1}); }
+  catch (const EngineError& e) { cancelled = e.code() == ErrorCode::Cancelled; }
+  CHECK(cancelled && read_runtime->stats().working_live_bytes == 0);
+
+  // The real preadv now fills the first destination and one byte of the
+  // second. Its scalar continuation must report EOF and drain the query.
+  file->on_pair = [&](int64_t second) { std::filesystem::resize_file(spaced_path, second + 1); };
+  bool truncated = false;
+  try { (void)rejected.Select({Col("payload")}).Collect({{}, 1}); }
+  catch (const EngineError& e) { truncated = e.code() == ErrorCode::IO; }
+  CHECK(truncated && read_runtime->stats().working_live_bytes == 0);
+}
+
 // One context makes the two initial probes predictably slow. Exercise the
 // normal filtered scan and check the exact file intervals it consumes.
 void FilteredReadPairs() {
-  using namespace quixote;
-  using namespace quixote::detail;
-  using namespace parquet_scan;
-  struct CountingFile : VectoredFile {
-    std::shared_ptr<File> source;
-    mutable std::vector<std::pair<int64_t, size_t>> reads;
-    mutable size_t pairs = 0;
-    int64_t size() const override { return source->size(); }
-    bool partial = false;
-    bool CanReadAvailable() const noexcept override { return partial; }
-    size_t ReadAvailable(int64_t pos, std::span<std::byte> bytes) const override {
-      if (bytes.size() <= PageInput::kLookahead) return 0;
-      // Linux can satisfy the rest of the cached filesystem page before
-      // the outstanding body read moves to an I/O worker.
-      source->Read(pos, bytes.first(1024));
-      return 1024;
-    }
-    void Read(int64_t pos, std::span<std::byte> bytes) const override {
-      reads.emplace_back(pos, bytes.size());
-      source->Read(pos, bytes);
-      std::this_thread::sleep_for(std::chrono::microseconds(100));
-    }
-    void ReadPair(int64_t pos, std::span<std::byte> a, size_t gap,
-                  std::span<std::byte> b) const override {
-      ++pairs;
-      reads.emplace_back(pos, a.size() + gap + b.size());
-      dynamic_cast<const VectoredFile&>(*source).ReadPair(pos, a, gap, b);
-    }
-  };
   char dir[] = "quixote-read-pairs-XXXXXX";
   CHECK(mkdtemp(dir));
   struct Cleanup {
@@ -161,6 +239,7 @@ void FilteredReadPairs() {
       scalar_peak = stats.peak_working_bytes;
     }
   }
+  ColdChunkReads(dir, session, values);
 }
 
 void BlockCodecRoundtrip() {
