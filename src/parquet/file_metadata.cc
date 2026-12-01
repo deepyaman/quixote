@@ -158,14 +158,14 @@ const BoundExpr* LiteralBound(const BoundExpr* e) {
 
 // nullopt also fences expressions which might raise an evaluation error.
 // Conjuncts after that fence cannot be used to suppress evaluation.
-template<class Group>
+template<class StatsAt>
 std::optional<bool> Matches(const BoundExpr& expr, const FileLayout& file,
-                            const Group& group, std::span<const size_t> filters) {
+                            int64_t rows, std::span<const size_t> columns, const StatsAt& stats_at) {
   const bool negated = expr.op == Op::Not;
   const auto& term = negated ? *expr.left : expr;
   if (term.op == Op::Column && term.type == Type::Boolean) {
-    const auto& stats = group.columns[filters[term.column]];
-    if (stats.null_count == group.rows) return false;
+    const auto& stats = stats_at(term.column);
+    if (stats.null_count == rows) return false;
     const auto& bound = negated ? stats.lower : stats.upper;
     return !bound || bound->front() != (negated ? 1 : 0);
   }
@@ -173,12 +173,12 @@ std::optional<bool> Matches(const BoundExpr& expr, const FileLayout& file,
     // A negated string predicate still rejects nulls. Keep later bounds
     // available even when the footer cannot decide which strings match.
     if (auto term = StringPredicate::Bind(expr))
-      return group.columns[filters[term->column]].null_count != group.rows;
+      return stats_at(term->column).null_count != rows;
     return {};
   }
   if (expr.op == Op::And || expr.op == Op::Or) {
-    auto a = Matches(*expr.left, file, group, filters);
-    auto b = Matches(*expr.right, file, group, filters);
+    auto a = Matches(*expr.left, file, rows, columns, stats_at);
+    auto b = Matches(*expr.right, file, rows, columns, stats_at);
     if (!a || !b) return {};
     return expr.op == Op::And ? *a && *b : *a || *b;
   }
@@ -197,22 +197,21 @@ std::optional<bool> Matches(const BoundExpr& expr, const FileLayout& file,
   bool reversed = physical(expr.left.get())->op != Op::Column;
   const auto* column = physical(reversed ? expr.right.get() : expr.left.get());
   if (!column || column->op != Op::Column) return {};
-  size_t c = filters[column->column];
-  const auto& stats = group.columns[c];
+  const auto& stats = stats_at(column->column);
   if (expr.op == Op::IsNull) return stats.null_count != 0;
-  if (expr.op == Op::IsNotNull) return stats.null_count != group.rows;
+  if (expr.op == Op::IsNotNull) return stats.null_count != rows;
   const bool comparison = expr.op == Op::Less || expr.op == Op::LessEqual ||
                           expr.op == Op::Equal || expr.op == Op::NotEqual;
   const bool starts_with = expr.op == Op::StartsWith && column->type.has_byte_offsets();
   if (expr.op == Op::EndsWith || expr.op == Op::Contains || expr.op == Op::Like)
-    return stats.null_count != group.rows;
+    return stats.null_count != rows;
   if (!comparison && expr.op != Op::IsIn && !starts_with) return {};
   const auto* operand = reversed ? expr.left.get() : expr.right.get();
   if (comparison && operand->op == Op::Column)
-    return stats.null_count != group.rows && group.columns[filters[operand->column]].null_count != group.rows;
+    return stats.null_count != rows && stats_at(operand->column).null_count != rows;
   operand = LiteralBound(operand);
   if (comparison && !operand) return {};
-  if (stats.null_count == group.rows) return false;
+  if (stats.null_count == rows) return false;
   const auto type = column->type;
   if (type.is_floating() && comparison) {
     const double literal = operand->type == Type::Float32
@@ -224,7 +223,7 @@ std::optional<bool> Matches(const BoundExpr& expr, const FileLayout& file,
         expr.op == Op::NotEqual ? !nan_literal :
         nan_literal ? expr.op == Op::LessEqual : reversed;
     if (nan_matches && stats.nan_count != 0) return true;
-    if (stats.null_count >= 0 && stats.nan_count == group.rows - stats.null_count) return false;
+    if (stats.null_count >= 0 && stats.nan_count == rows - stats.null_count) return false;
     if (nan_literal) return expr.op == Op::NotEqual ||
         (!reversed && (expr.op == Op::Less || expr.op == Op::LessEqual));
     auto bound = [type](const auto& bytes, double fallback) {
@@ -243,7 +242,7 @@ std::optional<bool> Matches(const BoundExpr& expr, const FileLayout& file,
     return reversed ? literal <= hi : lo <= literal;
   }
   if (type.is_floating()) return true;
-  const auto encoding = file.encodings[c];
+  const auto encoding = file.encodings[columns[column->column]];
   auto numeric_bound = [&](std::string_view bytes) -> Int128 {
     const auto value = DecodeBound(bytes, encoding.big_endian);
     if (type == Type::UInt64) return static_cast<uint64_t>(value);
@@ -401,6 +400,7 @@ struct FilterIndex {
   WireBytes bytes; // owns the strings referenced by stats
   std::pmr::vector<PageStats> stats;
   size_t page = 0;
+  PageStats segment; // Bounds and null counts for the current row interval.
 };
 
 bool ReadBounds(const File& file, const ColumnRange& chunk, IndexBlock bounds, int64_t end, Type type,
@@ -470,6 +470,7 @@ void SelectPages(const File& file, const FileLayout& layout, const RowGroup& gro
                  std::span<const ScanKeyFilter> keys, PageSelection& out) {
   auto* resource = out.ranges.get_allocator().resource();
   std::pmr::vector<FilterIndex> filters(resource);
+  filters.reserve(eager);
   out.locations.resize(selected.size());
   bool indexed = false;
   for (size_t i = 0; i < eager; ++i) {
@@ -487,10 +488,7 @@ void SelectPages(const File& file, const FileLayout& layout, const RowGroup& gro
 
   // Evaluate the same expression on intervals delimited by every indexed
   // filter column. A null count is exact on a subinterval only for all/none.
-  struct Segment {
-    int64_t rows;
-    std::pmr::vector<PageStats> columns;
-  } segment{0, std::pmr::vector<PageStats>(group.columns.size(), resource)};
+  const auto stats_at = [&](size_t slot) -> const PageStats& { return filters[slot].segment; };
   for (int64_t start = 0; start < group.rows;) {
     int64_t end = group.rows;
     for (size_t i = 0; i < eager; ++i) {
@@ -501,27 +499,26 @@ void SelectPages(const File& file, const FileLayout& layout, const RowGroup& gro
       const auto& page = pages[f.page];
       end = std::min(end, page.first_row + page.rows);
     }
-    segment.rows = end - start;
+    const auto rows = end - start;
     for (size_t i = 0; i < eager; ++i) {
-      const auto& f = filters[i];
-      const auto c = selected[i];
-      auto& stats = segment.columns[c];
+      auto& f = filters[i];
+      auto& stats = f.segment;
       if (!f.stats.empty()) stats = f.stats[f.page];
       else {
-        const auto& s = group.columns[c];
+        const auto& s = group.columns[selected[i]];
         stats = {s.lower, s.upper, s.null_count, s.nan_count == 0 ? 0 : -1, s.null_count == group.rows};
       }
-      stats.null_count = stats.all_null ? segment.rows : stats.null_count == 0 ? 0 : -1;
+      stats.null_count = stats.all_null ? rows : stats.null_count == 0 ? 0 : -1;
     }
     bool match = true;
     for (const auto& expr : predicates) {
-      auto result = Matches(*expr, layout, segment, selected);
+      auto result = Matches(*expr, layout, rows, selected, stats_at);
       if (!result) break;
       if (!*result) { match = false; break; }
     }
     for (const auto& key : keys) {
       const auto c = selected[key.column];
-      const auto& s = segment.columns[c];
+      const auto& s = stats_at(key.column);
       if (s.all_null) match = false;
       if (!s.lower || !s.upper || s.lower->size() != layout.encodings[c].bytes ||
           s.upper->size() != layout.encodings[c].bytes) continue;
@@ -584,8 +581,9 @@ bool ContradictoryRanges(const ScanProjection& projection) {
 
 bool MayMatch(const FileLayout& file, const RowGroup& group, std::span<const size_t> filters,
               std::span<const std::shared_ptr<const BoundExpr>> predicates) {
+  const auto stats_at = [&](size_t slot) -> const ColumnRange& { return group.columns[filters[slot]]; };
   for (const auto& expr : predicates) {
-    auto possible = Matches(*expr, file, group, filters);
+    auto possible = Matches(*expr, file, group.rows, filters, stats_at);
     if (!possible) break;
     if (!*possible) return false;
   }

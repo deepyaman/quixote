@@ -1460,6 +1460,37 @@ def test_page_prefix_with_reversed_string_bounds(tmp_path):
         assert pa.table(result)["k"].to_pylist() == values[30:40]
 
 
+def test_wide_indexed_scalar_reduction(tmp_path):
+    path = tmp_path / "wide-indexed.parquet"
+    unused = pa.nulls(32, type=pa.int32())
+    columns = {f"unused{i}": unused for i in range(32768)}
+    columns["v"] = pa.array(range(100, 132), type=pa.int64())
+    columns["keep"] = pa.array([False] * 24 + [True] * 8)
+    pq.write_table(pa.table(columns), path, compression="NONE", use_dictionary=False,
+                   write_statistics=["v", "keep"], write_page_index=True, store_schema=False,
+                   write_batch_size=8, max_rows_per_page=8)
+    group = pq.read_metadata(path).row_group(0)
+    with path.open("r+b") as f:
+        for i in (group.num_columns - 2, group.num_columns - 1):
+            chunk = group.column(i)
+            assert chunk.has_column_index and chunk.has_offset_index
+            f.seek(chunk.data_page_offset)
+            f.write(b"\x00" * 12)
+
+    with make_runtime(cpu_threads=1, io_threads=1, memory_limit="128 MiB") as runtime:
+        with qe.Session(runtime, query_memory_limit="64 MiB") as session:
+            # Bind the full schema so execution must project the last two
+            # columns. Only their fourth pages can contribute to the reduction.
+            filtered = session.scan_parquet(path).filter(qe.col("keep"))
+            count = qe.count_rows().alias("n")
+            assert pa.table(filtered.select(count).collect()).to_pydict() == {"n": [8]}
+            totals = filtered.select(count, qe.col("v").sum().alias("s"))
+            # The two columns also fit under a small caller limit. Falling
+            # back to the sequential scan would read the damaged pages.
+            for limit in (None, "96 KiB"):
+                assert pa.table(totals.collect(memory_limit=limit)).to_pydict() == {"n": [8], "s": [1020]}
+
+
 @pytest.mark.parametrize("indexed", [False, True])
 @pytest.mark.parametrize("dtype", [pa.string(), pa.binary()])
 def test_reversed_footer_bounds(tmp_path, indexed, dtype):
