@@ -203,15 +203,10 @@ std::optional<bool> Matches(const BoundExpr& expr, const FileLayout& file,
   if (expr.op == Op::IsNotNull) return stats.null_count != group.rows;
   const bool comparison = expr.op == Op::Less || expr.op == Op::LessEqual ||
                           expr.op == Op::Equal || expr.op == Op::NotEqual;
-  if (expr.op == Op::StartsWith && column->type.has_byte_offsets()) {
-    const std::string_view prefix = expr.text;
-    return stats.null_count != group.rows &&
-        (!stats.upper || *stats.upper >= prefix) &&
-        (!stats.lower || std::string_view(*stats.lower).substr(0, prefix.size()) <= prefix);
-  }
+  const bool starts_with = expr.op == Op::StartsWith && column->type.has_byte_offsets();
   if (expr.op == Op::EndsWith || expr.op == Op::Contains || expr.op == Op::Like)
     return stats.null_count != group.rows;
-  if (!comparison && expr.op != Op::IsIn) return {};
+  if (!comparison && expr.op != Op::IsIn && !starts_with) return {};
   const auto* operand = reversed ? expr.left.get() : expr.right.get();
   if (comparison && operand->op == Op::Column)
     return stats.null_count != group.rows && group.columns[filters[operand->column]].null_count != group.rows;
@@ -266,6 +261,11 @@ std::optional<bool> Matches(const BoundExpr& expr, const FileLayout& file,
   if (stats.lower && stats.upper && (type.has_byte_offsets() ? *stats.lower > *stats.upper :
       numeric_bound(*stats.lower) > numeric_bound(*stats.upper)))
     return true;
+  if (starts_with) {
+    const std::string_view prefix = expr.text;
+    return (!stats.upper || *stats.upper >= prefix) &&
+        (!stats.lower || std::string_view(*stats.lower).substr(0, prefix.size()) <= prefix);
+  }
   auto allows = [&](Int128 value, int scale, std::string_view text) {
     int lo = stats.lower ? compare(*stats.lower, value, scale, text) : -1;
     int hi = stats.upper ? compare(*stats.upper, value, scale, text) : 1;

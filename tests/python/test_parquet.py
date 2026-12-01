@@ -1460,6 +1460,50 @@ def test_page_prefix_with_reversed_string_bounds(tmp_path):
         assert pa.table(result)["k"].to_pylist() == values[30:40]
 
 
+@pytest.mark.parametrize("indexed", [False, True])
+@pytest.mark.parametrize("dtype", [pa.string(), pa.binary()])
+def test_reversed_footer_bounds(tmp_path, indexed, dtype):
+    path = tmp_path / "reversed.parquet"
+    keys = pa.array([f"key-{i:04}" for i in range(256)], type=dtype)
+    pq.write_table(pa.table({"k": keys}), path, write_page_index=indexed, use_dictionary=False,
+                   max_rows_per_page=32, write_batch_size=32)
+    data = path.read_bytes()
+    footer = len(data) - 8 - int.from_bytes(data[-8:-4], "little")
+    assert data.count(b"key-0000", footer) == 1
+    path.write_bytes(data[:footer] + data[footer:].replace(b"key-0000", b"zzz-0000"))
+    chunk = pq.read_metadata(path).row_group(0).column(0)
+    assert chunk.has_column_index == indexed
+    assert (chunk.statistics.min_raw, chunk.statistics.max_raw) == (b"zzz-0000", b"key-0255")
+
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        scan = session.scan_parquet(path)
+        k = qe.col("k")
+        expected = keys.slice(30, 10).to_pylist()
+        if pa.types.is_string(dtype):
+            assert pa.table(scan.filter(k.starts_with("key-003")).collect())["k"].to_pylist() == expected
+        assert pa.table(scan.filter(k == expected[0]).collect())["k"].to_pylist() == expected[:1]
+        selected = scan.filter((k >= expected[0]) & (k <= expected[-1]))
+        assert pa.table(selected.collect())["k"].to_pylist() == expected
+        # The zero null count still rules out this group using the cached footer.
+        path.write_bytes(b"")
+        assert pa.table(scan.filter(k.is_null()).collect()).num_rows == 0
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_footer_prefix_prunes_disjoint_and_all_null_groups(tmp_path, indexed):
+    path = tmp_path / "pruned.parquet"
+    pq.write_table(pa.table({"k": ["ant", "bee", None, None]}), path,
+                   row_group_size=2, write_page_index=indexed)
+    with make_runtime() as runtime, qe.Session(runtime) as session:
+        scan = session.scan_parquet(path)
+        # Only the cached footer is available. One group has usable byte
+        # bounds and the other has only its null count.
+        path.write_bytes(b"")
+        assert pa.table(scan.filter(qe.col("k").starts_with("key-003")).collect()).num_rows == 0
+        with pytest.raises(OSError, match="truncated"):
+            scan.collect()
+
+
 @pytest.mark.parametrize("dtype", [pa.uint8(), pa.uint16(), pa.uint32(), pa.uint64()])
 def test_unsigned_indexed_multifile_ranges(tmp_path, dtype):
     midpoint = 1 << (dtype.bit_width - 1)
