@@ -604,6 +604,20 @@ def test_oversized_binary_distinct_key_fits(spill_path, spill):
         assert stats["peak_working_bytes"] <= 2 * len(key) + 256 * 1024
 
 
+@pytest.mark.parametrize("spill", [False, True])
+def test_oversized_lower_group_key_fits(spill_path, spill):
+    key = "AbC" * (512 * 1024)
+    data = pa.table({"k": [key]})
+    with qe.Runtime(cpu_threads=1, spill_directory=spill_path if spill else None) as rt, qe.Session(rt) as s:
+        query = s.from_arrow(data).group_by(qe.col("k").lower().alias("folded")).agg()
+        result = pa.table(query.collect(memory_limit="4 MiB", max_contexts=1))
+        assert result["folded"].to_pylist() == [key.lower()]
+        stats = rt.stats()
+        assert stats["peak_working_bytes"] <= 2 * len(key) + 256 * 1024
+        assert (stats["total_spilled_bytes"] > 0) == spill
+        assert stats["spilled_bytes"] == 0
+
+
 def test_colliding_oversized_group_keys(spill_path):
     # Seventeen keys guarantee a collision across the sixteen initial partitions.
     keys = [bytes([i]) * (1536 * 1024) for i in range(17)]
@@ -681,14 +695,15 @@ def test_external_group_float_canonical_keys_and_partial_sums(spill_path):
 @pytest.mark.skipif(not os.environ.get("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
 def test_external_filtered_scan_resumes_wide_key_slices(spill_path):
     n = 4096
-    keys = [i.to_bytes(2, "big") + bytes(1024) for i in range(n)]
+    # Even after filtering, a 512-row group holds more than the 512 KiB input allowance.
+    keys = [i.to_bytes(2, "big") + bytes(2048) for i in range(n)]
     keep = [i % 3 != 0 for i in range(n)]
     data = pa.table({"k": keys * 2, "keep": keep * 2})
     path = spill_path / "groups.parquet"
     pq.write_table(data, path, row_group_size=512, use_dictionary=False, compression="zstd")
     with qe.Runtime(spill_directory=spill_path / "runs") as rt, qe.Session(rt) as s:
         query = s.scan_parquet(path).filter(qe.col("keep")).group_by("k").agg(qe.count_rows().alias("n"))
-        result = pa.table(query.stream(memory_limit="8 MiB"))
+        result = pa.table(query.stream(memory_limit="8 MiB", max_contexts=1))
         assert rows(result) == Counter((k, 2) for k, ok in zip(keys, keep) if ok)
         assert rt.stats()["spilled_bytes"] == 0 < rt.stats()["total_spilled_bytes"]
 

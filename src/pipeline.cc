@@ -1152,6 +1152,11 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     const auto& plan = spill.counting_prefixes ? *prefix_ : *plan_;
     const auto frame_bytes = std::max<uint64_t>(1, std::min<uint64_t>(1 << 20, budget_->state()->limit / 64));
     if (spill.phase == Phase::Flush) {
+      if (spill.source == 0 && position == 0) {
+        // Input invocations have settled. Scan tails can still borrow selection
+        // indices and scan columns, but expression temporaries can be released.
+        for (auto& local : locals_) local.scratch = KernelScratch(resource_.get());
+      }
       while (spill.source < groups_.size()) {
         auto& group = groups_[spill.source];
         auto& bitmap = spill.deferred_bitmaps[spill.source];
