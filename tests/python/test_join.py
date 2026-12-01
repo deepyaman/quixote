@@ -545,3 +545,18 @@ def test_outer_join_gathers_only_projected_columns(how):
         assert result["id"].to_pylist() == [0] * 2048 + ([None] if how == "full" else []) + [1]
         assert pa.table(q.select("k").collect(memory_limit="2 MiB"))["k"].to_pylist() == (
             [0] * 2048 + ([-1] if how == "full" else []) + [None])
+
+
+@pytest.mark.parametrize("how", ["semi", "anti"])
+def test_membership_probe_projects_sliced_nullable_payload(how):
+    keys = [None if i % 997 == 0 else i for i in range(12500)]
+    batch = pa.record_batch({"k": pa.array(keys, pa.int64()),
+                             "payload": [None if i % 11 == 0 else str(i) for i in range(len(keys))],
+                             "flag": [i % 3 == 0 for i in range(len(keys))]}).slice(7)
+    matches = set(range(7, 4200)) | set(range(8193, 11000, 5))
+    build = pa.table({"key": sorted(matches)})
+    with make_runtime(cpu_threads=4) as rt, qe.Session(rt) as s:
+        joined = s.from_arrow(batch).join(s.from_arrow(build), left_on="k", right_on="key", how=how)
+        got = pa.table(joined.select("flag", "payload").collect()).to_pylist()
+        assert got == [{"flag": r["flag"], "payload": r["payload"]} for r in batch.to_pylist()
+                       if (r["k"] in matches) == (how == "semi")]

@@ -11,7 +11,54 @@ reference runs. On Linux x86-64, DuckDB 2.0.1 generated 59,986,052 SF 10
 line items with a 1,536 MB limit and 8.35 GiB of spill files after generation.
 All 22 SF 0.1 queries matched fresh DuckDB 2.0.1 goldens in correctness and
 benchmark modes with a 512 MiB runtime limit and a 256 MiB query limit.
-SF 100 and the 24 GiB Apple Silicon configuration still need qualification.
+SF 100 still needs qualification. The SF 10 measurements below include the
+24 GiB Apple M4.
+
+**SF 10 grouping.** A separate instrumented run of Q18 on the Linux control
+found 15,000,682 partial groups at the end of input. The eight contexts held
+608.61 MiB of wide decimal sums, 304.30 MiB of ordinary accumulators,
+128 MiB each of keys and hashes, and 19.02 MiB of key validity. They had
+no hash slots. These capacities describe the merge boundary. Working peaks
+also include temporary allocations during vector growth. Ordered, non-null
+decimal sums feeding a comparison now keep the key, count and a signed
+64-bit partial. A wide total, null or disordered input can resume the
+ordinary decimal path.
+
+In the SF 10 Q16 control, all eight destination partitions exceeded the
+32,768-row sort limit (137,930 to 159,614 rows). Across 35 collects with
+registered worker CPU timers, 33.9% of samples were in or below
+`FindOrInsert`. Fused prefix counts now buffer tuples that fit in one 64-bit word
+and assign multiple bounded sort partitions to each worker. Dense integer
+distinct and count queries combine membership words across contexts and
+publish directly from that state.
+
+The candidate spent 1.52% of Linux Q16 CPU samples in or below
+`FindOrInsert`. Large packed partitions sort only the bytes that vary.
+Unfiltered semi and anti joins select probe offsets directly.
+
+At SF 10 the candidate beat the saved DuckDB 2.0.1 median on all 22 queries
+on both hosts. The table compares fresh runs of `6478940` and the candidate.
+Times are medians of three runs at eight threads. Peak working memory is the
+largest charge across the three runs.
+
+| Query | Linux ms, base → candidate | Linux MiB, base → candidate | Apple M4 ms, base → candidate | Apple M4 MiB, base → candidate |
+| --- | ---: | ---: | ---: | ---: |
+| Q04 | 206.94 → 166.64 | 87.86 → 79.28 | 149.46 → 146.67 | 81.74 → 71.09 |
+| Q13 | 447.64 → 287.31 | 402.79 → 184.05 | 384.70 → 251.69 | 403.79 → 183.39 |
+| Q16 | 140.22 → 87.29 | 240.98 → 62.69 | 84.06 → 60.57 | 218.55 → 58.72 |
+| Q18 | 387.22 → 223.53 | 1,588.28 → 518.06 | 183.15 → 145.01 | 1,112.74 → 438.05 |
+| Q21 | 683.42 → 702.42 | 352.35 → 353.36 | 519.12 → 520.27 | 349.45 → 349.45 |
+| Q22 | 168.11 → 64.23 | 292.95 → 55.76 | 158.90 → 47.91 | 295.02 → 58.96 |
+
+The sum of the 22 SF 10 medians fell from 6,627.41 to 6,109.24 ms on
+Linux and from 5,210.96 to 4,885.03 ms on M4. At SF 1.0, five-run totals
+fell from 713.54 to 685.67 ms on Linux and from 487.55 to 474.54 ms on M4.
+Reversing the Linux SF 1.0 run order gave 691.43 and 689.24 ms. The
+per-query no-regression gate remains open. Nine Linux medians and four
+M4 medians rose in the first full SF 1.0 pair. In focused Linux repeats
+with 15 runs in each order, Q04, Q05, Q06, Q07 and Q09 were slower in
+both pairs. Q21 used 353 MiB on Linux and 349 MiB on M4 at SF 10, close
+to its control peaks on both hosts.
 
 **Microsecond timestamps and binary values.** C++ and Python queries preserve
 naive and UTC timestamps and opaque bytes across Arrow streams and Parquet.

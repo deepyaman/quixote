@@ -1042,7 +1042,38 @@ class JoinState {
     return *locals_[i];
   }
 
+  // A membership join produces at most one output per probe row. Keep the
+  // selected offsets directly, without materializing build/probe pairs.
+  void ProbeMembership(ProbeContext& p) {
+    p.selection.resize(p.count);
+    size_t rows = 0;
+    const bool semi = plan_.type == JoinType::LeftSemi;
+    while (p.lane < p.count) {
+      const auto n = std::min(kLookup, p.count - p.lane);
+      const auto begin = p.begin + p.lane;
+      store_.Probe(*p.left, begin, n, p.lookup);
+      for (uint32_t i = 0; i < n; ++i) {
+        p.selection[rows] = begin + i;
+        rows += (p.lookup.groups[i] != missing) == semi;
+      }
+      p.lane += n;
+    }
+    if (!rows) return;
+    const auto selected = std::span(p.selection).first(rows);
+    const auto input = Columns(*p.left);
+    std::pmr::vector<Column> columns(resource_.get());
+    columns.reserve(plan_.schema.fields.size());
+    for (size_t out = 0; out < plan_.schema.fields.size(); ++out) {
+      const auto source = plan_.output_columns.empty() ? out : plan_.output_columns[out];
+      const auto& col = input[source];
+      if (rows == p.left->num_rows()) columns.push_back(col);
+      else columns.push_back(GatherColumn(budget_, plan_.schema.fields[out], col, selected, true));
+    }
+    p.pending = MakeSinkBatch(budget_, plan_.schema, rows, columns);
+  }
+
   void ExpandUnfiltered(ProbeContext& p) {
+    if (LeftOnly(plan_.type)) return ProbeMembership(p);
     p.result.clear();
     const bool keep_left = KeepUnmatchedLeft(plan_.type);
     while (p.lane < p.count && p.result.size() < kPairs) {
@@ -1053,10 +1084,7 @@ class JoinState {
         p.next = p.lookup.groups[0];
       }
       const auto left = p.begin + p.lane;
-      if (LeftOnly(plan_.type)) {
-        if ((p.next != missing) == (plan_.type == JoinType::LeftSemi))
-          p.result.push_back({left, missing});
-      } else if (p.next != missing) {
+      if (p.next != missing) {
         p.result.push_back({left, p.next});
         p.next = store_.Next(p.next);
         if (p.next != missing) continue;

@@ -103,12 +103,20 @@ class GroupState {
          distinct_bits_.size() >= other.distinct_bits_.size()));
   }
   bool BufferDistinct(std::span<const Column>, uint64_t begin, uint64_t count, Selection);
-  void AppendDistinct(const void* keys, const void* validity, std::span<const uint64_t> hashes);
+  void AppendPacked(std::span<const uint64_t> words) {
+    packed_rows_.insert(packed_rows_.end(), words.begin(), words.end());
+  }
   bool PackDistinct(const GroupState& source, std::span<const uint32_t> rows,
                     std::pmr::vector<uint64_t>& tuples);
   void CountPackedPrefixes(std::span<uint64_t> tuples, size_t tuple_width);
   void CountPrefixes(const GroupState& distinct, size_t begin);
-  bool AccumulateNarrowSum(std::span<const Column>, uint64_t begin, uint64_t count);
+  bool AccumulateNarrowSum(std::span<const Column>, uint64_t begin, uint64_t count, bool filtered);
+  void ExpandOrderedSums();
+  bool compact_sums() const { return compact_sums_; }
+  int64_t OrderedSum(size_t id) const { return static_cast<int64_t>(accumulators_[id].sum); }
+  bool AccumulateDense(std::span<const Column>, uint64_t begin, uint64_t count, Selection, uint64_t byte_limit);
+  void MaterializeDistinct();
+  Batch EmitDistinct(const std::shared_ptr<QueryBudget>&, size_t begin, size_t words) const;
   size_t DistinctWords() const { return distinct_bits_.size(); }
   void MergeDistinctWords(const GroupState&, size_t begin, size_t count);
   bool MapFixedKeys(std::span<const Column>, uint64_t begin, uint64_t count, Selection);
@@ -124,7 +132,7 @@ class GroupState {
 #if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   std::size_t size() const { return keys_.size() / key_count_; }
 #else
-  std::size_t size() const { return hashes_.size(); }
+  std::size_t size() const { return compact_sums_ ? keys_.size() : distinct_bits_.empty() ? hashes_.size() + packed_rows_.size() : distinct_count_; }
 #endif
   std::span<const int64_t> Key(std::size_t id) const { return std::span(keys_).subspan(id * key_count_, key_count_); }
   std::span<const uint8_t> Valid(std::size_t id) const { return std::span(valid_).subspan(id * key_count_, key_count_); }
@@ -165,8 +173,12 @@ class GroupState {
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   std::pmr::vector<uint32_t> slots_;
   std::pmr::vector<uint64_t> distinct_bits_;
+  std::pmr::vector<uint64_t> dense_counts_;
   int64_t distinct_base_ = 0;
-  void AddDistinct(int64_t value);
+  size_t distinct_count_ = 0;
+  // Deferred distinct tuples follow the indexed rows in Partition and Merge.
+  std::pmr::vector<uint64_t> packed_rows_;
+  bool compact_sums_ = false;
 #endif
   std::pmr::vector<std::size_t> decimal_indices_;
   std::pmr::vector<DecimalSum> decimal_sums_;
