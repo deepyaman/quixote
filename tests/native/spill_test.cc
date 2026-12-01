@@ -77,16 +77,16 @@ int main() {
       for (size_t i = 0; i < 7; ++i)
         CHECK(StringAt(output[1], i) == StringAt(columns[1], i));
       CHECK(!reader.Next(file, schema, budget));
-      {
+      // Corrupt the magic, the last payload byte, and the stored checksum.
+      for (const auto index : {uint64_t{0}, file.size() - 9, file.size() - 1}) {
         SpillFile corrupt(ledger);
         auto data = MutableBuffer::Allocate(budget, file.size());
         file.Read(0, {data.data(), data.size()});
-        data.data()[data.size()-1] ^= std::byte{1};
+        data.data()[index] ^= std::byte{1};
         corrupt.Append({data.data(), data.size()});
         SpillReader check;
-        CHECK(check.Next(corrupt, schema, budget)->num_rows() == 0);
         try {
-          check.Next(corrupt, schema, budget);
+          while (check.Next(corrupt, schema, budget)) {}
           CHECK(false);
         } catch (const EngineError& error) { CHECK(error.code() == ErrorCode::IO); }
       }

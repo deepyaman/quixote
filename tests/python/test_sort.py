@@ -210,13 +210,13 @@ def test_external_sort_stable_multipass_and_cleanup(tmp_path, workers):
     table = pa.table({"key": pa.array([i % 17 for i in range(n)]), "id": ids})
     with qe.Runtime(cpu_threads=workers) as runtime, qe.Session(runtime) as session:
         with pytest.raises(qe.ResourceLimitError):
-            next(session.from_arrow(table).sort("key").stream(memory_limit="8 MiB"))
+            next(session.from_arrow(table).sort("key").stream(memory_limit="4 MiB"))
     directory = tmp_path / "runs"
     with qe.Runtime(cpu_threads=workers, spill_directory=directory) as runtime, qe.Session(runtime) as session:
-        result = pa.table(session.from_arrow(table).sort("key").stream(memory_limit="8 MiB"))
+        result = pa.table(session.from_arrow(table).sort("key").stream(memory_limit="4 MiB"))
         assert result.equals(table.sort_by([("key", "ascending"), ("id", "ascending")]))
         stats = runtime.stats()
-        assert stats["peak_working_bytes"] <= 8 * 1024**2
+        assert stats["peak_working_bytes"] <= 4 * 1024**2
         assert stats["total_spilled_bytes"] > stats["peak_spilled_bytes"] > 0
         assert stats["spilled_bytes"] == 0
         assert list(directory.iterdir()) == []
@@ -321,3 +321,28 @@ def test_external_sort_large_imported_binary_rows(tmp_path):
         assert result.equals(table.take(list(reversed(range(10)))))
         assert runtime.stats()["peak_working_bytes"] <= 8 * 2**20
         assert runtime.stats()["spilled_bytes"] == 0
+
+
+@pytest.mark.parametrize("workers", [1, 8])
+@pytest.mark.parametrize("with_price", [False, True])
+def test_external_sort_mixed_keys_across_runs(tmp_path, workers, with_price):
+    n = 180_000
+    text = ["", "é", "é\x00", None]
+    prices = [Decimal("0.02"), None, Decimal("-9.11")]
+    table = pa.table({
+        "text": [text[i % 4] for i in range(n)],
+        "price": pa.array([prices[i % 3] for i in range(n)], pa.decimal128(20, 2)),
+        "id": range(n),
+    })
+    expected = sorted(range(n), key=lambda i: (
+        text[i % 4] is not None, text[i % 4] or "",
+        (prices[i % 3] is not None, -(prices[i % 3] or 0)) if with_price else ()))
+    with qe.Runtime(cpu_threads=workers, spill_directory=tmp_path) as rt, qe.Session(rt) as session:
+        source = session.from_arrow(table)
+        query = (source.sort("text", "price", descending=[False, True], nulls_first=True)
+                 if with_price else source.sort("text", nulls_first=True))
+        actual = pa.table(query.stream(memory_limit="1 MiB"))
+        assert actual.equals(table.take(expected))
+        assert rt.stats()["total_spilled_bytes"] > rt.stats()["peak_spilled_bytes"] > 0
+        assert rt.stats()["spilled_bytes"] == 0
+        assert not list(tmp_path.iterdir())

@@ -1280,7 +1280,7 @@ struct Record {
   }
   template<class T> void Put(const T& value) { Append(std::as_bytes(std::span(&value, 1))); }
   void PutText(std::string_view text) {
-    Put(uint64_t(text.size()));
+    Put(static_cast<uint32_t>(text.size()));
     Append(std::as_bytes(std::span(text)));
   }
 };
@@ -1292,7 +1292,7 @@ template<class T> T Take(std::string_view& record) {
   return value;
 }
 std::string_view TakeText(std::string_view& record) {
-  const auto n = Take<uint64_t>(record);
+  const auto n = Take<uint32_t>(record);
   if (n > record.size()) throw EngineError(ErrorCode::IO, "short grouped spill field");
   const auto result = record.substr(0, n);
   record.remove_prefix(n);
@@ -1343,15 +1343,23 @@ Batch GroupState::EncodePartials(const std::shared_ptr<QueryBudget>& budget, siz
       keys = Key(row);
       valid = Valid(row);
     }
-    record.Put(uint64_t{0});
+    record.Put(uint32_t{0});
     for (size_t c = 0; c < (prefix ? prefix : key_count_); ++c) {
-      const bool present = valid.empty() || valid[c];
-      record.Put(uint8_t(present));
-      if (!present) continue;
-      if (plan.keys[c]->type.has_byte_offsets()) record.PutText(strings.Get(keys[c]));
-      else record.Put(keys[c]);
+      if (!valid.empty() && !valid[c]) {
+        record.Put(uint8_t{0});
+      } else if (plan.keys[c]->type.has_byte_offsets()) {
+        record.Put(uint8_t{1});
+        record.PutText(strings.Get(keys[c]));
+      } else if (std::in_range<int32_t>(keys[c])) {
+        record.Put(uint8_t{1});
+        record.Put(static_cast<int32_t>(keys[c]));
+      } else {
+        record.Put(uint8_t{2});
+        record.Put(keys[c]);
+      }
     }
-    const uint64_t key_bytes = record.size - sizeof(uint64_t);
+    // A complete record must fit one signed 32-bit Binary offset.
+    const uint32_t key_bytes = static_cast<uint32_t>(record.size - sizeof(uint32_t));
     if (destination) std::memcpy(destination, &key_bytes, sizeof(key_bytes));
     if (prefix && !aggregate_count_) record.Put(Accumulator{.count = 1});
     else for (size_t c = 0; c < aggregate_count_; ++c) {
@@ -1438,9 +1446,19 @@ void GroupState::MergePartials(const Batch& batch) {
     auto key = TakeText(record);
     GroupHash hash = 0;
     for (size_t c = 0; c < key_count_; ++c) {
-      const bool valid = Take<uint8_t>(key);
-      const int64_t value = !valid ? 0 : plan.keys[c]->type.has_byte_offsets() ?
-          strings.Intern(TakeText(key)) : Take<int64_t>(key);
+      const auto tag = Take<uint8_t>(key);
+      const bool valid = tag != 0;
+      int64_t value = 0;
+      if (valid && plan.keys[c]->type.has_byte_offsets()) {
+        if (tag != 1) throw EngineError(ErrorCode::IO, "invalid grouped spill string tag");
+#if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+        value = strings.Intern(TakeText(key));
+#else
+        value = InternKey(TakeText(key));
+#endif
+      } else if (tag == 1) value = Take<int32_t>(key);
+      else if (tag == 2) value = Take<int64_t>(key);
+      else if (valid) throw EngineError(ErrorCode::IO, "invalid grouped spill integer tag");
       scratch.keys[c] = value;
       scratch.valid[c] = valid;
 #if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)

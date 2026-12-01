@@ -180,10 +180,11 @@ class SortRanks {
   size_t offset_ = 0, pass_ = 0;
 };
 
-// Runs remain in arrival order. Compact four adjacent equal-level runs as
+// Runs remain in arrival order. Compact adjacent equal-level runs as
 // input arrives, so even a long stream needs only logarithmically many files.
 struct ExternalSort {
-  static constexpr size_t max_fan_in = 4;
+  static constexpr size_t max_fan_in = 16;
+  static constexpr size_t max_frame_rows = 32768;
   struct Run {
     SpillFile file;
     unsigned level;
@@ -192,8 +193,9 @@ struct ExternalSort {
     bool eof = false;
     std::optional<Batch> head;
   };
-  explicit ExternalSort(std::pmr::memory_resource* resource) : runs(resource) {}
+  explicit ExternalSort(std::pmr::memory_resource* resource) : runs(resource), text_keys(resource) {}
   std::pmr::vector<Run> runs;
+  std::pmr::vector<StringColumnView> text_keys;
   std::optional<SpillFile> destination;
   std::optional<Batch> remainder;
   size_t merge_count = 0, output_chunk_rows = 32768;
@@ -313,6 +315,21 @@ class SortState {
           --heap_size_;
         }
         sorted_ = heap_size_ == 0;
+      } else if (external_ && !external_->text_keys.empty()) {
+        const auto& key = plan_->order.front();
+        size_t comparisons = 0;
+        sorted_ = order_.Step([&](SortRow left, SortRow right) {
+          if (++comparisons % 4096 == 0 && query.IsTerminal())
+            throw EngineError(ErrorCode::Cancelled, "sort cancelled");
+          const auto a = external_->text_keys[left.batch].Get(left.row);
+          const auto b = external_->text_keys[right.batch].Get(right.row);
+          if (a.has_value() != b.has_value()) return key.nulls_first ? !a : !b;
+          if (a) {
+            const auto cmp = a->compare(*b);
+            if (cmp) return key.descending ? cmp > 0 : cmp < 0;
+          }
+          return std::tie(left.batch, left.row) < std::tie(right.batch, right.row);
+        });
       } else if (ranks_) {
         sorted_ = ranks_->Step(order_.rows);
         if (sorted_) ranks_.reset();
@@ -396,6 +413,13 @@ class SortState {
   void BeginRun() {
     FinishIndex();
     external_->flush = true;
+    if (!heap_ && plan_->order.size() == 1) {
+      const auto col = plan_->order[0].column;
+      if (plan_->schema.fields[col].type.has_byte_offsets()) {
+        external_->text_keys.reserve(batches_.size());
+        for (const auto& batch : batches_) external_->text_keys.emplace_back(Columns(batch)[col]);
+      }
+    }
   }
 
   void MaybeFlush() {
@@ -444,7 +468,7 @@ class SortState {
     if (position_ < end) {
       size_t count = 0;
       uint64_t bytes = 0;
-      while (position_ + count < end && count < RowOrder::run_rows) {
+      while (position_ + count < end && count < ExternalSort::max_frame_rows) {
         const auto row = order_.rows[position_ + count];
         const auto size = RowBytes(batches_[row.batch], row.row);
         if (count && bytes + size > FrameBudget()) break;
@@ -459,6 +483,7 @@ class SortState {
     ext.runs.push_back({std::move(*ext.destination), 0, {}});
     ext.destination.reset();
     ext.flush = false;
+    ext.text_keys.clear();
     order_ = RowOrder(resource_.get());
     std::pmr::vector<Batch>(resource_.get()).swap(batches_);
     std::pmr::vector<uint64_t>(resource_.get()).swap(batch_numbers_);
@@ -508,21 +533,28 @@ class SortState {
         slots[i] = batches_.size();
         if (runs[i].head) batches_.push_back(*runs[i].head);
       }
+      // Only the winner's cursor changes. Keep the other heads ordered
+      // across rows, breaking ties by run arrival order.
+      std::array<size_t, ExternalSort::max_fan_in> heap;
+      size_t active = 0;
+      for (size_t i = 0; i < runs.size(); ++i)
+        if (runs[i].head) heap[active++] = i;
+      auto later = [&](size_t a, size_t b) {
+        return Before(Columns(*runs[b].head), runs[b].row, Columns(*runs[a].head), runs[a].row, b < a);
+      };
+      auto end = heap.begin() + active;
+      std::make_heap(heap.begin(), end, later);
       uint64_t bytes = 0;
-      while (order_.rows.size() < RowOrder::run_rows && order_.rows.size() < limit - ext.emitted) {
-        size_t best = runs.size();
-        for (size_t i = 0; i < runs.size(); ++i) {
-          if (!runs[i].head) continue;
-          if (best == runs.size() || Before(Columns(*runs[i].head), runs[i].row,
-                    Columns(*runs[best].head), runs[best].row, false)) best = i;
-        }
-        if (best == runs.size()) break;
+      while (active && order_.rows.size() < ExternalSort::max_frame_rows && order_.rows.size() < limit - ext.emitted) {
+        const auto best = heap.front();
         auto& run = runs[best];
         const auto size = RowBytes(*run.head, run.row);
         if (!order_.rows.empty() && bytes + size > FrameBudget()) break;
         bytes += size;
+        std::pop_heap(heap.begin(), end, later);
         order_.rows.push_back({slots[best], run.row++});
         if (run.row == run.head->num_rows()) break;
+        std::push_heap(heap.begin(), end, later);
       }
       if (!order_.rows.empty()) {
         auto batch = Materialize(order_.rows.size());

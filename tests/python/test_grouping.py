@@ -997,3 +997,19 @@ def test_mixed_group_releases_point_range_before_output():
         boundary = result.filter(pc.equal(result["k"], n - 1))
         assert rows(boundary) == Counter([(n - 1, 0, "", 2), (n - 1, 0, text, 1)])
         assert rt.stats()["working_live_bytes"] == 0
+
+
+def test_external_groups_mixed_key_widths(spill_path):
+    n = 30_000
+    numbers = [None, -(2**63), -2**31, -1, 0, 255, 256, 2**31, 2**63 - 1]
+    labels = [None, "", "é" * 128, "a\x00b"]
+    batch = pa.record_batch({"id": range(n), "number": [numbers[i % len(numbers)] for i in range(n)],
+                             "label": [labels[i % len(labels)] for i in range(n)]})
+    data = pa.Table.from_batches([batch, batch])
+    with qe.Runtime(cpu_threads=1, spill_directory=spill_path) as rt, qe.Session(rt) as session:
+        q = session.from_arrow(data).group_by("id", "number", "label").agg(qe.count_rows().alias("n"))
+        result = pa.table(q.stream(memory_limit="4 MiB")).sort_by("id")
+        assert result.equals(pa.Table.from_batches([batch]).append_column(pa.field("n", pa.int64(), nullable=False), pa.array([2] * n)))
+        assert rt.stats()["total_spilled_bytes"] > 0
+        assert rt.stats()["spilled_bytes"] == 0
+        assert not list(spill_path.iterdir())
