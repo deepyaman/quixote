@@ -1,6 +1,7 @@
 """Strict binary operators across nullable numeric, boolean and date inputs."""
 from datetime import date
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP, localcontext
+import math
 import os
 
 import pyarrow as pa
@@ -196,7 +197,10 @@ def test_scalar_math_matches_duckdb(dtype):
         v = qe.col("v")
         exprs = [v.abs(), v.floor(), v.ceil(), v.round()]
         sql = ["abs(v)", "floor(v)", "ceil(v)", "round(v)"]
-        for digits in [-100, -2, -1, 1, 6, 100]:
+        precisions = [-100, -2, -1, 1, 6]
+        if pa.types.is_decimal(dtype):
+            precisions.append(100)  # DuckDB 2.0.1 changes the Float64 value 125.5 here.
+        for digits in precisions:
             exprs.append(v.round(digits=digits))
             sql.append(f"round(v, {digits})")
         actual = pa.table(s.from_arrow(batch).select(*exprs).collect())
@@ -242,8 +246,6 @@ def test_round_requires_signed_integer_digits():
 
 @pytest.mark.parametrize("digits", [309, 314, 323])
 def test_round_subnormal_float64(digits):
-    import math
-
     # Construct each input directly from decimal text, including subnormals.
     small = max(float(f"1e-{digits + 1}"), math.ulp(0.0))
     halfway = float(f"8e-{digits + 1}")
@@ -267,3 +269,29 @@ def test_round_preserves_precision_near_float64_decimal_boundary(digits, value, 
     with make_runtime() as rt, qe.Session(rt) as session:
         q = session.from_arrow(pa.record_batch({"x": [value, -value]}))
         assert pa.table(q.select(qe.col("x").round(digits)).collect())[0].to_pylist() == [expected, -expected]
+
+
+@pytest.mark.parametrize("digits", [-309, -308, -17, -2, -1, 0, 1, 2, 15, 22, 23, 100, 308])
+def test_round_float64_exact_value_and_neighbors(digits):
+    magnitudes = [
+        9007199254740991.0, 4503599627370495.5, 2251799813685247.75,
+        562949953421312.125, 70368744177664.0625,
+        math.nextafter(450359962737049.25, 0.0), 450359962737049.25,
+        math.nextafter(450359962737049.25, math.inf),
+        math.nextafter(1.25, 0.0), 1.25, math.nextafter(1.25, math.inf),
+        2.675, 0.15, 0.0, 99.5, 125.5, 995.0, 150.0, 1.25e17,
+        math.nextafter(1e308, 0.0), math.nextafter(math.inf, 0.0),
+    ]
+    values = [signed for x in magnitudes for signed in (x, -x)]
+    with localcontext() as ctx:
+        ctx.prec = 1000
+        quantum = Decimal(1).scaleb(-digits)
+        expected = [float(Decimal.from_float(x).quantize(quantum, rounding=ROUND_HALF_UP))
+                    for x in values]
+    with make_runtime() as rt, qe.Session(rt) as session:
+        q = session.from_arrow(pa.record_batch({"x": values + [math.inf, -math.inf, math.nan, None]}))
+        actual = pa.table(q.select(qe.col("x").round(digits)).collect())[0].to_pylist()
+    for x, result, want in zip(values, actual[:-4], expected, strict=True):
+        assert result.hex() == want.hex(), (x, digits, result, want)
+    assert actual[-4:-2] == [math.inf, -math.inf]
+    assert math.isnan(actual[-2]) and actual[-1] is None

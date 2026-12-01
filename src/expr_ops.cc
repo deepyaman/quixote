@@ -120,27 +120,59 @@ double FloatMath(Op op, double x, int64_t digits, double factor) {
   if (op == Op::Abs) return std::abs(x);
   if (op == Op::Floor) return std::floor(x);
   if (op == Op::Ceil) return std::ceil(x);
-  if (!digits || !std::isfinite(x)) return std::round(x);
-  if (digits > 308) {
-    // Below 1e-323 the quantum is smaller than half a binary64 ulp everywhere.
-    // At this precision it also cannot change a magnitude of 1e-292 or larger.
-    if (digits > 323 || std::abs(x) >= 1e-292) return x;
-    // Multiplying by two smaller powers can round twice near a boundary.
-    // Request exactly the desired decimal places. An exact halfway value
-    // would be an odd multiple of 2^(-digits-1), outside this magnitude range.
-    char text[336];  // "0.", at most 323 digits, exponent and terminator.
-    auto end = std::to_chars(text, text + sizeof(text), std::abs(x),
-                             std::chars_format::fixed, static_cast<int>(digits)).ptr;
-    *end++ = 'e';
-    end = std::to_chars(end, text + sizeof(text), -digits).ptr;
-    *end = '\0';
-    // Parse the integer coefficient and exponent without a locale-specific decimal point.
-    return std::copysign(std::strtod(text + 2, nullptr), x);
+  if (!std::isfinite(x) || x == 0.) return x;
+  if (digits == 0) return std::round(x);
+  // At 324 places the decimal quantum is smaller than the least binary64 spacing.
+  if (digits > 323 || (digits > 0 && std::trunc(x) == x)) return x;
+  if (digits < -308) return std::copysign(0., x);
+
+  const double magnitude = std::abs(x);
+  if (factor != 0.) {
+    const double scaled = magnitude * factor;
+    // Below 2^52 every half-integer is representable. A rounded product
+    // can conceal which side of a tie it fell on only if it lands on the tie.
+    if (scaled < 0x1p52 && scaled - std::floor(scaled) != .5)
+      return std::copysign(std::round(scaled) / factor, x);
   }
-  if (!std::isfinite(factor)) return digits > 0 ? x : 0.;
-  if (digits < 0) return std::round(x / factor) * factor;
-  const double scaled = x * factor;
-  return std::isfinite(scaled) ? std::round(scaled) / factor : x;
+  char text[656];  // Carry, 309 integer digits, point, 324 places, exponent and NUL.
+  text[0] = '0';
+  char* first = text + 1;
+  char* end;
+  bool round_up;
+  if (digits > 0) {
+    // Multiplying by 5^digits cannot cancel a power of two in the denominator.
+    // Thus x * 10^digits is integral or exactly halfway iff x * 2^digits is.
+    double integral;
+    const double fraction = std::modf(std::ldexp(magnitude, static_cast<int>(digits)), &integral);
+    if (fraction == 0.) return x;
+    round_up = fraction == .5;
+    // Fixed formatting rounds to nearest. For an exact tie, keep the trailing
+    // five so we can round away from zero ourselves.
+    const int places = static_cast<int>(digits) + round_up;
+    end = std::to_chars(first, std::end(text), magnitude, std::chars_format::fixed, places).ptr;
+    char* point = end - places - 1;
+    std::memmove(point, point + 1, digits);
+    end = point + digits;
+  } else {
+    // Only the integer digits decide which multiple of ten is nearest.
+    end = std::to_chars(first, std::end(text), std::trunc(magnitude), std::chars_format::fixed, 0).ptr;
+    if (-digits > end - first) return std::copysign(0., x);
+    end += digits;
+    round_up = *end >= '5';
+  }
+  if (round_up) {
+    char* digit = end - 1;
+    while (*digit == '9') {
+      *digit = '0';
+      --digit;
+    }
+    ++*digit;
+  }
+  // An integer coefficient and exponent need no locale-specific decimal point.
+  *end++ = 'e';
+  end = std::to_chars(end, std::end(text), -digits).ptr;
+  *end = '\0';
+  return std::copysign(std::strtod(text, nullptr), x);
 }
 }
 
@@ -188,9 +220,10 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
   const auto search = NativeByteSearch();
   const auto literals = expr.op == Op::Like ? LikeLiterals::Parse(expr.text) : LikeLiterals{};
   const auto literal_search = literals.first.empty() ? nullptr : NativeLiteralSearch();
-  double factor = 1.;
-  if (expr.op == Op::Round && expr.type == Type::Float64 && expr.value <= 308)
-    factor = std::pow(10., std::abs(expr.value));
+  // Powers through 10^22 are exactly representable in binary64.
+  const double factor = expr.op == Op::Round && expr.type == Type::Float64 &&
+                        expr.value > 0 && expr.value <= 22
+                            ? static_cast<double>(DecimalPower(expr.value)) : 0.;
   for (size_t j = 0; j < (selection ? selection->size() : count); ++j) {
     const auto row = selection ? (*selection)[j] : j;
     bool valid = Valid(left, row);

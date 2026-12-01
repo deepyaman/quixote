@@ -42,6 +42,8 @@ timestamp timezone. The result is nullable only when every argument is nullable.
 raises an overflow error. `floor()` and `ceil()` accept the same types and leave
 integers unchanged. `round(digits=0)` accepts Float64 and Decimal128 and rounds
 ties away from zero. Negative digits round to the left of the decimal point.
+Float64 rounds the stored binary value. For example, the Float64 value written
+as `2.675` is just below the halfway point and rounds to `2.67` at two places.
 Decimal results retain their precision. Floor and ceil use scale zero. Round
 clamps the output scale to the range between zero and the input scale.
 A result outside the decimal precision raises an overflow error.
