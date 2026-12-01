@@ -102,6 +102,35 @@ def test_retirement_replaces_a_read_only_container_receipt(capture_case, manifes
     assert wheel.is_file()
 
 
+def wheel_junit(macos):
+    cases = '<testcase classname="test_query" name="test_collect"/>'
+    if macos:
+        cases += (
+            '<testcase classname="test_paths" name="test_pathlike_surrogateescaped_filename">'
+            '<skipped message="Linux filesystem byte-name support"/></testcase>'
+        )
+        for workers in [1, 4]:
+            cases += (
+                f'<testcase classname="test_parquet" name="test_grouped_semi_join_reads_shared_columns_once[{workers}]">'
+                '<skipped message="Linux read accounting"/></testcase>'
+            )
+    skipped = 3 if macos else 0
+    return (f'<testsuites><testsuite tests="{1 + skipped}" errors="0" failures="0" skipped="{skipped}">'
+            f'{cases}</testsuite></testsuites>').encode()
+
+
+@pytest.mark.parametrize(("macos", "original", "substitution"), [
+    (True, b"_once[4]", b"_once[1]"),
+    (True, b"Linux read accounting", b"failed to load fixture"),
+    (False, b'test_collect"/>', b'test_collect"><skipped/></testcase>'),
+])
+def test_wheel_checks_reject_unexpected_skips(manifest_tool, tmp_path, macos, original, substitution):
+    path = tmp_path / "checks.xml"
+    path.write_bytes(wheel_junit(macos).replace(original, substitution))
+    with pytest.raises(ValueError, match="unexpected JUnit skips"):
+        manifest_tool.validate_checks(path, macos=macos)
+
+
 @pytest.fixture
 def candidates(tmp_path):
     source = tmp_path / "quixote_engine-0.1.0a1.tar.gz"
@@ -143,8 +172,7 @@ def candidates(tmp_path):
                 "CMakeCache.txt": b"CMAKE_CXX_FLAGS:STRING=-O3\n",
                 "build.ninja": b"build _native.so: LINK native.o\n",
                 "rules.ninja": b"rule LINK\n",
-                "checks.xml": ('<testsuites><testsuite tests="3" errors="0" failures="0" '
-                               f'skipped="{int(platform.startswith("macosx"))}"/></testsuites>').encode(),
+                "checks.xml": wheel_junit(platform.startswith("macosx")),
             }
             for name, data in reports.items():
                 (directory / name).write_bytes(data)
@@ -154,8 +182,8 @@ def candidates(tmp_path):
                 reports={name: hashlib.sha256(data).hexdigest() for name, data in reports.items()})))
             records.append(dict(version="0.1.0a1", python=f"3.{minor}.0 fixture",
                                 module_sha256=hashlib.sha256(payload).hexdigest(),
-                                checks=dict(tests=3, errors=0, failures=0,
-                                            skipped=int(platform.startswith("macosx")))))
+                                checks=dict(tests=4 if platform.startswith("macosx") else 1, errors=0, failures=0,
+                                            skipped=3 if platform.startswith("macosx") else 0)))
     source_record = "QUIXOTE_WHEEL_SOURCE " + json.dumps(dict(
         name=source.name, sha256=hashlib.sha256(source.read_bytes()).hexdigest()))
     (wheels / "build.log").write_text("\n".join([
@@ -216,7 +244,7 @@ def test_manifest_rejects_incomplete_or_unqualified_collection(candidates, tmp_p
         elif fault == "flags":
             (directory / "CMakeCache.txt").write_bytes(b"different flags")
         else:
-            data = (directory / "checks.xml").read_bytes().replace(b'tests="3"', b'tests="4"')
+            data = (directory / "checks.xml").read_bytes().replace(b'tests="1"', b'tests="4"')
             (directory / "checks.xml").write_bytes(data)
             record["reports"]["checks.xml"] = hashlib.sha256(data).hexdigest()
             path.write_text(json.dumps(record))

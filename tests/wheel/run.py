@@ -9,7 +9,6 @@ import runpy
 import shutil
 import subprocess
 import sys
-import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -27,7 +26,8 @@ def main():
     args = parser.parse_args()
     if args.artifacts and (args.wheel is None or not args.wheel.is_file()):
         parser.error("artifact capture requires an existing --wheel")
-    capture = runpy.run_path(str(ROOT / "scripts/wheel_manifest.py"))["capture_artifacts"]
+    manifest = runpy.run_path(str(ROOT / "scripts/wheel_manifest.py"))
+    capture = manifest["capture_artifacts"]
     build = ROOT / "build/wheel/portable"
     if args.artifacts:
         capture(args.artifacts, args.wheel, build, outcome="running")
@@ -68,11 +68,7 @@ def main():
         run(*python, "-m", "pytest", "tests/python", "-q", "--junitxml=checks.xml")
         run(*python, ROOT / "examples/getting_started.py")
         run(*python, ROOT / "examples/parquet_roundtrip.py")
-        suite = ET.parse("checks.xml").getroot().find("testsuite")
-        assert suite is not None
-        counts = {key: int(suite.attrib[key]) for key in ["tests", "errors", "failures", "skipped"]}
-        assert counts["errors"] == counts["failures"] == 0, counts
-        assert counts["skipped"] == (1 if sys.platform == "darwin" else 0), counts
+        counts = manifest["validate_checks"]("checks.xml", macos=sys.platform == "darwin")
         import pyarrow
         import pyarrow.parquet
         paths = {str(Path(path).resolve()) for path in loaded()

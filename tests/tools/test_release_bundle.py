@@ -30,8 +30,10 @@ def artifacts(candidates, tmp_path):
         suffix = "darwin" if platform == "macos" else "linux"
         for record in (wheels / "evidence").glob(f"*-{suffix}"):
             shutil.move(record, target / "evidence" / record.name)
+        modules = {json.loads(record.read_text())["module"]["sha256"]
+                   for record in (target / "evidence").glob("*/artifact.json")}
         receipts = [line for line in lines if line.startswith("QUIXOTE_WHEEL_INTEROP_OK ")
-                    and json.loads(line.split(" ", 1)[1])["checks"]["skipped"] == int(platform == "macos")]
+                    and json.loads(line.split(" ", 1)[1])["module_sha256"] in modules]
         (target / "build.log").write_text("\n".join([lines[0], *receipts]) + "\n")
     guide = root / "quixote-release-docs/quixote_engine-0.1.0a1/build/docs/site"
     guide.mkdir(parents=True)

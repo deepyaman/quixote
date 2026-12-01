@@ -62,7 +62,30 @@ def capture_artifacts(root, wheel, build, *, outcome, module_path=None,
     return directory
 
 
-def validate_artifacts(wheel, module_name, module_hash, checks=None):
+# Match pytest's skip markers, including both worker counts for Linux I/O accounting.
+MACOS_SKIPS = {
+    ("test_paths", "test_pathlike_surrogateescaped_filename", "Linux filesystem byte-name support"),
+    ("test_parquet", "test_grouped_semi_join_reads_shared_columns_once[1]", "Linux read accounting"),
+    ("test_parquet", "test_grouped_semi_join_reads_shared_columns_once[4]", "Linux read accounting"),
+}
+
+
+def validate_checks(path, *, macos):
+    suites = ET.parse(path).getroot().findall("testsuite")
+    require(len(suites) == 1, "expected one JUnit suite")
+    suite, = suites
+    counts = {key: int(suite.attrib[key]) for key in ["tests", "errors", "failures", "skipped"]}
+    skips = [(case.get("classname", "").rsplit(".", 1)[-1], case.get("name"), skip.get("message"))
+             for case in suite.findall("testcase") for skip in case.findall("skipped")]
+    expected = MACOS_SKIPS if macos else set()
+    require(counts["failures"] == counts["errors"] == 0 and counts["tests"] > counts["skipped"],
+            "JUnit contains failed checks or no passing tests")
+    require(counts["skipped"] == len(skips) == len(expected) and set(skips) == expected,
+            f"unexpected JUnit skips: {skips}")
+    return counts
+
+
+def validate_artifacts(wheel, module_name, module_hash):
     directory = artifact_directory(wheel.parent / "evidence", wheel)
     require((directory / "artifact.json").is_file(), "missing wheel artifacts")
     record = json.loads((directory / "artifact.json").read_text())
@@ -75,14 +98,8 @@ def validate_artifacts(wheel, module_name, module_hash, checks=None):
     for name, expected in record["reports"].items():
         require((directory / name).is_file() and digest(directory / name) == expected,
                 f"wheel report differs: {name}")
-    suite = ET.parse(directory / "checks.xml").getroot().find("testsuite")
-    require(suite is not None, "missing JUnit suite")
-    counts = {key: int(suite.attrib[key]) for key in ["tests", "errors", "failures", "skipped"]}
-    require(counts["failures"] == counts["errors"] == 0
-            and counts["skipped"] == int("macosx" in wheel.name)
-            and counts["tests"] > counts["skipped"], "JUnit contains failed/skipped checks")
-    require(checks is None or counts == checks, "JUnit and execution receipt differ")
-    return directory, record
+    counts = validate_checks(directory / "checks.xml", macos="macosx" in wheel.name)
+    return directory, record, counts
 
 
 def retire_images(output):
@@ -102,7 +119,7 @@ def retire_images(output):
         with zipfile.ZipFile(wheel) as archive:
             native, = [n for n in archive.namelist() if n.startswith("quixote/_native.") and n.endswith(".so")]
             module_hash = hashlib.sha256(archive.read(native)).hexdigest()
-        directory, record = validate_artifacts(wheel, Path(native).name, module_hash)
+        directory, record, _ = validate_artifacts(wheel, Path(native).name, module_hash)
         tested[directory.name] = (wheel, module_hash)
         for name, expected in [(wheel.name, record["wheel"]["sha256"]),
                                (Path(native).name, module_hash)]:
@@ -179,11 +196,8 @@ def write_manifest(source, artifacts, output):
             require(Version(receipt["version"]) == version, "native version mismatch")
             runtime = "cp" + receipt["python"].split()[0].rsplit(".", 1)[0].replace(".", "")
             require(runtime == abi, "receipt interpreter mismatch")
-            checks = receipt["checks"]
-            require(checks["failures"] == checks["errors"] == 0
-                    and checks["skipped"] == int(platform.startswith("macosx"))
-                    and checks["tests"] > checks["skipped"], "execution receipt contains failed/skipped checks")
-            validate_artifacts(wheel, Path(native[0]).name, module_hash, checks)
+            _, _, checks = validate_artifacts(wheel, Path(native[0]).name, module_hash)
+            require(checks == receipt["checks"], "JUnit and execution receipt differ")
             info, = [name for name in names if name.endswith(".dist-info/METADATA")]
             metadata = BytesParser().parsebytes(archive.read(info))
             require(canonicalize_name(metadata.get("Name", "")) == name
