@@ -441,6 +441,7 @@ def run_eval(
         "spill_dir": str(spill_dir) if spill_dir is not None else None,
         "max_spill_bytes": max_spill_bytes,
         "threads": threads,
+        "io_threads": io_threads,
         "duckdb_threads": duckdb_threads,
         "duckdb_package": manifest.get("duckdb_package"),
         "summary": {

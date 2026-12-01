@@ -4,6 +4,10 @@
 #include "array_fixture.h"
 #include "runtime_factory.h"
 #include "parquet/file.h"
+#include "parquet/file_metadata.h"
+#include "parquet/page.h"
+#include <random>
+#include <thread>
 #include "utf8.h"
 #include "vendor/parquet/parquet_types.h"
 #include "vendor/thrift/protocol/TCompactProtocol.h"
@@ -72,6 +76,82 @@ void CancelBetweenColumnReads(const std::string& path,
     file->armed = false;
     auto retry = query.Collect({{}, 1});
     for (std::size_t c = 0; c < expected.size(); ++c) CHECK(Values(retry, c) == expected[c]);
+  }
+}
+
+// One context makes the two initial probes predictably slow. Exercise the
+// normal filtered scan and check the exact file intervals it consumes.
+void FilteredReadPairs() {
+  using namespace quixote;
+  using namespace quixote::detail;
+  using namespace parquet_scan;
+  struct CountingFile : VectoredFile {
+    std::shared_ptr<File> source;
+    mutable std::vector<std::pair<int64_t, size_t>> reads;
+    mutable size_t pairs = 0;
+    int64_t size() const override { return source->size(); }
+    bool CanReadAvailable() const noexcept override { return false; }
+    size_t ReadAvailable(int64_t, std::span<std::byte>) const override { return 0; }
+    void Read(int64_t pos, std::span<std::byte> bytes) const override {
+      reads.emplace_back(pos, bytes.size());
+      source->Read(pos, bytes);
+      std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    void ReadPair(int64_t pos, std::span<std::byte> a, size_t gap,
+                  std::span<std::byte> b) const override {
+      ++pairs;
+      reads.emplace_back(pos, a.size() + gap + b.size());
+      dynamic_cast<const VectoredFile&>(*source).ReadPair(pos, a, gap, b);
+    }
+  };
+  char dir[] = "quixote-read-pairs-XXXXXX";
+  CHECK(mkdtemp(dir));
+  struct Cleanup {
+    const char* dir;
+    ~Cleanup() { std::filesystem::remove_all(dir); }
+  } cleanup{dir};
+  const auto path = (std::filesystem::path(dir) / "columns.parquet").string();
+  const Schema schema{{{"x", Type::Int64, false, {}}, {"y", Type::Int64, false, {}},
+                       {"z", Type::Int64, false, {}}}, {}};
+  std::vector<Cell> values;
+  std::mt19937_64 rng(123);
+  for (int i = 0; i < 16384; ++i) values.emplace_back(int64_t(rng() >> 1));
+  auto runtime = MakeTestRuntime({1, 1, 16 << 20});
+  Session session(runtime, 8 << 20);
+  WriteParquet(session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {values, values, values})})),
+               path, {.page_rows=16384});
+  auto file = std::make_shared<CountingFile>();
+  file->source = OpenFile(path);
+  const auto metadata = ReadMetadata(*file->source, {});
+  const auto& columns = metadata.groups.at(0).columns;
+  uint64_t scalar_peak = 0;
+  for (bool adjacent : {false, true}) {
+    auto read_runtime = MakeTestRuntime({1, 1, 4 << 20});
+    Session read_session(read_runtime, 2 << 20);
+    auto plan = MakeScan(file, RuntimeAccess::Ledger(RuntimeAccess::Bind(read_session)));
+    auto scan = QueryAccess::Make(read_session, std::make_shared<Input>(plan));
+    file->reads.clear();
+    file->pairs = 0;
+    auto result = scan.Filter(Col(adjacent ? "y" : "z").Less(Col("x")))
+                      .Select({Col(adjacent ? "z" : "y")}).Collect({{}, 1});
+    CHECK(!result.num_rows());
+    CHECK(file->pairs == (adjacent ? 1 : 0));
+    CHECK(file->reads.size() == (adjacent ? 3 : 4));
+    const auto& skipped = columns[adjacent ? 2 : 1];
+    for (auto [pos, size] : file->reads) {
+      const int64_t end = pos + static_cast<int64_t>(size);
+      CHECK(pos >= 4 && end <= metadata.footer_start);
+      CHECK(end <= skipped.offset || pos >= skipped.offset + skipped.length);
+    }
+    const auto stats = read_runtime->stats();
+    CHECK(stats.working_live_bytes == 0);
+    if (adjacent) {
+      CHECK(stats.peak_working_bytes <= scalar_peak);
+      auto matching = scan.Filter(Col("y").Equal(Col("x"))).Select({Col("z")}).Collect({{}, 1});
+      CHECK(Values(matching) == values);
+    } else {
+      scalar_peak = stats.peak_working_bytes;
+    }
   }
 }
 
@@ -252,6 +332,7 @@ int main(int argc, char** argv) {
                       .GroupBy({Col("l_returnflag"), Col("l_linestatus")}, {CountRows()}).Collect();
     CHECK(Values(result, 2) == (std::vector<Cell>{11}));
   }
+  FilteredReadPairs();
   BlockCodecRoundtrip();
   CheckStatisticsOrdering(root.parent_path() / "tpch_q6.parquet");
   std::ifstream cases(root / "cases.txt");

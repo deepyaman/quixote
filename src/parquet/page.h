@@ -2,8 +2,17 @@
 #pragma once
 #include <chrono>
 #include "memory.h"
+#include "file.h"
 
 namespace quixote::detail::parquet_scan {
+// Optional storage operation for two pending page reads. The gap belongs
+// to the second column's previously consumed prefix and fits in its buffer.
+class VectoredFile : public File {
+ public:
+  virtual void ReadPair(int64_t offset, std::span<std::byte> first,
+                        size_t gap, std::span<std::byte> second) const = 0;
+};
+
 // Per-context hysteresis: a single scheduling interruption must not widen reads.
 class ReadAheadPolicy {
  public:
@@ -48,6 +57,7 @@ class PageInput {
   }
   bool pending() const { return read_bytes_ != 0; }
   int64_t read_offset() const { return offset_ + prefix_bytes_; }
+  size_t read_size() const { return read_bytes_ - prefix_bytes_; }
   std::span<std::byte> read_buffer();
   void AdvanceRead(std::size_t bytes);
   void CompleteRead();
