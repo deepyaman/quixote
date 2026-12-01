@@ -15,6 +15,9 @@ Expr Lit(int64_t value) { return detail::ExprAccess::Make({detail::Op::Literal, 
 Expr Lit(double value) {
   return detail::ExprAccess::Make({detail::Op::Literal, {}, std::bit_cast<int64_t>(value), Type::Float64});
 }
+Expr LitFloat32(float value) {
+  return detail::ExprAccess::Make({detail::Op::Literal, {}, std::bit_cast<int32_t>(value), Type::Float32});
+}
 Expr LitBinary(std::string_view bytes) {
   return detail::ExprAccess::Make({detail::Op::Literal, std::string(bytes), 0, Type::Binary()});
 }
@@ -212,12 +215,42 @@ namespace quixote::detail {
 namespace {
 struct Binding { std::shared_ptr<const BoundExpr> expr; Field field; bool aggregate = false; };
 
+bool Numeric(Type t) {
+  return t == Type::Int32 || t == Type::Int64 || t.is_floating() || t.id() == TypeId::Decimal128;
+}
+
+void WidenToFloat64(Binding& operand) {
+  if (operand.field.type == Type::Float64) return;
+  auto cast = std::make_shared<BoundExpr>(BoundExpr{
+      Op::Cast, Type::Float64, operand.field.nullable, 0, 0, operand.expr});
+  if (operand.expr->op == Op::Literal) {
+    Int128 input = operand.field.type.id() == TypeId::Decimal128 ? operand.expr->decimal : operand.expr->value;
+    Int128 lane;
+    ConvertNumeric(input, operand.field.type, Type::Float64, lane);
+    cast->op = Op::Literal;
+    cast->value = static_cast<int64_t>(lane);
+    cast->left.reset();
+  }
+  operand.field.type = Type::Float64;
+  operand.expr = std::move(cast);
+}
+
+void PromoteFloat32(Binding& left, Binding& right) {
+  if (left.field.type == right.field.type ||
+      (left.field.type != Type::Float32 && right.field.type != Type::Float32) ||
+      !Numeric(left.field.type) || !Numeric(right.field.type)) return;
+  WidenToFloat64(left);
+  WidenToFloat64(right);
+}
+
 bool IsAggregate(Op op) {
   return op == Op::Avg || op == Op::Min || op == Op::Max || op == Op::Sum ||
          op == Op::Count || op == Op::CountRows || op == Op::CountDistinct;
 }
 
 using BindReduction = std::function<Binding(const ExprNode&)>;
+
+Binding BindCoalesce(const ExprNode&, const BoundPlan&, const BindReduction*);
 
 Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
              const BindReduction* extract = nullptr) {
@@ -250,24 +283,24 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       result->text = node.name;
       binding.field.name = "binary";
     }
+    if (node.type == Type::Float32) binding.field.name = std::to_string(std::bit_cast<float>(static_cast<int32_t>(node.value)));
     if (node.type == Type::Float64) binding.field.name = std::to_string(std::bit_cast<double>(node.value));
     if (node.type == Type::Date32) binding.field.name = "date32(" + binding.field.name + ")";
     if (node.type.id() == TypeId::Decimal128) binding.field.name = DecimalString(node.decimal, node.type.scale());
     return binding;
   }
-  const auto numeric = [](Type t) { return t == Type::Int32 || t == Type::Int64 || t == Type::Float64 || t.id() == TypeId::Decimal128; };
   if (IsAggregate(node.op)) {
     if (!reduction) throw EngineError(ErrorCode::Invalid, "reductions must be top-level select expressions");
     binding.aggregate = true;
     if (node.op == Op::CountRows) binding.field.name = "count_rows()";
     else {
       auto child = Bind(*node.left, input, false);
-      if ((node.op == Op::Avg || node.op == Op::Sum) && !numeric(child.field.type)) {
+      if ((node.op == Op::Avg || node.op == Op::Sum) && !Numeric(child.field.type)) {
         throw EngineError(ErrorCode::Type, "sum and avg require numeric input");
       }
       if (node.op == Op::Sum && child.field.type.id() == TypeId::Decimal128)
         result->type = binding.field.type = Type::Decimal128(38, child.field.type.scale());
-      if (node.op == Op::Avg || (node.op == Op::Sum && child.field.type == Type::Float64))
+      if (node.op == Op::Avg || (node.op == Op::Sum && child.field.type.is_floating()))
         result->type = binding.field.type = Type::Float64;
       if (node.op == Op::Min || node.op == Op::Max) result->type = binding.field.type = child.field.type;
       result->left = child.expr;
@@ -276,11 +309,13 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     result->nullable = binding.field.nullable = node.op != Op::Count && node.op != Op::CountRows;
     return binding;
   }
+  if (node.op == Op::Coalesce) return BindCoalesce(node, input, extract);
   auto left = Bind(*node.left, input, false, extract);
   if (node.op == Op::IfElse) {
     if (left.field.type != Type::Boolean)
       throw EngineError(ErrorCode::Type, "if_else condition must be boolean");
     auto yes = Bind(*node.right, input, false, extract), no = Bind(*node.otherwise, input, false, extract);
+    PromoteFloat32(yes, no);
     auto a = yes.field.type, b = no.field.type;
     auto type = a;
     if (a != b) {
@@ -317,16 +352,15 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     std::string name;
     switch (node.op) {
       case Op::Year: name = "year"; break;
-      case Op::Coalesce: name = "coalesce"; result->type = type; break;
       case Op::Abs: case Op::Floor: case Op::Ceil: case Op::Round: {
         name = node.op == Op::Abs ? "abs" : node.op == Op::Floor ? "floor" : node.op == Op::Ceil ? "ceil" : "round";
-        if (!numeric(type)) throw EngineError(ErrorCode::Type, name + " requires numeric input");
+        if (!Numeric(type)) throw EngineError(ErrorCode::Type, name + " requires numeric input");
         result->type = type;
         if (node.op != Op::Abs && type.id() == TypeId::Decimal128) {
           int scale = node.op == Op::Round ? std::clamp<int>(node.value, 0, type.scale()) : 0;
           result->type = Type::Decimal128(type.precision(), scale);
-        } else if (node.op == Op::Round && type != Type::Float64)
-          throw EngineError(ErrorCode::Type, "round requires Float64 or Decimal128");
+        } else if (node.op == Op::Round && !type.is_floating())
+          throw EngineError(ErrorCode::Type, "round requires Float32, Float64 or Decimal128");
         break;
       }
       case Op::Hour: case Op::Minute: case Op::Second:
@@ -387,10 +421,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       if (node.op == Op::Concat && rhs != Type::Utf8)
         throw EngineError(ErrorCode::Type, "concat requires UTF-8");
       result->right = right.expr;
-      if (node.op == Op::Coalesce) {
-        if (type != rhs) throw EngineError(ErrorCode::Type, "coalesce requires identical argument types");
-        result->nullable &= right.field.nullable;
-      } else result->nullable |= right.field.nullable;
+      result->nullable |= right.field.nullable;
       arguments += ", " + right.field.name;
     } else if (node.op == Op::Round) {
       arguments += ", " + std::to_string(node.value);
@@ -407,7 +438,14 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     if (node.op == Op::Cast && left.field.type == node.type) return left;
     const auto time_storage = [](Type t) { return t == Type::Int64 || t.id() == TypeId::Timestamp; };
     const bool timestamp_cast = node.op == Op::Cast && time_storage(left.field.type) && time_storage(node.type);
-    if (!timestamp_cast && (!numeric(left.field.type) || (node.op == Op::Cast && !numeric(node.type))))
+    const auto float_cast = [](Type a, Type b) {
+      return a == Type::Float32 && (b == Type::Boolean || b == Type::Utf8);
+    };
+    const bool scalar_cast = node.op == Op::Cast &&
+        (float_cast(left.field.type, node.type) || float_cast(node.type, left.field.type));
+    if (scalar_cast && node.type == Type::Utf8) result->op = Op::FormatFloat32;
+    if (scalar_cast && left.field.type == Type::Utf8) result->op = Op::ParseFloat32;
+    if (!scalar_cast && !timestamp_cast && (!Numeric(left.field.type) || (node.op == Op::Cast && !Numeric(node.type))))
       throw EngineError(ErrorCode::Type, "numeric operand required");
     result->left = left.expr;
     result->type = binding.field.type = node.op == Op::Cast ? node.type : left.field.type;
@@ -437,17 +475,18 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     return binding;
   }
   const bool arithmetic = node.op == Op::Divide || node.op == Op::Add || node.op == Op::Subtract || node.op == Op::Multiply;
+  PromoteFloat32(left, right);
   const bool decimals = left.field.type.id() == TypeId::Decimal128 && right.field.type.id() == TypeId::Decimal128;
   if (!decimals && (left.field.type != right.field.type ||
-      (arithmetic && !numeric(left.field.type)) ||
+      (arithmetic && !Numeric(left.field.type)) ||
       (!arithmetic && node.op != Op::Equal && node.op != Op::NotEqual &&
-       !numeric(left.field.type) && !left.field.type.has_byte_offsets() && left.field.type.id() != TypeId::Timestamp && left.field.type != Type::Date32))) {
+       !Numeric(left.field.type) && !left.field.type.has_byte_offsets() && left.field.type.id() != TypeId::Timestamp && left.field.type != Type::Date32))) {
     throw EngineError(ErrorCode::Type, "expression operand types do not match");
   }
   result->left = left.expr;
   result->right = right.expr;
   result->type = binding.field.type =
-      node.op == Op::Divide ? Type::Float64 : arithmetic ? left.field.type : Type::Boolean;
+      node.op == Op::Divide && left.field.type != Type::Float32 ? Type::Float64 : arithmetic ? left.field.type : Type::Boolean;
   if (decimals && arithmetic && node.op != Op::Divide) {
     const auto lhs = left.field.type, rhs = right.field.type;
     const auto scale = node.op == Op::Multiply ? lhs.scale() + rhs.scale() : std::max(lhs.scale(), rhs.scale());
@@ -462,6 +501,39 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
                        node.op == Op::Less ? " < " : node.op == Op::LessEqual ? " <= " : " == ";
   binding.field.name = "(" + left.field.name + symbol + right.field.name + ")";
   return binding;
+}
+
+Binding BindCoalesce(const ExprNode& root, const BoundPlan& input, const BindReduction* extract) {
+  // Resolve one type for the whole argument list before binding its balanced
+  // evaluation tree. Pairwise promotion would depend on the argument order.
+  std::vector<Binding> terms;
+  auto collect = [&](auto& self, const ExprNode& node) -> void {
+    if (node.op != Op::Coalesce) {
+      terms.push_back(Bind(node, input, false, extract));
+      return;
+    }
+    self(self, *node.left);
+    self(self, *node.right);
+  };
+  collect(collect, root);
+  auto type = terms.front().field.type;
+  if (!std::ranges::all_of(terms, [type](const Binding& term) { return term.field.type == type; })) {
+    if (!std::ranges::any_of(terms, [](const Binding& term) { return term.field.type == Type::Float32; }) ||
+        !std::ranges::all_of(terms, [](const Binding& term) { return Numeric(term.field.type); }))
+      throw EngineError(ErrorCode::Type, "coalesce requires identical argument types");
+    type = Type::Float64;
+    for (auto& term : terms) WidenToFloat64(term);
+  }
+  auto next = terms.begin();
+  auto combine = [&](auto& self, const ExprNode& node) -> Binding {
+    if (node.op != Op::Coalesce) return std::move(*next++);
+    auto left = self(self, *node.left);
+    auto right = self(self, *node.right);
+    const bool nullable = left.field.nullable && right.field.nullable;
+    auto bound = std::make_shared<BoundExpr>(BoundExpr{Op::Coalesce, type, nullable, 0, 0, left.expr, right.expr});
+    return {bound, {"coalesce(" + left.field.name + ", " + right.field.name + ")", type, nullable}};
+  };
+  return combine(combine, root);
 }
 
 void CheckNames(const Schema& schema) {
@@ -682,6 +754,13 @@ std::shared_ptr<const BoundExpr> NavigationDefault(const ExprNode& node, const B
   if (from == type) return literal;
   auto adjusted = std::make_shared<BoundExpr>(*literal);
   adjusted->type = type;
+  if (type == Type::Float32 && (from == Type::Float64 || from == Type::Int64)) {
+    Int128 lane;
+    if (ConvertNumeric(literal->value, from, type, lane)) {
+      adjusted->value = static_cast<int64_t>(lane);
+      return adjusted;
+    }
+  }
   if (from == Type::Int64 && type == Type::Int32 &&
       literal->value >= INT32_MIN && literal->value <= INT32_MAX) return adjusted;
   if (from.id() == TypeId::Decimal128 && type.id() == TypeId::Decimal128) {

@@ -545,8 +545,9 @@ def test_external_distinct_typed_keys_and_prefix(spill_path):
     assert list(spill_path.iterdir()) == []
 
 
-def test_external_groups_quota_and_cancel_during_output(spill_path):
-    data = pa.table({"k": range(120_000)})
+@pytest.mark.parametrize("key_type", [pa.int64(), pa.float32()])
+def test_external_groups_quota_and_cancel_during_output(spill_path, key_type):
+    data = pa.table({"k": pa.array(range(120_000), key_type)})
     for quota in (1024, 0):
         with qe.Runtime(spill_directory=spill_path, max_spill_bytes=quota) as rt, qe.Session(rt) as s:
             q = s.from_arrow(data).group_by("k").agg(qe.col("k").sum().alias("s"))
@@ -673,14 +674,17 @@ def test_spill_dense_distinct_before_sparse_tail_expands_bitmap(spill_path):
         assert rt.stats()["spilled_bytes"] == 0
 
 
-def test_external_group_float_canonical_keys_and_partial_sums(spill_path):
+@pytest.mark.parametrize("dtype", [pa.float32(), pa.float64()])
+def test_external_group_float_canonical_keys_and_partial_sums(spill_path, dtype):
     import math
 
     n = 65_536
     nan = struct.unpack("d", struct.pack("Q", 0x7ff8000000000303))[0]
+    if dtype == pa.float32():
+        nan = struct.unpack("f", struct.pack("I", 0x7fc00303))[0]
     batches = [pa.record_batch({
-        "id": range(n), "f": [zero if i % 2 else null_nan for i in range(n)],
-        "val": [amount] * n,
+        "id": range(n), "f": pa.array([zero if i % 2 else null_nan for i in range(n)], dtype),
+        "val": pa.array([amount] * n, dtype),
     }) for zero, null_nan, amount in [(-0.0, nan, -3.25), (0.0, math.nan, 4.5)]]
     with qe.Runtime(spill_directory=spill_path) as rt, qe.Session(rt) as s:
         query = s.from_arrow(pa.Table.from_batches(batches)).group_by("id", "f").agg(
@@ -689,7 +693,8 @@ def test_external_group_float_canonical_keys_and_partial_sums(spill_path):
         assert result["id"].to_pylist() == list(range(n))
         assert result["total"].to_pylist() == [1.25] * n
         assert result["avg"].to_pylist() == [0.625] * n
-        assert result["f"].chunk(0).view(pa.uint64()).to_pylist() == [0x7ff8000000000000, 0] * (n // 2)
+        word, canonical = (pa.uint32(), 0x7fc00000) if dtype == pa.float32() else (pa.uint64(), 0x7ff8000000000000)
+        assert result["f"].chunk(0).view(word).to_pylist() == [canonical, 0] * (n // 2)
         assert rt.stats()["spilled_bytes"] == 0 < rt.stats()["total_spilled_bytes"]
 
 
@@ -999,11 +1004,12 @@ def test_mixed_group_releases_point_range_before_output():
         assert rt.stats()["working_live_bytes"] == 0
 
 
-def test_external_groups_mixed_key_widths(spill_path):
+@pytest.mark.parametrize("id_type", [pa.int64(), pa.float32()])
+def test_external_groups_mixed_key_widths(spill_path, id_type):
     n = 30_000
     numbers = [None, -(2**63), -2**31, -1, 0, 255, 256, 2**31, 2**63 - 1]
     labels = [None, "", "é" * 128, "a\x00b"]
-    batch = pa.record_batch({"id": range(n), "number": [numbers[i % len(numbers)] for i in range(n)],
+    batch = pa.record_batch({"id": pa.array(range(n), id_type), "number": [numbers[i % len(numbers)] for i in range(n)],
                              "label": [labels[i % len(labels)] for i in range(n)]})
     data = pa.Table.from_batches([batch, batch])
     with qe.Runtime(cpu_threads=1, spill_directory=spill_path) as rt, qe.Session(rt) as session:

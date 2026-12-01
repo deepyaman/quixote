@@ -3,12 +3,36 @@
 #include "string_ops.h"
 #include "vendor/arrow/bit_util.h"
 #include <limits>
+#include <charconv>
+#include <cstdlib>
 
 namespace quixote::detail {
 namespace {
 double Number(Int128 v, Type t) {
-  if (t == Type::Float64) return std::bit_cast<double>(static_cast<int64_t>(v));
+  if (t.is_floating()) return FloatValue(v, t);
   return static_cast<double>(v) / static_cast<double>(DecimalPower(t.scale()));
+}
+
+bool Float32ToDecimal(uint32_t bits, Type to, Int128& result) {
+  const auto exponent = (bits >> 23) & 255;
+  if (exponent == 255) return false;
+  const auto mantissa = (bits & 0x7fffff) + (exponent ? 1u << 23 : 0);
+  if (!mantissa) { result = 0; return true; }
+  // Scale the exact binary fraction by 5^scale and a power of two. The
+  // 24-bit significand times 5^38 fits in 113 bits on both supported hosts.
+  UInt128 magnitude = mantissa * static_cast<UInt128>(DecimalPower(to.scale()) >> to.scale());
+  int shift = static_cast<int>(exponent ? exponent : 1) - 150 + to.scale();
+  const UInt128 limit = DecimalPower(to.precision()) - 1;
+  if (shift >= 0) {
+    if (shift >= 128 || magnitude > (limit >> shift)) return false;
+    magnitude <<= shift;
+  } else {
+    magnitude = shift <= -128 ? 0 : magnitude >> -shift;
+    if (magnitude > limit) return false;
+  }
+  result = static_cast<Int128>(magnitude);
+  if (bits >> 31) result = -result;
+  return true;
 }
 }  // namespace
 
@@ -46,11 +70,38 @@ Column GatherStrings(const std::shared_ptr<QueryBudget>& budget, const Column& c
 }
 
 bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result) {
+  if (to == Type::Float32) {
+    float value;
+    if (from.is_floating()) {
+      const auto x = FloatValue(input, from);
+      value = static_cast<float>(x);
+      if (std::isfinite(x) && !std::isfinite(value)) return false;
+    } else if (from.scale()) {
+      // Parse the exact decimal so a value next to a binary32 midpoint cannot
+      // lose the deciding digit in an intermediate binary64 conversion.
+      char text[48];
+      char* first = text + 39;
+      auto magnitude = static_cast<UInt128>(input < 0 ? -input : input);
+      do { *--first = '0' + magnitude % 10; magnitude /= 10; } while (magnitude);
+      if (input < 0) *--first = '-';
+      text[39] = 'e';
+      auto end = std::to_chars(text + 40, std::end(text), -from.scale()).ptr;
+      *end = '\0';
+      value = std::strtof(first, nullptr);  // Integer coefficient and exponent only.
+    } else {
+      value = static_cast<float>(input);
+    }
+    result = std::bit_cast<int32_t>(value);
+    return true;
+  }
+  if (to == Type::Boolean) { result = Float32Value(input) != 0.f; return true; }
   if (to == Type::Float64) {
     result = std::bit_cast<int64_t>(Number(input, from));
     return true;
   }
-  if (from == Type::Float64) {
+  if (from == Type::Float32 && to.id() == TypeId::Decimal128)
+    return Float32ToDecimal(static_cast<uint32_t>(input), to, result);
+  if (from.is_floating()) {
     auto v = std::trunc(static_cast<long double>(Number(input, from)) * DecimalPower(to.scale()));
     if (!std::isfinite(v) || v < -std::ldexp(1.L, 127) || v >= std::ldexp(1.L, 127)) return false;
     result = static_cast<Int128>(v);
@@ -72,7 +123,7 @@ bool CompareResult(Op op, int cmp) {
   return cmp == 0;
 }
 bool Extreme(const BoundExpr& e, Int128 candidate, Int128 current) {
-  const auto cmp = e.type == Type::Float64
+  const auto cmp = e.type.is_floating()
                        ? FloatCompare(Number(candidate, e.type), Number(current, e.type))
                        : (candidate > current) - (candidate < current);
   return e.op == Op::Min ? cmp < 0 : cmp > 0;
@@ -104,7 +155,7 @@ void AddDouble(Accumulator& a, double value) {
 bool ExtendedOp(const BoundExpr& e) {
   return e.op == Op::Cast || e.op == Op::Divide || e.op == Op::Negate ||
          (e.right &&
-          (e.left->type.has_byte_offsets() || e.left->type == Type::Float64 || e.left->type == Type::Int32));
+          (e.left->type.has_byte_offsets() || e.left->type.is_floating() || e.left->type == Type::Int32));
 }
 void EvaluateExtended(const BoundExpr& e, const Vector& left, const Vector& right, uint64_t count,
                       Selection selected, KernelScratch::Slot& out, uint8_t* validity, uint8_t* errors,
@@ -123,6 +174,13 @@ void EvaluateExtended(const BoundExpr& e, const Vector& left, const Vector& righ
     bool ok = true;
     if (e.op == Op::Cast) {
       ok = ConvertNumeric(a, type, e.type, v);
+    } else if (type == Type::Float32) {
+      float x = Float32Value(a), y = Float32Value(b);
+      if (e.type == Type::Boolean)
+        v = CompareResult(e.op, FloatCompare(x, y));
+      else
+        v = std::bit_cast<int32_t>(e.op == Op::Negate ? -x : e.op == Op::Add ? x + y :
+                                   e.op == Op::Subtract ? x - y : e.op == Op::Divide ? x / y : x * y);
     } else if (e.op == Op::Divide) {
       v = std::bit_cast<int64_t>(Number(a, type) / Number(b, e.right->type));
     } else if (type.has_byte_offsets()) {
@@ -167,8 +225,8 @@ void AccumulateExtended(const BoundExpr& e, const Vector& v, uint64_t row, Accum
     auto value = ReadLane(v, row);
     if (e.op == Op::Min || e.op == Op::Max) {
       if (!a.count || Extreme(e, value, Stored(e, a, wide))) Store(e, value, a, wide);
-    } else if (e.left->type == Type::Float64)
-      AddDouble(a, Number(value, Type::Float64));
+    } else if (e.left->type.is_floating())
+      AddDouble(a, Number(value, e.left->type));
     else
       wide->Add(value);
   }
@@ -182,7 +240,7 @@ void MergeExtended(const BoundExpr& e, Accumulator& a, DecimalSum* wide, StringE
   } else if (e.op == Op::Min || e.op == Op::Max) {
     auto value = Stored(e, b, other);
     if (!a.count || Extreme(e, value, Stored(e, a, wide))) Store(e, value, a, wide);
-  } else if (e.left->type == Type::Float64)
+  } else if (e.left->type.is_floating())
     AddDouble(a, std::bit_cast<double>(b.sum));
   else
     wide->Merge(*other);
@@ -192,7 +250,7 @@ Int128 FinishExtended(const BoundExpr& e, const Accumulator& a, const DecimalSum
   if (!a.count) return 0;
   if (e.op != Op::Avg) return Stored(e, a, wide);
   double sum = std::bit_cast<double>(a.sum);
-  if (e.left->type != Type::Float64) {
+  if (!e.left->type.is_floating()) {
     const bool negative = (wide->high >> 127) != 0;
     UInt128 lo = wide->low, hi = wide->high;
     if (negative) {

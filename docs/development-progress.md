@@ -1,8 +1,27 @@
 # Development status
 
-Updated 2026-11-30. Development uses feature branches and PRs against `main`.
+Updated 2026-12-01. Development uses feature branches and PRs against `main`.
 Frozen source/binary manifests identify tested revisions. The
 [development goal](development-goal.md) remains active as `quixote#hmn6`.
+
+**Float32 on Linux x86-64.** Arrow and Parquet keep four-byte values through
+scans, joins, grouping, sorting, windows and spill. On 2,097,152 rows with
+256 keys, plain uncompressed Parquet used 16,798,986 bytes with Float32 and
+33,581,389 with Float64. Median peak working memory fell from 1.38 to 0.77 MiB
+for a scalar sum and average, and from 3.54 to 2.30 MiB for the grouped query.
+Median wall times were 4.39 and 4.38 ms for the scalar query and 7.29 and
+6.51 ms for the grouped query, respectively for Float64 and Float32. The
+grouped scan read 33,581,490 and 16,799,087 bytes, respectively. DuckDB and
+PyArrow read back all 64 row groups of a pipelined Float32 rewrite. All 45
+native tests and 1,452 staged Python tests passed.
+
+All 22 SF 1 TPC-H queries matched their goldens in each of five pairs per
+revision with eight CPU and two I/O threads. The median paired difference
+in total query time was +4.19 ms. Repeating each query seven times in a
+second five-pair series gave −8.65 ms. Q09 and Q16 were slower in every
+single-run pair and faster at the median in the second series. The largest
+positive paired median there was Q13 at +2.98 ms, slower in three pairs.
+These runs leave small per-query regressions unresolved.
 
 **Keyed joins on Linux x86-64.** With a spill directory, a large build can
 partition both inputs into anonymous files and replay one partition at a time.

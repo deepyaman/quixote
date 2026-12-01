@@ -57,6 +57,7 @@ struct ColumnSummary {
   int64_t null_count = 0;
   int64_t byte_array_data_bytes = 0;
   std::pmr::string lower, upper;
+  int64_t nan_count = 0;
 };
 void AppendDictionaryHeader(ByteBuffer&, int32_t entries, int32_t raw_size, int32_t encoded_size);
 void AppendPageHeader(ByteBuffer&, int32_t rows, int32_t nulls, int32_t levels,

@@ -13,9 +13,9 @@ from runtime_factory import make_runtime
 
 @pytest.mark.parametrize("workers", [1, 4])
 def test_union_types_schema_and_order(workers):
-    types = [pa.int32(), pa.int64(), pa.float64(), pa.bool_(), pa.binary(), pa.string(),
+    types = [pa.int32(), pa.int64(), pa.float32(), pa.float64(), pa.bool_(), pa.binary(), pa.string(),
              pa.date32(), pa.timestamp("us"), pa.timestamp("us", tz="UTC"), pa.decimal128(9, 2)]
-    values = [1, -7, 0.5, False, b"\x00", "雪", 100, 123, 456, Decimal("1.23")]
+    values = [1, -7, -0.25, 0.5, False, b"\x00", "雪", 100, 123, 456, Decimal("1.23")]
     left = pa.schema([pa.field(str(i), t, nullable=False, metadata={"unit": "first"})
                       for i, t in enumerate(types)], metadata={"side": "first"})
     right = pa.schema([(f"r{i}", t) for i, t in enumerate(types)])

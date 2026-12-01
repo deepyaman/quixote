@@ -6,7 +6,7 @@ namespace quixote::detail {
 // because foreign Arrow buffers need not be aligned. Booleans in scratch use
 // int64 lanes; packing is confined to materialized Arrow output.
 Vector ColumnVector(Type type, const Column& column, uint64_t begin) {
-  auto kind = type.has_byte_offsets() ? Vector::Scalar : type == Type::Boolean ? Vector::Bitmap : (type == Type::Date32 || type == Type::Int32) ? Vector::Integers32 : Vector::Integers;
+  auto kind = type.has_byte_offsets() ? Vector::Scalar : type == Type::Boolean ? Vector::Bitmap : (type == Type::Date32 || type == Type::Int32 || type == Type::Float32) ? Vector::Integers32 : Vector::Integers;
   if (type.id() == TypeId::Decimal128)
     kind = column.value_width == 4 ? Vector::Decimal32 : column.value_width == 8 ? Vector::Decimal64 : Vector::Decimal128;
   return {kind, column.values.data(), column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr,

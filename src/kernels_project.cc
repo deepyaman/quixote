@@ -4,10 +4,6 @@
 #include "range_selection.h"
 
 namespace quixote::detail {
-bool UsesInt32Lanes(Type type, const Column& column) {
-  return ColumnVector(type, column).kind == Vector::Integers32;
-}
-
 std::span<const uint32_t> SelectRows(KernelScratch& scratch, const BoundPlan& plan,
     std::span<const Column> input,
     uint64_t begin, uint64_t count, std::pmr::vector<uint32_t>& selection,

@@ -11,7 +11,7 @@ Python or C++, then collect the result, stream its batches or write a Parquet fi
 
 ## Current scope
 
-The query engine supports nullable Int32, Int64, Float64, Boolean, Date32,
+The query engine supports nullable Int32, Int64, Float32, Float64, Boolean, Date32,
 Decimal128 and Utf8 columns.
 
 - Filter rows, select columns and compute expressions.

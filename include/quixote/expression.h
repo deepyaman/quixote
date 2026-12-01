@@ -80,6 +80,7 @@ class QUIXOTE_EXPORT Expr {
 QUIXOTE_EXPORT Expr Col(std::string name);
 QUIXOTE_EXPORT Expr Lit(int64_t value);
 QUIXOTE_EXPORT Expr Lit(double value);
+QUIXOTE_EXPORT Expr LitFloat32(float value);
 QUIXOTE_EXPORT Expr LitBinary(std::string_view bytes);
 QUIXOTE_EXPORT Expr LitTimestamp(TimestampValue value);
 QUIXOTE_EXPORT Expr LitUtf8(std::string_view value);

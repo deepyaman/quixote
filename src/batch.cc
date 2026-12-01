@@ -26,6 +26,7 @@ std::size_t ValueBitWidth(Type type) {
     case TypeId::Timestamp:
     case TypeId::Int64: return 64;
     case TypeId::Boolean: return 1;
+    case TypeId::Float32:
     case TypeId::Int32:
     case TypeId::Date32: return 32;
     case TypeId::Decimal128: return 128;
@@ -69,6 +70,7 @@ void ValidateColumn(const Field& field, uint64_t rows, const Column& column, boo
     case TypeId::Float64:
     case TypeId::Timestamp:
     case TypeId::Int64: bytes = CheckedSize(static_cast<std::size_t>(end), 8); break;
+    case TypeId::Float32:
     case TypeId::Int32:
     case TypeId::Date32: bytes = CheckedSize(static_cast<std::size_t>(end), 4); break;
     case TypeId::Decimal128: bytes = CheckedSize(static_cast<std::size_t>(end), column.value_width ? column.value_width : 16); break;

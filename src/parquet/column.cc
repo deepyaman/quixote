@@ -137,7 +137,7 @@ ColumnReader::ColumnReader(std::shared_ptr<QueryBudget> budget, ZstdDecoder& dec
       nullable_(nullable) {
   if (type == Type::Boolean && encoding.bytes == 1) return;
   if (type.has_byte_offsets() && !encoding.bytes) return;
-  if ((type != Type::Int32 && type != Type::Float64 && type != Type::Int64 && type.id() != TypeId::Timestamp && type != Type::Date32 &&
+  if ((type != Type::Int32 && !type.is_floating() && type != Type::Int64 && type.id() != TypeId::Timestamp && type != Type::Date32 &&
        type.id() != TypeId::Decimal128) ||
       !encoding.bytes || encoding.bytes > 16 ||
       (!encoding.big_endian && encoding.bytes != 4 && encoding.bytes != 8))
@@ -354,7 +354,7 @@ void ColumnReader::FinishPage(Page page) {
   }
   switch (page.encoding) {
     case format::Encoding::DELTA_BINARY_PACKED:
-      if (type_ == Type::Float64 || encoding_.big_endian || encoding_.bytes > 8)
+      if (type_.is_floating() || encoding_.big_endian || encoding_.bytes > 8)
         Invalid("Parquet delta encoding requires integer storage");
       delta_.Reset({data + levels_bytes, std::size_t(bytes - levels_bytes)}, encoding_.bytes * 8, page.num_values);
       if (v2 && delta_.remaining() != uint32_t(page.num_values - page.num_nulls))

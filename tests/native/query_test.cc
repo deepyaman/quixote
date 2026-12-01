@@ -1406,6 +1406,15 @@ int main() {
     TypedBitmapBoundaries();
     TypedProjectionBudgetAndCheckedNulls();
     LiteralQueries();
+    {
+      auto runtime = MakeTestRuntime({1, 1, 4 << 20});
+      Session session(runtime, 1 << 20);
+      Schema schema{{{"n", Type::Int64, false}}};
+      auto q = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {{16777217}})}));
+      auto rounded = Col("n").Cast(Type::Float32).Add(LitFloat32(1.f));
+      CHECK(q.Select({rounded}).schema().fields[0].type == Type::Float32);
+      CHECK(Values(q.Select({rounded.Cast(Type::Int64)}).Collect()) == (std::vector<Cell>{16777216}));
+    }
     DecimalQueries();
     SubtractionAndInequality();
     BooleanLogicAndCheckedErrors();

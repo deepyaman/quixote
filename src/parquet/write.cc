@@ -18,6 +18,7 @@
 #include <array>
 #include <bit>
 #include <cstring>
+#include <cmath>
 #include <mutex>
 
 #if defined(__aarch64__) && defined(__ARM_NEON)
@@ -203,7 +204,7 @@ class ColumnEncoder {
     dictionary_bytes = 0;
     minimum.reset();
     maximum.reset();
-    null_count = 0;
+    null_count = nan_count = 0;
     byte_array_data_bytes = 0;
     column_index = index; ready = false; uncompressed = 0; encodings = 0;
     column_rows_ = slice_index_ = slice_offset_ = 0;
@@ -212,7 +213,7 @@ class ColumnEncoder {
     const auto type = schema.fields[*column_index].type;
     if (type == Type::Boolean)
       return EncodeBooleans(slices, rows, schema.fields[*column_index].nullable, options);
-    if (type == Type::Int32 || type == Type::Float64 || type.has_byte_offsets() || type.id() == TypeId::Timestamp)
+    if (type == Type::Int32 || type.is_floating() || type.has_byte_offsets() || type.id() == TypeId::Timestamp)
       return EncodeDictionaryOrDelta(slices, rows, schema.fields[*column_index], options);
     if (type.id() == TypeId::Decimal128) {
       if (type.precision() <= 9) return EncodeValues<uint32_t, true>(slices, rows, schema, options);
@@ -337,7 +338,7 @@ class ColumnEncoder {
   ByteBuffer chunk;
   // Views borrow row-group slices until Write copies both bounds into the footer summary.
   std::optional<std::string_view> minimum, maximum;
-  int64_t null_count = 0;
+  int64_t null_count = 0, nan_count = 0;
   int64_t byte_array_data_bytes = 0;
 
  private:
@@ -410,7 +411,23 @@ class ColumnEncoder {
         slice_offset_ = 0;
       }
     }
-    if (field.type == Type::Binary() || field.type.id() == TypeId::Timestamp) {
+    if (field.type == Type::Float32) {
+      null_count += count - valid_rows;
+      static constexpr float lower_zero = -0.f, upper_zero = 0.f;
+      const auto number = [](std::string_view bytes) {
+        float result;
+        std::memcpy(&result, bytes.data(), sizeof(result));
+        return result;
+      };
+      for (auto value : values) {
+        const float x = number(value);
+        if (std::isnan(x)) { ++nan_count; continue; }
+        if (!minimum || x < number(*minimum))
+          minimum = x == 0 ? std::string_view(reinterpret_cast<const char*>(&lower_zero), 4) : value;
+        if (!maximum || x > number(*maximum))
+          maximum = x == 0 ? std::string_view(reinterpret_cast<const char*>(&upper_zero), 4) : value;
+      }
+    } else if (field.type == Type::Binary() || field.type.id() == TypeId::Timestamp) {
       null_count += count - valid_rows;
       auto less = [type = field.type](std::string_view a, std::string_view b) {
         if (type == Type::Binary()) return a < b;
@@ -602,12 +619,12 @@ class Writer final : public QuerySink {
         ColumnSummary summary{offset_, static_cast<int64_t>(found->chunk.size()),
                                     found->uncompressed, found->encodings, found->dictionary_bytes, found->null_count,
                                     found->byte_array_data_bytes,
-                                    std::pmr::string(resource_.get()), std::pmr::string(resource_.get())};
+                                    std::pmr::string(resource_.get()), std::pmr::string(resource_.get()), found->nan_count};
         if (found->minimum) {
           summary.lower.assign(*found->minimum);
           summary.upper.assign(*found->maximum);
           if constexpr (std::endian::native == std::endian::big) {
-            if (schema_.fields[next_write_].type.id() == TypeId::Timestamp) {
+            if (!schema_.fields[next_write_].type.has_byte_offsets()) {
               std::ranges::reverse(summary.lower);
               std::ranges::reverse(summary.upper);
             }

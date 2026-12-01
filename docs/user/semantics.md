@@ -11,7 +11,7 @@ zero on empty input.
 | Type | Operations and limits |
 | --- | --- |
 | Int32, Int64 | Addition, subtraction, multiplication and negation wrap at the input width. Scalar and grouped integer sums return Int64. |
-| Float64 | Arithmetic, comparisons and reductions. NaNs compare equal to each other and sort after numbers in ascending order. |
+| Float32, Float64 | Arithmetic, comparisons and reductions. NaNs compare equal to each other and sort after numbers in ascending order. |
 | Utf8 | Bytewise comparisons, sorting, grouping and string operations. |
 | Binary | Raw bytes, including NUL. Compares in unsigned byte order. Use `byte_length()` to count bytes. |
 | Timestamp | Signed microseconds since 1970-01-01, timezone-naive or UTC. Comparisons and join keys require matching timezone types. |
@@ -19,7 +19,9 @@ zero on empty input.
 | Date32 | Signed days since 1970-01-01. Supports comparisons, calendar parts and day arithmetic. |
 | Decimal128 | Precision 1 to 38 and scale 0 to precision. Supports exact addition, subtraction and multiplication. |
 
-Division and average return Float64. Decimal sum uses precision 38 and keeps
+Two Float32 operands produce Float32 for addition, subtraction, multiplication and
+division. Combining Float32 with another numeric type uses Float64. All other
+divisions, floating-point sums and averages return Float64. Decimal sum uses precision 38 and keeps
 the input scale. Decimal arithmetic raises an error if the exact result of an
 addition, subtraction or multiplication overflows. Use `cast(type)` to convert
 between numeric types. Reducing a decimal's scale truncates toward zero.
@@ -35,14 +37,14 @@ Decimal branches use a common scale and can include integer literals. A selected
 value that needs more than 38 digits at that scale raises an overflow error.
 
 `coalesce(a, b, ...)` returns the first non-null value per row. Supply at least
-two arguments with identical types, including decimal precision and scale or
-timestamp timezone. The result is nullable only when every argument is nullable.
+two arguments. Mixing Float32 with another numeric type promotes both to Float64.
+Other argument types must match, including decimal precision and scale or timestamp timezone. The result is nullable only when every argument is nullable.
 
-`abs()` accepts integers, Float64 and Decimal128. The minimum signed integer
+`abs()` accepts integers, floating-point values and Decimal128. The minimum signed integer
 raises an overflow error. `floor()` and `ceil()` accept the same types and leave
-integers unchanged. `round(digits=0)` accepts Float64 and Decimal128 and rounds
+integers unchanged. `round(digits=0)` accepts floating-point values and Decimal128 and rounds
 ties away from zero. Negative digits round to the left of the decimal point.
-Float64 rounds the stored binary value. For example, the Float64 value written
+Both floating-point types round the stored binary value. For example, the Float64 value written
 as `2.675` is just below the halfway point and rounds to `2.67` at two places.
 Decimal results retain their precision. Floor and ceil use scale zero. Round
 clamps the output scale to the range between zero and the input scale.
@@ -81,7 +83,7 @@ respectively. Tabs and line breaks are preserved. `s.concat(t)` joins two
 strings and returns null if either input is null. All unary string operations
 return null for a null input.
 
-Group keys may be integers, Float64, Utf8, Binary, Boolean, Timestamp or Date32. Null keys form their own groups.
+Group keys may be integers, floating-point numbers, Utf8, Binary, Boolean, Timestamp or Date32. Null keys form their own groups.
 Use `group_by(*keys).agg()` or C++ `GroupBy(keys, {})` for one row per distinct tuple.
 Use `distinct()` or C++ `Distinct()` to compare all columns, including decimals.
 Rows with nulls in the same positions compare equal when their other values match.
@@ -102,7 +104,7 @@ Set a spill directory to sort inputs larger than the working budget.
 
 ## Window functions
 
-A window appends a value to each input row. All seven types can partition and
+A window appends a value to each input row. All supported types can partition and
 order rows. Null partition keys group together. Equal order keys form a peer
 group, including equal nulls and NaNs. Within a tie, navigation and row
 numbering follow input order. Add a unique order key when that order matters.
@@ -138,10 +140,11 @@ batches that later branches still need to read.
 
 Both inputs must come from the same session. Use `left.join(right, on="id")`
 for shared key names, or pass `left_on` and `right_on` for different names.
-For composite keys, list the columns in matching order. All seven query types
+For composite keys, list the columns in matching order. All supported query types
 can serve as join keys. Corresponding types must agree. A null in any key
 prevents a match.
 
+For Float32 and Float64 keys, positive and negative zero match, and NaNs match each other.
 The default inner join returns every matching pair. A left join also returns
 each unmatched left row. Use `how="right"` for matching pairs and each unmatched right
 row, or `how="full"` to keep unmatched rows from both inputs.

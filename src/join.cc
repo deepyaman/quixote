@@ -68,6 +68,7 @@ Int128 KeyValue(Type type, const Column& col, uint32_t row) {
         reinterpret_cast<const uint8_t*>(col.values.data()), col.offset + row);
     case TypeId::Binary:
     case TypeId::Utf8: break;  // Compared directly in the retained batch.
+    case TypeId::Float32: return FloatKey(Read<float>(col, row));
     case TypeId::Float64: return FloatKey(Read<double>(col, row));
     case TypeId::Int32:
     case TypeId::Date32: return Read<int32_t>(col, row);

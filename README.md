@@ -54,7 +54,7 @@ backing batches alive. The index and engine-owned buffers must fit the query's
 working-memory budget. Use `collect(max_contexts=1)` for a sequential control.
 The default context limit follows the runtime's CPU capacity.
 
-The optional Parquet reader supports flat signed integers, Float64, Utf8, Date32 and decimal PLAIN/dictionary data,
+The optional Parquet reader supports flat signed integers, Float32, Float64, Utf8, Date32 and decimal PLAIN/dictionary data,
 delta-encoded integer and string values, V1/V2
 pages and ZSTD. It uses private decoding and metadata code, vendored minimal
 Thrift and static Zstandard, without linking libarrow or libparquet.

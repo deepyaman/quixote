@@ -605,6 +605,7 @@ def spill_key_cases():
         "bool": (pa.bool_(), True, False),
         "int32": (pa.int32(), -8, 4),
         "int64": (pa.int64(), 2**54, -2**54),
+        "float": (pa.float32(), float("nan"), -0.0),
         "double": (pa.float64(), float("nan"), -0.0),
         "date": (pa.date32(), date(1960, 1, 2), date(2001, 2, 3)),
         "timestamp": (pa.timestamp("us"), datetime(1960, 1, 2), datetime(2001, 2, 3)),
@@ -619,8 +620,8 @@ def spill_key_cases():
 def test_spilled_composite_key_types(tmp_path):
     cases = spill_key_cases()
     keys = list(cases)
-    probe = pa.table({k: pa.array([0.0 if k == "double" else a, None], t) for k, (t, a, _) in cases.items()})
-    batch = pa.record_batch({k: pa.array([b if k == "double" else a] * 1024, t)
+    probe = pa.table({k: pa.array([0.0 if k in ("float", "double") else a, None], t) for k, (t, a, _) in cases.items()})
+    batch = pa.record_batch({k: pa.array([b if k in ("float", "double") else a] * 1024, t)
                              for k, (t, a, b) in cases.items()})
     build = pa.Table.from_batches([batch] * 64)
     with make_runtime(cpu_threads=8, spill_directory=tmp_path.resolve()) as rt, qe.Session(rt) as s:
@@ -699,14 +700,14 @@ def test_spilled_join_with_parquet_probe(tmp_path, how):
         assert list(directory.iterdir()) == []
 
 
-@pytest.mark.parametrize("kind", ["bool", "int32", "int64", "double", "date", "timestamp",
+@pytest.mark.parametrize("kind", ["bool", "int32", "int64", "float", "double", "date", "timestamp",
                                   "utc", "decimal", "utf8", "binary"])
 def test_spilled_single_key_against_duckdb(tmp_path, kind):
     duckdb = pytest.importorskip("duckdb")
     dtype, a, b = spill_key_cases()[kind]
     n = 75_000
     build = pa.record_batch({"k": pa.array([a, b, None] * (n // 3), dtype), "v": range(n)})
-    probe = pa.record_batch({"k": pa.array([a, 0.0 if kind == "double" else b, None], dtype),
+    probe = pa.record_batch({"k": pa.array([a, 0.0 if kind in ("float", "double") else b, None], dtype),
                              "u": [n - 3, 1, 2]})
     with duckdb.connect(config={"threads": 1}) as db:
         db.register("p", probe)

@@ -11,14 +11,15 @@
 
 namespace quixote {
 using Metadata = std::vector<std::pair<std::string, std::string>>;
-enum class TypeId : uint8_t { Int64, Boolean, Date32, Decimal128, Int32, Float64, Utf8, Timestamp, Binary };
+enum class TypeId : uint8_t { Int64, Boolean, Date32, Decimal128, Int32, Float64, Utf8, Timestamp, Binary, Float32 };
 class QUIXOTE_EXPORT Type {
  public:
   constexpr Type() = default;
-  static const Type Int64, Boolean, Date32, Int32, Float64, Utf8;
+  static const Type Int64, Boolean, Date32, Int32, Float32, Float64, Utf8;
   static constexpr Type Binary() { return Type(TypeId::Binary); }
   static constexpr Type TimestampUs() { return Type(TypeId::Timestamp); }
   static constexpr Type TimestampUtc() { return Type(TypeId::Timestamp, 0, 0, true); }
+  constexpr bool is_floating() const { return id_ == TypeId::Float32 || id_ == TypeId::Float64; }
   constexpr bool has_byte_offsets() const { return id_ == TypeId::Utf8 || id_ == TypeId::Binary; }
   static Type Decimal128(int precision, int scale);
   constexpr TypeId id() const noexcept { return id_; }
@@ -36,6 +37,7 @@ inline constexpr Type Type::Int64{TypeId::Int64};
 inline constexpr Type Type::Boolean{TypeId::Boolean};
 inline constexpr Type Type::Date32{TypeId::Date32};
 inline constexpr Type Type::Int32{TypeId::Int32};
+inline constexpr Type Type::Float32{TypeId::Float32};
 inline constexpr Type Type::Float64{TypeId::Float64};
 inline constexpr Type Type::Utf8{TypeId::Utf8};
 struct Field {

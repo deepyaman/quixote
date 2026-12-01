@@ -11,7 +11,7 @@ template <class Fn>
 void VisitGroupKey(GroupState& groups, KernelScratch& scratch, const BoundExpr& expr,
                    std::span<const Column> batch, uint64_t begin, uint64_t count,
                    Selection selection, Fn fn) {
-  if (!InternedGroupKey(expr.type) && expr.type != Type::Float64) {
+  if (!InternedGroupKey(expr.type) && !expr.type.is_floating()) {
     VisitExpression(scratch, expr, batch, begin, count, selection, fn);
     return;
   }
@@ -25,8 +25,8 @@ void VisitGroupKey(GroupState& groups, KernelScratch& scratch, const BoundExpr& 
       const Int128 value = ReadLane(v, row);
       return groups.strings.Intern({reinterpret_cast<const char*>(&value), sizeof(value)});
     }
-    const auto value = std::bit_cast<double>(static_cast<int64_t>(ReadLane(v, row)));
-    return FloatKey(value);
+    const auto lane = ReadLane(v, row);
+    return expr.type == Type::Float32 ? FloatKey(Float32Value(lane)) : FloatKey(FloatValue(lane, expr.type));
   }, [&](uint64_t row) { return IsValid(v, row); });
 }
 }  // namespace
@@ -52,9 +52,8 @@ Column MarkDistinctRuns(const std::shared_ptr<QueryBudget>& budget, const Batch&
       bool different = a != b;
       if (a && b) {
         if (type.has_byte_offsets()) different = ReadString(current, row) != ReadString(other, j);
-        else if (type == Type::Float64) {
-          auto key = [](Int128 lane) { return FloatKey(std::bit_cast<double>(static_cast<int64_t>(lane))); };
-          different = key(ReadLane(current, row)) != key(ReadLane(other, j));
+        else if (type.is_floating()) {
+          different = FloatCompare(FloatValue(ReadLane(current, row), type), FloatValue(ReadLane(other, j), type)) != 0;
         } else different = ReadLane(current, row) != ReadLane(other, j);
       }
       bits::SetBitTo(starts, row, different);

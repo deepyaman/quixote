@@ -107,6 +107,7 @@ def test_validation_empty_stream_budget_and_cancel(tmp_path):
     ([1, None, -4], pa.int32(), 9),
     ([1 << 62, None, 1 << 62], pa.int64(), -1),
     ([True, None, False], pa.bool_(), True),
+    ([1.25, None, -3.75], pa.float32(), 2.0),
     ([1.25, None, -3.75], pa.float64(), 2.0),
     ([date(2002, 3, 4), None, date(2003, 2, 1)], pa.date32(), date(1999, 1, 1)),
     ([Decimal("1.25"), None, Decimal("-3.75")], pa.decimal128(20, 2), Decimal("2")),

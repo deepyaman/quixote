@@ -11,10 +11,10 @@ enum class Op { Column, Literal, Add, Multiply, Less, Equal, Sum, Count, CountRo
                 Divide, Negate, Cast, Avg, Min, Max, Subtract, NotEqual, And, Or, Not, IsNull, IsNotNull,
                 IfElse, Year, Month, Day, DateAddDays, DateDiffDays, IsIn, StartsWith, EndsWith, Contains, Like, Substr,
                 Length, ByteLength, Lower, Upper, Trim, LTrim, RTrim, Concat, Coalesce, Abs, Floor, Ceil, Round, Hour, Minute, Second, DateTrunc,
-                CountDistinct, RowNumber, Rank, DenseRank, Lag, Lead };
+                ParseFloat32, FormatFloat32, CountDistinct, RowNumber, Rank, DenseRank, Lag, Lead };
 
 inline bool OwnsStringBytes(Op op) {
-  return op == Op::Lower || op == Op::Upper || op == Op::Concat;
+  return op == Op::FormatFloat32 || op == Op::Lower || op == Op::Upper || op == Op::Concat;
 }
 enum class DateUnit { Year, Month, Day, Hour, Minute, Second };
 struct InList {

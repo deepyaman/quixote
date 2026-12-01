@@ -23,9 +23,15 @@ struct Vector {
   const std::string_view* strings = nullptr;
 };
 Vector ColumnVector(Type, const Column&, uint64_t begin = 0);
-inline int64_t FloatKey(double value) {
-  return std::bit_cast<int64_t>(std::isnan(value) ? std::numeric_limits<double>::quiet_NaN() :
-                               value == 0 ? 0.0 : value);
+inline float Float32Value(Int128 lane) { return std::bit_cast<float>(static_cast<int32_t>(lane)); }
+inline double FloatValue(Int128 lane, Type type) {
+  return type == Type::Float32 ? Float32Value(lane) : std::bit_cast<double>(static_cast<int64_t>(lane));
+}
+template<typename Float>
+int64_t FloatKey(Float value) {
+  using Bits = std::conditional_t<sizeof(Float) == 4, int32_t, int64_t>;
+  return std::bit_cast<Bits>(std::isnan(value) ? std::numeric_limits<Float>::quiet_NaN() :
+                             value == 0 ? Float{0} : value);
 }
 Vector EvaluateExprOp(const BoundExpr&, const Vector&, const Vector&, const Vector&, uint64_t,
                       Selection, KernelScratch::Slot&);

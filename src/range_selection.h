@@ -14,8 +14,6 @@ struct FilterRanges {
   size_t predicates = 0;
   std::span<const RangeColumn> view() const { return {columns.data(), size}; }
 };
-// Use the same physical representation that the expression evaluator selected.
-bool UsesInt32Lanes(Type, const Column&);
 // Refine an existing ascending selection, or fill it from all rows.
 std::optional<size_t> SelectColumnPairs(const BoundExpr&, std::span<const Column>, uint64_t begin,
     uint64_t count, std::span<uint32_t> output, bool all_rows);

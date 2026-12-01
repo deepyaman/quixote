@@ -62,6 +62,7 @@ format::Encoding::type WireEncoding(ValueEncoding encoding) {
 format::Type::type PhysicalType(Type type) {
   if (type == Type::Boolean) return format::Type::BOOLEAN;
   if (type.has_byte_offsets()) return format::Type::BYTE_ARRAY;
+  if (type == Type::Float32) return format::Type::FLOAT;
   if (type == Type::Float64) return format::Type::DOUBLE;
   if (type == Type::Int32 || type == Type::Date32) return format::Type::INT32;
   if (type.id() == TypeId::Decimal128) {
@@ -185,14 +186,15 @@ void AppendFooter(ByteBuffer& bytes, const Schema& schema, ParquetCompression co
       I64(p, 9, column.offset + column.dictionary_bytes);
       if (column.dictionary_bytes) I64(p, 11, column.offset);
       const auto type = schema.fields[c].type;
-      if (type == Type::Binary() || type.id() == TypeId::Timestamp) {
+      if (type == Type::Float32 || type == Type::Binary() || type.id() == TypeId::Timestamp) {
         p.writeFieldBegin("statistics", T_STRUCT, 12);
         p.writeStructBegin("Statistics");
         I64(p, 3, column.null_count);
-        if (rows[r] > column.null_count) {
+        if (type == Type::Float32 ? !column.lower.empty() : rows[r] > column.null_count) {
           p.Bound(5, column.upper);
           p.Bound(6, column.lower);
         }
+        if (type == Type::Float32) I64(p, 9, column.nan_count);
         End(p);
       }
       if (type.has_byte_offsets()) {
@@ -209,7 +211,7 @@ void AppendFooter(ByteBuffer& bytes, const Schema& schema, ParquetCompression co
   }
   p.writeListEnd(); String(p, 6, "Quixote");
   if (std::ranges::any_of(schema.fields, [](const Field& field) {
-        return field.type == Type::Binary() || field.type.id() == TypeId::Timestamp;
+        return field.type == Type::Float32 || field.type == Type::Binary() || field.type.id() == TypeId::Timestamp;
       })) {
     p.writeFieldBegin("column_orders", T_LIST, 7);
     p.writeListBegin(T_STRUCT, fields);

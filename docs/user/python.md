@@ -39,7 +39,9 @@ the amount, then skip the first row in sort order.
   column and `.alias("name")` to name an output. Use `datetime.date` and
   `decimal.Decimal` for date and exact decimal literals. Pass `bytes` to
   `qe.lit()` for Binary. A naive or UTC `datetime.datetime` creates a microsecond
-  timestamp. Use `qe.Type.binary()`, `qe.Type.timestamp("us")` or
+  timestamp. Use `qe.float32` in casts and `qe.lit_float32(1.5)` for a
+  single-precision literal. A Python float passed to `qe.lit` uses Float64.
+  Use `qe.Type.binary()`, `qe.Type.timestamp("us")` or
   `qe.Type.timestamp("us", tz="UTC")` to compare schema descriptors.
 - Use `qe.col("ordered").date_add_days(7)` to add a week and
   `qe.col("shipped").date_diff_days(qe.col("ordered"))` to count elapsed days.

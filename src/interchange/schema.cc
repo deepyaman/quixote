@@ -49,6 +49,7 @@ Field ReadField(const ArrowSchema* schema, bool primitive) {
   Type type;
   switch (view.type) {
     case NANOARROW_TYPE_INT32: type = Type::Int32; break;
+    case NANOARROW_TYPE_FLOAT: type = Type::Float32; break;
     case NANOARROW_TYPE_DOUBLE: type = Type::Float64; break;
     case NANOARROW_TYPE_BINARY: type = Type::Binary(); break;
     case NANOARROW_TYPE_TIMESTAMP: {
@@ -124,6 +125,7 @@ void WriteSchema(const Schema& schema, ArrowSchema* out) {
     }
     switch (field.type.id()) {
       case TypeId::Int32: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_INT32), error); break;
+      case TypeId::Float32: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_FLOAT), error); break;
       case TypeId::Float64: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_DOUBLE), error); break;
       case TypeId::Binary: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_BINARY), error); break;
       case TypeId::Timestamp:

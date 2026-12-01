@@ -594,8 +594,9 @@ class SortState {
       if (va != vb) return key.nulls_first ? !va : va;
       if (!va) continue;
       const auto type = plan_->schema.fields[key.column].type;
-      if (type.has_byte_offsets() || type == Type::Float64) {
+      if (type.has_byte_offsets() || type.is_floating()) {
         auto cmp = type.has_byte_offsets() ? StringAt(ca,left)->compare(*StringAt(cb,right)) :
+                  type == Type::Float32 ? FloatCompare(Load<float>(ca,left), Load<float>(cb,right)) :
                   FloatCompare(Load<double>(ca,left), Load<double>(cb,right));
         if (cmp) return key.descending ? cmp > 0 : cmp < 0;
         continue;
@@ -638,7 +639,7 @@ class SortState {
     if (row < end) {
       const auto& key = plan_->order.front();
       const auto type = plan_->schema.fields[key.column].type;
-      if (plan_->order.size() == 1 && type != Type::Boolean && type != Type::Float64 && !type.has_byte_offsets()) {
+      if (plan_->order.size() == 1 && type != Type::Boolean && !type.is_floating() && !type.has_byte_offsets()) {
         // Compare against one cached cutoff until a candidate displaces it.
         // An equal value arrives later than every row in the heap.
         const auto& incoming = columns[key.column];

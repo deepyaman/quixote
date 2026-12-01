@@ -10,14 +10,14 @@ from runtime_factory import make_runtime
 
 @pytest.mark.parametrize(("type_", "pair"), [
     (pa.int32(), [1, -1]), (pa.int64(), [2**56, 0]),
-    (pa.float64(), [0.0, float("nan")]), (pa.bool_(), [False, True]),
+    (pa.float32(), [0.0, float("nan")]), (pa.float64(), [0.0, float("nan")]), (pa.bool_(), [False, True]),
     (pa.date32(), [0, -1]), (pa.decimal128(38, 2), [Decimal("18446744073709551616.00"), Decimal(0)]),
     (pa.string(), ["", "é"]), (pa.binary(), [b"", b"\x00\xff"]),
     (pa.timestamp("us"), [1, -1]), (pa.timestamp("us", tz="UTC"), [1, -1]),
 ])
 def test_distinct_values_and_counts(type_, pair):
     first, second = pair
-    other = -0.0 if type_ == pa.float64() else first
+    other = -0.0 if pa.types.is_floating(type_) else first
     values = pa.array([first, None, second, other, second, None, None], type_)
     table = pa.table({"k": [1, 1, 1, 1, 1, None, None], "v": values})
     with make_runtime() as runtime, qe.Session(runtime) as session, duckdb.connect() as db:

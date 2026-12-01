@@ -26,7 +26,7 @@ bool AddComparison(const BoundExpr& expr, std::span<const Column> input, uint64_
   const auto& data = input[column.column];
   unsigned width;
   Int128 bound;
-  if (UsesInt32Lanes(column.type, data)) {
+  if (column.type == Type::Int32 || column.type == Type::Date32) {
     width = 4;
     bound = literal.value;
   } else if (column.type.id() == TypeId::Decimal128 && data.value_width) {

@@ -30,7 +30,7 @@ the query uses them.
 Start with `Session::FromTable`, `Session::FromSource` or
 `ScanParquet`. Use `Filter` to keep rows and `Select` to compute columns, or
 `GroupBy(keys, aggregates)` to reduce rows by key. Use `Lit(int64_t{10})` for
-an integer literal, `LitUtf8("west")` for text and `LitDecimal("0.05")` for
+an integer literal, `LitFloat32(1.5f)` for `Type::Float32`, `LitUtf8("west")` for text and `LitDecimal("0.05")` for
 an exact decimal. For opaque bytes, pass a length-aware `std::string_view` to
 `LitBinary`. Use `LitTimestamp({micros, true})` for UTC and
 `LitTimestamp({micros, false})` for a naive timestamp. Check their types with

@@ -24,6 +24,7 @@ class TypeId(_Enum):
     Date32 = 2
     Decimal128 = 3
     Timestamp = 7
+    Float32 = 9
     Binary = 8
     Utf8 = 6
     Float64 = 5
@@ -31,6 +32,7 @@ class TypeId(_Enum):
 
 class Type:
     int32: Final[Type]
+    float32: Final[Type]
     float64: Final[Type]
     utf8: Final[Type]
     int64: Final[Type]
@@ -50,6 +52,9 @@ class Type:
     def decimal128(precision: int, scale: int) -> Type: ...
     def __eq__(self, other: object, /) -> bool: ...
     __hash__: None
+
+float32: Final[Type]
+def lit_float32(value: float) -> Expr: ...
 
 class Field:
     @property

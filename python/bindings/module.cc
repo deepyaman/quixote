@@ -388,6 +388,7 @@ void Bind(nb::module_& module) {
     return IfElse(Expression(cond), Expression(then_expr), Expression(else_expr));
   }, "cond"_a, "then_expr"_a, "else_expr"_a);
   module.def("col", Col, "name"_a, "Reference an input column by its exact name; binding validates it.");
+  module.def("lit_float32", &LitFloat32, "value"_a, "Create a single-precision floating-point literal.");
   module.def("lit", Literal, "value"_a, "Create a scalar literal. Use bytes for binary and a naive or UTC datetime for timestamps.");
   module.def("row_number", RowNumber);
   module.def("rank", Rank);
@@ -424,7 +425,7 @@ void Bind(nb::module_& module) {
       for (nb::handle key : expressions)
         keys.push_back(PyUnicode_Check(key.ptr()) ? Col(nb::cast<std::string>(key)) : Expression(key));
       return std::make_unique<PyGroupedQuery>(*self.value, self.session, std::move(keys));
-    }, "Group by integer, Float64, UTF-8, boolean or Date32 expressions, then call agg.\nNull keys group together; output order is unspecified. Group state must fit the query budget.")
+    }, "Group by integer, floating-point, UTF-8, boolean or Date32 expressions, then call agg.\nNull keys group together; output order is unspecified. Group state must fit the query budget.")
     .def("union_all", [](const PyQuery& self, const PyQuery& other) {
       return std::make_unique<PyQuery>(self.value->UnionAll(*other.value), self.session);
     }, "other"_a, "Append the rows of another query from the same session in input order.")

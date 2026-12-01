@@ -8,6 +8,8 @@
 #include "vendor/thrift/transport/TBufferTransports.h"
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <string_view>
@@ -70,6 +72,10 @@ Type ReadType(const format::SchemaElement& field, ValueEncoding& encoding) {
       !field.__isset.logicalType) {
     encoding = {1, false};  // Statistics use one byte per bound.
     return Type::Boolean;
+  }
+  if (field.type == format::Type::FLOAT && !field.__isset.converted_type && !field.__isset.logicalType) {
+    encoding = {4, false};
+    return Type::Float32;
   }
   if (field.type == format::Type::DOUBLE && !field.__isset.converted_type &&
       !field.__isset.logicalType) {
@@ -168,8 +174,13 @@ std::optional<bool> Matches(const BoundExpr& expr, const FileLayout& file,
     return expr.op == Op::And ? *a && *b : *a || *b;
   }
   if (!expr.left) return {};
-  bool reversed = expr.left->op != Op::Column;
-  const auto* column = reversed ? expr.right.get() : expr.left.get();
+  // Widening binary32 to binary64 preserves every value and its ordering.
+  auto physical = [](const BoundExpr* e) {
+    return e && e->op == Op::Cast && e->type == Type::Float64 && e->left->type == Type::Float32
+               ? e->left.get() : e;
+  };
+  bool reversed = physical(expr.left.get())->op != Op::Column;
+  const auto* column = physical(reversed ? expr.right.get() : expr.left.get());
   if (!column || column->op != Op::Column) return {};
   size_t c = filters[column->column];
   const auto& stats = group.columns[c];
@@ -187,7 +198,33 @@ std::optional<bool> Matches(const BoundExpr& expr, const FileLayout& file,
   if (comparison && !operand) return {};
   if (stats.null_count == group.rows) return false;
   const auto type = column->type;
-  if (type == Type::Float64) return true;
+  if (type == Type::Float32 && comparison) {
+    const double literal = operand->type == Type::Float32
+        ? std::bit_cast<float>(static_cast<int32_t>(operand->value)) : std::bit_cast<double>(operand->value);
+    // Scalar comparisons put every NaN after +inf. TYPE_ORDER bounds omit
+    // NaNs, so a matching NaN must keep the group unless the count excludes it.
+    const bool nan_literal = std::isnan(literal);
+    const bool nan_matches = expr.op == Op::Equal ? nan_literal :
+        expr.op == Op::NotEqual ? !nan_literal :
+        nan_literal ? expr.op == Op::LessEqual : reversed;
+    if (nan_matches && stats.nan_count != 0) return true;
+    if (stats.null_count >= 0 && stats.nan_count == group.rows - stats.null_count) return false;
+    if (nan_literal) return expr.op == Op::NotEqual ||
+        (!reversed && (expr.op == Op::Less || expr.op == Op::LessEqual));
+    auto bound = [](const std::optional<std::string>& bytes, double fallback) -> double {
+      if (!bytes || bytes->size() != 4) return fallback;
+      const float x = std::bit_cast<float>(static_cast<uint32_t>(DecodeBound(*bytes, false)));
+      return std::isnan(x) ? fallback : x;
+    };
+    const double lo = bound(stats.lower, -std::numeric_limits<double>::infinity());
+    const double hi = bound(stats.upper, std::numeric_limits<double>::infinity());
+    if (lo > hi) return true;
+    if (expr.op == Op::Equal) return lo <= literal && literal <= hi;
+    if (expr.op == Op::NotEqual) return lo != literal || hi != literal;
+    if (expr.op == Op::Less) return reversed ? literal < hi : lo < literal;
+    return reversed ? literal <= hi : lo <= literal;
+  }
+  if (type.is_floating()) return true;
   const auto encoding = file.encodings[c];
   auto compare = [&](const std::string& bytes, Int128 number, int scale, std::string_view text) {
     if (type.has_byte_offsets()) return std::string_view(bytes).compare(text);
@@ -243,7 +280,7 @@ bool ContradictoryRanges(const ScanProjection& projection) {
       const auto& column = reversed ? *expr.right : *expr.left;
       const auto* value = LiteralBound(reversed ? expr.left.get() : expr.right.get());
       if (column.op != Op::Column || !value) return false;
-      if (column.column != i || column.type == Type::Float64) return true;
+      if (column.column != i || column.type.is_floating()) return true;
       bool open = expr.op == Op::Less;
       auto tighten = [&](Endpoint& end, bool is_lower) {
         int cmp = end.value ? compare(*value, *end.value) : 0;
@@ -421,6 +458,9 @@ FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std:
       // Legacy signed order agrees with Boolean (0/1) and signed integer storage.
       const bool legacy = column.type == format::Type::BOOLEAN ||
                           column.type == format::Type::INT32 || column.type == format::Type::INT64;
+      if (column.type == format::Type::FLOAT && stats.__isset.nan_count &&
+          stats.nan_count >= 0 && stats.nan_count <= group.num_rows - std::max<int64_t>(range.null_count, 0))
+        range.nan_count = stats.nan_count;
       if (ordered && (stats.__isset.min_value || stats.__isset.max_value)) {
         if (stats.__isset.min_value) range.lower = stats.min_value;
         if (stats.__isset.max_value) range.upper = stats.max_value;

@@ -189,7 +189,7 @@ struct GroupSpill {
   // that key from the record and replay the contributions in frame order.
   void PrepareFloatingRows(const BoundPlan& plan, const std::shared_ptr<QueryBudget>& budget) {
     if (float_rows || !std::ranges::any_of(plan.values, [](const auto& expr) {
-          return (expr->op == Op::Sum || expr->op == Op::Avg) && expr->left->type == Type::Float64;
+          return (expr->op == Op::Sum || expr->op == Op::Avg) && expr->left->type.is_floating();
         })) return;
     float_rows.emplace(plan);
     auto ordinal = std::make_shared<BoundExpr>();
@@ -423,7 +423,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       spill_->parallel_flush = contexts > 1 && !has_variable_groups_ &&
           budget_->state()->limit / contexts >= (4u << 20) &&
           std::ranges::none_of(plan_->values, [](const auto& expr) {
-            return expr->left && expr->left->type == Type::Float64;
+            return expr->left && expr->left->type.is_floating();
           });
       // More buckets keep large fixed-width reductions within one read pass.
       // Correspondingly larger flush frames amortize each per-bucket header.
@@ -1013,7 +1013,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   // Reconcile the small overlapping portion through the ordinary tuple merge.
   bool PrepareRangeGroups(size_t rows) {
     if (std::ranges::any_of(plan_->values, [](const auto& value) {
-          return value->left && value->left->type == Type::Float64;
+          return value->left && value->left->type.is_floating();
         })) return false;
     struct Range { GroupState::KeyRange keys; size_t source, begin, end; };
     std::pmr::vector<Range> ranges(resource_.get());

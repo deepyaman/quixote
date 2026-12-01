@@ -37,9 +37,7 @@ Cell Read(Type type, const Column& col, size_t row) {
 int Compare(Type type, Cell a, Cell b) {
   if (!a.valid || !b.valid) return int(a.valid) - int(b.valid);
   if (type.has_byte_offsets()) return a.text.compare(b.text);
-  if (type == Type::Float64)
-    return FloatCompare(std::bit_cast<double>(static_cast<int64_t>(a.value)),
-                        std::bit_cast<double>(static_cast<int64_t>(b.value)));
+  if (type.is_floating()) return FloatCompare(FloatValue(a.value, type), FloatValue(b.value, type));
   return (a.value > b.value) - (a.value < b.value);
 }
 
@@ -203,9 +201,9 @@ class WindowState {
           if (!state.extremum.valid || (fn.op == Op::Min ? cmp < 0 : cmp > 0)) state.extremum = cell;
         } else if (fn.op != Op::Count) {
           auto value = ReadLane(view, i);
-          if (type == Type::Float64) {
+          if (type.is_floating()) {
             const double sum = std::bit_cast<double>(state.acc.sum) +
-                               std::bit_cast<double>(static_cast<int64_t>(value));
+                               FloatValue(value, type);
             state.acc.sum = std::bit_cast<uint64_t>(sum);
           } else state.wide.Add(value);
         }

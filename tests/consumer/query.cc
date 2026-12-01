@@ -66,6 +66,13 @@ void AggregateStages() {
       CHECK(value == expected[i]);
     }
     page_array.release(&page_array); page_schema.release(&page_schema);
+    auto floats = rows.Select({Col("x").Cast(Type::Float32).Add(LitFloat32(0.5f))}).Collect();
+    CHECK(floats.schema().fields[0].type == Type::Float32);
+    ArrowSchema float_schema{}; ArrowArray float_array{};
+    ExportArray(floats.batches()[0], &float_schema, &float_array);
+    CHECK(std::strcmp(float_schema.children[0]->format, "f") == 0);
+    CHECK(static_cast<const float*>(float_array.children[0]->buffers[1])[1] == 2.5f);
+    float_array.release(&float_array); float_schema.release(&float_schema);
     auto unique = rows.UnionAll(rows).Distinct();
     CHECK(unique.Collect().num_rows() == 3);
     auto counts = unique.GroupBy({}, {Col("x").CountDistinct()}).Collect();

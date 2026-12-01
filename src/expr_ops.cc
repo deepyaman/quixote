@@ -4,7 +4,12 @@
 #include "vendor/arrow/bit_util.h"
 #include <algorithm>
 #include <charconv>
+#include <cerrno>
 #include <cstdlib>
+#include <locale.h>
+#ifdef __APPLE__
+#include <xlocale.h>
+#endif
 
 namespace quixote::detail {
 namespace {
@@ -13,6 +18,25 @@ bool Valid(const Vector& v, size_t row) {
 }
 bool Failed(const Vector& v, size_t row) {
   return v.errors && bits::GetBit(v.errors, row);
+}
+
+// Arrow strings need not have a terminating NUL. Reuse budgeted storage for
+// the C parser and keep decimal punctuation independent of the process locale.
+bool ParseFloat32(std::string_view text, std::pmr::string& scratch, float& value) {
+  struct NumericLocale {
+    locale_t locale = newlocale(LC_NUMERIC_MASK, "C", nullptr);
+    ~NumericLocale() { if (locale) freelocale(locale); }
+  };
+  static const NumericLocale numeric;
+  if (!numeric.locale) throw std::bad_alloc();
+  constexpr std::string_view spaces = " \t\n\r\v\f";
+  const auto last = text.find_last_not_of(spaces);
+  if (last == text.npos) return false;
+  scratch.assign(text.substr(0, last + 1));
+  char* end;
+  errno = 0;
+  value = strtof_l(scratch.c_str(), &end, numeric.locale);
+  return end == scratch.data() + scratch.size() && !(errno == ERANGE && std::isinf(value));
 }
 
 // For four to eight bytes two (possibly overlapping) loads cover the value.
@@ -116,7 +140,8 @@ bool DecimalMath(const BoundExpr& expr, Int128 value, Int128& output) {
   return FitsDecimal(output, expr.type);
 }
 
-double FloatMath(Op op, double x, int64_t digits, double factor) {
+template<typename Float>
+Float FloatMath(Op op, Float x, int64_t digits, double factor) {
   if (op == Op::Abs) return std::abs(x);
   if (op == Op::Floor) return std::floor(x);
   if (op == Op::Ceil) return std::ceil(x);
@@ -172,7 +197,8 @@ double FloatMath(Op op, double x, int64_t digits, double factor) {
   *end++ = 'e';
   end = std::to_chars(end, std::end(text), -digits).ptr;
   *end = '\0';
-  return std::copysign(std::strtod(text, nullptr), x);
+  if constexpr (std::is_same_v<Float, float>) return std::copysign(std::strtof(text, nullptr), x);
+  else return std::copysign(std::strtod(text, nullptr), x);
 }
 }
 
@@ -202,7 +228,8 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
     out.validity.assign((count + 7) / 8, 0);
     result.validity = out.validity.data();
   }
-  if (decimal || expr.op == Op::DateAddDays || expr.op == Op::DateTrunc || expr.op == Op::Abs ||
+  if (expr.op == Op::ParseFloat32) out.owned_strings.resize(1);
+  if (decimal || expr.op == Op::ParseFloat32 || expr.op == Op::DateAddDays || expr.op == Op::DateTrunc || expr.op == Op::Abs ||
       left.errors || right.errors || other.errors)
     out.errors.assign((count + 7) / 8, 0);
   // Borrow physical string buffers once. Arrow inputs can have unaligned
@@ -249,6 +276,19 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
       }
     } else if (valid && !failed) {
       switch (expr.op) {
+        case Op::FormatFloat32: {
+          char text[48];
+          auto end = std::to_chars(text, std::end(text), Float32Value(ReadLane(left, row))).ptr;
+          out.owned_strings[j].assign(text, end);
+          out.strings[row] = out.owned_strings[j];
+          break;
+        }
+        case Op::ParseFloat32: {
+          float value{};
+          failed = !ParseFloat32(text_at(row), out.owned_strings.front(), value);
+          out.values[row] = std::bit_cast<int32_t>(value);
+          break;
+        }
         case Op::Year: case Op::Month: case Op::Day: {
           int64_t days = ReadLane(left, row);
           if (expr.left->type.id() == TypeId::Timestamp) days = FloorQuotient(days, day_us);
@@ -269,7 +309,9 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
         case Op::Abs: case Op::Floor: case Op::Ceil: case Op::Round: {
           const auto value = ReadLane(left, row);
           if (decimal) failed = !DecimalMath(expr, value, out.decimals[row]);
-          else if (expr.type == Type::Float64) {
+          else if (expr.type == Type::Float32) {
+            out.values[row] = std::bit_cast<int32_t>(FloatMath(expr.op, Float32Value(value), expr.value, 0.));
+          } else if (expr.type == Type::Float64) {
             const auto x = std::bit_cast<double>(static_cast<int64_t>(value));
             out.values[row] = std::bit_cast<int64_t>(FloatMath(expr.op, x, expr.value, factor));
           } else if (expr.op == Op::Abs && value < 0) {

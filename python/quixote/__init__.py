@@ -4,12 +4,14 @@ from collections.abc import Iterable
 
 from ._native import (
     Batch, CancelledError, Expr, Field, GroupedQuery, Query, ResourceLimitError, Result, Runtime,
-    Schema, Session, SortKey, Stream, Type, TypeId, __version__, coalesce, col, count_rows, dense_rank, if_else, lit, rank, row_number,
+    Schema, Session, SortKey, Stream, Type, TypeId, __version__, coalesce, col, count_rows, dense_rank, if_else, lit, lit_float32, rank, row_number,
 )
+
+float32 = Type.float32
 
 __all__ = [
     "Batch", "CancelledError", "Expr", "Field", "GroupedQuery", "Query", "ResourceLimitError", "Result",
-    "Runtime", "Schema", "Session", "SortKey", "Stream", "Type", "TypeId", "__version__", "coalesce", "col", "count_rows", "dense_rank", "if_else", "lit", "rank", "row_number", "union_all",
+    "Runtime", "Schema", "Session", "SortKey", "Stream", "Type", "TypeId", "__version__", "coalesce", "col", "count_rows", "dense_rank", "if_else", "lit", "lit_float32", "float32", "rank", "row_number", "union_all",
 ]
 
 

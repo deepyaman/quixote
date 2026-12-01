@@ -243,6 +243,7 @@ def test_spilled_limit_preserves_every_supported_type(tmp_path):
         "bool": ([True, False, None], pa.bool_()),
         "i32": ([3, -4, None], pa.int32()),
         "i64": ([2**50, -7, None], pa.int64()),
+        "float": ([3.5, -0.0, None], pa.float32()),
         "double": ([float("nan"), -0.0, None], pa.float64()),
         "date": ([date(2000, 1, 1), date(1999, 1, 2), None], pa.date32()),
         "ts": ([datetime(2020, 1, 1), datetime(1980, 1, 1), None], pa.timestamp("us")),
@@ -257,7 +258,7 @@ def test_spilled_limit_preserves_every_supported_type(tmp_path):
 
     def result(directory, limit):
         with qe.Runtime(spill_directory=directory) as runtime, qe.Session(runtime) as session:
-            q = session.from_arrow(table).sort("double", "binary", "utc", descending=[True, False, True],
+            q = session.from_arrow(table).sort("double", "float", "binary", "utc", descending=[True, False, False, True],
                                               nulls_first=True).limit(100_000)
             out = pa.table(q.stream(memory_limit=limit)).combine_chunks()
             # Compare the bits of NaNs and signed zeros using their integer view.
