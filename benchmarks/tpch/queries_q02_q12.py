@@ -237,18 +237,12 @@ def q09(session: qe.Session, tables_dir: Path) -> qe.Query:
         .filter(col("p_name").contains("green"))
         .select("p_partkey")
     )
-    suppliers = (
-        scan("supplier", "s_suppkey", "s_nationkey")
-        .join(
-            scan("nation", "n_nationkey", "n_name"), left_on="s_nationkey", right_on="n_nationkey"
-        )
-        .select("s_suppkey", col("n_name").alias("nation"))
-    )
+    suppliers = scan("supplier", "s_suppkey", "s_nationkey")
     costs = (
         scan("partsupp", "ps_partkey", "ps_suppkey", "ps_supplycost")
         .join(parts, left_on="ps_partkey", right_on="p_partkey", how="semi")
         .join(suppliers, left_on="ps_suppkey", right_on="s_suppkey")
-        .select("ps_partkey", "ps_suppkey", "ps_supplycost", "nation")
+        .select("ps_partkey", "ps_suppkey", "ps_supplycost", "s_nationkey")
     )
     profit = (
         scan(
@@ -263,15 +257,22 @@ def q09(session: qe.Session, tables_dir: Path) -> qe.Query:
         .join(costs, left_on=["l_partkey", "l_suppkey"], right_on=["ps_partkey", "ps_suppkey"])
         .select(
             "l_orderkey",
-            "nation",
+            "s_nationkey",
             (_volume() - col("ps_supplycost") * col("l_quantity")).alias("amount"),
         )
     )
-    return (
+    by_nation_key = (
         scan("orders", "o_orderkey", "o_orderdate")
         .join(profit, left_on="o_orderkey", right_on="l_orderkey")
-        .group_by("nation", col("o_orderdate").year().alias("o_year"))
-        .agg(col("amount").sum().alias("sum_profit"))
+        .group_by("s_nationkey", col("o_orderdate").year().alias("o_year"))
+        .agg(col("amount").sum().alias("profit"))
+    )
+    return (
+        by_nation_key.join(
+            scan("nation", "n_nationkey", "n_name"), left_on="s_nationkey", right_on="n_nationkey"
+        )
+        .group_by(col("n_name").alias("nation"), "o_year")
+        .agg(col("profit").sum().alias("sum_profit"))
         .sort("nation", "o_year", descending=[False, True])
     )
 

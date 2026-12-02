@@ -611,3 +611,33 @@ def test_q07_groups_cross_border_shipments_by_year(tmp_path):
         "supp_nation": ["FRANCE", "GERMANY"], "cust_nation": ["GERMANY", "FRANCE"],
         "l_year": [1995, 1996], "revenue": [Decimal("9.0000"), Decimal("7.5000")],
     }
+
+
+@pytest.mark.skipif(not os.getenv("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
+def test_q09_combines_profit_from_nation_keys_with_the_same_name(tmp_path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import quixote as qe
+    from benchmarks.tpch.queries import q09
+
+    tables = {
+        "nation": {"n_nationkey": [1, 2], "n_name": ["SAME", "SAME"]},
+        "supplier": {"s_suppkey": [11, 12], "s_nationkey": [1, 2]},
+        "part": {"p_partkey": [3, 4], "p_name": ["green part", "red part"]},
+        "partsupp": {"ps_partkey": [3, 3, 4], "ps_suppkey": [11, 12, 12],
+                     "ps_supplycost": [Decimal("4.00"), Decimal("6.00"), Decimal("2.00")]},
+        "orders": {"o_orderkey": [21, 22, 23], "o_orderdate": [
+            dt.date(1995, 5, 1), dt.date(1995, 6, 1), dt.date(1996, 1, 1)]},
+        "lineitem": {"l_partkey": [3, 3, 3, 4], "l_suppkey": [11, 12, 11, 12],
+                     "l_orderkey": [21, 22, 23, 23], "l_quantity": [Decimal(v) for v in ("2.00", "1.00", "3.00", "1.00")],
+                     "l_extendedprice": [Decimal("10.00")] * 4,
+                     "l_discount": [Decimal("0.10")] * 4},
+    }
+    for name, columns in tables.items():
+        pq.write_table(pa.table(columns), tmp_path / f"{name}.parquet")
+    with qe.Runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+        result = pa.table(q09(session, tmp_path).collect())
+    assert result.to_pydict() == {
+        "nation": ["SAME", "SAME"], "o_year": [1996, 1995],
+        "sum_profit": [Decimal("-3.0000"), Decimal("4.0000")],
+    }
