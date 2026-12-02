@@ -103,6 +103,28 @@ void FilteredMinibatchTail() {
   CHECK(SortedRows(result) == (Rows{{{}, 2}, {7, 2048}, {8, 1}, {int64_t{7} << 32, 2}}));
 }
 
+void LargeIntegerGroupsWithNulls() {
+  const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, false, {}}}, {}};
+  constexpr int groups = 65536;
+  std::vector<Cell> keys, values;
+  Rows expected{{{}, 7}, {std::numeric_limits<int64_t>::min(), 9}};
+  for (int round = 0; round < 3; ++round) {
+    for (int i = 0; i < groups; ++i) {
+      keys.push_back((i * 1031) % groups - groups / 2);
+      values.push_back(round + 1);
+    }
+    if (round == 1) {
+      keys.insert(keys.end(), {{}, std::numeric_limits<int64_t>::min()});
+      values.insert(values.end(), {7, 9});
+    }
+  }
+  for (int key = -groups / 2; key < groups / 2; ++key) expected.push_back({key, 6});
+  auto runtime = MakeTestRuntime({2, 1, 96 << 20});
+  Session session(runtime, 64 << 20);
+  auto input = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {keys, values})}));
+  CHECK(SortedRows(input.GroupBy({Col("k")}, {Col("v").Sum()}).Collect()) == expected);
+}
+
 void SingleKeyGroupingFitsSmallBudget() {
   const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
   std::vector<Cell> keys(32768, 7);
@@ -668,6 +690,7 @@ int main() {
     FilteredMinibatchTail(); SingleKeyGroupingFitsSmallBudget();
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
     DenseDistinctAcrossWideBatches();
+    LargeIntegerGroupsWithNulls();
 #endif
     GrowthStreamingAndBudget(); FailureAndCancellation();
     MergeYieldsAndCancels(false); MergeYieldsAndCancels(true);

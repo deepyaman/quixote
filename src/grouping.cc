@@ -552,6 +552,15 @@ bool GroupState::MapFixedKeys(std::span<const Column> input, uint64_t begin, uin
     if (!slots_.empty()) {
       std::copy_n(hashes[0], n, candidates);
       ProbeGroupSlots(slots_.data(), static_cast<uint32_t>(slots_.size() - 1), candidates, n);
+      // Fetch scattered keys while the rest of the minibatch is still independent.
+      if (key_count_ == 1 && keys_.size() >= 32768) {
+        for (size_t i = 0; i < n; ++i) {
+          if (!candidates[i]) continue;
+          const size_t id = candidates[i] - 1;
+          __builtin_prefetch(keys_.data() + id, 0, 1);
+          __builtin_prefetch(valid_.data() + id, 0, 1);
+        }
+      }
     }
     if (key_count_ == 1) {
       for (size_t i = 0; i < n; ++i) {

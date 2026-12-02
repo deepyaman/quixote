@@ -580,3 +580,34 @@ def test_tpch_profiles(tmp_path, qid, joins, sort):
             if op["name"] == "HashJoin":
                 assert sum(child["parent_id"] == op["id"] for child in ops) == 2
         assert sum(op["parent_id"] is None for op in ops) == 1
+
+
+@pytest.mark.skipif(not os.getenv("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
+def test_q07_groups_cross_border_shipments_by_year(tmp_path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import quixote as qe
+    from benchmarks.tpch.queries import q07
+
+    tables = {
+        "nation": {"n_nationkey": [3, 5, 9], "n_name": ["GERMANY", "FRANCE", "ITALY"]},
+        "supplier": {"s_suppkey": [10, 11, 12], "s_nationkey": [5, 3, 9]},
+        "customer": {"c_custkey": [20, 21, 22], "c_nationkey": [3, 5, 9]},
+        "orders": {"o_orderkey": [30, 31, 32], "o_custkey": [20, 21, 22]},
+        "lineitem": {
+            "l_orderkey": [30, 31, 30, 31, 32, 30, 30, 31],
+            "l_suppkey": [10, 11, 11, 10, 10, 12, 10, 11],
+            "l_shipdate": [dt.date(1995, 1, 1), dt.date(1996, 12, 31)] +
+                          [dt.date(1996, 1, 1)] * 4 + [dt.date(1997, 1, 1), dt.date(1994, 12, 31)],
+            "l_extendedprice": [Decimal("10.00")] * 8,
+            "l_discount": [Decimal("0.10"), Decimal("0.25")] + [Decimal("0.00")] * 6,
+        },
+    }
+    for name, columns in tables.items():
+        pq.write_table(pa.table(columns), tmp_path / f"{name}.parquet")
+    with qe.Runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+        result = pa.table(q07(session, tmp_path).collect())
+    assert result.to_pydict() == {
+        "supp_nation": ["FRANCE", "GERMANY"], "cust_nation": ["GERMANY", "FRANCE"],
+        "l_year": [1995, 1996], "revenue": [Decimal("9.0000"), Decimal("7.5000")],
+    }

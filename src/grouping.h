@@ -86,12 +86,10 @@ class GroupState {
     auto slot = hash & (slots_.size() - 1);
     while (slots_[slot]) {
       const auto id = slots_[slot] - 1;
-      if (hashes_[id] == hash) {
-        if (key_count_ == 1) {
-          if (keys_[id] == key[0] && valid_[id] == valid[0]) return id;
-        } else if (std::equal(key.begin(), key.end(), Key(id).begin()) &&
-                   std::equal(valid.begin(), valid.end(), Valid(id).begin())) return id;
-      }
+      if (key_count_ == 1) {
+        if (keys_[id] == key[0] && valid_[id] == valid[0]) return id;
+      } else if (hashes_[id] == hash && std::equal(key.begin(), key.end(), Key(id).begin()) &&
+                 std::equal(valid.begin(), valid.end(), Valid(id).begin())) return id;
       slot = (slot + 1) & (slots_.size() - 1);
     }
     return Insert(key, valid, hash, slot);

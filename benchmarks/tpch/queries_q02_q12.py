@@ -154,26 +154,32 @@ def q07(session: qe.Session, tables_dir: Path) -> qe.Query:
     suppliers = (
         scan("supplier", "s_suppkey", "s_nationkey")
         .join(nations, left_on="s_nationkey", right_on="n_nationkey")
-        .select("s_suppkey", col("n_name").alias("supp_nation"))
+        .select("s_suppkey", (col("n_name") == "FRANCE").alias("supplier_in_france"))
     )
     customers = (
         scan("customer", "c_custkey", "c_nationkey")
         .join(nations, left_on="c_nationkey", right_on="n_nationkey")
-        .select("c_custkey", col("n_name").alias("cust_nation"))
+        .select("c_custkey", (col("n_name") == "FRANCE").alias("customer_in_france"))
     )
     orders = (
         scan("orders", "o_orderkey", "o_custkey")
         .join(customers, left_on="o_custkey", right_on="c_custkey")
-        .select("o_orderkey", "cust_nation")
+        .select("o_orderkey", "customer_in_france")
     )
     return (
         scan("lineitem", "l_shipdate", "l_orderkey", "l_suppkey", "l_extendedprice", "l_discount")
         .filter(_during("l_shipdate", date(1995, 1, 1), date(1997, 1, 1)))
         .join(suppliers, left_on="l_suppkey", right_on="s_suppkey")
         .join(orders, left_on="l_orderkey", right_on="o_orderkey")
-        .filter(col("supp_nation") != col("cust_nation"))
-        .group_by("supp_nation", "cust_nation", col("l_shipdate").year().alias("l_year"))
+        .filter(col("supplier_in_france") != col("customer_in_france"))
+        .group_by("supplier_in_france", col("l_shipdate").year().alias("l_year"))
         .agg(_volume().sum().alias("revenue"))
+        .select(
+            qe.if_else(col("supplier_in_france"), "FRANCE", "GERMANY").alias("supp_nation"),
+            qe.if_else(col("supplier_in_france"), "GERMANY", "FRANCE").alias("cust_nation"),
+            "l_year",
+            "revenue",
+        )
         .sort("supp_nation", "cust_nation", "l_year")
     )
 

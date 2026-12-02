@@ -1088,3 +1088,17 @@ def test_spilled_composite_string_keys_and_profile(spill_path):
         del result, actual
         assert rt.stats()["spilled_bytes"] == rt.stats()["working_live_bytes"] == 0
     assert list(spill_path.iterdir()) == []
+
+
+def test_compact_integer_groups_across_batches_with_sparse_tail():
+    keys = [((i * 1031) % 65536) - 32768 for i in range(65536)]
+    tail = [None, -(2**63), 2**63 - 1, -1, None]
+    batches = [pa.record_batch({"k": pa.array(rows, type=pa.int64()), "v": [v] * len(rows)})
+               for rows, v in [(keys, 1), (tail, 3), (keys[::-1], 2)]]
+    with qe.Runtime(cpu_threads=2) as runtime, qe.Session(runtime) as session:
+        result = pa.table(session.from_arrow(pa.Table.from_batches(batches)).group_by("k")
+                          .agg(qe.col("v").sum().alias("total")).collect())
+    expected = dict.fromkeys(keys, 3)
+    expected.update({None: 6, -(2**63): 3, 2**63 - 1: 3, -1: 6})
+    assert result.num_rows == len(expected)
+    assert dict(zip(result["k"].to_pylist(), result["total"].to_pylist())) == expected
