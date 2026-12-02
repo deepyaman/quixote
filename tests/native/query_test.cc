@@ -1852,6 +1852,12 @@ void BoundedProfileSpans() {
       ProfileScope outer(op);
       ProfileScope read(op, "scan", ProfilePhase::Read);
       read.bytes = 64;
+      // Cross a tick of both clocks inside the read. The outer scope charges its CPU.
+      const auto wall_start = profiler.Now();
+      const auto cpu_start = QueryProfiler::ThreadCpu();
+      for (int i = 0; i < 256; ++i) {
+        if (profiler.Now() > wall_start && QueryProfiler::ThreadCpu() > cpu_start) break;
+      }
     }
     CHECK(op->op.io_reads == 1 && op->op.io_bytes == 64 && op->op.io_ns > 0);
     CHECK(op->op.cpu_ns > 0 && op->op.wall_ns >= op->op.io_ns);
