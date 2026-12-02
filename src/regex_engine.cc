@@ -139,7 +139,8 @@ class Compiler {
   }
   int TakeRune() {
     auto [c, n] = Decode(s_, 0);
-    if (c == end_rune || c < 0) Invalid("expected a UTF-8 character");
+    if (c == end_rune) Invalid("unexpected end of pattern");
+    if (c < 0) Invalid("invalid UTF-8 character");
     s_.remove_prefix(n);
     return c;
   }
@@ -275,7 +276,7 @@ class Compiler {
     if (Eat('$')) return Add({Kind::End, flags.multiline, 0, 0, false, true});
     if (Eat('.')) return Symbol(flags.dotall ? Ranges{{0,end_rune-1}} : Ranges{{0,9},{11,end_rune-1}});
     if (Eat('[')) return CharacterClass(flags.fold);
-    if (std::string_view("*+?{").find(s_.front()) != missing) Invalid("repetition requires an atom");
+    if (std::string_view("*+?{").find(s_.front()) != missing) Invalid("nothing to repeat");
     int c;
     auto set = ClassAtom(flags.fold, c);
     if (c >= 0 && flags.fold) Fold(set);
@@ -283,7 +284,7 @@ class Compiler {
   }
   int Emit(Code op, int out, int arg = 0) {
     auto& code = program_.code;
-    if (code.size() == max_program) Invalid("compiled pattern exceeds 4096 instructions");
+    if (code.size() == max_program) Invalid("pattern is too complex to compile. Try a shorter pattern or smaller repeat counts");
     code.push_back({op, out, arg});
     return static_cast<int>(code.size()-1);
   }
@@ -292,7 +293,7 @@ class Compiler {
   }
   int Compile(int id, int next) {
     // Also charge visits that emit nothing, e.g. nested counted empty groups.
-    if (++visits_ > 8*max_program) Invalid("repeat expansion is too large");
+    if (++visits_ > 8*max_program) Invalid("repeat counts make the pattern too large");
     const auto& n = nodes_[id];
     switch (n.kind) {
       case Kind::Symbol: return Emit(Code::Consume, next, n.arg);
@@ -337,7 +338,8 @@ class Compiler {
       if (++i == text.size()) Invalid("trailing backslash in replacement");
       char c = text[i];
       if (c == '\\') { literal += c; continue; }
-      if (!Digit(c) || c-'0' > groups_) Invalid("invalid replacement capture reference");
+      if (!Digit(c)) Invalid("in a replacement, follow a backslash with a digit or another backslash");
+      if (c-'0' > groups_) Invalid("replacement refers to a group that does not exist");
       if (!literal.empty()) { pieces.push_back({-1, std::move(literal)}); literal.clear(); }
       pieces.push_back({c-'0', {}});
     }
