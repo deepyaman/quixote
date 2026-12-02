@@ -284,7 +284,7 @@ class Compiler {
   }
   int Emit(Code op, int out, int arg = 0) {
     auto& code = program_.code;
-    if (code.size() == max_program) Invalid("pattern is too complex to compile. Try a shorter pattern or smaller repeat counts");
+    if (code.size() == max_program) Invalid("pattern is too complex. Try a shorter pattern or smaller repeat counts");
     code.push_back({op, out, arg});
     return static_cast<int>(code.size()-1);
   }
@@ -328,7 +328,7 @@ class Compiler {
         return next;
       }
     }
-    Invalid("unknown instruction");
+    Invalid("could not process this pattern");
   }
   void Rewrite(std::string_view text) {
     auto& pieces = program_.rewrite;
@@ -459,7 +459,7 @@ void RegexMatcher::IndexSuffixes(std::string_view text) {
   const auto size = seen_.size(), words = (size+63)/64;
   const auto blocks = text.size()/stride;
   if (blocks > checkpoints_.max_size()/words)
-    throw EngineError(ErrorCode::ResourceLimit, "regex suffix index exceeds addressable memory");
+    throw EngineError(ErrorCode::ResourceLimit, "Regular expression exceeds supported memory limits");
   checkpoints_.assign(blocks*words, 0);
   std::pmr::vector<uint8_t> here(size, 0, resource_), after(size, 0, resource_);
   std::pmr::vector<int> stack(resource_);
