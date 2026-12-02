@@ -12,7 +12,7 @@ namespace quixote::detail {
 class RuntimeFilter {
  public:
   RuntimeFilter(int64_t low, int64_t high, size_t rows, size_t max_bytes,
-                std::pmr::memory_resource*, bool ordered_probe = false);
+                std::pmr::memory_resource*, bool prefer_exact = false);
   // Ordered probe samples size a streaming build's approximate map.
   // Keys outside the sample can still be inserted and found.
   RuntimeFilter(std::span<const int64_t> probe_sample, size_t rows, size_t max_bytes,
@@ -35,6 +35,7 @@ class RuntimeFilter {
     return dense_ && other.dense_ && low == other.low && high == other.high && words_ == other.words_;
   }
   bool dense() const { return dense_; }
+  uint64_t distinct_keys() const { return distinct_; }  // Exact bitmap builds only.
   bool bitmap() const { return dense_ || folded_; }
   unsigned fold_shift() const { return fold_shift_; }
   // Low six bits of the golden-ratio multiplier. Successive segments test
@@ -45,7 +46,7 @@ class RuntimeFilter {
   std::span<const uint64_t> words() const { return words_; }
  private:
   RuntimeFilter(int64_t, int64_t, size_t rows, size_t max_bytes, std::pmr::memory_resource*,
-                bool ordered_probe, std::span<const int64_t> probe_sample);
+                bool prefer_exact, std::span<const int64_t> probe_sample);
   std::pmr::vector<uint64_t> words_;
   std::pmr::vector<int64_t> pruning_keys_;
   uint64_t distinct_ = 0;

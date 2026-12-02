@@ -150,6 +150,26 @@ def test_exported_stream_publishes_profile(consume):
 
 
 if os.environ.get("QUIXOTE_TEST_PARQUET"):
+    @pytest.mark.parametrize("duplicate", [False, True])
+    def test_sparse_inner_join_projects_probe_columns(tmp_path, duplicate):
+        import pyarrow.parquet as pq
+
+        path = tmp_path / "probe.parquet"
+        high = (1 << 20) - 1
+        probe = pa.table({"k": [0, 1 << 18, 11, high, None, 0], "payload": [1, 2, None, 4, 5, 6]})
+        pq.write_table(probe, path, write_statistics=False)
+        build_keys = [high, *range(11, 8 * 8191, 8), 0, None]
+        if duplicate:
+            build_keys.append(0)
+        with qe.Runtime(cpu_threads=2) as rt, qe.Session(rt) as session:
+            build = session.from_arrow(pa.table({"id": build_keys}))
+            joined = session.scan_parquet(path).join(build, left_on="k", right_on="id")
+            result = joined.select(qe.col("payload").alias("v")).collect(profile=True)
+            assert pa.table(result)["v"].to_pylist() == ([1, 1, None, 4, 6, 6] if duplicate else [1, None, 4, 6])
+            if not duplicate:
+                scan = next(op for op in result.profile.operators if op["name"] == "ParquetScan")
+                assert scan["rows_out"] == 4
+
     @pytest.mark.parametrize("statistics", [True, False])
     def test_sparse_join_keys_prune_interior_groups(tmp_path, statistics):
         import pyarrow.parquet as pq

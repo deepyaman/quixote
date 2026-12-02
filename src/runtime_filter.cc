@@ -9,22 +9,22 @@
 
 namespace quixote::detail {
 RuntimeFilter::RuntimeFilter(int64_t lo, int64_t hi, size_t rows, size_t max_bytes,
-    std::pmr::memory_resource* resource, bool ordered_probe)
-    : RuntimeFilter(lo, hi, rows, max_bytes, resource, ordered_probe, {}) {}
+    std::pmr::memory_resource* resource, bool prefer_exact)
+    : RuntimeFilter(lo, hi, rows, max_bytes, resource, prefer_exact, {}) {}
 
 RuntimeFilter::RuntimeFilter(std::span<const int64_t> sample, size_t rows, size_t max_bytes,
     std::pmr::memory_resource* resource)
     : RuntimeFilter(INT64_MIN, INT64_MAX, rows, max_bytes, resource, false, sample) {}
 
 RuntimeFilter::RuntimeFilter(int64_t lo, int64_t hi, size_t rows, size_t max_bytes,
-    std::pmr::memory_resource* resource, bool ordered_probe, std::span<const int64_t> sample)
+    std::pmr::memory_resource* resource, bool prefer_exact, std::span<const int64_t> sample)
     : low(lo), high(hi), words_(resource), pruning_keys_(resource) {
   const auto cap = std::bit_floor(max_bytes / sizeof(uint64_t));
   if (empty() || !cap) return;
   const uint64_t distance = uint64_t(high) - uint64_t(low);
   const uint64_t required = distance / 64 + 1;
   // Small exact maps fit in L1. Avoid a large sparse map for a few keys.
-  dense_ = required <= cap && (ordered_probe || required <= 4096 || required <= rows / 2 + 1);
+  dense_ = required <= cap && (prefer_exact || required <= 4096 || required <= rows / 2 + 1);
   // Fold up to four segments of the estimated range onto one map. A scan
   // over ordered keys can walk a larger map with sequential word accesses.
   const auto span = sample.empty() ? distance : uint64_t(sample.back()) - uint64_t(sample.front());
