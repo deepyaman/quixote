@@ -6,8 +6,6 @@ from pathlib import Path
 import subprocess
 import sys
 
-import pyarrow as pa
-import pyarrow.parquet as pq
 import pytest
 
 
@@ -19,7 +17,16 @@ def run(*args, check=True):
                           capture_output=True, check=check)
 
 
-def test_custom_query_and_compare(tmp_path):
+@pytest.fixture
+def capture_modules():
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    pytest.importorskip("quixote")
+    return pa, pq
+
+
+@pytest.mark.usefixtures("capture_modules")
+def test_custom_script(tmp_path):
     script = tmp_path / "query.py"
     script.write_text("import pyarrow as pa\ndef query(session):\n"
                       "    return session.from_arrow(pa.table({'value': range(9)}))\n")
@@ -35,22 +42,34 @@ def test_custom_query_and_compare(tmp_path):
     assert meta["cpu_sampling"] is None
     assert json.loads((out / "otel.json").read_text())["resourceSpans"]
     assert json.loads((out / "trace.json").read_text())["traceEvents"]
-    new = tmp_path / "head"
-    new.mkdir()
-    op = profile["operators"][0]
-    op["cpu_ns"] *= 2
-    op["rows_out"] += 7
-    op["io_bytes"] += 2**20
-    (new / "profile.json").write_text(json.dumps(profile))
-    for fmt in ("text", "markdown"):
-        diff = run("--compare", out, new, "--format", fmt).stdout
-        assert "StreamScan" in diff and "+100.0%" in diff and "+7" in diff
-        assert ("|" in diff) == (fmt == "markdown")
     assert run("--script", script, "--out", out, check=False).returncode
     assert json.loads((out / "metadata.json").read_text()) == meta
 
+    script.write_text("value = 1\n")
+    result = run("--script", script, "--out", tmp_path / "bad", check=False)
+    assert result.returncode and "query(session)" in result.stderr
 
-def test_parquet_golden_and_mismatch(tmp_path):
+
+def test_compare_saved_profiles(tmp_path):
+    scan = {
+        "id": 0, "name": "StreamScan", "detail": "", "parent_id": None,
+        "wall_ns": 3_000_000, "cpu_ns": 1_000_000, "rows_in": 32, "rows_out": 16,
+        "io_bytes": 0, "row_groups_pruned": 0, "pages_pruned": 0, "build_ns": 0,
+        "probe_ns": 0, "spill_bytes_written": 0, "spill_bytes_read": 0, "spill_ns": 0,
+        "peak_working_bytes": 128,
+    }
+    base, head = tmp_path / "base", tmp_path / "head"
+    for path, op in [(base, scan), (head, dict(scan, cpu_ns=2_000_000, rows_out=23, io_bytes=2**20))]:
+        path.mkdir()
+        (path / "profile.json").write_text(json.dumps({"operators": [op]}))
+    for fmt in ("text", "markdown"):
+        diff = run("--compare", base, head, "--format", fmt).stdout
+        assert "StreamScan" in diff and "+100.0%" in diff and "+7" in diff
+        assert ("|" in diff) == (fmt == "markdown")
+
+
+def test_parquet_golden_and_mismatch(tmp_path, capture_modules):
+    pa, pq = capture_modules
     tables = tmp_path / "tables"
     tables.mkdir()
     pq.write_table(pa.table({
@@ -93,13 +112,6 @@ def test_rejects_nonpositive_resource_limit(tmp_path, option):
     result = run("--query", "Q06", option, "0", "--out", tmp_path / "out", check=False)
     assert result.returncode != 0
     assert result.stderr.strip() == "profile: thread counts and memory limit must be positive"
-
-
-def test_custom_script_contract(tmp_path):
-    script = tmp_path / "bad.py"
-    script.write_text("value = 1\n")
-    result = run("--script", script, "--out", tmp_path / "out", check=False)
-    assert result.returncode and "query(session)" in result.stderr
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux profiler lookup")
