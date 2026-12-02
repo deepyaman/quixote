@@ -1080,3 +1080,23 @@ def test_mixed_build_payloads_with_a_single_null(null_index):
         result = pa.table(q.select("v", "flag").collect())
     assert result.to_pydict() == {"v": [10 * k if k < 2 else None for k in keys],
                                   "flag": [k == 0 if k < 2 else None for k in keys]}
+
+
+@pytest.mark.parametrize("limit", ["32 MiB", "512 MiB"])
+def test_sparse_integer_join_preserves_duplicate_payloads(tmp_path, limit):
+    import os
+    if not os.environ.get("QUIXOTE_TEST_PARQUET"):
+        pytest.skip("requires Parquet")
+    import pyarrow.parquet as pq
+
+    n = 65536
+    low = 2**63 - 8 * n
+    path = tmp_path / "probe.parquet"
+    pq.write_table(pa.table({"k": [low + 8, None, low + 9, low, -(2**63), low + 8]}), path)
+    build = pa.table({"id": [low + 8 * i for i in range(n)] + [None, low + 8],
+                      "v": list(range(n)) + [-1, -2]})
+    with make_runtime(cpu_threads=2, memory_limit="512 MiB") as rt, qe.Session(rt, query_memory_limit=limit) as session:
+        query = session.scan_parquet(path).join(session.from_arrow(build), left_on="k", right_on="id")
+        result = pa.table(query.select("v").collect())
+        assert rt.stats()["working_live_bytes"] == 0
+    assert result["v"].to_pylist() == [1, -2, 0, 1, -2]

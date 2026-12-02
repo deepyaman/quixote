@@ -388,11 +388,20 @@ class IntegerIndex {
       }
       if (consecutive_) return 0;
     }
-    // At most eight bytes of slot storage per staged key, comparable to
-    // the chains alone in the partitioned index. Compute the span in 128 bits.
-    if (!paired_ && span <= Int128(first_.size()) * 2) {
-      slots_.resize(static_cast<size_t>(span), missing);
-      return 1;
+    // Dense ranges need at most eight slot bytes per staged key. A large
+    // filtered scan can also use direct payload lookup across moderate gaps.
+    // Bound that wider array to a small share of the query's working budget.
+    const bool dense = span <= Int128(first_.size()) * 2;
+    const bool wider = filters && !membership_ && first_.size() >= 65536 &&
+        span <= Int128(first_.size()) * 16 && span * sizeof(uint32_t) <= query.budget()->state()->limit / 128;
+    if (!paired_ && (dense || wider)) {
+      try {
+        slots_.resize(static_cast<size_t>(span), missing);
+        return 1;
+      } catch (const EngineError& error) {
+        if (dense || error.code() != ErrorCode::ResourceLimit) throw;
+        // Other build stages can already hold the optional slot allowance.
+      }
     }
     // When a composite build has short runs of the leading key, a slot can
     // point directly into the two staged key arrays. Bound both the slot

@@ -181,6 +181,30 @@ void FusedDecimalProfile() {
   CHECK(aggregate.wall_ns && aggregate.cpu_ns);
 }
 
+void SparseIntegerJoinPayloads() {
+  char directory[] = "quixote-sparse-join-XXXXXX";
+  CHECK(mkdtemp(directory));
+  struct Cleanup { const char* path; ~Cleanup() { std::filesystem::remove_all(path); } } cleanup{directory};
+  const auto path = (std::filesystem::path(directory) / "probe.parquet").string();
+  const Schema probe{{{"k", Type::Int64, true, {}}}, {}};
+  const Schema build{{{"id", Type::Int64, true, {}}, {"v", Type::Int64, false, {}}}, {}};
+  constexpr int64_t low = INT64_MIN + 64;
+  constexpr int n = 65536;
+  std::vector<Cell> keys, payload;
+  for (int i = 0; i < n; ++i) {
+    keys.push_back(low + 8 * i);
+    payload.push_back(i);
+  }
+  auto runtime = MakeTestRuntime({2, 1, 512 << 20});
+  Session session(runtime, 512 << 20);
+  WriteParquet(session.FromTable(Table::FromBatches(probe, {FixtureBatch(probe,
+      {{low + 8, low + 9, {}, low, INT64_MAX, low + 8 * (n - 1), low + 8}})})), path);
+  auto dimension = session.FromTable(Table::FromBatches(build, {FixtureBatch(build, {keys, payload}),
+      FixtureBatch(build, {{{}, low + 8}, {-1, -2}}, 3)}));
+  auto result = ScanParquet(session, path).Join(dimension, {"k"}, {"id"}, JoinType::Inner).Collect();
+  CHECK(Values(result, 2) == (std::vector<Cell>{1, -2, 0, n - 1, 1, -2}));
+}
+
 void IndexedPageReads() {
   namespace format = parquet_format;
   namespace thrift = quixote_thrift::thrift;
@@ -752,6 +776,7 @@ int main(int argc, char** argv) {
   }
   DictionaryPayloadFilterProfile(root / "arrow-required-dictionary-payload.parquet");
   FusedDecimalProfile();
+  SparseIntegerJoinPayloads();
   IndexedPageReads();
   FilteredReadPairs();
   SplitPageLengths();
