@@ -388,21 +388,13 @@ class IntegerIndex {
       }
       if (consecutive_) return 0;
     }
-    // Dense ranges need at most eight slot bytes per staged key. A large
-    // filtered scan can also use direct payload lookup across moderate gaps.
-    // Bound that wider array to a small share of the query's working budget.
-    const bool dense = span <= Int128(first_.size()) * 2;
-    const bool wider = filters && !membership_ && first_.size() >= 65536 &&
-        span <= Int128(first_.size()) * 16 && span * sizeof(uint32_t) <= query.budget()->state()->limit / 128;
-    if (!paired_ && (dense || wider)) {
-      try {
-        slots_.resize(static_cast<size_t>(span), missing);
-        return 1;
-      } catch (const EngineError& error) {
-        if (dense || error.code() != ErrorCode::ResourceLimit) throw;
-        // Other build stages can already hold the optional slot allowance.
-      }
+    // A dense range needs at most eight bytes of slots per staged key.
+    if (!paired_ && span <= Int128(first_.size()) * 2) {
+      slots_.resize(static_cast<size_t>(span), missing);
+      return 1;
     }
+    if (!paired_ && !membership_ && filters && first_.size() >= 65536 &&
+        span <= Int128(first_.size()) * 16 && TryWideSlots(span, query)) return 1;
     // When a composite build has short runs of the leading key, a slot can
     // point directly into the two staged key arrays. Bound both the slot
     // space and the work needed to check the trailing key.
@@ -615,6 +607,22 @@ class IntegerIndex {
     return missing;
   }
 
+  bool TryWideSlots(Int128 span, QueryState& query) {
+    const auto& state = *query.budget()->state();
+    {
+      std::lock_guard lock(state.ledger->mutex);
+      if (span * sizeof(uint32_t) > std::min(state.limit / 128, (state.reservation - state.used) / 16))
+        return false;
+    }
+    // Another stage can use the reservation between the check and allocation.
+    try {
+      slots_.resize(static_cast<size_t>(span), missing);
+      return true;
+    } catch (const EngineError& error) {
+      if (error.code() != ErrorCode::ResourceLimit) throw;
+      return false;
+    }
+  }
   uint32_t Payload(size_t i) const { return payload_.empty() ? static_cast<uint32_t>(i) : payload_[i]; }
 
   static void Load(const Batch& batch, const std::vector<std::size_t>& keys, uint32_t start,
