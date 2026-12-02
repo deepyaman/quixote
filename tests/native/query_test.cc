@@ -10,9 +10,11 @@
 #include <locale>
 #include <future>
 #include <thread>
+#include <unordered_set>
 #include <unistd.h>
 
 #include "array_fixture.h"
+#include "controlled_source.h"
 #include "decimal.h"
 #include "grouping.h"
 #include "quixote/error.h"
@@ -1136,6 +1138,91 @@ void BooleanLogicAndCheckedErrors() {
   CHECK(Values(masked, 1) == std::vector<Cell>(9, 1));
 }
 
+void StringFlushWriters() {
+  using namespace quixote::detail;
+  char directory[] = "/tmp/quixote-string-flush-XXXXXX";
+  CHECK(mkdtemp(directory));
+  const auto path = std::filesystem::canonical(directory);
+  constexpr size_t limit = 256 << 20;
+  const Schema schema{{{"k", Type::Utf8, false}}};
+  auto storage = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), limit);
+  for (bool oversized : {false, true}) {
+    std::vector<std::string> keys;
+    std::vector<Batch> batches;
+    for (size_t i = 0; i < 96; ++i) {
+      // One row per morsel keeps every bounded key below the 1 MiB allowance.
+      auto& key = keys.emplace_back((oversized && i == 4) ? 1 << 20 : 64 << 10, 'k');
+      key += std::to_string(i);
+      auto col = MakeStrings(storage, 1, [&](size_t) -> StringValue { return key; });
+      batches.push_back(MakeBatch(storage, schema, 1, {&col, 1}));
+    }
+    auto repeated = batches;
+    repeated.insert(repeated.end(), batches.begin(), batches.end());
+    auto input = std::make_shared<Input>(Table::FromBatches(schema, std::move(repeated)));
+    auto plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()}));
+    auto output = std::make_shared<OutputState>();
+    auto invoke = MakePipeline(input, plan, output, true, 2, limit).invoke;
+    static Executor* cpu;
+    auto runtime = RuntimeAccess::Make({2, 2, limit + (1 << 20), path}, [](size_t n) {
+      auto pool = MakeTestExecutor(n);
+      cpu = pool.get();
+      return pool;
+    });
+    Session session(runtime, limit);
+    std::array<ControlledCall, 2> io;
+    auto blocker = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
+      if (io[index].entered.try_wait()) return InvokeResult::Finished;
+      state.StartIO(index, [&, index] { io[index](); });
+      return InvokeResult::Ready;
+    }, 1 << 20, {}, 2);
+    for (auto& call : io) call.entered.wait();
+
+    // Untouched upstream buffers put the two nonempty group tables under
+    // pressure without filling the query's 256 MiB of physical memory.
+    std::array<MutableBuffer, 2> upstream;
+    std::latch seeded(2);
+    auto query = RuntimeAccess::Start(session, [&, body = std::move(invoke), first = true]
+        (QueryState& state, size_t index) mutable {
+      if (!first && !seeded.try_wait()) return InvokeResult::Waiting;
+      const auto result = body(state, index);
+      if (first) {
+        first = false;
+        upstream[index] = MutableBuffer::Allocate(state.budget(), 120 << 20);
+        seeded.count_down();
+        if (seeded.try_wait()) state.Wake();
+      }
+      std::lock_guard lock(output->mutex);
+      return output->table ? InvokeResult::Finished : result;
+    }, {}, {}, 2);
+    // Table input does no I/O. With both disk workers held, the first pending
+    // requests can only be writes. Both frames must be ready for bounded keys.
+    cpu->Drain();
+    const bool first_writer = !query->IsTerminal() && query->HasOutstandingIO(0);
+    const bool second_writer = !query->IsTerminal() && query->HasOutstandingIO(1);
+    upstream = {};
+    for (auto& call : io) call.release.count_down();
+    blocker->Wait();
+    query->Wait();
+    CHECK(first_writer);
+    CHECK(second_writer == !oversized);
+    CHECK(output->table && output->table->num_rows() == keys.size());
+    std::unordered_set<std::string_view> expected(keys.begin(), keys.end());
+    for (const auto& batch : output->table->batches()) {
+      for (uint64_t i = 0; i < batch.num_rows(); ++i)
+        CHECK(expected.erase(StringAt(Columns(batch)[0], i).value()) == 1);
+    }
+    CHECK(expected.empty());
+    for (auto count : Values(*output->table, 1)) CHECK(count == 2);
+    output->table.reset();
+    const auto stats = runtime->stats();
+    CHECK(stats.total_spilled_bytes > 0 && stats.peak_working_bytes <= limit);
+    CHECK(stats.working_live_bytes == 0 && stats.active_reserved_bytes == 0 && stats.spilled_bytes == 0);
+    CHECK(stats.held_bytes == 0);
+    CHECK(std::filesystem::is_empty(path));
+  }
+  CHECK(std::filesystem::remove(path));
+}
+
 void AggregateStages() {
   const Schema schema{{{"key", Type::Int64, true, {}}, {"value", Type::Int64, true, {}}}, {}};
   auto runtime = MakeTestRuntime({1, 1, 16 << 20}); Session session(runtime, 8 << 20);
@@ -1885,6 +1972,7 @@ int main() {
     SubtractionAndInequality();
     BooleanLogicAndCheckedErrors();
     AggregateStages();
+    StringFlushWriters();
     OrderedLimits();
     LimitDrainsAcceptedSourceIO(0);
     LimitDrainsAcceptedSourceIO(1);
