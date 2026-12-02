@@ -125,6 +125,30 @@ void LargeIntegerGroupsWithNulls() {
   CHECK(SortedRows(input.GroupBy({Col("k")}, {Col("v").Sum()}).Collect()) == expected);
 }
 
+void GroupJoinedLabelsAndDecimalPartials() {
+  const Schema facts{{{"key", Type::Int64, false, {}}, {"origin", Type::Boolean, true, {}},
+                      {"amount", Type::Decimal128(12, 2), false, {}}}, {}};
+  const Schema dimension{{{"id", Type::Int64, false, {}}, {"destination", Type::Boolean, false, {}}}, {}};
+  auto runtime = MakeTestRuntime({2, 1, 16 << 20});
+  Session session(runtime, 8 << 20);
+  auto movements = session.FromTable(Table::FromBatches(facts, {FixtureBatch(facts,
+      {{7, 9, 8, 7, 8, 99}, {0, 0, 1, 1, {}, 1}, {125, -25, 75, 50, -5, 999}}, 7, true)}));
+  auto places = session.FromTable(Table::FromBatches(dimension, {
+      FixtureBatch(dimension, {{7, 8}, {1, 0}}, 3), FixtureBatch(dimension, {{9}, {1}}, 9)}));
+
+  auto crossing = movements.Join(places, {"key"}, {"id"}, JoinType::Inner)
+      .Filter(Col("origin").NotEqual(Col("destination")))
+      .GroupBy({Col("destination")}, {Col("amount").Sum()}).Collect();
+  CHECK(SortedRows(crossing) == (Rows{{0, 75}, {1, 100}}));
+
+  auto partials = movements.GroupBy({Col("key")}, {Col("amount").Sum().Alias("subtotal")});
+  auto totals = partials.Join(places, {"key"}, {"id"}, JoinType::Inner)
+      .GroupBy({IfElse(Col("destination"), LitUtf8("east"), LitUtf8("west")).Alias("label")},
+               {Col("subtotal").Sum().Alias("total")})
+      .Select({Col("label").Equal(LitUtf8("east")).Alias("east"), Col("total")}).Collect();
+  CHECK(SortedRows(totals) == (Rows{{0, 70}, {1, 150}}));
+}
+
 void SingleKeyGroupingFitsSmallBudget() {
   const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
   std::vector<Cell> keys(32768, 7);
@@ -687,6 +711,7 @@ int main() {
     DecimalGroupPartials<int32_t>();
     DecimalGroupPartials<int64_t>();
     NullableTuplesAndExpressions(); NullEmptyOverflowAndBinding();
+    GroupJoinedLabelsAndDecimalPartials();
     FilteredMinibatchTail(); SingleKeyGroupingFitsSmallBudget();
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
     DenseDistinctAcrossWideBatches();
