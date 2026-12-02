@@ -1,8 +1,51 @@
 # Development status
 
-Updated 2026-12-01. Development uses feature branches and PRs against `main`.
+Updated 2026-12-02. Development uses feature branches and PRs against `main`.
 Frozen source/binary manifests identify tested revisions. The
 [development goal](development-goal.md) remains active as `quixote#hmn6`.
+
+## SF 100 nation joins and supplier grouping
+
+Q07 now classifies the two nation rows before joining suppliers and customers.
+It carries the direction as a Boolean and restores both names after grouping.
+A large single-key integer join can use a direct lookup array across gaps
+when it fits within 1/128 of the query limit and 1/16 of the remaining
+reservation. The SF 100 supplier and customer joins used this path. The
+orders-to-customers join fell from 1.50 to 0.39 CPU seconds.
+Q07 peak working memory fell from 485 to 365 MiB.
+
+Q09 groups profit by supplier nation key and year before joining nation names.
+A second sum preserves the result for distinct keys with the same name.
+The partsupp and order joins fell from 5.82 and 1.88 CPU seconds to 4.33 and
+1.19. Q15 scans lineitem once. Its date range excluded just one of 9,149 row
+groups. Prefetching large integer group keys and comparing a single key
+directly reduced supplier grouping from 4.59 to 4.28 CPU seconds.
+
+Three alternating SF 100 pairs compared `5b30afa` with `13df592` at
+eight CPU and eight I/O threads and an 8 GiB query limit. Times are wall
+seconds. Percentages are medians of changes within each pair.
+
+| Query | Linux base | Linux head | Paired change | M4 base | M4 head | Paired change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q07 | 3.192 | 3.097 | -3.3% | 3.109 | 2.863 | -7.9% |
+| Q09 | 6.293 | 5.773 | -9.5% | 5.324 | 4.788 | -10.1% |
+| Q15 | 2.235 | 2.166 | -3.0% | 2.100 | 2.061 | -1.9% |
+
+The standard eight-thread scoreboards won 132/132 comparisons against each
+host's recorded DuckDB 2.0.1 medians across SF 1, SF 10 and SF 100.
+Linux went from 56.12 to 53.82 s at SF 100.
+Apple M4 went from 49.31 to 47.36 s. Each total adds all 22 query medians.
+
+Each build matched 110/110 goldens in five paired blocks at each smaller
+scale on each host. The paired changes in full-suite wall time were
++0.36% and -3.22% on Linux at SF 1 and SF 10, and
+-0.81% and -1.09% on M4. At SF 100 each build matched 66/66 goldens
+per host and all six additional 2 GiB checks on Linux.
+
+Q07's scoreboard median fell from 4.010 to 3.567 s on Linux and from
+3.189 to 2.870 s on M4. The paired reductions of 3.3% and 7.9% fell
+short of the 10% target. M4 Q15 took 2.200 s on the scoreboard, up
+from 2.176 s, despite its 1.9% improvement in the alternating pairs.
 
 ## Profiling overhead and SF 100 bottlenecks
 
