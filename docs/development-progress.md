@@ -72,6 +72,25 @@ caller in every configuration. The two lineitem scans in Q17 together used
 skipped a page. At 2 GiB, Q21 wrote 1,786 MiB and took 37.91 s, up from
 9.10 s at 8 GiB. Key interning led its Quixote self samples at both limits.
 
+### SF 100 spilled grouping and date extraction
+
+Three alternating Linux blocks compared `2e36fd8` with `0822692` at eight
+CPU and eight I/O threads. The unprofiled median for Q21 at 2 GiB fell from
+27.63 s to 15.15 s. Group workers now reduce independent disk partitions.
+In separate counter profiles, worker CPU per second of wall time rose from
+2.58 to 4.83. Both builds spilled 1,786 MiB. Peak working memory rose from
+1,046 to 1,083 MiB. At 8 GiB, Q21 fell from 8.12 s to 6.57 s.
+
+Q09 at 8 GiB fell from 7.53 s to 7.03 s, and at 2 GiB from 11.48 s to
+11.41 s. Neither candidate Q09 profile had a separate `GregorianDate`
+sample. Year extraction agreed with DuckDB for every date from 1600 through
+2400. The 8 GiB Q18 grouping control fell from 1.71 s to 1.60 s.
+
+All 110 results per build and scale matched DuckDB in the five-block,
+22-query checks. The paired wall totals rose 1.33% at SF 1 and 2.09% at
+SF 10. An eight-block repeat with fixed CPU placement gave −0.76% and
++0.92%, respectively. The zero-regression gate remains open.
+
 ## Earlier qualification
 
 **Opt-in query profiles on Linux x86-64.** C++ and Python report operator
