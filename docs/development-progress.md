@@ -20,6 +20,9 @@ In a 32,768-row masked projection, the filter’s allocation saw a 5,913-byte
 working peak. The projection’s peak reached 137,129 bytes while producing
 16,384 results. A required Int64 Parquet predicate also reports filter time
 when dictionary payloads require a separate selection or no rows survive.
+For a plain decimal sum of squares filtered on Int64, the filter selected
+4,096 of 8,192 rows. The query held 177,011 working bytes when the filter
+allocated its selection buffer.
 
 Five alternating TPC-H blocks on `11c7691` at eight CPU threads and two I/O
 threads matched all 110 DuckDB results per mode at each scale. The table gives

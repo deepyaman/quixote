@@ -1635,7 +1635,7 @@ class GraceJoin {
     std::span<const Pair> pairs = p.candidates;
     if (plan_.filter) {
       auto batch = chunk_->Gather(budget_, *r_, plan_.combined, *p.left, pairs);
-      auto selected = SelectRows(p.scratch, *plan_.filter, Columns(batch), 0, pairs.size(), p.selection);
+      auto selected = SelectRows(p.scratch, *plan_.filter, Columns(batch), 0, pairs.size(), p.selection, nullptr);
       p.result.clear();
       for (auto i : selected) p.result.push_back(pairs[i]);
       pairs = p.result;
@@ -1945,7 +1945,7 @@ class JoinState {
     std::span<const uint32_t> selected;
     if (!candidates.empty()) {
       auto batch = store_->Gather(budget_, *resource_, plan_.combined, *p.left, candidates);
-      selected = SelectRows(p.scratch, *plan_.filter, Columns(batch), 0, candidates.size(), p.selection);
+      selected = SelectRows(p.scratch, *plan_.filter, Columns(batch), 0, candidates.size(), p.selection, nullptr);
     }
     std::size_t i = 0, selected_at = 0;
     for (auto lane = first; lane < p.count && lane <= p.lane; ++lane) {

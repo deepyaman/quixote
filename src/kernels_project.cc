@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "kernels_visit.h"
 #include "kernels_output.h"
+#include "profile.h"
 #include "range_selection.h"
 
 namespace quixote::detail {
 std::span<const uint32_t> SelectRows(KernelScratch& scratch, const BoundPlan& plan,
     std::span<const Column> input,
     uint64_t begin, uint64_t count, std::pmr::vector<uint32_t>& selection,
-    std::optional<SelectedPrefix> prefix) {
+    ProfileSlot* filter, std::optional<SelectedPrefix> prefix) {
   if (plan.predicates.empty() || count == 0) return {};
+  ProfileScope filter_scope(filter);
   if (selection.size() < count) {
     // Discard old indices and reserve directly; growth must not double scratch capacity.
     selection.clear();

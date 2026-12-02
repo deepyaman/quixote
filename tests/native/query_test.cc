@@ -554,7 +554,7 @@ void NullableSelectionTails() {
         for (std::size_t p = 0; p < plans.size(); ++p) {
           KernelScratch scratch(std::pmr::get_default_resource());
           std::pmr::vector<uint32_t> selection;
-          const auto actual = SelectRows(scratch, plans[p], Columns(batch), begin, count, selection);
+          const auto actual = SelectRows(scratch, plans[p], Columns(batch), begin, count, selection, nullptr);
           std::vector<uint32_t> expected;
           for (auto row : matches[p])
             if (row >= begin && row < begin + count) expected.push_back(row - begin);

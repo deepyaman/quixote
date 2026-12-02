@@ -957,10 +957,9 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
     context.fused = first_match.has_value();
     context.matches = {};
     if (!context.fused) {
-      ProfileScope filter(work.filter_profile);
       const auto matches = prefix && prefix->predicates == work.filter_plan->predicates.size()
           ? prefix->rows : SelectRows(*work.scratch, *work.filter_plan, context.filters, 0, count,
-                                      *work.selection, prefix).size();
+                                      *work.selection, work.filter_profile, prefix).size();
       context.matches = std::span(*work.selection).first(matches);
     }
     context.filter_rows = count;
@@ -1008,8 +1007,8 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
       return {ScanStatus::Ready, context.filters, count, ordinal};
     // Encoded payloads cost work per row. Hydrate just the survivors even
     // when the aggregate could consume a fully decoded pair of columns.
-    ProfileScope filter(work.filter_profile);
-    auto survivors = SelectRows(*work.scratch, *work.filter_plan, context.filters, 0, count, *work.selection);
+    auto survivors = SelectRows(*work.scratch, *work.filter_plan, context.filters, 0, count,
+                                *work.selection, work.filter_profile);
     return {ScanStatus::Ready, context.filters, count, ordinal, survivors};
   }
   return {ScanStatus::Ready, context.filters, count, ordinal, selected};

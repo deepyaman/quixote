@@ -109,11 +109,8 @@ class FilteredCollect {
       if (masked_) {
         result = ProjectMasked(budget_, *plan_, columns, local.begin, count, local.masks, output_->filter_op);
       } else {
-        const auto selection = [&] {
-          ProfileScope filter(output_->filter_op);
-          return SelectRows(local.scratch, *plan_, columns,
-            local.begin, count, local.selection);
-        }();
+        const auto selection = SelectRows(local.scratch, *plan_, columns, local.begin, count,
+                                          local.selection, output_->filter_op);
         if (!selection.empty())
           result = Project(budget_, resource_.get(), local.scratch,
               *plan_, columns, local.begin, count, Selection{selection});

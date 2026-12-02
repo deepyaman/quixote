@@ -146,13 +146,14 @@ void FusedDecimalProfile() {
   CHECK(mkdtemp(dir));
   struct Cleanup { const char* dir; ~Cleanup() { std::filesystem::remove_all(dir); } } cleanup{dir};
   const auto path = (std::filesystem::path(dir) / "input.parquet").string();
-  const Schema schema{{{"p", Type::Date32, false, {}}, {"d", Type::Decimal128(12, 2), false, {}}}, {}};
+  const Schema schema{{{"day", Type::Date32, false, {}}, {"p", Type::Int64, false, {}},
+                       {"d", Type::Decimal128(12, 2), false, {}}}, {}};
   auto runtime = MakeTestRuntime({1, 1, 32 << 20});
   Session session(runtime, 16 << 20);
   WriteParquet(session.FromTable(Table::FromBatches(schema,
-      {FixtureBatch(schema, {{2, 0, 1}, {5, 7, 11}})})), path);
+      {FixtureBatch(schema, {{2, 0, 1}, {0, 3, 1}, {5, 7, 11}})})), path);
   auto input = ScanParquet(session, path);
-  auto result = input.Filter(Col("p").Less(Lit(std::chrono::sys_days{std::chrono::days{2}})))
+  auto result = input.Filter(Col("day").Less(Lit(std::chrono::sys_days{std::chrono::days{2}})))
       .Select({Col("d").Multiply(Col("d")).Sum()}).Collect({.profile = true});
   CHECK(Values(result) == (std::vector<Cell>{170}));
   auto profile = result.profile();
@@ -163,6 +164,21 @@ void FusedDecimalProfile() {
   CHECK(std::ranges::any_of(profile->spans, [&](const TraceSpan& span) {
     return span.operator_id == fused->id && span.name == "FilterAggregate.PartialSum" && span.rows == 2;
   }));
+
+  // The first row passes the scan's probe. Int64 predicates require a separate
+  // selection vector before the same plain decimal payload can be aggregated.
+  auto fallback = input.Filter(Col("p").Less(Lit(int64_t{2})))
+      .Select({Col("d").Multiply(Col("d")).Sum()}).Collect({.profile = true});
+  CHECK(Values(fallback) == (std::vector<Cell>{146}));
+  auto fallback_profile = fallback.profile();
+  CHECK(fallback_profile);
+  auto filter = std::ranges::find(fallback_profile->operators, "Filter", &OperatorProfile::name);
+  CHECK(filter != fallback_profile->operators.end() && filter->rows_in == 3 && filter->rows_out == 2);
+  CHECK(filter->wall_ns && filter->cpu_ns && filter->parent_id);
+  CHECK(filter->peak_working_bytes >= 3 * sizeof(uint32_t));
+  const auto& aggregate = fallback_profile->operators.at(*filter->parent_id);
+  CHECK(aggregate.name == "GroupBy" && aggregate.rows_in == 2 && aggregate.rows_out == 1);
+  CHECK(aggregate.wall_ns && aggregate.cpu_ns);
 }
 
 void IndexedPageReads() {

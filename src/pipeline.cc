@@ -763,13 +763,13 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
           columns = *borrowed;
           reduced = ReduceMasked(local, filters, columns, 0, count, reduction_rows);
           if (!reduced)
-            selection = SelectRows(local.scratch, *plan_, filters, 0, count, local.selection);
+            selection = SelectRows(local.scratch, *plan_, filters, 0, count, local.selection, output_->filter_op);
           borrowed_output = true;
         }
       }
       if (!reduced && !borrowed_output && (next.selection || !plan_->predicates.empty())) {
         const auto selected = next.selection ? *next.selection :
-            SelectRows(local.scratch, *plan_, columns, 0, count, local.selection);
+            SelectRows(local.scratch, *plan_, columns, 0, count, local.selection, output_->filter_op);
         const auto hydrated = [&] {
           ProfileScope scan(output_->scan_op);
           return scan_->Hydrate(index, count, selected);
@@ -823,8 +823,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       if (decimal_product_) reduced = ReduceDecimal(local, columns, begin, count, index, reduction_rows);
       else if (masked_reduction_) reduced = ReduceMasked(local, columns, columns, begin, count, reduction_rows);
       if (!reduced) {
-        ProfileScope filter(output_->filter_op);
-        const auto selected = SelectRows(local.scratch, *plan_, columns, begin, count, local.selection);
+        const auto selected = SelectRows(local.scratch, *plan_, columns, begin, count, local.selection,
+                                         output_->filter_op);
         if (!plan_->predicates.empty()) selection = selected;
       }
     }
@@ -919,6 +919,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   };
   std::span<const uint32_t> SelectPayload(std::span<const Column> columns, uint64_t count,
       Selection rows, std::pmr::vector<uint32_t>& output) const {
+    ProfileScope filter(output_->filter_op ? output_->filter_op : output_->scan_op);
     output.clear();
     const auto size = rows ? rows->size() : count;
     output.reserve(size);
