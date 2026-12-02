@@ -198,3 +198,17 @@ def test_invalid_cpu_recording_is_not_reported_as_complete(recording, filename, 
     path.write_text(path.read_text().replace(old, new))
     result = run_profile(recording)
     assert result.returncode != 0 and error in result.stderr
+
+
+def test_direct_tagged_frames_from_time_profiler(recording):
+    path = recording / "time-profile.xml"
+    path.write_text(path.read_text().replace("</node>", """
+      <row><process ref="p"/><thread-state ref="r"/><weight>4000000</weight><core ref="c"/>
+        <tagged-backtrace><frame ref="root"/></tagged-backtrace></row>
+    </node>"""))
+    result = run_profile(recording)
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["sampled_running_ms"] == 17
+    root = next(item for item in report["self"] if item["function"] == "Root")
+    assert root["sampled_ms"] == 4

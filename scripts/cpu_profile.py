@@ -59,7 +59,11 @@ def analyze(toc, samples, caller_image=None):
         cores[core] += weight
         stack = row["stack"]
         if stack.tag == "tagged-backtrace":
-            stack = table.resolve(stack.find("backtrace"))
+            nested = stack.find("backtrace")
+            if nested is not None:
+                stack = table.resolve(nested)
+            elif any(child.tag != "frame" for child in stack):
+                raise ValueError("unexpected tagged CPU stack contents")
         elif stack.tag not in ("backtrace", "sentinel"):
             raise ValueError(f"unexpected CPU stack: {stack.tag}")
         if stack.tag == "sentinel" or not len(stack):
