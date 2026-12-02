@@ -169,8 +169,8 @@ void ValidateColumn(const Field& field, uint64_t rows, const Column& column, boo
   switch (field.type.id()) {
     case TypeId::kStruct: case TypeId::kList: case TypeId::kLargeList: {
       bytes = 0;
-      if (!column.children || column.children->columns.size() != field.type.fields().size())
-        throw EngineError(ErrorCode::Invalid, "nested child count differs from schema");
+      if (!column.children || column.children->type != field.type)
+        throw EngineError(ErrorCode::Invalid, "nested children differ from schema");
       if (!field.type.is_list()) {
         if (end > column.children->length)
           throw EngineError(ErrorCode::Invalid, "struct child is shorter than parent");
@@ -188,8 +188,6 @@ void ValidateColumn(const Field& field, uint64_t rows, const Column& column, boo
         if (uint64_t(previous) > column.children->length)
           throw EngineError(ErrorCode::Invalid, "list offset exceeds child length");
       }
-      for (size_t i = 0; i < field.type.fields().size(); ++i)
-        ValidateColumn(field.type.fields()[i], column.children->length, column.children->columns[i], sink, false);
       break;
     }
     case TypeId::UInt64:
@@ -233,7 +231,29 @@ void ValidateColumn(const Field& field, uint64_t rows, const Column& column, boo
   }
   if (check_nulls) ValidateRequired(field, column, 0, rows);
 }
+
+std::shared_ptr<NestedColumns> AllocateChildren(const std::shared_ptr<QueryBudget>& budget,
+                                                const Type& type, uint64_t length) {
+  auto resource = std::make_shared<BudgetResource>(budget);
+  auto children = std::allocate_shared<NestedColumns>(ResourceAllocator<NestedColumns>(resource),
+                                                       resource, type, length);
+  children->columns.reserve(type.fields().size());
+  return children;
+}
 }  // namespace
+
+std::shared_ptr<const NestedColumns> NestedColumns::Make(const std::shared_ptr<QueryBudget>& budget,
+    const Type& type, uint64_t length, const std::function<Column(size_t)>& make_child) {
+  auto children = AllocateChildren(budget, type, length);
+  for (size_t i = 0; i < type.fields().size(); ++i) {
+    auto child = make_child(i);
+    // Required-field nullability depends on the parent bitmap and is checked
+    // on the visible range when the batch is built.
+    ValidateColumn(type.fields()[i], length, child, false, false);
+    children->columns.push_back(std::move(child));
+  }
+  return children;
+}
 
 struct BatchData {
   BatchData(const std::shared_ptr<QueryBudget>& budget, const Schema& schema,
@@ -384,7 +404,8 @@ Batch ImportBatch(const std::shared_ptr<QueryBudget>& budget, BudgetResource* sc
                        column.validity.ImportInto(budget->state()->ledger, owners), column.offset, 0,
                        column.offsets.ImportInto(budget->state()->ledger, owners), column.offset_width};
     if (column.children) {
-      auto children = NestedColumns::Make(budget, column.children->length);
+      // ImportInto rebinds the same immutable buffers to this ledger.
+      auto children = AllocateChildren(budget, column.children->type, column.children->length);
       for (const auto& c : column.children->columns) children->columns.push_back(self(self, c));
       result.children = std::move(children);
     }

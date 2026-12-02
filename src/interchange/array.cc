@@ -106,10 +106,13 @@ Batch ReadArray(const ArrowSchema* schema, ArrowArray* array) {
     const uint64_t end = column.offset + rows;
     const auto bitmap_bytes = end / 8 + (end % 8 != 0);
     column.validity = import(child->buffers[0], bitmap_bytes);
+    // An empty byte array has no referenced bytes, even if its first offset
+    // is nonzero. Export supplies a zero offset for this canonical empty view.
+    if (!rows && type.has_byte_offsets()) return column;
     if (type.has_byte_offsets() || type.is_list()) {
       if (rows && !child->buffers[1]) throw EngineError(ErrorCode::Invalid, "missing Arrow offsets");
       column.offsets = import(child->buffers[1], CheckedSize(end + 1, column.offset_width));
-      if (type.has_byte_offsets() && rows) {
+      if (type.has_byte_offsets()) {
         auto last = StringOffset(column, end);
         if (last < 0) throw EngineError(ErrorCode::Invalid, "negative byte end offset");
         column.values = import(child->buffers[2], last);
@@ -117,10 +120,9 @@ Batch ReadArray(const ArrowSchema* schema, ArrowArray* array) {
     }
     if (type.is_nested()) {
       const uint64_t length = type.is_list() ? child->children[0]->length : end;
-      auto children = NestedColumns::Make(budget, length);
-      for (size_t i = 0; i < type.fields().size(); ++i)
-        children->columns.push_back(self(self, type.fields()[i].type, child->children[i], 0, length));
-      column.children = std::move(children);
+      column.children = NestedColumns::Make(budget, type, length, [&](size_t i) {
+        return self(self, type.fields()[i].type, child->children[i], 0, length);
+      });
     } else if (!type.has_byte_offsets()) {
       const auto bytes = type == Type::Boolean ? bitmap_bytes : CheckedSize(end, ValueBitWidth(type) / 8);
       column.values = import(child->buffers[1], bytes);

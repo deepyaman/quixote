@@ -564,15 +564,8 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
       column_terms_[c] = std::span(dictionary_filters_).subspan(first, end - first);
       first = end;
     }
-    auto need_strings = [&](auto&& self, const BoundExpr* e) -> void {
-      if (!e) return;
-      if (e->op == Op::Column) column_terms_[e->column] = {};
-      self(self, e->left.get());
-      self(self, e->right.get());
-      self(self, e->otherwise.get());
-    };
     for (const auto& expr : predicates_.subspan(dictionary_filters_.size()))
-      need_strings(need_strings, expr.get());
+      VisitColumnRefs(*expr, [&](size_t c) { column_terms_[c] = {}; });
   }
   // A comparison between required columns has no literal bound or null
   // page to test. Preserve the normal coalesced reads for that scan.

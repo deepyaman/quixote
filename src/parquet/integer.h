@@ -9,7 +9,7 @@ struct ParquetInteger {
   Type type;
   parquet_format::ConvertedType::type converted;
 };
-inline constexpr ParquetInteger parquet_integers[] = {
+inline constinit const ParquetInteger parquet_integers[] = {
     {Type::Int8, parquet_format::ConvertedType::INT_8},
     {Type::Int16, parquet_format::ConvertedType::INT_16},
     {Type::Int32, parquet_format::ConvertedType::INT_32},

@@ -50,6 +50,27 @@ void StringSlices(bool binary) {
     [](ArrowSchema* s) { s->release = nullptr; }, nullptr};
   ArrowArray array{3, 1, 1, 3, 0, buffers, nullptr, nullptr,
     [](ArrowArray* a) { a->release = nullptr; }, nullptr};
+  {
+    const Offset ends[] = {3, 6};
+    const void* empty_buffers[] = {nullptr, ends, bytes};
+    auto empty_schema = schema;
+    auto empty = array;
+    empty.length = empty.null_count = 0;
+    empty.offset = 1;
+    empty.buffers = empty_buffers;
+    auto batch = ImportArray(&empty_schema, &empty);
+    CHECK(batch.num_rows() == 0);
+    ArrowSchema result_schema{};
+    ArrowArray result{};
+    ExportArray(batch, &result_schema, &result);
+    const auto& child = *result.children[0];
+    CHECK(child.length == 0 && child.offset == 0);
+    Offset first;
+    std::memcpy(&first, child.buffers[1], sizeof(first));
+    CHECK(first == 0);
+    result_schema.release(&result_schema);
+    result.release(&result);
+  }
   offsets[2] = 2;
   std::memcpy(storage + 1, offsets, sizeof(offsets));
   bool rejected = false;

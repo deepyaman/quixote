@@ -58,6 +58,14 @@ struct BoundExpr {
   std::shared_ptr<const RegexProgram> regex;
   std::vector<std::shared_ptr<const BoundExpr>> fields;
 };
+template <typename Visit>
+void VisitColumnRefs(const BoundExpr& expr, const Visit& visit) {
+  if (expr.op == Op::Column) visit(expr.column);
+  if (expr.left) VisitColumnRefs(*expr.left, visit);
+  if (expr.right) VisitColumnRefs(*expr.right, visit);
+  if (expr.otherwise) VisitColumnRefs(*expr.otherwise, visit);
+  for (const auto& field : expr.fields) VisitColumnRefs(*field, visit);
+}
 inline Int128 LiteralNumber(const BoundExpr& literal) {
   if (literal.type.id() == TypeId::Decimal128) return literal.decimal;
   if (literal.type == Type::UInt64) return static_cast<uint64_t>(literal.value);

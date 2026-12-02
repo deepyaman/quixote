@@ -27,14 +27,14 @@ struct Column {
 // Children have their own logical origin. A struct row indexes each child at
 // parent.offset + row. List offsets index the child independently of its offset.
 struct NestedColumns {
-  static std::shared_ptr<NestedColumns> Make(const std::shared_ptr<QueryBudget>& budget, uint64_t length) {
-    auto r = std::make_shared<BudgetResource>(budget);
-    return std::allocate_shared<NestedColumns>(ResourceAllocator<NestedColumns>(r), r, length);
-  }
-  NestedColumns(std::shared_ptr<BudgetResource> r, uint64_t length)
-      : resource(std::move(r)), columns(resource.get()), length(length) {}
+  // Child layouts are checked once before sharing this storage with parent slices.
+  static std::shared_ptr<const NestedColumns> Make(const std::shared_ptr<QueryBudget>&,
+      const Type&, uint64_t length, const std::function<Column(size_t)>& make_child);
+  NestedColumns(std::shared_ptr<BudgetResource> r, const Type& type, uint64_t length)
+      : resource(std::move(r)), columns(resource.get()), type(type), length(length) {}
   std::shared_ptr<BudgetResource> resource;
   std::pmr::vector<Column> columns;
+  Type type;
   uint64_t length;
 };
 

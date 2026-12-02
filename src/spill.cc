@@ -272,9 +272,10 @@ std::optional<Batch> SpillReader::Next(const SpillFile& file, const Schema& sche
       column.offsets = buffer();
     }
     if (field.type.is_nested()) {
-      auto children = NestedColumns::Make(budget, field.type.is_list() ? word() : length);
-      for (const auto& f : field.type.fields()) children->columns.push_back(self(self, f, children->length));
-      column.children = std::move(children);
+      const auto child_length = field.type.is_list() ? word() : length;
+      column.children = NestedColumns::Make(budget, field.type, child_length, [&](size_t i) {
+        return self(self, field.type.fields()[i], child_length);
+      });
     } else column.values = buffer();
     return column;
   };

@@ -127,28 +127,26 @@ Column PackCells(const std::shared_ptr<QueryBudget>& budget, const Type& type, s
                             "list exceeds 32-bit offsets" : "list exceeds 64-bit offsets");
         ends[i+1] = ends[i] + n;
       }
-      auto children = NestedColumns::Make(budget, ends[count]);
-      size_t parent = 0;
-      children->columns.push_back(PackCells(budget, type.value_field().type, ends[count], [&](size_t j) {
-        if (j < uint64_t(ends[parent]) || j >= uint64_t(ends[parent+1]))
-          parent = std::upper_bound(ends, ends+count+1, static_cast<Offset>(j)) - ends - 1;
-        return ChildAt(type, get(parent).nested, j - ends[parent]);
-      }));
-      result.children = std::move(children);
+      result.children = NestedColumns::Make(budget, type, ends[count], [&](size_t) {
+        size_t parent = 0;
+        return PackCells(budget, type.value_field().type, ends[count], [&](size_t j) {
+          if (j < uint64_t(ends[parent]) || j >= uint64_t(ends[parent+1]))
+            parent = std::upper_bound(ends, ends+count+1, static_cast<Offset>(j)) - ends - 1;
+          return ChildAt(type, get(parent).nested, j - ends[parent]);
+        });
+      });
     };
     if (result.offset_width == 4) pack.template operator()<int32_t>();
     else pack.template operator()<int64_t>();
     result.offsets = std::move(offsets).Freeze();
   } else if (type.is_nested()) {
-    auto children = NestedColumns::Make(budget, count);
     for (size_t i = 0; i < count; ++i) if (!get(i).valid) set_null(i);
-    for (size_t c = 0; c < type.fields().size(); ++c) {
-      children->columns.push_back(PackCells(budget, type.fields()[c].type, count, [&](size_t i) {
+    result.children = NestedColumns::Make(budget, type, count, [&](size_t c) {
+      return PackCells(budget, type.fields()[c].type, count, [&](size_t i) {
         const auto v = get(i);
         return v.valid ? ChildAt(type, v.nested, c) : CellValue{};
-      }));
-    }
-    result.children = std::move(children);
+      });
+    });
   } else {
     const auto width = ValueBitWidth(type) / 8;
     auto values = MutableBuffer::Allocate(budget, width ? CheckedSize(count, width) : bitmap);
@@ -235,7 +233,15 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
     auto error = [&](const Vector& v) { return v.errors && bits::GetBit(v.errors, row); };
     bool failed = error(a);
     CellValue value;
-    if (expr.op == Op::IfElse || expr.op == Op::Coalesce) {
+    if (expr.op == Op::Equal || expr.op == Op::NotEqual) {
+      const bool valid = IsValid(a, row) && IsValid(b, row);
+      failed = valid && (error(a) || error(b));
+      if (valid && !failed) {
+        const auto& type = expr.left->type;
+        const bool equal = CellsEqual(type, CellAt(type, a, row), CellAt(type, b, row));
+        value = {true, expr.op == Op::Equal ? equal : !equal};
+      }
+    } else if (expr.op == Op::IfElse || expr.op == Op::Coalesce) {
       const auto& arm = expr.op == Op::Coalesce ? (IsValid(a,row) ? a : b) :
           (IsValid(a,row) && !failed && ReadLane(a,row) ? b : c);
       failed |= error(arm);
@@ -267,8 +273,7 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
         if (!failed) {
           const auto right = CellAt(type,b,row);
           const bool equal = right.valid && CellsEqual(type,left,right);
-          if (expr.op == Op::NullIf) value = equal ? CellValue{} : left;
-          else value = {right.valid, expr.op == Op::Equal ? equal : !equal};
+          value = equal ? CellValue{} : left;  // NullIf
         }
       }
     }

@@ -859,7 +859,8 @@ BoundPlan BindDistinct(const BoundPlan& input) {
 namespace {
 bool ContainsDistinct(const ExprNode& node) {
   return node.op == Op::CountDistinct || (node.left && ContainsDistinct(*node.left)) ||
-         (node.right && ContainsDistinct(*node.right)) || (node.otherwise && ContainsDistinct(*node.otherwise));
+         (node.right && ContainsDistinct(*node.right)) || (node.otherwise && ContainsDistinct(*node.otherwise)) ||
+         std::ranges::any_of(node.fields, [](const auto& field) { return ContainsDistinct(ExprAccess::Get(field.second)); });
 }
 
 auto ColumnRef(size_t index, Type type, bool nullable) {
@@ -1156,16 +1157,8 @@ ScanProjection PruneInput(BoundPlan& plan) {
 
 std::vector<size_t> PruneJoinInput(BoundPlan& plan, size_t width) {
   std::vector<bool> used(width);
-  auto visit = [&](auto&& self, const std::shared_ptr<const BoundExpr>& expr) -> void {
-    if (!expr) return;
-    if (expr->op == Op::Column) used[expr->column] = true;
-    self(self, expr->left);
-    self(self, expr->right);
-    self(self, expr->otherwise);
-    for (const auto& field : expr->fields) self(self, field);
-  };
   for (auto* terms : {&plan.predicates, &plan.keys, &plan.values})
-    for (const auto& expr : *terms) visit(visit, expr);
+    for (const auto& expr : *terms) VisitColumnRefs(*expr, [&](size_t c) { used[c] = true; });
   std::vector<size_t> columns;
   if (std::ranges::all_of(used, [](bool needed) { return needed; })) return columns;
   std::vector<size_t> slots(width);

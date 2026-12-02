@@ -794,7 +794,12 @@ int main(int argc, char** argv) {
     try { ScanParquet(session, std::vector<std::string>{}); }
     catch (const EngineError& e) { empty_rejected = e.code() == ErrorCode::Invalid; }
     CHECK(empty_rejected);
-    auto result = scan.Filter(Col("l_comment").Equal(LitUtf8("synthetic Q6 boundary fixture")))
+    auto comment = LitUtf8("synthetic Q6 boundary fixture");
+    auto selected = scan.Filter(Col("l_comment").Equal(comment));
+    auto record = StructPack({{"text", Col("l_comment")}});
+    CHECK(Values(selected.Filter(record.StructField("text").Equal(comment))
+        .Select({Col("l_orderkey")}).Collect()) == expected);
+    auto result = selected
                       .GroupBy({Col("l_returnflag"), Col("l_linestatus")}, {CountRows()}).Collect();
     CHECK(Values(result, 2) == (std::vector<Cell>{11}));
   }

@@ -421,3 +421,91 @@ def test_nested_schema_metadata_is_accounted_until_release():
         return retained - baseline
 
     assert retained_bytes("v" * 257) >= retained_bytes("v") + 256
+
+
+@pytest.mark.skipif(not os.getenv("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
+def test_dictionary_string_in_packed_filter_and_projection(tmp_path):
+    import pyarrow.parquet as pq
+
+    path = tmp_path / "strings.parquet"
+    data = pa.table({"id": [1, 2, 3, 4], "s": ["keep", "drop", None, "keep"]})
+    pq.write_table(data, path, use_dictionary=["s"])
+    encodings = pq.ParquetFile(path).metadata.row_group(0).column(1).encodings
+    assert "RLE_DICTIONARY" in encodings
+    with qe.Runtime() as rt, qe.Session(rt) as s:
+        packed = qe.struct_(v=qe.col("s"))
+        q = s.scan_parquet(path).filter(qe.col("s") == "keep")
+        for filtered in (q, q.filter(packed.struct_field("v") == "keep")):
+            result = filtered.select("id", packed.alias("p"))
+            assert pa.table(result.collect()).to_pydict() == {
+                "id": [1, 4], "p": [{"v": "keep"}, {"v": "keep"}]
+            }
+
+
+@pytest.mark.parametrize("typ", [pa.string(), pa.binary(), pa.large_string(), pa.large_binary()])
+def test_empty_byte_array_with_nonzero_offset(typ):
+    import struct
+
+    width = "q" if typ in (pa.large_string(), pa.large_binary()) else "i"
+    offsets = pa.py_buffer(struct.pack(f"=2{width}", 3, 6))
+    values = pa.py_buffer(b"abcdef")
+    array = pa.Array.from_buffers(typ, 1, [None, offsets, values])
+    with qe.Runtime() as rt, qe.Session(rt) as s:
+        for position in (0, 1):
+            source = pa.record_batch({"x": array.slice(position, 0)})
+            assert pa.table(s.from_arrow(source).collect()).equals(pa.Table.from_batches([source]))
+
+
+@pytest.mark.parametrize("equal", [True, False])
+@pytest.mark.parametrize("error_first", [True, False])
+def test_null_outer_struct_masks_comparison_error(equal, error_first):
+    with qe.Runtime() as rt, qe.Session(rt) as s:
+        typ = pa.struct([("v", pa.int64())])
+        bad = qe.struct_(v=qe.lit(1) % 0)
+        a, b = (bad, qe.col("s")) if error_first else (qe.col("s"), bad)
+        expr = a == b if equal else a != b
+        for value in (None, {"v": 1}):
+            q = s.from_arrow(pa.record_batch({"s": pa.array([value], typ)})).select(expr)
+            if value is None:
+                assert pa.table(q.collect())[0].to_pylist() == [None]
+            else:
+                with pytest.raises(ValueError, match="overflow|modulo"):
+                    q.collect()
+
+
+def test_grouped_count_distinct_inside_struct():
+    table = pa.table({"k": [0, 1, 0, 0, 2], "v": ["aa", "bb", "aa", "cc", None]})
+    with qe.Runtime() as rt, qe.Session(rt) as s, duckdb.connect(config={"threads": 1}) as db:
+        db.register("t", table)
+        stats = qe.struct_(n=qe.col("v").count_distinct())
+        q = s.from_arrow(table).group_by("k").agg(stats.alias("stats")).sort("k")
+        expected = db.sql("select k, struct_pack(n := count(distinct v)) as stats "
+                          "from t group by k order by k").fetchall()
+        assert list(zip(*(c.to_pylist() for c in pa.table(q.collect()).columns), strict=True)) == expected
+
+
+def test_stream_nested_batch_validation_scales_with_visible_rows():
+    from time import process_time
+
+    # Both sources emit the same rows. One has shared child buffers spanning 64 output slices.
+    def record(n):
+        strings = pa.repeat(pa.scalar("value"), n)
+        lists = pa.ListArray.from_arrays(pa.array(range(n + 1), pa.int32()), strings)
+        return pa.record_batch({"items": lists, "s": pa.StructArray.from_arrays([strings], names=["v"])})
+
+    block = 32_768
+    slices = 64
+    small, large = record(block), record(block * slices)
+    with qe.Runtime(cpu_threads=1, io_threads=1) as rt, qe.Session(rt) as s:
+        def read(batches):
+            reader = pa.RecordBatchReader.from_batches(large.schema, batches)
+            start = process_time()
+            with s.from_arrow(reader).stream() as stream:
+                counts = [batch.num_rows for batch in stream]
+            elapsed = process_time() - start
+            assert sum(counts) == block * slices and len(counts) >= slices
+            return elapsed
+
+        split_time = min(read([small] * slices) for _ in range(2))
+        shared_time = min(read([large]) for _ in range(2))
+        assert shared_time < split_time * 5, (shared_time, split_time)
