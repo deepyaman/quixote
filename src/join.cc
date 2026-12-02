@@ -989,7 +989,7 @@ class BuildStore {
         return true;
       };
       if (field.type.has_byte_offsets()) {
-        auto get_string = [&](size_t i) -> StringValue {
+        columns.push_back(MakeStrings(budget, pairs.size(), [&](size_t i) -> StringValue {
           StringValue value;
           visit(i, [&](const PayloadView& col, uint64_t row) {
             const auto start = swiss_util::SafeLoadAs<int32_t>(col.offsets + row * 4);
@@ -1001,17 +1001,7 @@ class BuildStore {
                 std::string_view(reinterpret_cast<const char*>(col.data + start), end - start);
           });
           return value;
-        };
-        if (rows_.size() < kPrefetchRows) {
-          columns.push_back(MakeStrings(budget, pairs.size(), get_string));
-        } else {
-          // Offsets and bytes can be in unrelated build batches. Resolve each
-          // string once and let the sizing pass overlap the payload reads.
-          std::pmr::vector<StringValue> strings(&resource);
-          strings.reserve(pairs.size());
-          for (size_t i = 0; i < pairs.size(); ++i) strings.push_back(get_string(i));
-          columns.push_back(MakeStrings(budget, pairs.size(), [&](size_t i) { return strings[i]; }));
-        }
+        }));
         continue;
       }
       const auto bitmap = (pairs.size() + 7) / 8;
