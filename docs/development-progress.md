@@ -7804,3 +7804,57 @@ zero baseline leaks and zero NEON symmetry gaps. Apple Clang compiled the
 five changed C++ translation units for arm64 with a macOS 15.0 minimum.
 The Linux capsule preserves the measured engine at `998d9de`, operator
 comparisons, CPU samples, timing blocks, memory counters and input manifests.
+
+## Wave 31A hash join probe and gather
+
+In the SF 100 Q09 baseline at 8 GiB, widening narrow decimal payloads
+accounted for 1.28 sampled CPU seconds. Checking the leading key in a short
+composite run took another 1.00 second. The build row map already indexed
+64 rows at a time. The same-batch gather now checks one range, and a
+multi-batch gather keeps the compact decimal width when the batches agree.
+Adjacent slots bound each ordered composite run. Large integer lookups
+prefetch candidate keys before comparing them. The Grace spill writer
+reads each integer key batch through one set of data and validity pointers.
+
+The Linux comparison used baseline `41af857` and engine `60c513d`, both
+at `-O2`. SF 100 used four alternating pairs with eight CPU and eight I/O
+threads. SF 1 and SF 10 each used five pairs with eight CPU and two I/O
+threads. Wall times are medians. Percentages are medians of the within-pair
+changes.
+
+| Scale | Workload | Base wall ms | Candidate wall ms | Paired wall | Paired CPU |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 100 | Q07, 8 GiB | 3,512.7 | 3,355.1 | -1.64% | -1.76% |
+| 100 | Q09, 8 GiB | 7,068.3 | 6,738.4 | -5.25% | -2.75% |
+| 100 | Q14, 8 GiB | 2,362.4 | 2,320.3 | -2.07% | -1.17% |
+| 100 | Q21, 8 GiB | 6,320.4 | 6,293.6 | -1.62% | -1.16% |
+| 100 | Q09, 2 GiB | 10,503.0 | 10,786.1 | +2.63% | -0.58% |
+| 100 | Q21, 2 GiB | 21,405.0 | 21,137.1 | -1.24% | -1.03% |
+| 1 | all 22 queries | 600.5 | 600.9 | +1.07% | +0.52% |
+| 10 | all 22 queries | 5,071.6 | 5,065.4 | -0.51% | +0.38% |
+
+In separate counter profiles, Q09 join 18 went from 9.69 to 6.27 CPU seconds
+at 8 GiB. Q07 join 19 went from 2.63 to 1.62 seconds and Q14 join 5 from
+1.63 to 1.17. At 2 GiB, Q09 join 20 went from 11.21 to 9.08 seconds
+and Q21 join 17 from 5.93 to 5.30. The two joins wrote 1,428.1 and
+718.1 MiB respectively on both builds. Q21 also spilled during grouping. Both
+builds stayed within the 2 GiB reservation cap and released their working
+and spill storage.
+
+For Q09 at 2 GiB, reversing the starting order for four more pairs brought
+the eight-pair wall change to -0.08% and process CPU to -1.49%. Six further
+blocks ran all 22 queries at each smaller scale, with the candidate and two
+copies of the baseline in balanced order. Relative to the mean of both
+controls, total wall time fell 1.24% at SF 1 and 0.29% at SF 10. SF 10
+Q07 was slower in both series (+3.02% and +3.69%). The largest increase
+in the repeat was SF 10 Q21 (+5.34%). The per-query zero-regression gate
+remains open.
+
+Each build matched 110/110 DuckDB results per smaller scale and 24/24 in
+the SF 100 primary series. Linux passed 45 native tests, the GCC ASan/UBSan
+join and query tests, and 1,726 Python tests with zero skips using DuckDB
+2.0.1 and PyArrow 26.0.0. All seven public join kinds matched DuckDB across
+the 16 scalar types, including both timestamp variants. The disabled profiler
+made zero clock reads in the Q09 clock check. The SIMD audit found 12 AVX2
+objects, zero baseline leaks and zero NEON gaps. Apple Clang compiled both
+changed C++ translation units for arm64 with a macOS 15.0 minimum.
