@@ -1160,14 +1160,18 @@ class GraceJoin {
   }
 
   template<class Local>
-  InvokeResult Probe(QueryState& q, size_t index, OutputState& left, OutputState& out,
-                     Local local, std::unique_lock<std::mutex>& lock) {
+  InvokeResult Replay(QueryState& q, size_t index, OutputState& left, OutputState& out,
+                      Local local, std::unique_lock<std::mutex>& lock) {
+    ProfileScope replay(out.op);
     if (building_) {
       if (next_build_ == building_) return InvokeResult::Waiting;
       const auto task = next_build_++;
       auto& lookup = local(index).lookup;
       lock.unlock();
-      chunk_->Build(task, lookup, q);
+      {
+        ProfileScope build(out.op, "HashJoin.Build", ProfilePhase::Build);
+        chunk_->Build(task, lookup, q);
+      }
       lock.lock();
       if (++built_ == building_) {
         next_build_ = built_ = building_ = 0;
@@ -1191,6 +1195,7 @@ class GraceJoin {
       return InvokeResult::Ready;
     }
     if (!probe_eof_) {
+      ProfileScope probe(out.op, "HashJoin.Probe", ProfilePhase::Probe);
       if (!staged_.empty()) return WriteInput(q, index, false);
       std::optional<Batch> batch;
       {
@@ -1204,7 +1209,10 @@ class GraceJoin {
       q.Wake();
       return InvokeResult::Ready;
     }
-    if (split_) return SplitStep(q, index);
+    if (split_) {
+      ProfileScope split(out.op, "HashJoin.Repartition");
+      return SplitStep(q, index);
+    }
     if (!buffer_.frames.empty()) return Flush(q, index, false);
     if (parts_.empty()) {
       {
@@ -1224,7 +1232,8 @@ class GraceJoin {
       AddPartitions(split_->depth + 1);
       return InvokeResult::Ready;
     }
-    if (!chunk_ready_) return BuildChunk(q, index, part, p);
+    if (!chunk_ready_) return BuildChunk(q, index, part, p, out.op);
+    ProfileScope probe(out.op, "HashJoin.Probe", ProfilePhase::Probe);
     if (probe_frame_) {
       // Publish outer and membership rows only after all matches for this
       // frame, and only once all build chunks have contributed their hits.
@@ -1541,13 +1550,15 @@ class GraceJoin {
     return width;
   }
 
-  InvokeResult BuildChunk(QueryState& q, size_t index, Partition& part, ProbeContext& p) {
+  InvokeResult BuildChunk(QueryState& q, size_t index, Partition& part, ProbeContext& p, ProfileSlot* op) {
+    ProfileScope build(op, "HashJoin.Build", ProfilePhase::Build);
     if (!chunk_) {
       part.different_hashes = false;  // Subsequent chunks share one probe match history.
       chunk_.emplace(plan_, r_);
       build_width_ = 0;
     }
     if (frame_) {
+      if (op) build.rows = frame_->num_rows();
       build_width_ = std::max(build_width_, MaxRowBytes(*frame_));
       chunk_->Append(*frame_, p.lookup, q);
       part.build_rows -= frame_->num_rows();
@@ -1614,7 +1625,9 @@ class GraceJoin {
     // Each range owns its lookup scratch and left-hit bytes through publication.
     // With one scratch context, any executor context may drive it under the lock.
     if (contexts_ > 1) lock.unlock();
+    ProfileScope probe(out.op, "HashJoin.Probe", ProfilePhase::Probe);
     if (fresh) {
+      if (out.op) probe.rows = p.count;
       chunk_->Probe(*p.left, p.begin, p.count, p.lookup);
       p.next = p.lookup.groups[0];
     }
@@ -2004,10 +2017,7 @@ class SpillableJoinState final : public JoinState {
     else if (!lock.try_lock()) return InvokeResult::Waiting;
     if (in_memory_) return InvokeResult::Ready;
     auto local = [this](size_t i) -> ProbeContext& { return Local(i); };
-    if (built) {
-      ProfileScope phase(output.op, "HashJoin.Probe", ProfilePhase::Probe);
-      return grace_.Probe(query, index, left, output, local, lock);
-    }
+    if (built) return grace_.Replay(query, index, left, output, local, lock);
     ProfileScope phase(output.op, "HashJoin.Build", ProfilePhase::Build);
     const bool spilling = grace_.spilled();
     if (auto step = grace_.BuildInput(query, index, right, *store_, local)) {

@@ -55,6 +55,41 @@ def test_operator_counts_and_exports():
     assert events and all(e["ph"] == "X" and e["dur"] >= 0 and e["args"] for e in events)
 
 
+@pytest.mark.parametrize(("workers", "n", "limit"), [(1, 131_072, "8 MiB"), (4, 655_360, "32 MiB")])
+def test_spilled_join_rebuilds_partitions_between_probes(tmp_path, workers, n, limit):
+    build = pa.table({"k": range(n)})
+    keys = list(range(0, n, 1024))
+    with qe.Runtime(cpu_threads=workers, spill_directory=tmp_path) as runtime, qe.Session(runtime) as session:
+        join = session.from_arrow(pa.table({"k": keys})).join(session.from_arrow(build), on="k")
+        result = join.collect(memory_limit=limit, profile=True)
+        assert sorted(pa.table(result)["k"].to_pylist()) == keys
+        profile = result.profile
+    op, = (op for op in profile.operators if op["name"] == "HashJoin")
+    assert (op["build_rows"], op["probe_rows"], op["rows_out"]) == (n, len(keys), len(keys))
+    assert op["spill_bytes_written"] == profile.total_spilled_bytes > 0
+    assert op["spill_bytes_read"] > 0 and 0 < op["spill_ns"] <= op["wall_ns"]
+    assert profile.spans_dropped == 0
+    timeline = profile.spans
+    root, = (s for s in timeline if s["name"] == "Query")
+    spans = [s for s in timeline if s["operator_id"] == op["id"]]
+    builds = [s for s in spans if s["name"] == "HashJoin.Build"]
+    probes = [s for s in spans if s["name"] == "HashJoin.Probe"]
+    # The input gate opens once. Every build row then enters a partition
+    # table after the probe input has started, followed by real lookups.
+    first_probe = min(s["start_ns"] for s in probes)
+    replay = [s for s in builds if s["start_ns"] >= first_probe]
+    assert sum(s["rows"] for s in replay) == n
+    first_build_end = min(s["end_ns"] for s in replay)
+    assert sum(s["rows"] for s in probes if s["start_ns"] >= first_build_end) == len(keys)
+    for name, phases in [("build_ns", builds), ("probe_ns", probes)]:
+        assert op[name] == sum(s["end_ns"] - s["start_ns"] for s in phases) > 0
+    assert op["build_ns"] + op["probe_ns"] <= op["wall_ns"]
+    assert 0 < sum(s["cpu_ns"] for s in builds + probes) <= op["cpu_ns"] <= root["cpu_ns"]
+    for thread in {s["thread_id"] for s in builds + probes}:
+        phases = sorted((s["start_ns"], s["end_ns"]) for s in builds + probes if s["thread_id"] == thread)
+        assert all(end <= start for (_, end), (start, _) in zip(phases, phases[1:]))
+
+
 def test_shared_set_operations_and_window_have_deterministic_profiles():
     with qe.Runtime(cpu_threads=3) as runtime, qe.Session(runtime) as session:
         values = session.from_arrow(pa.record_batch({"k": [1, 1, 2, 3]}))

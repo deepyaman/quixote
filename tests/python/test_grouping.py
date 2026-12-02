@@ -828,6 +828,9 @@ def test_external_distinct_leaves_room_for_hash_table_growth(spill_path):
         actual = pa.table(stream).sort_by("k")
         profile = stream.profile
         op = next(o for o in profile.operators if o["name"] == "GroupBy")
+        assert op["probe_ns"] > 0
+        assert any(s["operator_id"] == op["id"] and s["name"] == "GroupBy.Merge" and s["rows"] > 0
+                   for s in profile.spans)
         assert op["spill_bytes_written"] == profile.total_spilled_bytes == rt.stats()["total_spilled_bytes"]
         assert op["spill_bytes_read"] > 0 and op["spill_ns"] > 0
         assert profile.peak_spilled_bytes == rt.stats()["peak_spilled_bytes"]

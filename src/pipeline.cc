@@ -594,7 +594,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
           if (index != 0) return InvokeResult::Waiting;
           spill_->coordinating = true;
           lock.unlock();
-          ProfileScope phase(output_->op, "GroupBy.Spill");
+          ProfileScope phase(output_->op);
           const auto result = SpillStep(query);
           lock.lock();
           spill_->coordinating = false;
@@ -1440,6 +1440,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     const auto& plan = spill.counting_prefixes ? *prefix_ : *plan_;
     const auto frame_bytes = std::max<uint64_t>(1, std::min<uint64_t>(1 << 20, budget_->state()->limit / 64));
     if (spill.phase == Phase::Flush) {
+      ProfileScope flush(output_->op, "GroupBy.Spill");
       if (spill.source == 0 && position == 0) {
         // Input invocations have settled. Scan tails can still borrow selection
         // indices and scan columns, but expression temporaries can be released.
@@ -1495,6 +1496,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       }
       if (!group.state && !spill.splitting) group.Init(&spill.memory, plan);
       spill.phase = Phase::Consume;
+      ProfileScope read(output_->op, "GroupBy.Spill");
       query.StartIO(0, [&spill, budget = budget_] {
         auto& file = spill.runs.back().file;
         spill.frame = spill.reader.Next(*file, GroupState::SpillSchema(), budget);
@@ -1509,12 +1511,15 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         auto frame = std::move(*spill.frame);
         spill.frame.reset();
         if (spill.splitting) {
+          ProfileScope split_frame(output_->op, "GroupBy.Spill");
           spill.Write(query, budget_, spill.partitions, frame, level, resource_.get());
         } else {
           bool split;
           const bool can_split = group.state->size() || frame.num_rows() > 1;
           try {
+            ProfileScope merge(output_->op, "GroupBy.Merge", ProfilePhase::Probe);
             group.state->MergePartials(frame);
+            if (output_->op) merge.rows = frame.num_rows();
             split = GroupMemoryPressure(*group.state) && group.state->size() > 1;
           } catch (const EngineError& error) {
             // An oversized row can exhaust the budget before the pressure
@@ -1556,6 +1561,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     } else if (prefix_ && !spill.counting_prefixes) {
       // Each unique full tuple contributes one row to the prefix count. The
       // second disk pass combines prefixes even when their suffixes were skewed.
+      ProfileScope write(output_->op, "GroupBy.Spill");
       auto batch = target.EncodePartials(budget_, position, 4096, frame_bytes, prefix_->keys.size());
       spill.Write(query, budget_, spill.prefixes, batch, 0, resource_.get());
     } else {

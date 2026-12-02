@@ -24,6 +24,10 @@ For a plain decimal sum of squares filtered on Int64, the filter selected
 4,096 of 8,192 rows. The query held 177,011 working bytes when the filter
 allocated its selection buffer.
 
+A four-worker Grace hash join rebuilt 655,360 rows from spilled partitions.
+Its profile attributed those rows to build spans after the probe input arrived.
+Spilled grouping also records the time spent merging partial aggregates.
+
 Five alternating TPC-H blocks on `11c7691` at eight CPU threads and two I/O
 threads matched all 110 DuckDB results per mode at each scale. The table gives
 median paired changes in the sum of all 22 query times on Linux at `-O2`.

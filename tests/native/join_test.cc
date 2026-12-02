@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include <algorithm>
 #include <array>
 #include <future>
 #include <latch>
@@ -375,10 +376,22 @@ void SpillSkewedFullJoin() {
   auto build = session.FromTable(Table::FromBatches(schema, std::vector<Batch>(16, batch)));
   for (const auto& keys : {std::vector<Cell>{1, {}, 2}, std::vector<Cell>{}}) {
     auto probe = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {keys})}));
-    auto stream = probe.Join(build, {"k"}, {"k"}, JoinType::Full).Stream();
+    auto stream = probe.Join(build, {"k"}, {"k"}, JoinType::Full).Stream({.profile = true});
     size_t rows = 0;
     while (auto next = stream.Next()) rows += next->num_rows();
     CHECK(rows == 131072 + (keys.empty() ? 0 : 2));
+    const auto profile = stream.profile();
+    CHECK(profile);
+    const auto op = std::ranges::find(profile->operators, "HashJoin", &OperatorProfile::name);
+    CHECK(op != profile->operators.end() && op->build_rows == 131072 && op->probe_rows == keys.size());
+    CHECK(op->spill_bytes_written == profile->total_spilled_bytes && op->spill_bytes_read && op->spill_ns);
+    CHECK(op->build_ns && op->probe_ns && op->wall_ns >= op->build_ns + op->probe_ns);
+    const auto probe_span = std::ranges::find(profile->spans, "HashJoin.Probe", &TraceSpan::name);
+    CHECK(probe_span != profile->spans.end());
+    CHECK(std::ranges::any_of(profile->spans, [&](const TraceSpan& span) {
+      return span.operator_id == op->id && span.name == "HashJoin.Build" && span.rows &&
+             span.start_ns >= probe_span->end_ns;
+    }));
     const auto stats = runtime->stats();
     CHECK(stats.total_spilled_bytes && !stats.spilled_bytes && stats.peak_working_bytes <= (4 << 20));
   }
