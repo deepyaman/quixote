@@ -87,9 +87,10 @@ void ValidateColumn(const Field& field, uint64_t rows, const Column& column, boo
     case TypeId::Binary:
     case TypeId::Utf8: {
       bytes = 0;
+      if (column.offset_width != field.type.offset_width())
+        throw EngineError(ErrorCode::Invalid, "column offset width differs from schema");
       if (!rows && !end && !column.offsets.size()) break;
-      if (column.offset_width != field.type.offset_width() ||
-          column.offsets.size() < CheckedSize(Add(end, 1), column.offset_width))
+      if (column.offsets.size() < CheckedSize(Add(end, 1), column.offset_width))
         throw EngineError(ErrorCode::Invalid, "truncated UTF-8 offsets");
       auto previous = StringOffset(column, column.offset);
       if (previous < 0) throw EngineError(ErrorCode::Invalid, "negative UTF-8 offset");

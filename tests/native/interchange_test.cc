@@ -180,6 +180,37 @@ void RejectedOwnership() {
   }
 }
 
+void ReplayEmptyLargeStream() {
+  auto runtime = Runtime::Make({1, 1, 8 << 20});
+  Session session(runtime, 4 << 20);
+  for (const char* format : {"U", "Z"}) {
+    struct Producer { const char* format; int batch = 0; } producer{format};
+    ArrowArrayStream stream{
+      [](ArrowArrayStream* s, ArrowSchema* out) {
+        *out = {static_cast<Producer*>(s->private_data)->format, "v", nullptr, 0, 0, nullptr, nullptr,
+                [](ArrowSchema* p) { p->release = nullptr; }, nullptr};
+        return 0;
+      },
+      [](ArrowArrayStream* s, ArrowArray* out) {
+        static const int64_t offsets[]{0, 3};
+        static const void* empty[]{nullptr, nullptr, nullptr};
+        static const void* populated[]{nullptr, offsets, "abc"};
+        const auto batch = static_cast<Producer*>(s->private_data)->batch++;
+        *out = {};
+        if (batch < 2)
+          *out = {batch, 0, 0, 3, 0, batch ? populated : empty, nullptr, nullptr,
+                  [](ArrowArray* a) { a->release = nullptr; }, nullptr};
+        return 0;
+      },
+      nullptr, [](ArrowArrayStream* s) { s->release = nullptr; }, &producer};
+    auto q = session.FromSource(ImportStream(&stream));
+    auto table = q.UnionAll(q).Collect();
+    CHECK(table.schema().fields[0].type == (format[0] == 'U' ? Type::LargeUtf8() : Type::LargeBinary()));
+    auto lengths = session.FromTable(table).Select({Col("v").ByteLength()}).Collect();
+    CHECK(Values(lengths) == (std::vector<Cell>{3, 3}));
+  }
+}
+
 void Streams() {
   auto counts = std::make_shared<CCounts>();
   ArrowArrayStream input{}; ProduceStream(&input, counts);
@@ -502,7 +533,7 @@ void SortReleasesForeignInputOutsidePublication() {
 }
 
 int main() {
-  try { ImportAndExport(); TimestampArrays(); DateArrays(); StringSlices<int32_t>(false); StringSlices<int32_t>(true); StringSlices<int64_t>(false); StringSlices<int64_t>(true); RejectedOwnership(); Streams(); PrimitiveAndEmpty();
+  try { ImportAndExport(); TimestampArrays(); DateArrays(); StringSlices<int32_t>(false); StringSlices<int32_t>(true); StringSlices<int64_t>(false); StringSlices<int64_t>(true); RejectedOwnership(); Streams(); ReplayEmptyLargeStream(); PrimitiveAndEmpty();
         AliasesAndChildMove(); MetadataAndNames(); FailedStreamImportAndClose(); AllocationRollback(); ErrorMapping();
         CancelDuringForeignCall(); ThrowingReleaseIsContained(); PrivateSinkStorageDoesNotExport();
         SortReleasesForeignInputOutsidePublication(); }

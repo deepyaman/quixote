@@ -106,7 +106,8 @@ LargeFields ReadLargeFields(std::string_view encoded) {
   if (!arrow || !arrow->fields()) Invalid();
   LargeFields fields;
   for (const auto* f : *arrow->fields()) {
-    if (!f->name() || f->dictionary()) continue;
+    // An IPC dictionary field's type describes its decoded values.
+    if (!f->name()) continue;
     if (f->type_type() == ipc::Type_LargeUtf8) fields.emplace_back(f->name()->str(), Type::LargeUtf8());
     if (f->type_type() == ipc::Type_LargeBinary) fields.emplace_back(f->name()->str(), Type::LargeBinary());
   }

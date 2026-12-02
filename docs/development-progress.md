@@ -13,7 +13,7 @@ rejects non-midnight values and dates outside the signed 32-bit day range.
 Parquet DATE reads as Date32. Arrow schema metadata preserves large string
 and binary types in Parquet.
 
-On Linux, 45 native tests, 1,765 Python tests and seven ASan/UBSan targets
+On Linux, 45 native tests, 1,773 Python tests and seven ASan/UBSan targets
 passed. The staged package matched all 110 TPC-H results at SF 0.01 and
 0.1 against DuckDB 2.0.1. Parquet round trips used PyArrow 26.0.0.
 

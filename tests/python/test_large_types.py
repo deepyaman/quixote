@@ -78,22 +78,42 @@ def test_large_offsets(empty):
             assert result[8].to_pylist() == [1, None, 0, 1, 1]
 
 
-def test_offsets_above_int32():
+@pytest.mark.parametrize("binary", [False, True], ids=["utf8", "binary"])
+def test_offsets_above_int32(binary):
     end = 2**31 + 1
-    # Anonymous virtual space lets us exercise true 64-bit offsets without copying 2 GiB.
-    with mmap.mmap(-1, end) as memory:
-        memory[-1] = 0xFE
-        def run():
-            array = pa.Array.from_buffers(pa.large_binary(), 2, [
-                None, pa.py_buffer(struct.pack("=qqq", 0, end-1, end)), pa.py_buffer(memory)])
-            with qe.Runtime() as rt, qe.Session(rt) as session:
-                b = qe.col("b")
-                q = session.from_arrow(pa.record_batch({"b": array.slice(1)}))
-                assert pa.table(q.select(b.cast(qe.Type.binary())).collect())[0].to_pylist() == [b"\xfe"]
-                q = session.from_arrow(pa.record_batch({"b": array}))
-                with pytest.raises((ValueError, qe.ResourceLimitError), match="32-bit"):
-                    q.select(b.cast(qe.Type.binary())).collect()
-        run()
+    dtype = pa.large_binary() if binary else pa.large_string()
+    target = qe.Type.binary() if binary else qe.Type.utf8
+    empty, ok, tail = (b"", b"ok", b"x") if binary else ("", "ok", "x")
+    # The mapping reserves address space. Only the last byte has to be resident.
+    memory = mmap.mmap(-1, end)
+    memory[-1] = ord("x")
+
+    def values(offsets):
+        return pa.Array.from_buffers(dtype, len(offsets) - 1, [
+            None, pa.py_buffer(struct.pack(f"={len(offsets)}q", *offsets)), pa.py_buffer(memory)])
+
+    with qe.Runtime() as rt, qe.Session(rt) as session:
+        array = values([0, end - 1, end])
+        cast = qe.col("v").cast(target)
+        q = session.from_arrow(pa.record_batch({"v": array.slice(1)}))
+        assert pa.table(q.select(cast).collect())[0].to_pylist() == [tail]
+        q = session.from_arrow(pa.record_batch({"v": array, "take": [False, True]}))
+        with pytest.raises((ValueError, qe.ResourceLimitError), match="32-bit"):
+            q.select(cast).collect()
+        out = q.select(qe.if_else(qe.col("take"), cast, empty).alias("chosen"),
+                       qe.coalesce(ok, cast).alias("fallback")).collect()
+        assert pa.table(out).to_pydict() == {"chosen": [empty, tail], "fallback": [ok, ok]}
+        # A scalar consumer must observe the selected lane's narrowing error
+        # even though it never builds a narrow byte array.
+        with pytest.raises((ValueError, qe.ResourceLimitError), match="overflow|32-bit"):
+            q.select(qe.if_else(True, cast, ok).byte_length()).collect()
+
+        # These two individually representable values overflow only when both
+        # are selected for the same narrow output array.
+        q = session.from_arrow(pa.record_batch({"v": values([0, 2**30, 2**31])}))
+        assert pa.table(q.select(qe.if_else(False, cast, ok)).collect())[0].to_pylist() == [ok, ok]
+        with pytest.raises(qe.ResourceLimitError, match="32-bit"):
+            q.select(qe.if_else(True, cast, ok)).collect()
 
 
 def test_relations():
@@ -281,3 +301,38 @@ def test_date_cast_units_and_chunked_buffers():
         assert got["d"].to_pylist() == [-DAY, 0, None, 0, None]
         assert got["t"].to_pylist() == [-2, -1, None, -1, None]
         assert got["s"].equals(chunks["s"])
+
+
+@pytest.mark.parametrize("direction", ["lag", "lead"])
+@pytest.mark.parametrize(("dtype", "values", "default"), [
+    (pa.large_string(), ["é", None, "x"], "missing"),
+    (pa.large_binary(), [b"\xff", None, b"x"], b"\x00missing"),
+    (pa.date64(), [-1, None, DAY + 123], date(1969, 12, 31)),
+])
+def test_navigation_literal_default(direction, dtype, values, default):
+    t = pa.record_batch({"k": [0, 1, 2], "v": pa.array(values, dtype)})
+    with qe.Runtime() as rt, qe.Session(rt) as s:
+        expr = getattr(qe.col("v"), direction)(default=default)
+        result = s.from_arrow(t).window(expr.alias("nav"), order_by="k").sort("k").select("nav")
+        out = pa.table(result.collect())[0]
+        assert out.type == dtype
+        if dtype == pa.date64():
+            out, default = out.cast(pa.int64()), -DAY
+        expected = [default, *values[:-1]] if direction == "lag" else [*values[1:], default]
+        assert out.to_pylist() == expected
+
+
+@requires_parquet
+def test_dictionary_large_values_in_arrow_schema(tmp_path):
+    path = tmp_path / "dictionary.parquet"
+    indexes = pa.array([1, None, 0, 1], pa.int16())
+    columns = {name: pa.DictionaryArray.from_arrays(indexes, pa.array(values, dtype))
+               for name, values, dtype in [("s", ["a", "é"], pa.large_string()),
+                                           ("b", [b"", b"\xff"], pa.large_binary())]}
+    pq.write_table(pa.table(columns), path, use_dictionary=True)
+    metadata = pq.read_metadata(path)
+    assert b"ARROW:schema" in metadata.metadata
+    assert all("RLE_DICTIONARY" in metadata.row_group(0).column(i).encodings for i in range(2))
+    with qe.Runtime() as rt, qe.Session(rt) as s:
+        got = pa.table(s.scan_parquet(path).collect())
+        assert got.equals(pa.table({name: col.dictionary_decode() for name, col in columns.items()}))

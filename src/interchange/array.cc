@@ -91,11 +91,14 @@ Batch ReadArray(const ArrowSchema* schema, ArrowArray* array) {
   };
   for (std::size_t i = 0; i < native_schema.fields.size(); ++i) {
     const auto* child = root ? array->children[i] : array;
-    if (array->length == 0 && !child->buffers[1]) { columns.push_back({}); continue; }
+    const auto type = native_schema.fields[i].type;
+    if (array->length == 0 && !child->buffers[1]) {
+      columns.emplace_back().offset_width = type.offset_width();
+      continue;
+    }
     const uint64_t offset = child->offset + (root ? array->offset : 0);
     const uint64_t end = offset + array->length;
     const auto bitmap_bytes = end / 8 + (end % 8 != 0);
-    const auto type = native_schema.fields[i].type;
     if (type.has_byte_offsets()) {
       const auto width = type.offset_width();
       const auto last = StringOffset(static_cast<const std::byte*>(child->buffers[1]), end, width);

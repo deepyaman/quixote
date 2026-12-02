@@ -892,7 +892,10 @@ std::shared_ptr<const BoundExpr> NavigationDefault(const ExprNode& node, const B
   if (from == type) return literal;
   auto adjusted = std::make_shared<BoundExpr>(*literal);
   adjusted->type = type;
+  if ((from == Type::Utf8 && type == Type::LargeUtf8()) ||
+      (from == Type::Binary() && type == Type::LargeBinary())) return adjusted;
   if ((type.integer_bits() && from.integer_bits()) ||
+      (type == Type::Date64() && from == Type::Date32) ||
       (type == Type::Float32 && (from == Type::Float64 || from.integer_bits()))) {
     Int128 lane;
     if (ConvertNumeric(LiteralNumber(*literal), from, type, lane)) {

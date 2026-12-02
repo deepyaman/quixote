@@ -109,7 +109,10 @@ Batch Project(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resour
     const auto& expr = *plan.values[c];
     if (expr.type.has_byte_offsets() && expr.op != Op::Column) {
       scratch.next = 0;
-      auto value = Evaluate(scratch, expr, input, begin, count, selection);
+      // MakeStrings checks the cumulative offsets of the selected output.
+      // A final offset-width cast can therefore materialize its operand directly.
+      const auto& operand = expr.op == Op::Cast && expr.left->type.has_byte_offsets() ? *expr.left : expr;
+      auto value = Evaluate(scratch, operand, input, begin, count, selection);
       if (AnyErrors(value, {}, count, selection, false))
         throw EngineError(ErrorCode::Invalid, "string expression operand overflow");
       columns.push_back(MakeStrings(budget, rows, expr.type.offset_width(), [&](size_t i) -> StringValue {

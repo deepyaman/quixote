@@ -60,18 +60,20 @@ Vector Evaluate(KernelScratch& scratch, const BoundExpr& expr, std::span<const C
   if (slot == scratch.slots.size()) scratch.slots.emplace_back(scratch.slots.get_allocator().resource());
   const auto left = Evaluate(scratch, *expr.left, batch, begin, count, selection, narrow_decimals);
   if (expr.op == Op::Cast && expr.left->type.has_byte_offsets() && expr.type.has_byte_offsets()) {
-    if (expr.type.offset_width() == 4) {
-      size_t bytes = 0;
-      for (size_t i = 0; i < (selection ? selection->size() : count); ++i) {
-        const auto row = selection ? (*selection)[i] : i;
-        if (!IsValid(left, row) || HasError(left, row)) continue;
-        const auto length = ReadString(left, row)->size();
-        if (length > INT32_MAX - bytes)
-          throw EngineError(ErrorCode::ResourceLimit, "byte data exceeds 32-bit offsets");
-        bytes += length;
+    if (expr.type.offset_width() == 8) return left;
+    // A conditional can discard an oversized value. Carry the failure on its
+    // lane until the parent selects a value or materializes the output.
+    auto result = left;
+    auto& errors = scratch.slots[slot].errors;
+    errors.assign((count + 7) / 8, 0);
+    for (size_t i = 0; i < (selection ? selection->size() : count); ++i) {
+      const auto row = selection ? (*selection)[i] : i;
+      if (HasError(left, row) || (IsValid(left, row) && ReadString(left, row)->size() > INT32_MAX)) {
+        bits::SetBitTo(errors.data(), row, true);
+        result.errors = errors.data();
       }
     }
-    return left;
+    return result;
   }
   const auto right = expr.right ? Evaluate(scratch, *expr.right, batch, begin, count, selection, narrow_decimals) : Vector{};
   if (expr.op >= Op::IfElse) {
