@@ -4,6 +4,76 @@ Updated 2026-12-02. Development uses feature branches and PRs against `main`.
 Frozen source/binary manifests identify tested revisions. The
 [development goal](development-goal.md) remains active as `quixote#hmn6`.
 
+## SF 100 supplier waits, customer ranking and join probes
+
+Against the recorded eight-thread DuckDB 2.0.1 medians, Quixote won all 132
+comparisons across SF 1, 10 and 100 on Linux x86-64 and Apple M4. At SF 100
+the sum of the 22 query medians was **48.189 s on Linux** and **46.066 s on
+M4**. Linux met its 51.5 s target. M4 exceeded its 46.0 s target by 66 ms.
+
+Fresh operator and CPU profiles on both hosts identified three costs. Q21
+spent 10.09 CPU seconds in two Linux grouping operators. It now determines
+eligibility once per order and counts the surviving late lines with their
+supplier and nation matches. Q09 spent 4.32 sampled Linux CPU seconds in
+scattered join gathers. The engine now prefetches numeric payload addresses
+in batches for large builds. Q10 read 757 MiB of customer data on Linux.
+It now ranks singleton customer keys before fetching wide attributes and
+retains every repeated key for the full SQL grouping. Exact build keys let
+the Parquet scan skip 209 of 229 wide customer row groups and read 66 MiB.
+
+Q05 carries nation keys through the fact joins and sums again by name.
+Q08 carries a Boolean for Brazilian suppliers. An inner join that emits
+only probe columns can now use an exact scan bitmap after the engine proves
+the build keys are unique. Duplicate build keys still emit every matching
+pair. In the isolated Q08 test the part join used 53 ms of Linux CPU,
+down from 550 ms.
+
+Three alternating SF 100 pairs compared `edde1ee` with `1f4a6c8` at
+`-O2 -g0 -DNDEBUG`, eight CPU and eight I/O threads, and an 8 GiB query
+limit. The table shows median wall seconds and median change within pairs.
+
+| Query | Linux base | Linux head | Change | M4 base | M4 head | Change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q21 | 6.203 | 4.406 | −28.4% | 4.868 | 3.986 | −18.8% |
+| Q09 | 5.957 | 5.526 | −7.2% | 4.827 | 4.748 | −1.7% |
+| Q08 | 3.693 | 3.727 | +0.9% | 3.593 | 3.560 | −0.9% |
+| Q10 | 3.307 | 3.310 | −1.0% | 2.816 | 2.595 | −8.0% |
+| Q05 | 2.971 | 2.894 | −2.7% | 2.919 | 2.796 | −4.7% |
+
+Q08 peak working memory fell from 396 to 207 MiB on each host. Q21 fell
+from 1,539 to 1,085 MiB on Linux and from 1,536 to 1,072 MiB on M4.
+At the Linux 2 GiB limit, Q09 took 9.336 s and wrote 1.27 GB of spill.
+Q21 took 5.509 s and fit in memory. At 1 GiB Q21 wrote 515 MB and took
+7.946 s. All spill checks matched the reference and released their grants
+and spill files.
+
+Five paired blocks gave full-suite changes of −1.15% and −1.35% on Linux
+at SF 1 and 10, and −1.81% and −1.28% on M4. Individual queries regressed.
+SF 1 Q10 took 17.4% longer on Linux and 9.3% longer on M4. Its twenty
+finalists span all three customer row groups at that scale. The shortlist
+adds work there, and the baseline omits SQL grouping for duplicate customer
+rows. SF 1 Q05 and Q09 also increased by 3.7% and 4.2% on Linux. The capsule
+contains results for all 22 queries at each scale.
+
+Separate Q21 witness joins, alternate Q08 join orders, and ranking Q10
+exceptions separately failed to improve both hosts consistently. Direct
+wide Q10 grouping took 14.07 s on Linux and 8.08 s on M4 at SF 100.
+A larger scan bitmap alone removed false positives without a consistent
+speedup. Forced Zstd long-sequence decoding slowed Q08 on both hosts.
+Whole-page Zstd decoding regressed Linux Q21 by 5.6%. These experiments
+remain in the capsule.
+
+Each host matched 110/110 DuckDB goldens at each of SF 0.01, 0.1, 1 and
+10, and 66/66 at SF 100. Both passed 45 native tests and the SIMD audit,
+with zero baseline leaks or NEON symmetry gaps. Linux passed 1,823 staged
+Python tests with zero skips using PyArrow 26.0.0, and six GCC ASan/UBSan
+targets. The disabled profiler made zero profiler clock calls for the five
+target queries. Typing, strict docs, 16 HTTP routes, 11 Python examples
+and the installed C++ quickstart passed.
+
+The verified two-host evidence capsule is `wave35a-1f4a6c8-linux.tar.zst`.
+Its SHA-256 is `fc071f3f0b49336a41b5c9672812bd5a63769675d282407aa3bff4331b1be368`.
+
 ## UTF-8 regular expressions
 
 C++ and Python can search, extract captures and replace matches in Utf8 and
