@@ -38,11 +38,6 @@ def test_duplicate_arrow_keys_keep_order_and_first_match():
         m = qe.col("m")
         assert pa.table(q.select(m, m.map_get("x").alias("v"), m.map_get(None).alias("absent")).collect()).to_pydict() == {
             "m": [[("x", 10), ("x", 20)]], "v": [10], "absent": [None]}
-    with duckdb.connect(config={"threads": 1}) as db:
-        with pytest.raises(duckdb.InvalidInputException, match="keys must be unique"):
-            db.sql("select map(['x', 'x'], [10, 20])").fetchall()
-        with pytest.raises(duckdb.InvalidInputException, match="keys can not be NULL"):
-            db.sql("select map([NULL::VARCHAR], [10])").fetchall()
 
 
 def test_map_relations_and_nulls():

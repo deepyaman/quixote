@@ -181,3 +181,40 @@ def test_nested_physical_paths_and_arrow_child_names(tmp_path):
         assert a.type.value_field.name == "number"
         assert m.type.key_field.name == "tag"
         assert m.type.item_field.name == "rank"
+
+
+@pytest.mark.parametrize("typ", [pa.float32(), pa.float64()])
+def test_nested_float_chunk_statistics(tmp_path, typ):
+    nan = float("nan")
+    values = [
+        [nan, 4.5], None, [0.0, nan, None], [nan],
+        [nan, -7.5], [], [-0.0], [nan, nan],
+        [nan], [None], [nan], [],
+        [0.0], [-0.0], [], None,
+    ]
+    series = pa.array(
+        [[[("x", row)]] if row else row for row in values],
+        type=pa.large_list(pa.map_(pa.string(), pa.list_(typ))),
+    )
+    # The NaN in row 3 sits behind a null struct.
+    records = pa.StructArray.from_arrays([series], names=["series"], mask=pa.array([i == 3 for i in range(len(series))]))
+    path = tmp_path / "float-stats.parquet"
+    with qe.Runtime() as rt, qe.Session(rt) as session:
+        session.from_arrow(pa.table({"record": records})).sink_parquet(path, row_group_rows=4, page_rows=1)
+
+    with duckdb.connect(config={"threads": 1}) as db:
+        counts = db.execute("""
+            SELECT stats_nan_count FROM parquet_metadata(?)
+            WHERE type IN ('FLOAT', 'DOUBLE') ORDER BY row_group_id
+        """, [str(path)]).fetchall()
+    assert counts == [(2,), (3,), (2,), (0,)]
+
+    metadata = pq.ParquetFile(path).metadata
+    expected_bounds = [(-0.0, 4.5), (-7.5, 0.0), None, (-0.0, 0.0)]
+    assert metadata.num_row_groups == len(expected_bounds)
+    for i, expected in enumerate(expected_bounds):
+        stats = metadata.row_group(i).column(1).statistics
+        assert stats.has_min_max == (expected is not None)
+        if expected is not None:
+            # hex() distinguishes the sign of zero at either end of a bound.
+            assert (stats.min.hex(), stats.max.hex()) == (expected[0].hex(), expected[1].hex())

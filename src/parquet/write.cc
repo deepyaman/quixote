@@ -579,10 +579,7 @@ class ColumnEncoder {
         slice_offset_ = 0;
       }
     }
-    if (field.type.is_floating()) {
-      if (field.type == Type::Float32) UpdateFloatBounds<float>(values);
-      else UpdateFloatBounds<double>(values);
-    } else if (!values.empty()) {
+    if (!field.type.is_floating() && !values.empty()) {
       const auto type = field.type;
       auto less = [type](std::string_view a, std::string_view b) {
         return type.has_byte_offsets() ? a < b : IntegerValue(type, a) < IntegerValue(type, b);
@@ -609,6 +606,8 @@ class ColumnEncoder {
 
   ValueEncoding EncodeDictionaryPage(Type type, std::span<const std::string_view> values,
                                      const ParquetWriteOptions& options) {
+    if (type == Type::Float32) UpdateFloatBounds<float>(values);
+    else if (type == Type::Float64) UpdateFloatBounds<double>(values);
     Bytes dictionary(raw_.get_allocator().resource());
     auto encoding = EncodePageValues(type, values, !column_rows_, dictionary_, dictionary, raw_,
                                      byte_array_data_bytes);
@@ -841,8 +840,8 @@ class Writer final : public QuerySink {
                                     {}, found->nan_count};
         summary.level_count = found->level_count;
         const auto type = layout_.leaves[next_write_].type;
-        if (found->column_index_usable && (NeedsIntegerAnnotation(type) || type.is_floating() ||
-            type.is_binary() || type == Type::LargeUtf8() || type == Type::Date64() || type.id() == TypeId::Timestamp)) {
+        if (type.is_floating() || (found->column_index_usable && (NeedsIntegerAnnotation(type) ||
+            type.is_binary() || type == Type::LargeUtf8() || type == Type::Date64() || type.id() == TypeId::Timestamp))) {
           for (const auto& page : found->pages) {
             auto lo = page.Lower(found->bounds), hi = page.Upper(found->bounds);
             if (page.all_null || (type.is_floating() && lo.empty())) continue;
