@@ -641,3 +641,126 @@ def test_q09_combines_profit_from_nation_keys_with_the_same_name(tmp_path):
         "nation": ["SAME", "SAME"], "o_year": [1996, 1995],
         "sum_profit": [Decimal("-3.0000"), Decimal("4.0000")],
     }
+
+
+@pytest.mark.skipif(not os.getenv("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
+def test_q05_counts_each_matching_supplier_and_nation(tmp_path):
+    import duckdb
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import quixote as qe
+    from benchmarks.tpch.queries import q05
+
+    tables = {
+        "region": {"r_regionkey": [1, 1, 2], "r_name": ["ASIA", "ASIA", "EUROPE"]},
+        "nation": {"n_nationkey": [5, 5, 6, 7], "n_regionkey": [1, 1, 1, 2],
+                   "n_name": ["X", "Y", "X", "X"]},
+        "customer": {"c_custkey": [1, 2, 3], "c_nationkey": [5, 6, 7]},
+        "supplier": {"s_suppkey": [10, 10, 10, 20, 30], "s_nationkey": [5, 5, 6, 6, None]},
+        "orders": {"o_orderkey": [11, 12, 13], "o_custkey": [1, 2, 3],
+                   "o_orderdate": [dt.date(1994, 1, 1)] * 3},
+        "lineitem": {"l_orderkey": [11, 12, 12, 13, 11], "l_suppkey": [10, 10, 20, 20, 30],
+                     "l_extendedprice": [Decimal("10.00")] * 5, "l_discount": [Decimal("0.10")] * 5},
+    }
+    with duckdb.connect() as con:
+        for name, columns in tables.items():
+            table = pa.table(columns)
+            pq.write_table(table, tmp_path / f"{name}.parquet")
+            con.register(name, table)
+        expected = con.sql("""
+            SELECT n_name, sum(l_extendedprice * (1 - l_discount)) AS revenue
+            FROM lineitem, orders, customer, supplier, nation, region
+            WHERE l_orderkey = o_orderkey AND o_custkey = c_custkey AND l_suppkey = s_suppkey
+              AND c_nationkey = s_nationkey AND s_nationkey = n_nationkey
+              AND n_regionkey = r_regionkey AND r_name = 'ASIA'
+              AND o_orderdate >= DATE '1994-01-01' AND o_orderdate < DATE '1995-01-01'
+            GROUP BY n_name ORDER BY revenue DESC
+        """).fetchall()
+    with qe.Runtime(cpu_threads=2) as rt, qe.Session(rt) as session:
+        result = pa.table(q05(session, tmp_path).collect()).to_pydict()
+    assert list(zip(result["n_name"], result["revenue"], strict=True)) == expected
+
+
+@pytest.mark.skipif(not os.getenv("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
+def test_q08_market_share_with_duplicate_dimensions(tmp_path):
+    import duckdb
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import quixote as qe
+    from benchmarks.tpch.queries import q08
+
+    part_type = "ECONOMY ANODIZED STEEL"
+    tables = {
+        "region": {"r_regionkey": [1, 2, 2], "r_name": ["AMERICA"] * 3},
+        "nation": {"n_nationkey": [3, 4, 4, 5], "n_regionkey": [1, 2, 2, 1],
+                   "n_name": ["BRAZIL", "CANADA", "CANADA", None]},
+        "supplier": {"s_suppkey": [1, 2, 3], "s_nationkey": [3, 4, 5]},
+        "customer": {"c_custkey": [11, 12, 12], "c_nationkey": [3, 4, 3]},
+        "part": {"p_partkey": [7, 7, 8], "p_type": [part_type] * 3},
+        "orders": {"o_orderkey": [21, 22, 23], "o_custkey": [11, 12, 11],
+                   "o_orderdate": [dt.date(1995, 1, 1)] * 3},
+        "lineitem": {"l_orderkey": [21, 22, 23], "l_suppkey": [1, 2, 3], "l_partkey": [7, 8, 7],
+                     "l_extendedprice": [Decimal("10.00")] * 3, "l_discount": [Decimal("0.00")] * 3},
+    }
+    with duckdb.connect() as con:
+        for name, columns in tables.items():
+            table = pa.table(columns)
+            pq.write_table(table, tmp_path / f"{name}.parquet")
+            con.register(name, table)
+        expected = con.sql("""
+            SELECT year(o_orderdate) AS o_year,
+                   sum(CASE WHEN s.n_name = 'BRAZIL' THEN l_extendedprice*(1-l_discount) ELSE 0 END)
+                     / sum(l_extendedprice*(1-l_discount)) AS mkt_share
+            FROM lineitem JOIN part ON l_partkey=p_partkey JOIN orders ON o_orderkey=l_orderkey
+              JOIN customer ON c_custkey=o_custkey JOIN nation c ON c.n_nationkey=c_nationkey
+              JOIN region ON r_regionkey=c.n_regionkey JOIN supplier ON s_suppkey=l_suppkey
+              JOIN nation s ON s.n_nationkey=s_nationkey
+            WHERE r_name='AMERICA' AND p_type='ECONOMY ANODIZED STEEL'
+              AND o_orderdate BETWEEN DATE '1995-01-01' AND DATE '1996-12-31'
+            GROUP BY o_year ORDER BY o_year
+        """).fetchall()
+    with qe.Runtime(cpu_threads=2) as rt, qe.Session(rt) as session:
+        result = pa.table(q08(session, tmp_path).collect()).to_pydict()
+    assert list(zip(result["o_year"], result["mkt_share"], strict=True)) == expected
+
+
+@pytest.mark.skipif(not os.getenv("QUIXOTE_TEST_PARQUET"), reason="requires Parquet")
+def test_q10_ranks_full_customer_groups_with_duplicate_keys(tmp_path):
+    import duckdb
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import quixote as qe
+    from benchmarks.tpch.queries import q10
+
+    ids = list(range(1, 26))
+    customers = ids + [1, 1, 2]
+    names = [f"customer {i}" for i in customers]
+    names[-2] = "another customer"
+    tables = {
+        "customer": {"c_custkey": customers, "c_nationkey": [1 if i == 2 else 2 for i in customers], "c_name": names,
+                     "c_acctbal": [Decimal("9.00")] * len(names), "c_address": ["A"] * len(names),
+                     "c_phone": ["P"] * len(names), "c_comment": [None] * len(names)},
+        "orders": {"o_orderkey": ids, "o_custkey": ids, "o_orderdate": [dt.date(1993, 10, 1)] * len(ids)},
+        "lineitem": {"l_orderkey": ids, "l_returnflag": ["R"] * len(ids),
+                     "l_extendedprice": [Decimal("16.25"), Decimal("-1.00"),
+                                         *(Decimal(i) for i in ids[2:])],
+                     "l_discount": [Decimal("0.00")] * len(ids)},
+        "nation": {"n_nationkey": [1, 1, 2], "n_name": ["X", "X", "Y"]},
+    }
+    with duckdb.connect() as con:
+        for name, columns in tables.items():
+            table = pa.table({k: pa.array(v, type=pa.string()) if k == "c_comment" else v
+                              for k, v in columns.items()})
+            pq.write_table(table, tmp_path / f"{name}.parquet")
+            con.register(name, table)
+        expected = con.sql("""
+            SELECT c_custkey,c_name,sum(l_extendedprice*(1-l_discount)) AS revenue,
+                   c_acctbal,n_name,c_address,c_phone,c_comment
+            FROM customer JOIN orders ON c_custkey=o_custkey JOIN lineitem ON l_orderkey=o_orderkey
+              JOIN nation ON c_nationkey=n_nationkey
+            WHERE l_returnflag='R' AND o_orderdate>=DATE '1993-10-01' AND o_orderdate<DATE '1994-01-01'
+            GROUP BY ALL ORDER BY revenue DESC LIMIT 20
+        """).fetchall()
+    with qe.Runtime(cpu_threads=2) as rt, qe.Session(rt) as session:
+        result = pa.table(q10(session, tmp_path).collect())
+    assert list(zip(*(c.to_pylist() for c in result.columns), strict=True)) == expected

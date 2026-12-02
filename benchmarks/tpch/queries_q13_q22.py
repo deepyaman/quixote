@@ -141,22 +141,28 @@ def q20(session: qe.Session, tables: Path) -> qe.Query:
 
 
 def q21(session: qe.Session, tables: Path) -> qe.Query:
-    suppliers = _suppliers(session, tables, "SAUDI ARABIA", "s_name")
+    country = (_scan(session, tables, "nation", "n_nationkey", "n_name")
+               .filter(col("n_name") == "SAUDI ARABIA").select("n_nationkey"))
+    suppliers = (_scan(session, tables, "supplier", "s_suppkey", "s_nationkey", "s_name")
+                 .join(country, left_on="s_nationkey", right_on="n_nationkey")
+                 .select("s_suppkey", "s_name"))
     orders = (_scan(session, tables, "orders", "o_orderkey", "o_orderstatus")
               .filter(col("o_orderstatus") == "F").select("o_orderkey"))
     lines = _scan(session, tables, "lineitem", "l_orderkey", "l_suppkey", "l_receiptdate", "l_commitdate")
     late = col("l_receiptdate") > col("l_commitdate")
-    late_suppliers = (lines.filter(late).join(suppliers, left_on="l_suppkey", right_on="s_suppkey")
-                      .group_by("l_orderkey", "l_suppkey", "s_name").agg(qe.count_rows().alias("late_lines")))
-    candidates = (orders.join(late_suppliers, left_on="o_orderkey", right_on="l_orderkey")
-                  .select("l_orderkey", "l_suppkey", "s_name", "late_lines"))
-    # Group the other suppliers' lines once to test both EXISTS conditions.
-    others = (lines.join(candidates, on="l_orderkey", suffix="_candidate")
-              .filter(col("l_suppkey") != col("l_suppkey_candidate"))
-              .group_by("l_orderkey", "l_suppkey_candidate", "s_name", "late_lines")
-              .agg(qe.if_else(late, 1, 0).max().alias("other_late")))
-    return (others.filter(col("other_late") == 0)
-            .group_by("s_name").agg(col("late_lines").sum().alias("numwait"))
+    late_lines = (lines.filter(late).join(suppliers, left_on="l_suppkey", right_on="s_suppkey", how="semi")
+                  .select("l_orderkey", "l_suppkey"))
+    candidates = (orders.join(late_lines, left_on="o_orderkey", right_on="l_orderkey")
+                  .select("l_orderkey", "l_suppkey"))
+    # If two candidate suppliers are late, each is a late witness against the other.
+    # One different late supplier therefore disqualifies every candidate on the order.
+    eligible = (lines.join(candidates, on="l_orderkey", suffix="_candidate")
+                .filter(col("l_suppkey") != col("l_suppkey_candidate"))
+                .group_by("l_orderkey").agg(qe.if_else(late, 1, 0).max().alias("other_late"))
+                .filter(col("other_late") == 0).select("l_orderkey"))
+    return (candidates.join(eligible, on="l_orderkey", how="semi")
+            .join(suppliers, left_on="l_suppkey", right_on="s_suppkey")
+            .group_by("s_name").agg(qe.count_rows().alias("numwait"))
             .sort("numwait", "s_name", descending=[True, False]).limit(100))
 
 

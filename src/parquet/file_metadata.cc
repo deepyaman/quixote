@@ -530,7 +530,7 @@ void SelectPages(const File& file, const FileLayout& layout, const RowGroup& gro
       if (!s.lower || !s.upper || s.lower->size() != layout.encodings[c].bytes ||
           s.upper->size() != layout.encodings[c].bytes) continue;
       const auto low = DecodeBound(*s.lower, false), high = DecodeBound(*s.upper, false);
-      if (low <= high && (low > key.filter->high || high < key.filter->low)) match = false;
+      if (low <= high && !key.filter->MayMatchRange(low, high)) match = false;
     }
     if (static_match && !match) runtime_pruned += rows;
     if (match) {

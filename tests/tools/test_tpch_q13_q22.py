@@ -167,6 +167,40 @@ def test_q21_counts_each_late_line_once_when_only_its_supplier_is_late(run_query
     assert result == {"s_name": ["Ash"], "numwait": [2]}
 
 
+def test_q21_matches_correlated_exists_with_duplicate_dimensions(run_query, tmp_path):
+    import duckdb
+
+    due, late = date(1995, 1, 1), date(1995, 1, 2)
+    result = run_query(21,
+        nation=("n_nationkey n_name", [(1, "SAUDI ARABIA"), (1, "SAUDI ARABIA")]),
+        supplier=("s_suppkey s_nationkey s_name", [
+            (10, 1, "Ash"), (10, 1, "Ash"), (10, 1, "Elm"), (20, 1, "Oak"),
+        ]),
+        orders=("o_orderkey o_orderstatus", [(1, "F"), (1, "F"), (2, "F"), (3, "F")]),
+        lineitem=("l_orderkey l_suppkey l_commitdate l_receiptdate", [
+            (1, 10, due, late), (1, 10, due, late), (1, 20, due, None),
+            (1, None, due, late),  # NULL cannot be a different supplier.
+            (2, 10, due, late), (2, 20, due, late),  # both late, neither qualifies
+            (3, 10, due, late), (3, None, due, due),  # no other known supplier
+        ]))
+    with duckdb.connect() as con:
+        for name in ("orders", "lineitem", "nation", "supplier"):
+            con.read_parquet(str(tmp_path / f"{name}.parquet")).create_view(name)
+        expected = con.sql("""
+            SELECT s_name, count(*) AS numwait
+            FROM supplier, lineitem l, orders, nation
+            WHERE s_suppkey = l.l_suppkey AND o_orderkey = l.l_orderkey AND o_orderstatus = 'F'
+              AND s_nationkey = n_nationkey AND n_name = 'SAUDI ARABIA'
+              AND l.l_receiptdate > l.l_commitdate
+              AND EXISTS (SELECT 1 FROM lineitem z WHERE z.l_orderkey = l.l_orderkey
+                          AND z.l_suppkey <> l.l_suppkey)
+              AND NOT EXISTS (SELECT 1 FROM lineitem z WHERE z.l_orderkey = l.l_orderkey
+                          AND z.l_suppkey <> l.l_suppkey AND z.l_receiptdate > z.l_commitdate)
+            GROUP BY s_name ORDER BY numwait DESC, s_name LIMIT 100
+        """).fetchall()
+    assert list(zip(result["s_name"], result["numwait"], strict=True)) == expected
+
+
 def test_q22_averages_positive_balances_before_excluding_customers_with_orders(run_query):
     result = run_query(22,
         customer=("c_custkey c_phone c_acctbal", [

@@ -817,8 +817,8 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
       const auto c = selected_[binding.column];
       const auto& stats = group.columns[c];
       const auto bounds = IntegerBounds(stats, layout.encodings[c]);
-      if (stats.null_count == group.rows || (bounds && (bounds->second < binding.filter->low ||
-                                                        bounds->first > binding.filter->high))) {
+      if (stats.null_count == group.rows ||
+          (bounds && !binding.filter->MayMatchRange(bounds->first, bounds->second))) {
         if (auto* op = ProfileScope::Current()) {
           ProfileSlot::Add(op->op.row_groups_pruned, 1);
           ProfileSlot::Add(op->op.runtime_filter_rows_in, group.rows);

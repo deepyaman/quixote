@@ -205,6 +205,28 @@ void SparseIntegerJoinPayloads() {
   CHECK(Values(result, 2) == (std::vector<Cell>{1, -2, 0, n - 1, 1, -2}));
 }
 
+void SparseBuildPrunesInteriorPages() {
+  char directory[] = "quixote-sparse-ranges-XXXXXX";
+  CHECK(mkdtemp(directory));
+  struct Cleanup { const char* p; ~Cleanup() { std::filesystem::remove_all(p); } } cleanup{directory};
+  auto path = (std::filesystem::path(directory) / "ranges.parquet").string();
+  const Schema schema{{{"k", Type::Int64, true, {}}}, {}};
+  std::vector<Cell> keys;
+  for (int64_t start : {INT64_MIN, int64_t{-3000}, int64_t{1000}, INT64_MAX - 15})
+    for (int lane = 0; lane < 16; ++lane) keys.push_back(start + lane);
+  auto runtime = MakeTestRuntime({1, 1, 32 << 20});
+  Session session(runtime, 16 << 20);
+  WriteParquet(session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {keys})})),
+               path, {.row_group_rows=16, .page_rows=8});
+  auto build = session.FromTable(Table::FromBatches(schema, {
+      FixtureBatch(schema, {{INT64_MAX, INT64_MIN, INT64_MIN}})}));
+  auto result = ScanParquet(session, path).Join(build, {"k"}, {"k"}).Collect({.profile = true});
+  CHECK(Values(result) == (std::vector<Cell>{INT64_MIN, INT64_MIN, INT64_MAX}));
+  auto profile = result.profile();
+  const auto scan = std::ranges::find(profile->operators, "ParquetScan", &OperatorProfile::name);
+  CHECK(scan != profile->operators.end() && scan->pages_total == 8 && scan->pages_pruned == 6);
+}
+
 void IndexedPageReads() {
   namespace format = parquet_format;
   namespace thrift = quixote_thrift::thrift;
@@ -777,6 +799,7 @@ int main(int argc, char** argv) {
   DictionaryPayloadFilterProfile(root / "arrow-required-dictionary-payload.parquet");
   FusedDecimalProfile();
   SparseIntegerJoinPayloads();
+  SparseBuildPrunesInteriorPages();
   IndexedPageReads();
   FilteredReadPairs();
   SplitPageLengths();

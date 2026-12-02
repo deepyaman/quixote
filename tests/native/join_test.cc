@@ -93,6 +93,31 @@ void CollidingIntegerKeys() {
   CHECK(op->spill_bytes_written == 0 && op->spill_ns == 0);
 }
 
+void GatherAcrossBuildBatchBoundaries() {
+  const Schema schema{{{"key", Type::Int64, true, {}}, {"value", Type::Int64, true, {}}}, {}};
+  auto runtime = MakeTestRuntime({1, 1, 256 << 20});
+  Session session(runtime, 128 << 20);
+  const std::vector<Cell> filler(16384, 99);
+  std::vector<Batch> batches(64, FixtureBatch(schema, {filler, filler}));
+  batches.push_back(FixtureBatch(schema, {{}, {}}));
+  batches.push_back(FixtureBatch(schema, {{INT64_MIN, 7}, {11, {}}}, 3, true));
+  batches.push_back(FixtureBatch(schema, {{7, INT64_MAX}, {22, 33}}, 5, true));
+  auto right = session.FromTable(Table::FromBatches(schema, std::move(batches)));
+  std::vector<Cell> keys, ids, expected_keys, expected_ids, expected_values;
+  for (int i = 0; i < 9; ++i) {
+    keys.insert(keys.end(), {INT64_MAX, 7, {}, INT64_MIN});
+    ids.insert(ids.end(), {1, 2, 3, 4});
+    expected_ids.insert(expected_ids.end(), {1, 2, 2, 3, 4});
+    expected_keys.insert(expected_keys.end(), {INT64_MAX, 7, 7, {}, INT64_MIN});
+    expected_values.insert(expected_values.end(), {33, {}, 22, {}, 11});
+  }
+  auto left = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {keys, ids})}));
+  auto result = left.Join(right, {"key"}, {"key"}, JoinType::Left).Collect();
+  CHECK(Values(result, 1) == expected_ids);
+  CHECK(Values(result, 2) == expected_keys);
+  CHECK(Values(result, 3) == expected_values);
+}
+
 void CancelDuringBuild() {
   auto runtime = MakeTestRuntime({1, 1, 8 << 20});
   Session session(runtime, 4 << 20);
@@ -461,6 +486,7 @@ void DuplicateChainAcrossBatches() {
 
 int main() {
   CollidingIntegerKeys();
+  GatherAcrossBuildBatchBoundaries();
   ConsecutiveBuildWithinBudget();
   RepeatedStringOffsets();
   CancelDuringBuild();

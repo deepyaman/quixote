@@ -121,16 +121,19 @@ def q04(session: qe.Session, tables_dir: Path) -> qe.Query:
 
 def q05(session: qe.Session, tables_dir: Path) -> qe.Query:
     scan = _tables(session, tables_dir)
+    nations = _region_nations(scan, "ASIA")
     customers = scan("customer", "c_custkey", "c_nationkey").join(
-        _region_nations(scan, "ASIA"), left_on="c_nationkey", right_on="n_nationkey"
+        nations, left_on="c_nationkey", right_on="n_nationkey", how="semi"
     )
     orders = (
         scan("orders", "o_orderkey", "o_custkey", "o_orderdate")
         .filter(_during("o_orderdate", date(1994, 1, 1), date(1995, 1, 1)))
         .join(customers, left_on="o_custkey", right_on="c_custkey")
-        .select("o_orderkey", "c_nationkey", "n_name")
+        .select("o_orderkey", "c_nationkey")
     )
-    suppliers = scan("supplier", "s_suppkey", "s_nationkey")
+    suppliers = scan("supplier", "s_suppkey", "s_nationkey").join(
+        nations, left_on="s_nationkey", right_on="n_nationkey", how="semi"
+    )
     return (
         scan("lineitem", "l_orderkey", "l_suppkey", "l_extendedprice", "l_discount")
         .join(orders, left_on="l_orderkey", right_on="o_orderkey")
@@ -138,10 +141,12 @@ def q05(session: qe.Session, tables_dir: Path) -> qe.Query:
             suppliers,
             left_on=["l_suppkey", "c_nationkey"],
             right_on=["s_suppkey", "s_nationkey"],
-            how="semi",
         )
-        .group_by("n_name")
+        .group_by("c_nationkey")
         .agg(_volume().sum().alias("revenue"))
+        .join(nations, left_on="c_nationkey", right_on="n_nationkey")
+        .group_by("n_name")
+        .agg(col("revenue").sum().alias("revenue"))
         .sort("revenue", descending=True)
     )
 
@@ -198,32 +203,33 @@ def q08(session: qe.Session, tables_dir: Path) -> qe.Query:
             _region_nations(scan, "AMERICA"),
             left_on="c_nationkey",
             right_on="n_nationkey",
-            how="semi",
         )
         .select("c_custkey")
     )
     orders = (
         scan("orders", "o_orderkey", "o_orderdate", "o_custkey")
         .filter(_during("o_orderdate", date(1995, 1, 1), date(1997, 1, 1)))
-        .join(customers, left_on="o_custkey", right_on="c_custkey", how="semi")
-        .select("o_orderkey", col("o_orderdate").year().alias("o_year"))
+        .join(customers, left_on="o_custkey", right_on="c_custkey")
+        .select("o_orderkey", "o_orderdate")
     )
     suppliers = (
         scan("supplier", "s_suppkey", "s_nationkey")
         .join(
             scan("nation", "n_nationkey", "n_name"), left_on="s_nationkey", right_on="n_nationkey"
         )
-        .select("s_suppkey", "n_name")
+        .select("s_suppkey", (col("n_name") == "BRAZIL").alias("in_brazil"))
+    )
+    items = (
+        scan("lineitem", "l_partkey", "l_orderkey", "l_suppkey", "l_extendedprice", "l_discount")
+        .join(parts, left_on="l_partkey", right_on="p_partkey")
+        .select("l_orderkey", "l_suppkey", _volume().alias("volume"))
     )
     return (
-        scan("lineitem", "l_partkey", "l_orderkey", "l_suppkey", "l_extendedprice", "l_discount")
-        .join(parts, left_on="l_partkey", right_on="p_partkey", how="semi")
-        .join(orders, left_on="l_orderkey", right_on="o_orderkey")
+        orders.join(items, left_on="o_orderkey", right_on="l_orderkey")
         .join(suppliers, left_on="l_suppkey", right_on="s_suppkey")
-        .select("o_year", "n_name", _volume().alias("volume"))
-        .group_by("o_year")
+        .group_by(col("o_orderdate").year().alias("o_year"))
         .agg(
-            qe.if_else(col("n_name") == "BRAZIL", col("volume"), 0).sum().alias("brazil"),
+            qe.if_else(col("in_brazil"), col("volume"), 0).sum().alias("brazil"),
             col("volume").sum().alias("total"),
         )
         .select("o_year", (col("brazil") / col("total")).alias("mkt_share"))
@@ -292,33 +298,38 @@ def q10(session: qe.Session, tables_dir: Path) -> qe.Query:
         .group_by("o_custkey")
         .agg(_volume().sum().alias("revenue"))
     )
-    customers = scan(
-        "customer",
-        "c_custkey",
-        "c_nationkey",
-        "c_name",
-        "c_acctbal",
-        "c_address",
-        "c_phone",
-        "c_comment",
+    nations = scan("nation", "n_nationkey", "n_name")
+    ranked = (
+        scan("customer", "c_custkey", "c_nationkey")
+        .join(revenue, left_on="c_custkey", right_on="o_custkey")
+        .join(nations, left_on="c_nationkey", right_on="n_nationkey")
+        .group_by("c_custkey")
+        .agg(qe.count_rows().alias("dimension_rows"), col("revenue").max().alias("revenue"))
     )
+    # Each singleton produces one result with its original revenue. Keep the top
+    # twenty and every repeated key, whose full customer groups still need a sum.
+    leaders = (
+        ranked.filter(col("dimension_rows") == 1)
+        .sort("revenue", descending=True).limit(20)
+        .select(col("c_custkey").alias("leader"))
+    )
+    possible = (
+        ranked.join(leaders, left_on="c_custkey", right_on="leader", how="left")
+        .filter((col("dimension_rows") > 1) | ~col("leader").is_null())
+        .select("c_custkey", "revenue")
+    )
+    details = ("c_name", "c_acctbal", "c_address", "c_phone", "c_comment")
+    customers = scan("customer", "c_custkey", "c_nationkey", *details)
     return (
-        customers.join(revenue, left_on="c_custkey", right_on="o_custkey")
-        .join(
-            scan("nation", "n_nationkey", "n_name"), left_on="c_nationkey", right_on="n_nationkey"
+        customers.join(possible, on="c_custkey")
+        .join(nations, left_on="c_nationkey", right_on="n_nationkey")
+        .group_by(
+            "c_custkey", "c_name", "c_address", "c_phone", "c_comment", "n_name",
+            (col("c_acctbal") * Decimal("100")).cast(qe.Type.int64).alias("balance_cents"),
         )
-        .select(
-            "c_custkey",
-            "c_name",
-            "revenue",
-            "c_acctbal",
-            "n_name",
-            "c_address",
-            "c_phone",
-            "c_comment",
-        )
-        .sort("revenue", descending=True)
-        .limit(20)
+        .agg(col("c_acctbal").min().alias("c_acctbal"), col("revenue").sum().alias("revenue"))
+        .select("c_custkey", "c_name", "revenue", "c_acctbal", "n_name", "c_address", "c_phone", "c_comment")
+        .sort("revenue", descending=True).limit(20)
     )
 
 

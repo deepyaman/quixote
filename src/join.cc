@@ -855,6 +855,7 @@ class BuildStore {
       for (auto key : values.subspan(start, std::min<size_t>(32768, values.size() - start))) bitmap->Insert(key);
     }
     auto& binding = filters->keys.front();
+    bitmap->SetPruningKeys(values);
     if (!filters->scan->NeedsRuntimeFilter(binding.source_column, *bitmap)) return false;
     binding.filter = std::move(bitmap);
     return true;
@@ -900,6 +901,7 @@ class BuildStore {
       auto filter = std::allocate_shared<RuntimeFilter>(ResourceAllocator<RuntimeFilter>(resource),
           range.low, range.high, count, range_only ? 0 : cap, resource.get(), integer_.ordered());
       if (!filter->words().empty()) visit([&](int64_t v) { filter->Insert(v); });
+      if (integer_.enabled && !range_only) filter->SetPruningKeys(integer_.Values(key));
       // A sparse first key already avoids hydrating most rows. Keep a
       // nearly complete secondary key in the payload until those rows survive.
       if (&binding != &filters.keys.front() && filters.keys.front().filter->sparse_exact())
@@ -1032,6 +1034,35 @@ class BuildStore {
       if (!width) std::memset(data, 0, bitmap);
       MutableBuffer validity;
       auto copy = [&]<size_t Width>() {
+        auto mark_null = [&](size_t i) {
+          if constexpr (Width) std::memset(data + i * Width, 0, Width);
+          if (!field.nullable) return;
+          if (!validity.size()) {
+            validity = MutableBuffer::Allocate(budget, bitmap);
+            std::memset(validity.data(), 0xff, bitmap);
+          }
+          swiss_util::ClearBit(reinterpret_cast<uint8_t*>(validity.data()), i);
+        };
+        if constexpr (Width == 4 || Width == 8) {
+          if (rows_.size() >= kPrefetchRows) {
+            std::array<const std::byte*, 32> addresses;
+            for (size_t start = 0; start < pairs.size(); start += addresses.size()) {
+              const auto n = std::min(addresses.size(), pairs.size() - start);
+              for (size_t j = 0; j < n; ++j) {
+                addresses[j] = nullptr;
+                visit(start + j, [&](const PayloadView& col, uint64_t row) {
+                  addresses[j] = col.data + row * Width;
+                  __builtin_prefetch(addresses[j], 0, 1);
+                });
+              }
+              for (size_t j = 0; j < n; ++j) {
+                if (addresses[j]) std::memcpy(data + (start + j) * Width, addresses[j], Width);
+                else mark_null(start + j);
+              }
+            }
+            return;
+          }
+        }
         for (size_t i = 0; i < pairs.size(); ++i) {
           const bool present = visit(i, [&](const PayloadView& col, uint64_t row) {
             if constexpr (Width == 0) {
@@ -1049,16 +1080,7 @@ class BuildStore {
               std::memcpy(data + i * Width, col.data + row * Width, Width);
             }
           });
-          if (!present) {
-            if constexpr (Width) std::memset(data + i * Width, 0, Width);
-            if (field.nullable) {
-              if (!validity.size()) {
-                validity = MutableBuffer::Allocate(budget, bitmap);
-                std::memset(validity.data(), 0xff, bitmap);
-              }
-              swiss_util::ClearBit(reinterpret_cast<uint8_t*>(validity.data()), i);
-            }
-          }
+          if (!present) mark_null(i);
         }
       };
       VisitPayloadWidth(width, copy);

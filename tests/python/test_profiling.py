@@ -150,6 +150,21 @@ def test_exported_stream_publishes_profile(consume):
 
 
 if os.environ.get("QUIXOTE_TEST_PARQUET"):
+    @pytest.mark.parametrize("statistics", [True, False])
+    def test_sparse_join_keys_prune_interior_groups(tmp_path, statistics):
+        import pyarrow.parquet as pq
+
+        path = tmp_path / "sparse.parquet"
+        keys = [None, -10, -9, -8, 1, 2, 3, 4, 9, 10, 11, None]
+        pq.write_table(pa.table({"k": keys}), path, row_group_size=4, write_statistics=statistics)
+        with qe.Runtime(cpu_threads=1) as rt, qe.Session(rt) as session:
+            build = session.from_arrow(pa.record_batch({"id": [-10, 10, -10]}))
+            result = session.scan_parquet(path).join(build, left_on="k", right_on="id").collect(profile=True)
+            assert pa.table(result)["k"].to_pylist() == [-10, -10, 10]
+            scan = next(op for op in result.profile.operators if op["name"] == "ParquetScan")
+            assert scan["row_groups_total"] == 3
+            assert scan["row_groups_pruned"] == int(statistics)
+
     def test_parquet_read_write_profile(tmp_path):
         import pyarrow.parquet as pq
         path = tmp_path / 'profile"\\file.parquet'
