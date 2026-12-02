@@ -69,6 +69,7 @@ class ColumnReader {
                           std::span<uint64_t> matches);
   Column GatherDictionary(const Column& ids, std::span<const uint32_t> selected);
   void Skip(uint32_t rows, std::pmr::vector<int16_t>& levels, std::pmr::vector<uint32_t>& indices);
+  uint32_t PageRowsLeft() const { return page_left_; }
   uint32_t BatchSize() const { return std::min<int32_t>(32768, page_left_); }
   bool CanBorrow(uint32_t count) const;
   bool ContainsConsecutiveKeys(int64_t first, uint32_t rows) const;

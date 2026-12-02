@@ -349,6 +349,8 @@ bool ReadIndex(const File& file, IndexBlock block, int64_t end, WireBytes& bytes
   }
 }
 
+}
+
 bool ReadLocations(const File& file, const ColumnRange& chunk, const ColumnIndexes& indexes,
                    int64_t end, int64_t rows, Locations& pages) {
   WireBytes bytes(pages.get_allocator().resource());
@@ -396,6 +398,7 @@ bool ReadLocations(const File& file, const ColumnRange& chunk, const ColumnIndex
   return true;
 }
 
+namespace {
 struct FilterIndex {
   explicit FilterIndex(std::pmr::memory_resource* resource) : bytes(resource), stats(resource) {}
   WireBytes bytes; // owns the strings referenced by stats
@@ -546,17 +549,6 @@ void SelectPages(const File& file, const FileLayout& layout, const RowGroup& gro
   if (auto* op = ProfileScope::Current()) {
     ProfileSlot::Add(op->op.runtime_filter_rows_in, runtime_pruned);
     ProfileSlot::Add(op->op.runtime_filter_rows_pruned, runtime_pruned);
-    uint64_t pages = 0, pruned = 0;
-    for (const auto& column : out.locations) {
-      auto range = out.ranges.begin();
-      for (const auto& page : column) {
-        while (range != out.ranges.end() && range->second <= page.first_row) ++range;
-        ++pages;
-        pruned += range == out.ranges.end() || range->first >= page.first_row + page.rows;
-      }
-    }
-    ProfileSlot::Add(op->op.pages_total, pages);
-    ProfileSlot::Add(op->op.pages_pruned, pruned);
   }
 }
 

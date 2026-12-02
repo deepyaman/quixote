@@ -167,10 +167,9 @@ bool ColumnReader::Prepare(PageInput& input, std::size_t& decode_bytes, uint64_t
     borrowed_ = false;
     if (!input.Prepare(skip_rows)) return false;
     page_offset_ = input.page_offset();
-    const bool indexed = input.has_locations();
     auto page = input.Take();
     skipped_page_ = page.skipped;
-    if (auto* op = ProfileScope::Current(); op && !indexed &&
+    if (auto* op = ProfileScope::Current(); op &&
         (page.skipped || page.type == format::PageType::DATA_PAGE || page.type == format::PageType::DATA_PAGE_V2)) {
       ProfileSlot::Add(op->op.pages_total, 1);
       if (page.skipped) ProfileSlot::Add(op->op.pages_pruned, 1);
@@ -674,6 +673,12 @@ Column ColumnReader::ReadTyped(uint32_t count, std::pmr::vector<int16_t>& levels
 void ColumnReader::Skip(uint32_t count, std::pmr::vector<int16_t>& levels,
                         std::pmr::vector<uint32_t>& indices) {
   if (skipped_page_ || (type_ != Type::Boolean && count == uint32_t(page_left_))) {
+    rows_left_ -= count;
+    page_left_ -= count;
+    return;
+  }
+  if (dictionary_indices_) {
+    indices_.Skip(ReadLevels(count, levels));
     rows_left_ -= count;
     page_left_ -= count;
     return;

@@ -30,7 +30,7 @@ class SelectedRows {
                const RuntimeFilter& filter, const Field& key,
                const Schema& schema, std::span<const size_t> outputs)
       : resource_(budget), filter_(filter), key_(key), fields_(&resource_),
-        remaining_(std::min<uint64_t>(8U << 20, budget->state()->limit / 16)), groups(&resource_) {
+        remaining_(std::min<uint64_t>(128U << 20, budget->state()->limit / 16)), groups(&resource_) {
     const size_t directory_bytes = CheckedSize(count, sizeof(groups.front()));
     if (directory_bytes > size_t(remaining_)) {
       remaining_ = -1;
@@ -45,7 +45,13 @@ class SelectedRows {
     return found == fields_.end() ? absent : size_t(found - fields_.begin());
   }
   bool Matches(const RuntimeFilter& filter, const Field& key) const {
-    return remaining_ >= 0 && key == key_ && filter_.same_members(filter);
+    if (remaining_ < 0 || key != key_) return false;
+    if (filter_.dense() || filter.dense()) return filter_.same_members(filter);
+    // Approximate filters can admit extra rows. The outer inner join still
+    // probes them. Replay only if both masks accept exactly the same inputs.
+    return filter_.low == filter.low && filter_.high == filter.high &&
+           filter_.bitmap() == filter.bitmap() && filter_.fold_shift() == filter.fold_shift() &&
+           std::ranges::equal(filter_.words(), filter.words());
   }
   void Save(const std::shared_ptr<QueryBudget>& budget, size_t group, int64_t begin, uint32_t rows,
             std::span<const uint32_t> selection, std::span<const Column> columns) {

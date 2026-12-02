@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include <algorithm>
 #include <chrono>
 #include "memory.h"
 #include "file.h"
@@ -48,8 +49,15 @@ class PageInput {
   PageInput(std::shared_ptr<QueryBudget> budget, int64_t offset, Buffer column)
       : PageInput(std::move(budget), offset, column.size()) { window_ = std::move(column); }
 #endif
-  bool has_locations() const { return !locations_.empty(); }
+  size_t indexed_pages_left() const { return locations_.size(); }
   void UseLocations(std::span<const PageLocation> pages) { locations_ = pages; }
+  void UseRemainingLocations(std::span<const PageLocation> pages, int64_t row) {
+    auto next = std::ranges::lower_bound(pages, offset_, {}, &PageLocation::offset);
+    // A gap before the first indexed page is the dictionary. A disagreement
+    // with an already consumed data header leaves sequential reading in charge.
+    if (next != pages.end() && next->first_row == row && (next->offset == offset_ || next == pages.begin()))
+      locations_ = {next, pages.end()};
+  }
   bool Prepare(uint64_t skip_rows = 0);
   Page Take();
   int64_t page_offset() const { return offset_; }

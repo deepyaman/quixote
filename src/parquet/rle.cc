@@ -186,6 +186,27 @@ bool RleDecoder::ConsumeRepeated(uint32_t value, uint32_t count) {
   return true;
 }
 
+void RleDecoder::Skip(uint32_t count) {
+  while (count) {
+    if (!remaining_) NextRun();
+    const uint32_t n = std::min(count, remaining_);
+    if (packed_) {
+      const auto buffered = std::min(n, tail_end_ - tail_begin_);
+      tail_begin_ += buffered;
+      const auto rest = n - buffered;
+      packed_ += (rest / 8) * size_t(width_);
+      if (rest % 8) {
+        UnpackGroups(packed_, tail_.data(), 1, width_);
+        packed_ += width_;
+        tail_begin_ = rest % 8;
+        tail_end_ = 8;
+      }
+    }
+    remaining_ -= n;
+    count -= n;
+  }
+}
+
 template<class T>
 void RleDecoder::Decode(std::span<T> out) {
   if (width_ > sizeof(T) * 8) Invalid("Parquet value exceeds destination width");

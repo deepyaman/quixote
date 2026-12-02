@@ -123,6 +123,22 @@ void DeltaInputs() {
   }
 }
 
+void AttachOffsetsAfterReadingAPage() {
+  using namespace quixote::detail;
+  using namespace quixote::detail::parquet_scan;
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 16384);
+  const PageLocation pages[]{{4, 0, 30, 5}, {34, 5, 40, 6}};
+  for (int64_t consumed : {4, 5}) {
+    PageInput input(budget, 34, 40);
+    input.UseRemainingLocations(pages, consumed);
+    if (consumed == 5) {
+      CHECK(input.Prepare(6) && input.Take().skipped);
+    } else {
+      CHECK(!input.Prepare(6) && input.pending());
+    }
+  }
+}
+
 void PageReuseChecksTheSecondRead() {
   using namespace quixote::detail;
   using namespace quixote::detail::parquet_scan;
@@ -417,6 +433,7 @@ int main() {
   BooleanPages();
   BlockCodecs();
   GzipPages();
+  AttachOffsetsAfterReadingAPage();
   PageReuseChecksTheSecondRead();
   DeltaInputs();
   // Published Parquet example: 0..7 at width 3, then three repeated fives.
@@ -429,6 +446,18 @@ int main() {
   CHECK(actual[3] == 0xfeedbeef);
   decoder.Read(std::span(actual).subspan(3));
   CHECK((actual == std::array<uint32_t, 11>{0, 1, 2, 3, 4, 5, 6, 7, 5, 5, 5}));
+
+  // Cross packed groups and repeated runs from every partial-group position.
+  const uint8_t mixed[]{5, 0x88, 0xc6, 0xfa, 0x88, 0xc6, 0xfa, 6, 5, 3, 0x88, 0xc6, 0xfa};
+  for (unsigned start = 0; start < 8; ++start) {
+    for (unsigned end = start; end < 27; ++end) {
+      decoder.Reset(mixed, 3);
+      decoder.Read(std::span(actual).first(start));
+      decoder.Skip(end - start);
+      decoder.Read(std::span(actual).first(1));
+      CHECK(actual[0] == (end < 16 ? end % 8 : end < 19 ? 5 : end - 19));
+    }
+  }
 
   const uint8_t zero[] = {16};
   decoder.Reset(zero, 0);

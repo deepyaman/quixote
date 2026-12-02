@@ -1595,3 +1595,84 @@ def test_duckdb_copy_page_indexes(tmp_path, indexed):
     with make_runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as session:
         q = session.scan_parquet(str(path)).filter(qe.col("k") == 9001)
         assert pa.table(q.collect()).to_pydict() == {"k": [9001], "v": [7999]}
+
+
+@pytest.mark.parametrize("missing_build_key", [False, True])
+def test_grouped_probe_reuses_matching_sparse_hash_filter(tmp_path, missing_build_key):
+    path = tmp_path / "fact.parquet"
+    # Spread the keys far enough apart to require an approximate membership map.
+    keys = [i * 1000003 for i in range(2000)]
+    source = pa.table({"k": keys, "v": range(len(keys))})
+    pq.write_table(source, path, row_group_size=2000, compression="zstd", use_dictionary=False)
+    keep = [3, 700, 1200, 1900]
+    build_keys = [keys[i] for i in keep]
+    if missing_build_key:
+        build_keys.insert(1, keys[500] + 1)
+    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        build = session.from_arrow(pa.table({"k": build_keys}))
+        fact = session.scan_parquet(path)
+        grouped = fact.join(build, "k", how="semi").group_by("k").agg(qe.col("v").min().alias("minimum"))
+        result = session.scan_parquet(path).join(grouped, "k").collect(profile=True)
+        assert pa.table(result).select(["k", "v", "minimum"]).to_pydict() == {
+            "k": [keys[i] for i in keep], "v": keep, "minimum": keep,
+        }
+        scans = [op for op in result.profile.operators if op["name"] == "ParquetScan"]
+        assert len(scans) == 2
+        assert (min(op["io_bytes"] for op in scans) > 0) == missing_build_key
+
+
+@pytest.mark.parametrize("codec", ["zstd", "snappy", "NONE"])
+@pytest.mark.parametrize("version", ["1.0", "2.0"])
+@pytest.mark.parametrize("encoding", ["PLAIN", "RLE_DICTIONARY", "DELTA_BINARY_PACKED", "BYTE_STREAM_SPLIT"])
+def test_payload_offset_index_after_row_filter(tmp_path, codec, version, encoding):
+    path = tmp_path / "offsets.parquet"
+    page_rows = 256
+    n = page_rows * 16
+    # Every key page spans the predicate, but only one row equals 1.
+    keep = [i % 2 * 2 for i in range(n)]
+    keep[9 * page_rows - 1] = 1
+    nullable = version == "2.0"
+    payload = [None if nullable and i % 11 == 0 else i for i in range(n)]
+    schema = pa.schema([pa.field("k", pa.int32(), nullable=False), pa.field("v", pa.int32(), nullable=nullable)])
+    source = pa.table({"k": keep, "v": payload}, schema=schema)
+    options = {"use_dictionary": ["v"]} if encoding == "RLE_DICTIONARY" else {
+        "use_dictionary": False, "column_encoding": {"v": encoding}}
+    pq.write_table(source, path, max_rows_per_page=page_rows, write_batch_size=page_rows,
+                   compression=codec, data_page_version=version, write_page_index=True, write_statistics=nullable, **options)
+    chunk = pq.read_metadata(path).row_group(0).column(1)
+    assert chunk.has_offset_index
+    with path.open("r+b") as f:
+        # Parsing the rejected page header would now fail.
+        f.seek(chunk.data_page_offset)
+        f.write(b"\x00" * 12)
+    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime, query_memory_limit="1 MiB") as s:
+        result = s.scan_parquet(path).filter(qe.col("k") == 1).select("v").collect(profile=True)
+        assert pa.table(result).to_pydict() == {"v": [2303]}
+        scan, = [op for op in result.profile.operators if op["name"] == "ParquetScan"]
+        assert (scan["pages_pruned"], scan["pages_total"]) == (15, 32)
+
+
+def test_sparse_payload_reads_with_offset_index_only(tmp_path):
+    import duckdb
+
+    rows = 32768
+    k = [i % 2 * 2 for i in range(2 * rows)]
+    k[0] = k[rows - 1] = 1
+    # The first match opens a payload page. The later gap starts mid-chunk.
+    source = pa.table({"k": pa.array(k, pa.int32()), "v": range(2 * rows)})
+    reads = []
+    for indexed in [False, True]:
+        path = tmp_path / f"payload-{indexed}.parquet"
+        pq.write_table(source, path, use_dictionary=False, compression="NONE", row_group_size=rows,
+                       max_rows_per_page=256, write_batch_size=256, write_statistics=False,
+                       write_page_index=indexed)
+        with duckdb.connect() as conn:
+            expected = conn.execute("select v from read_parquet(?) where k = 1", [str(path)]).fetchall()
+        with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+            result = session.scan_parquet(path).filter(qe.col("k") == 1).select("v").collect(profile=True)
+            assert pa.table(result)["v"].to_pylist() == [row[0] for row in expected] == [0, rows - 1]
+            scan, = [op for op in result.profile.operators if op["name"] == "ParquetScan"]
+            reads.append(scan["io_bytes"])
+            if indexed:
+                assert scan["pages_pruned"] == rows // 256 - 2
+    assert reads[1] < reads[0]

@@ -51,10 +51,12 @@ struct FileMetadata : FileLayout {
 };
 struct PageSelection {
   explicit PageSelection(std::pmr::memory_resource* resource) : ranges(resource), locations(resource) {}
-  // Half-open intervals in source-row order. Only retained when some rows are excluded.
+  // Half-open candidate intervals in source-row order.
   std::pmr::vector<std::pair<int64_t, int64_t>> ranges;
   std::pmr::vector<std::pmr::vector<PageLocation>> locations;
 };
+bool ReadLocations(const File&, const ColumnRange&, const ColumnIndexes&, int64_t footer_start,
+                   int64_t rows, std::pmr::vector<PageLocation>&);
 void SelectPages(const File&, const FileLayout&, const RowGroup&, std::span<const size_t> columns,
                  size_t eager, std::span<const std::shared_ptr<const BoundExpr>> predicates,
                  std::span<const ScanKeyFilter>, PageSelection&);

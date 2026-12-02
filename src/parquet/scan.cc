@@ -182,7 +182,8 @@ struct Context {
   std::optional<PageSelection> selection;
   size_t interval = 0;
   uint64_t profile_start = 0;
-  bool observe_keys = false;
+  bool observe_keys = false, checked_payload_index = false;
+  bool EarlyPayloadMatch(uint64_t skip) const { return row == payload_row && skip <= filter_rows / 8; }
   bool dictionary_filter = false, fused = false;
   bool pair_filters = false, allow_chunk_read = false;
   ReadAheadPolicy blocking_io;
@@ -212,6 +213,7 @@ class State final : public ScanState {
   }
 #endif
  private:
+  bool StartPayloadIndex(QueryState&, size_t, Context&, std::span<ColumnCursor>, uint64_t skip_rows);
   void ReadPending(Context&);
   bool TryReadPair(Context&, size_t, size_t, bool allow_gap);
   SelectedPrefix SelectScanRows(Context&, uint32_t count, ScanWork&);
@@ -487,7 +489,9 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
   if (plan.reuse) {
     const auto* file = dynamic_cast<const LocalFile*>(plan.file.get());
     const bool candidate = keys.size() == 1 && projection.filters.size() == 1 &&
-        predicates_.empty() && keys.front().filter->sparse_exact() && file && file->Unchanged();
+        predicates_.empty() && file && file->Unchanged() &&
+        (keys.front().filter->sparse_exact() ||
+         (!keys.front().filter->dense() && !keys.front().filter->words().empty()));
     auto& reuse = *plan.reuse;
     if (!reuse.complete_probe) {
       std::call_once(reuse.opened, [&] { reuse.pages.emplace(budget_); });
@@ -734,6 +738,46 @@ std::optional<uint32_t> FirstRangeMatch(const ScanWork& work, std::span<const Co
   return count;
 }
 
+// A filter batch can exclude whole payload pages even when its min/max bounds
+// overlap every page. Read optional offsets only after observing such a gap.
+bool State::StartPayloadIndex(QueryState& query, size_t index, Context& context,
+                              std::span<ColumnCursor> payload, uint64_t skip_rows) {
+  if (std::ranges::all_of(payload, [&](const auto& c) { return c.reader.PageRowsLeft() >= skip_rows; }))
+    return false;
+  context.checked_payload_index = true;
+  const auto& group = plan_.metadata.groups[context.group];
+  const auto columns = std::span(selected_).subspan(eager_columns_);
+  if (std::ranges::none_of(columns, [&](size_t c) {
+        return group.indexes[c].offsets.valid(context.layout->footer_start);
+      })) return false;
+  query.StartIO(index, [this, &context, &group, columns, payload] {
+    context.OpenForRead();
+    auto& selection = context.selection.emplace(&resource_);
+    try {
+      selection.ranges.emplace_back(0, group.rows);
+      selection.locations.resize(columns.size());
+      for (size_t i = 0; i < columns.size(); ++i) {
+        const auto c = columns[i];
+        ReadLocations(*context.file, group.columns[c], group.indexes[c],
+                      context.layout->footer_start, group.rows, selection.locations[i]);
+      }
+    } catch (const EngineError& error) {
+      if (error.code() != ErrorCode::ResourceLimit) throw;
+      context.selection.reset();
+      return;
+    }
+    context.interval = 0;
+    bool indexed = false;
+    for (size_t i = 0; i < payload.size(); ++i) {
+      auto& column = payload[i];
+      column.input.UseRemainingLocations(selection.locations[i], context.payload_row + column.reader.PageRowsLeft());
+      indexed |= column.input.indexed_pages_left() != 0;
+    }
+    if (!indexed) context.selection.reset();
+  });
+  return true;
+}
+
 ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
                        ScanWork& work) {
   auto& context = contexts_[index];
@@ -744,10 +788,17 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
   if (!context.filter_rows) context.filters.clear();
   context.output.clear();
   if (context.active && context.row == plan_.metadata.groups[context.group].rows) {
+    if (auto* op = work.scan_profile) {
+      size_t unread = 0;
+      for (const auto& column : context.columns) unread += column.input.indexed_pages_left();
+      if (unread) {
+        ProfileSlot::Add(op->op.pages_total, unread);
+        ProfileSlot::Add(op->op.pages_pruned, unread);
+      }
+      op->owner.Span("ParquetScan.RowGroup", op->op.id, context.profile_start, op->owner.Now(), 0, context.row, 0);
+    }
     context.columns.clear();
     context.selection.reset();
-    if (auto* op = ProfileScope::Current())
-      op->owner.Span("ParquetScan.RowGroup", op->op.id, context.profile_start, op->owner.Now(), 0, context.row, 0);
     context.active = false;
   }
   if (!context.active) {
@@ -785,6 +836,7 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
     }
     context.layout = &layout;
     context.observe_keys = plan_.coverage != nullptr;
+    context.checked_payload_index = group.indexes.empty();
     context.slice = 0;
     context.row = context.payload_row = 0;
 #if defined(__APPLE__)
@@ -979,6 +1031,8 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
   if (matched && !payload.empty()) {
     for (;;) {
       const auto skip_rows = context.row - context.payload_row + first;
+      if (!context.checked_payload_index && !context.selection && !context.EarlyPayloadMatch(skip_rows) &&
+          StartPayloadIndex(query, index, context, payload, skip_rows)) return {ScanStatus::Waiting, {}, 0};
       auto status = Prepare(query, context, index, payload, work, skip_rows);
       if (status != ScanStatus::Ready) return {status, {}, 0};
       if (context.payload_row == context.row) break;
@@ -1232,8 +1286,7 @@ ScanStatus State::Prepare(QueryState& query, Context& context, std::size_t index
           cursors.data() == context.columns.data() && cursors.size() == eager_columns_;
       // An early survivor in this batch will hydrate the payload. Preserve
       // page-level skipping when whole filter batches or a long prefix failed.
-      context.allow_chunk_read = !skip_rows ||
-          (context.row == context.payload_row && skip_rows <= context.filter_rows / 8);
+      context.allow_chunk_read = !skip_rows || context.EarlyPayloadMatch(skip_rows);
       context.reading = true;
       context.io_query = &query;
       query.StartIO(index, [this, &context] { ReadPending(context); });
