@@ -35,7 +35,9 @@ def test_custom_script(tmp_path):
     profile = json.loads((out / "profile.json").read_text())
     assert profile["total_cpu_ns"] > 0
     assert profile["operators"][0]["rows_out"] == 9
-    assert "Top CPU operators" in (out / "summary.txt").read_text()
+    summary = (out / "summary.txt").read_text()
+    ranking = summary.split("Top CPU operators (% of total query CPU)\n")[1]
+    assert float(ranking.split()[0]) >= 0
     meta = json.loads((out / "metadata.json").read_text())
     assert (meta["threads"], meta["io_threads"], meta["rows"], meta["golden"]) == (2, 1, 9, None)
     assert meta["native_sha256"] and meta["git_sha"]
@@ -64,7 +66,9 @@ def test_compare_saved_profiles(tmp_path):
         (path / "profile.json").write_text(json.dumps({"operators": [op]}))
     for fmt in ("text", "markdown"):
         diff = run("--compare", base, head, "--format", fmt).stdout
-        assert "StreamScan" in diff and "+100.0%" in diff and "+7" in diff
+        assert "CPU delta %" in diff.splitlines()[0]
+        cells = diff.splitlines()[-1].replace("|", " ").split()
+        assert cells[:8] == ["0", "StreamScan", "+100.0", "+0.00", "+1.00", "+0", "+7", "+1.00"]
         assert ("|" in diff) == (fmt == "markdown")
 
 

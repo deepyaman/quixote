@@ -50,7 +50,7 @@ def compare(base, head, markdown):
         if not old or not new:
             name += " (added)" if new else " (removed)"
         cpu = old.get("cpu_ns", 0)
-        percent = f"{100 * (new.get('cpu_ns', 0) - cpu) / cpu:+.1f}%" if cpu else "n/a"
+        percent = f"{100 * (new.get('cpu_ns', 0) - cpu) / cpu:+.1f}" if cpu else "n/a"
         row = [name, percent]
         for _, field, divisor in metrics:
             delta = (new[field] if new else 0) - (old[field] if old else 0)
@@ -144,7 +144,7 @@ def capture(args, query_id, out, *, linux_sampling=False, replay=False):
                  "", "Top CPU operators (% of total query CPU)"]
         for op in ops:
             share = 100 * op["cpu_ns"] / total if total else 0
-            lines.append(f"{share:6.2f}%  {op['id']} {op['name']}  {op['detail']}")
+            lines.append(f"{share:6.2f}  {op['id']} {op['name']}  {op['detail']}")
         (out / "summary.txt").write_text("\n".join(lines) + "\n")
         with native_image().open("rb") as image:
             image_hash = hashlib.file_digest(image, "sha256").hexdigest()
