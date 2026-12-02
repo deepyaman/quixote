@@ -78,6 +78,9 @@ class QUIXOTE_EXPORT Expr {
   Expr Contains(std::string needle) const;
   Expr Like(std::string pattern) const;
   Expr Replace(std::string from, std::string to) const;
+  Expr RegexpLike(std::string pattern) const;
+  Expr RegexpExtract(std::string pattern, int64_t group = 0) const;
+  Expr RegexpReplace(std::string pattern, std::string replacement, bool replace_all = false) const;
   Expr SplitPart(std::string delimiter, int64_t part_number) const;
   Expr Substr(int64_t start_1based, int64_t length) const;
   Expr Sum() const;

@@ -85,6 +85,9 @@ void AggregateStages() {
     int_array.release(&int_array); int_schema.release(&int_schema);
     auto value = NullIf(Col("x").Modulo(Lit(int64_t{2})), Lit(int64_t{0}));
     auto word = LitUtf8("a/b").Replace("/", "::").SplitPart("::", -1);
+    auto digit = Col("x").Cast(Type::Utf8).RegexpExtract("([0-9])", 1);
+    auto label = digit.RegexpReplace("([0-9])", R"(item-\1)");
+    CHECK(rows.Filter(label.RegexpLike("^item-2$")).Collect().num_rows() == 1);
     auto summary = rows.Filter(word.Equal(LitUtf8("b"))).Select({
         Col("x").StddevSamp(), value.AnyValue()}).Collect();
     ArrowSchema summary_schema{}; ArrowArray summary_array{};

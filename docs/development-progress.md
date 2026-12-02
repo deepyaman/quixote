@@ -4,6 +4,18 @@ Updated 2026-12-02. Development uses feature branches and PRs against `main`.
 Frozen source/binary manifests identify tested revisions. The
 [development goal](development-goal.md) remains active as `quixote#hmn6`.
 
+## UTF-8 regular expressions
+
+C++ and Python can search, extract captures and replace matches in Utf8 and
+LargeUtf8 columns. Patterns compile during binding. The ordered Thompson
+matcher charges its working buffers to the query. When global replacement
+has to scan far past a match, it indexes viable instructions at 128-byte
+intervals to bound repeated work.
+
+On Linux, 45 native tests, 1,815 pytest cases and seven ASan/UBSan targets
+passed. The installed package matched 110 DuckDB 2.0.1 TPC-H results at
+each of SF 0.01 and 0.1. All 16 relocated SDK consumer checks passed.
+
 ## Date64 and large Arrow string and binary columns
 
 Queries preserve millisecond dates and 64-bit byte offsets through Arrow

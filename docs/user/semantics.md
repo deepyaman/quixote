@@ -23,7 +23,7 @@ there is none. The chosen value can vary with execution order.
 | Int8, Int16, Int32, Int64 | Addition, subtraction, multiplication and negation wrap at the result width. Scalar and grouped sums return Int64. |
 | UInt8, UInt16, UInt32, UInt64 | Addition, subtraction and multiplication wrap at the result width. Scalar and grouped sums return UInt64, modulo 2⁶⁴. Unsigned negation requires a cast. |
 | Float32, Float64 | Arithmetic, comparisons and reductions. NaNs compare equal to each other and sort after numbers in ascending order. |
-| Utf8, LargeUtf8 | Bytewise comparisons, sorting, grouping and string operations. |
+| Utf8, LargeUtf8 | Bytewise comparisons, sorting, grouping, string operations and regular expressions. |
 | Binary, LargeBinary | Raw bytes, including NUL. Compares in unsigned byte order. Use `byte_length()` to count bytes. |
 | Timestamp | Signed microseconds since 1970-01-01, timezone-naive or UTC. Comparisons and join keys require matching timezone types. |
 | Boolean | Equality, null tests and three-valued logic. |
@@ -112,6 +112,25 @@ empty search string leaves the input unchanged. `split_part(delimiter, part)`
 counts fields from one, or from the end for negative positions. Zero and
 out-of-range positions return an empty string. An empty delimiter splits on
 Unicode code points. Both functions preserve nulls.
+
+`regexp_like(pattern)` searches anywhere in a string. `regexp_extract(pattern, group=0)`
+returns the first match. Group 0 selects the whole match and groups 1 through 9
+select captures. A missing match or capture returns `""`. Indices outside 0 through 9
+raise an error. Both methods propagate nulls.
+
+`regexp_replace(pattern, replacement)` changes the first match. Pass `replace_all=True`
+to change every non-overlapping match. In a Python raw replacement string, `\0` inserts
+the whole match, `\1` through `\9` insert captures, and `\\` inserts a backslash.
+A reference must name a group in the pattern. `$1` is literal text. An empty pattern
+inserts at character boundaries. Global replacement skips an empty match at the end
+of the previous match. Extraction and replacement preserve Utf8 or LargeUtf8.
+
+Patterns support `.`, `^`, `$`, bracket classes, ASCII `\d`, `\w`, `\s` and their
+uppercase complements, groups, alternation and greedy or lazy repetition. `.` matches
+one Unicode code point except newline. Use `(?s)` to include newlines, `(?m)` for
+line anchors, and `(?i)` for Unicode simple case folding. Scope flags with `(?i:...)`.
+The binder rejects lookarounds, pattern backreferences, repeat counts above 1,000
+and patterns exceeding its size or nesting limits.
 
 `s.length()` counts Unicode code points, including combining marks.
 `s.byte_length()` counts UTF-8 bytes. Both return Int64.

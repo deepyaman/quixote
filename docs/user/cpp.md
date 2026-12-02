@@ -82,6 +82,10 @@ Read `Runtime::stats()` after a query finishes. In the returned `MemoryStats`,
 `peak_held_bytes` is the most memory held by callers. Each peak covers the
 lifetime of the runtime.
 
+Use `Expr::RegexpLike` to filter strings, `Expr::RegexpExtract` to select a match
+or capture, and `Expr::RegexpReplace` to replace it. Pass `true` as the third
+replacement argument to change every match. See [Behavior and limits](semantics.md).
+
 ## Exchange Arrow data
 
 On success, `ImportArray` and `ImportStream` take ownership of the C structs

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "kernels_ext.h"
+#include "regex_engine.h"
 #include "string_ops.h"
 #include "vendor/arrow/bit_util.h"
 #include <algorithm>
@@ -271,7 +272,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
   }
   if (expr.op == Op::ParseFloat32) out.owned_strings.resize(1);
   if (decimal || expr.op == Op::ParseInteger || expr.op == Op::ParseFloat32 || expr.op == Op::DateAddDays || expr.op == Op::DateTrunc || expr.op == Op::Abs ||
-      left.errors || right.errors || other.errors)
+      expr.op == Op::RegexpReplace || left.errors || right.errors || other.errors)
     out.errors.assign((count + 7) / 8, 0);
   // Borrow physical string buffers once. Arrow inputs can have unaligned
   // offsets and sliced validity. Call this only after checking the lane.
@@ -285,6 +286,8 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
     if (bounds[0] == bounds[1]) return {};
     return {reinterpret_cast<const char*>(bytes) + bounds[0], size_t(bounds[1] - bounds[0])};
   };
+  std::optional<RegexMatcher> regex;
+  if (expr.regex) regex.emplace(*expr.regex, out.values.get_allocator().resource());
   const ShortStringSet short_set(expr);
   const auto search = NativeByteSearch();
   const auto literals = expr.op == Op::Like ? LikeLiterals::Parse(expr.text) : LikeLiterals{};
@@ -480,6 +483,12 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
                                            : LikeString(text, expr.text, search);
           break;
         }
+        case Op::RegexpLike: out.values[row] = regex->Like(text_at(row)); break;
+        case Op::RegexpExtract: out.strings[row] = regex->Extract(text_at(row), expr.value); break;
+        case Op::RegexpReplace:
+          failed = !regex->Replace(text_at(row), expr.value != 0, max_bytes, out.owned_strings[j]);
+          if (!failed) out.strings[row] = out.owned_strings[j];
+          break;
         case Op::Replace: {
           auto text = text_at(row);
           const auto replacement = *ReadString(right, row);

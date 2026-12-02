@@ -361,6 +361,15 @@ void Bind(nb::module_& module) {
       return self.IsIn(std::move(values));
     }, "values"_a)
     .def("replace", &Expr::Replace, "old"_a, "new"_a)
+    .def("regexp_like", &Expr::RegexpLike, "pattern"_a)
+    .def("regexp_extract", [](const Expr& self, std::string pattern, nb::int_ group) {
+      if (PyBool_Check(group.ptr())) throw nb::type_error("group must be an integer");
+      auto index = PyLong_AsLongLong(group.ptr());
+      if (PyErr_Occurred()) throw nb::python_error();
+      return self.RegexpExtract(std::move(pattern), index);
+    }, "pattern"_a, "group"_a.noconvert() = 0)
+    .def("regexp_replace", &Expr::RegexpReplace, "pattern"_a, "replacement"_a,
+         nb::kw_only(), "replace_all"_a.noconvert() = false)
     .def("split_part", &Expr::SplitPart, "delimiter"_a, "part_number"_a)
     .def("stddev_samp", &Expr::StddevSamp)
     .def("stddev_pop", &Expr::StddevPop)

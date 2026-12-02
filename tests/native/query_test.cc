@@ -1969,6 +1969,19 @@ int main() {
       auto extremes = session.FromTable(Table::FromBatches(divisors, {
           FixtureBatch(divisors, {{INT64_MIN, {}, -7}, {-1, 0, 3}})}));
       CHECK(Values(extremes.Select({Col("n").Modulo(Col("d"))}).Collect()) == (std::vector<Cell>{0, {}, -1}));
+      const auto word = LitUtf8("Σ😀");
+      auto extracted = word.RegexpExtract("(?i)(σ)(.)", 2);
+      auto replaced = word.RegexpReplace("(.)", R"(<\1>)", true);
+      auto rows = q.Filter(word.RegexpLike("(?i)ς")).Select({
+          extracted.Equal(LitUtf8("😀")), replaced.Equal(LitUtf8("<Σ><😀>"))}).Collect();
+      CHECK(Values(rows, 0) == (std::vector<Cell>{1, 1, 1, 1}));
+      CHECK(Values(rows, 1) == Values(rows, 0));
+      auto line = LitUtf8("ax\na").RegexpExtract("(?m)(^a)+$", 1);
+      auto text = std::string(257, 'a') + "😀";
+      auto rewritten = LitUtf8(text).RegexpReplace("a.*z|a", "_", true);
+      auto matches = q.Filter(line.Equal(LitUtf8("a"))).Select({
+          rewritten.Equal(LitUtf8(std::string(257, '_') + "😀"))}).Collect();
+      CHECK(Values(matches) == (std::vector<Cell>{1, 1, 1, 1}));
       auto field = LitUtf8("α:β:β").Replace("β", "γ").SplitPart(":", -1);
       CHECK(Values(q.Select({field.Equal(LitUtf8("γ"))}).Collect()) == (std::vector<Cell>{1, 1, 1, 1}));
     }

@@ -10,14 +10,14 @@ namespace quixote::detail {
 enum class Op { Column, Literal, Add, Multiply, Less, Equal, Sum, Count, CountRows, Alias, LessEqual,
                 Divide, Modulo, Negate, Cast, Avg, Min, Max, Subtract, NotEqual, And, Or, Not, IsNull, IsNotNull,
                 IfElse, NullIf, Year, Month, Day, DateAddDays, DateDiffDays, IsIn, StartsWith, EndsWith, Contains, Like, Substr,
-                Length, ByteLength, Lower, Upper, Trim, LTrim, RTrim, Replace, SplitPart, Concat, Coalesce, Abs, Floor, Ceil, Round, Hour, Minute, Second, DateTrunc,
+                Length, ByteLength, Lower, Upper, Trim, LTrim, RTrim, Replace, RegexpLike, RegexpExtract, RegexpReplace, SplitPart, Concat, Coalesce, Abs, Floor, Ceil, Round, Hour, Minute, Second, DateTrunc,
                 ParseFloat32, FormatFloat32, ParseInteger, FormatInteger, CountDistinct, StddevSamp, StddevPop, VarSamp, VarPop, AnyValue, RowNumber, Rank, DenseRank, Lag, Lead };
 
 inline bool IsVariance(Op op) {
   return op == Op::StddevSamp || op == Op::StddevPop || op == Op::VarSamp || op == Op::VarPop;
 }
 inline bool OwnsStringBytes(Op op) {
-  return op == Op::Replace || op == Op::FormatInteger || op == Op::FormatFloat32 || op == Op::Lower || op == Op::Upper || op == Op::Concat;
+  return op == Op::Replace || op == Op::RegexpReplace || op == Op::FormatInteger || op == Op::FormatFloat32 || op == Op::Lower || op == Op::Upper || op == Op::Concat;
 }
 enum class DateUnit { Year, Month, Day, Hour, Minute, Second };
 struct InList {
@@ -41,6 +41,7 @@ struct ExprAccess {
   static Expr Make(ExprNode node) { return Expr(std::make_shared<ExprNode>(std::move(node))); }
   static const ExprNode& Get(const Expr& expr) { return *expr.node_; }
 };
+struct RegexProgram;
 struct BoundExpr {
   Op op;
   Type type;
@@ -53,6 +54,7 @@ struct BoundExpr {
   std::shared_ptr<const BoundExpr> otherwise;
   std::shared_ptr<const InList> membership;
   int64_t length = 0;
+  std::shared_ptr<const RegexProgram> regex;
 };
 inline Int128 LiteralNumber(const BoundExpr& literal) {
   if (literal.type.id() == TypeId::Decimal128) return literal.decimal;

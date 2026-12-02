@@ -61,7 +61,8 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
 - Use `qe.col("name").trim().lower()` to remove surrounding spaces and
   lowercase ASCII letters. Chain `.concat(other)` to append another string.
   Use `.replace(old, new)` to replace literal text and `.split_part("/", -1)`
-  to take the last field of a path.
+  to take the last field of a path. To extract the digits from a label such as
+  `"item-42"`, use `qe.col("label").regexp_extract(r"item-(\d+)", 1)`.
   See [Behavior and limits](semantics.md) for whitespace and length rules.
 - Use `qe.null_if(qe.col("amount"), 0)` to treat zero as missing. Use
   `qe.col("amount") % 10` to compute a remainder.

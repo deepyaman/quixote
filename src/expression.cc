@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "expression.h"
+#include "regex_engine.h"
 #include "window.h"
 #include "kernels_ext.h"
 
@@ -232,6 +233,16 @@ Expr Expr::Like(std::string pattern) const {
 }
 Expr Expr::Replace(std::string from, std::string to) const {
   return detail::ExprAccess::Make({detail::Op::Replace, std::move(from), 0, Type::Utf8, node_, LitUtf8(to).node_});
+}
+Expr Expr::RegexpLike(std::string pattern) const {
+  return detail::ExprAccess::Make({detail::Op::RegexpLike, std::move(pattern), 0, Type::Boolean, node_});
+}
+Expr Expr::RegexpExtract(std::string pattern, int64_t group) const {
+  return detail::ExprAccess::Make({detail::Op::RegexpExtract, std::move(pattern), group, Type::Utf8, node_});
+}
+Expr Expr::RegexpReplace(std::string pattern, std::string replacement, bool replace_all) const {
+  return detail::ExprAccess::Make({detail::Op::RegexpReplace, std::move(pattern), replace_all, Type::Utf8,
+                                   node_, LitUtf8(std::move(replacement)).node_});
 }
 Expr Expr::SplitPart(std::string delimiter, int64_t part_number) const {
   return detail::ExprAccess::Make({detail::Op::SplitPart, std::move(delimiter), part_number, Type::Utf8, node_});
@@ -514,6 +525,9 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       case Op::EndsWith: name = "ends_with"; break;
       case Op::Contains: name = "contains"; break;
       case Op::Like: name = "like"; break;
+      case Op::RegexpLike: name = "regexp_like"; break;
+      case Op::RegexpExtract: name = "regexp_extract"; break;
+      case Op::RegexpReplace: name = "regexp_replace"; break;
       case Op::Replace: name = "replace"; break;
       case Op::SplitPart: name = "split_part"; break;
       case Op::Substr: name = "substr"; break;
@@ -527,8 +541,14 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     if (node.op >= Op::StartsWith && node.op <= Op::Concat && !type.is_text() &&
         !(node.op == Op::ByteLength && type.is_binary()))
       throw EngineError(ErrorCode::Type, name + " requires UTF-8");
-    if (node.op == Op::Replace || node.op == Op::SplitPart) arguments += ", '" + LiteralName(node.name) + "'";
-    if (node.op == Op::SplitPart) arguments += ", " + std::to_string(node.value);
+    const bool regex = node.op >= Op::RegexpLike && node.op <= Op::RegexpReplace;
+    if (regex) {
+      if (node.op == Op::RegexpExtract && (node.value < 0 || node.value > 9))
+        throw EngineError(ErrorCode::Invalid, "regexp_extract group must be between 0 and 9");
+      result->regex = CompileRegex(node.name, node.right ? std::optional<std::string_view>(node.right->name) : std::nullopt);
+    }
+    if (regex || node.op == Op::Replace || node.op == Op::SplitPart) arguments += ", '" + LiteralName(node.name) + "'";
+    if (node.op == Op::SplitPart || node.op == Op::RegexpExtract) arguments += ", " + std::to_string(node.value);
     if (node.right) {
       auto right = Bind(*node.right, input, false, extract);
       const auto rhs = right.field.type;
@@ -542,6 +562,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       result->right = right.expr;
       result->nullable |= right.field.nullable;
       arguments += ", " + right.field.name;
+      if (node.op == Op::RegexpReplace && node.value) arguments += ", true";
     } else if (node.op == Op::Round) {
       arguments += ", " + std::to_string(node.value);
     } else if (node.op == Op::DateTrunc) {
