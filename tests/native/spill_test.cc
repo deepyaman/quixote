@@ -54,7 +54,7 @@ int main() {
     Schema schema{{{"flag", Type::Boolean}, {"payload", Type::Binary()}}};
     const std::array bits{std::byte{0xa6}, std::byte{0x01}};
     auto flags = Buffer::Copy(budget, bits);
-    std::array columns{Column{flags, flags, 2}, MakeStrings(budget, 9, [](size_t i) -> StringValue {
+    std::array columns{Column{flags, flags, 2}, MakeStrings(budget, 9, 4, [](size_t i) -> StringValue {
       if (i % 3 == 1) return {};
       return i % 3 ? std::string_view("\0\xff", 2) : std::string_view{};
     })};

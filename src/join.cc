@@ -35,7 +35,7 @@ Column NullColumn(const std::shared_ptr<QueryBudget>& budget, Type type, size_t 
     std::memset(buffer.data(), 0, bytes);
     return std::move(buffer).Freeze();
   };
-  if (type.has_byte_offsets()) return {{}, zeros(bitmap), 0, 0, zeros((count + 1) * sizeof(int32_t))};
+  if (type.has_byte_offsets()) return {{}, zeros(bitmap), 0, 0, zeros(CheckedSize(count + 1, type.offset_width())), type.offset_width()};
   const auto width = ValueBitWidth(type) / 8;
   return {zeros(width ? width * count : bitmap), zeros(bitmap)};
 }
@@ -78,6 +78,8 @@ Int128 KeyValue(Type type, const Column& col, uint32_t row) {
   switch (type.id()) {
     case TypeId::Boolean: return bits::GetBit(
         reinterpret_cast<const uint8_t*>(col.values.data()), col.offset + row);
+    case TypeId::kLargeBinary:
+    case TypeId::kLargeUtf8:
     case TypeId::Binary:
     case TypeId::Utf8: break;  // Compared directly in the retained batch.
     case TypeId::Float32: return FloatKey(Read<float>(col, row));
@@ -90,6 +92,7 @@ Int128 KeyValue(Type type, const Column& col, uint32_t row) {
     case TypeId::UInt64: return Read<uint64_t>(col, row);
     case TypeId::Int32:
     case TypeId::Date32: return Read<int32_t>(col, row);
+    case TypeId::kDate64:
     case TypeId::Timestamp:
     case TypeId::Int64: return Read<int64_t>(col, row);
     case TypeId::Decimal128:
@@ -757,7 +760,7 @@ class BuildStore {
       if (col.values.ChargedTo(*budget) && col.offsets.ChargedTo(*budget) &&
           col.validity.ChargedTo(*budget)) continue;
       if (owned.empty()) owned.assign(Columns(batch).begin(), Columns(batch).end());
-      owned[key] = MakeStrings(budget, batch.num_rows(), [&](size_t row) { return StringAt(col, row); });
+      owned[key] = MakeStrings(budget, batch.num_rows(), col.offset_width, [&](size_t row) { return StringAt(col, row); });
     }
     if (!owned.empty()) batch = MakeSinkBatch(budget, batch.schema(), batch.num_rows(), owned);
     if (keys_only) {
@@ -1006,11 +1009,11 @@ class BuildStore {
         return true;
       };
       if (field.type.has_byte_offsets()) {
-        columns.push_back(MakeStrings(budget, pairs.size(), [&](size_t i) -> StringValue {
+        columns.push_back(MakeStrings(budget, pairs.size(), field.type.offset_width(), [&](size_t i) -> StringValue {
           StringValue value;
           visit(i, [&](const PayloadView& col, uint64_t row) {
-            const auto start = swiss_util::SafeLoadAs<int32_t>(col.offsets + row * 4);
-            const auto end = swiss_util::SafeLoadAs<int32_t>(col.offsets + (row + 1) * 4);
+            const auto start = StringOffset(col.offsets, row, field.type.offset_width());
+            const auto end = StringOffset(col.offsets, row + 1, field.type.offset_width());
             // The sizing pass can fetch the bytes ahead of the copy pass.
             if (rows_.size() >= kPrefetchRows && end > start)
               __builtin_prefetch(col.data + start, 0, 1);
@@ -1206,8 +1209,8 @@ class GraceJoin {
         for (auto key : plan_.right_keys) {
           const auto& col = Columns(*batch)[key];
           if (batch->schema().fields[key].type.has_byte_offsets() && !col.values.ChargedTo(*budget_))
-            index_bytes_ += StringOffset(col.offsets, col.offset + batch->num_rows()) -
-                            StringOffset(col.offsets, col.offset) + 4 * batch->num_rows();
+            index_bytes_ += StringOffset(col, col.offset + batch->num_rows()) -
+                            StringOffset(col, col.offset) + col.offset_width * batch->num_rows();
         }
         spilled_ = Pressure(index_bytes_);
         if (spilled_) AddPartitions(0);
@@ -1438,7 +1441,7 @@ class GraceJoin {
         const auto& col = Columns(batch)[c];
         if (type.has_byte_offsets()) {
           const auto row = col.offset + first;
-          bytes += n * 5 + StringOffset(col.offsets, row + n) - StringOffset(col.offsets, row);
+          bytes += n * (1 + col.offset_width) + StringOffset(col, row + n) - StringOffset(col, row);
         } else bytes += n * (1 + ValueBitWidth(type) / 8);
       }
       if (n <= 1 || bytes <= frame_bytes) break;
@@ -1518,7 +1521,7 @@ class GraceJoin {
       nullable |= col.validity.size() != 0;
       if (col.value_width != width) width = 0;
     }
-    if (type.has_byte_offsets()) return MakeStrings(budget_, rows.size(), [&](size_t i) {
+    if (type.has_byte_offsets()) return MakeStrings(budget_, rows.size(), type.offset_width(), [&](size_t i) {
       auto [f, row] = rows[i];
       return StringAt(*inputs[f], row);
     });
@@ -1607,10 +1610,10 @@ class GraceJoin {
       const auto type = batch.schema().fields[c].type;
       if (type.has_byte_offsets()) {
         const auto& col = Columns(batch)[c];
-        int32_t largest = 0;
+        int64_t largest = 0;
         for (uint64_t i = col.offset; i < col.offset + batch.num_rows(); ++i)
-          largest = std::max(largest, StringOffset(col.offsets, i + 1) - StringOffset(col.offsets, i));
-        width += 5 + uint64_t(largest);
+          largest = std::max(largest, StringOffset(col, i + 1) - StringOffset(col, i));
+        width += 1 + col.offset_width + uint64_t(largest);
       } else width += 1 + (ValueBitWidth(type) + 7) / 8;
     }
     return width;

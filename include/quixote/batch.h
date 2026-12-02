@@ -13,11 +13,14 @@
 namespace quixote {
 using Metadata = std::vector<std::pair<std::string, std::string>>;
 enum class TypeId : uint8_t { Int64, Boolean, Date32, Decimal128, Int32, Float64, Utf8, Timestamp, Binary, Float32,
-                              Int8, Int16, UInt8, UInt16, UInt32, UInt64 };
+                              Int8, Int16, UInt8, UInt16, UInt32, UInt64, kDate64, kLargeUtf8, kLargeBinary };
 class QUIXOTE_EXPORT Type {
  public:
   constexpr Type() = default;
   static const Type Int64, Boolean, Date32, Int8, Int16, UInt8, UInt16, UInt32, UInt64, Int32, Float32, Float64, Utf8;
+  static constexpr Type Date64() { return Type(TypeId::kDate64); }
+  static constexpr Type LargeUtf8() { return Type(TypeId::kLargeUtf8); }
+  static constexpr Type LargeBinary() { return Type(TypeId::kLargeBinary); }
   static constexpr Type Binary() { return Type(TypeId::Binary); }
   static constexpr Type TimestampUs() { return Type(TypeId::Timestamp); }
   static constexpr Type TimestampUtc() { return Type(TypeId::Timestamp, 0, 0, true); }
@@ -32,7 +35,13 @@ class QUIXOTE_EXPORT Type {
     }
   }
   constexpr bool is_floating() const { return id_ == TypeId::Float32 || id_ == TypeId::Float64; }
-  constexpr bool has_byte_offsets() const { return id_ == TypeId::Utf8 || id_ == TypeId::Binary; }
+  constexpr bool is_text() const { return id_ == TypeId::Utf8 || id_ == TypeId::kLargeUtf8; }
+  constexpr bool is_binary() const { return id_ == TypeId::Binary || id_ == TypeId::kLargeBinary; }
+  constexpr bool is_date() const { return id_ == TypeId::Date32 || id_ == TypeId::kDate64; }
+  constexpr bool has_byte_offsets() const { return is_text() || is_binary(); }
+  constexpr uint8_t offset_width() const {
+    return id_ == TypeId::kLargeUtf8 || id_ == TypeId::kLargeBinary ? 8 : 4;
+  }
   static Type Decimal128(int precision, int scale);
   constexpr TypeId id() const noexcept { return id_; }
   constexpr int precision() const noexcept { return precision_; }

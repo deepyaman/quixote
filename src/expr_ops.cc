@@ -98,8 +98,9 @@ constexpr uint32_t cycle_days = 47847 + 25202;  // Ends at 2101-01-01, exclusive
 uint32_t CycleYear(uint32_t offset) { return 1901 + (4 * offset + 3) / 1461; }
 
 int64_t ExtractYear(int64_t days) {
-  const auto offset = static_cast<uint32_t>(days) - first_cycle_day;
-  return offset < cycle_days ? CycleYear(offset) : GregorianDate(days).year;
+  if (days >= -25202 && days < 47847)
+    return CycleYear(static_cast<uint32_t>(days) - first_cycle_day);
+  return GregorianDate(days).year;
 }
 
 void ExtractYears(const Vector& dates, std::span<int64_t> years) {
@@ -135,7 +136,8 @@ bool TruncateDate(int64_t value, Type type, DateUnit unit, int64_t& output) {
     const auto width = unit == DateUnit::Hour ? hour_us : unit == DateUnit::Minute ? minute_us : second_us;
     return !__builtin_mul_overflow(FloorQuotient(value, width), width, &output);
   }
-  auto days = timestamp ? FloorQuotient(value, day_us) : value;
+  const int64_t ticks_per_day = timestamp ? day_us : type == Type::Date64() ? day_us / 1000 : 1;
+  auto days = FloorQuotient(value, ticks_per_day);
   if (unit != DateUnit::Day) {
     const auto [year, month, day] = GregorianDate(days);
     days -= day - 1;
@@ -145,7 +147,7 @@ bool TruncateDate(int64_t value, Type type, DateUnit unit, int64_t& output) {
       days -= starts[month - 1] + (leap && month > 2);
     }
   }
-  if (timestamp) return !__builtin_mul_overflow(days, day_us, &output);
+  if (ticks_per_day != 1) return !__builtin_mul_overflow(days, ticks_per_day, &output);
   output = days;
   return days >= INT32_MIN;
 }
@@ -275,8 +277,9 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
   // offsets and sliced validity. Call this only after checking the lane.
   const auto* offsets = left.string_column ? left.string_column->offsets.data() : nullptr;
   const auto* bytes = left.string_column ? left.string_column->values.data() : nullptr;
+  const size_t max_bytes = expr.type.offset_width() == 8 ? INT64_MAX : INT32_MAX;
   auto text_at = [&](size_t row) -> std::string_view {
-    if (!offsets) return *ReadString(left, row);
+    if (!offsets || left.string_column->offset_width == 8) return *ReadString(left, row);
     int32_t bounds[2];
     std::memcpy(bounds, offsets + (left.offset + row) * sizeof(int32_t), sizeof(bounds));
     if (bounds[0] == bounds[1]) return {};
@@ -375,6 +378,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
         case Op::Year: case Op::Month: case Op::Day: {
           int64_t days = ReadLane(left, row);
           if (expr.left->type.id() == TypeId::Timestamp) days = FloorQuotient(days, day_us);
+          if (expr.left->type == Type::Date64()) days = FloorQuotient(days, day_us / 1000);
           if (expr.op == Op::Year) out.values[row] = ExtractYear(days);
           else {
             const auto date = GregorianDate(days);
@@ -408,12 +412,19 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
         }
         case Op::DateAddDays: {
           // ReadLane widens both inputs to Int128 before addition.
-          const auto days = ReadLane(left, row) + ReadLane(right, row);
-          failed = days < INT32_MIN || days > INT32_MAX;
+          const bool millis = expr.type == Type::Date64();
+          const auto days = ReadLane(left, row) + ReadLane(right, row) * (millis ? day_us / 1000 : 1);
+          failed = millis ? days < INT64_MIN || days > INT64_MAX : days < INT32_MIN || days > INT32_MAX;
           if (!failed) out.values[row] = static_cast<int64_t>(days);
           break;
         }
-        case Op::DateDiffDays: out.values[row] = ReadLane(left, row) - ReadLane(right, row); break;
+        case Op::DateDiffDays: {
+          const auto days = [&](const Vector& v, Type t) {
+            return FloorQuotient(static_cast<int64_t>(ReadLane(v, row)), t == Type::Date64() ? day_us / 1000 : 1);
+          };
+          out.values[row] = days(left, expr.left->type) - days(right, expr.right->type);
+          break;
+        }
         case Op::Length:
           out.values[row] = std::ranges::count_if(text_at(row), [](unsigned char c) {
             return (c & 0xc0) != 0x80;
@@ -426,8 +437,8 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
         case Op::Concat: {
           const auto prefix = text_at(row);
           const auto suffix = *ReadString(right, row);
-          if (prefix.size() > INT32_MAX || suffix.size() > INT32_MAX - prefix.size())
-            throw EngineError(ErrorCode::ResourceLimit, "UTF-8 data exceeds 32-bit offsets");
+          if (prefix.size() > max_bytes || suffix.size() > max_bytes - prefix.size())
+            throw EngineError(ErrorCode::ResourceLimit, "concatenated text exceeds the output offset limit");
           auto& value = out.owned_strings[j];
           value.reserve(prefix.size() + suffix.size());
           value.assign(prefix);
@@ -474,8 +485,8 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
           const auto replacement = *ReadString(right, row);
           auto& value = out.owned_strings[j];
           auto append = [&](std::string_view bytes) {
-            if (bytes.size() > INT32_MAX - value.size())
-              throw EngineError(ErrorCode::ResourceLimit, "UTF-8 data exceeds 32-bit offsets");
+            if (bytes.size() > max_bytes - value.size())
+              throw EngineError(ErrorCode::ResourceLimit, "replacement text exceeds the output offset limit");
             value.append(bytes);
           };
           if (!expr.text.empty()) {

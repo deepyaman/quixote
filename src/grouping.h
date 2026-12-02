@@ -135,9 +135,9 @@ class GroupState {
 #endif
   using Buckets = std::pmr::vector<std::pmr::vector<uint32_t>>;
   void Partition(std::size_t begin, std::size_t count, Buckets&, size_t prefix = 0) const;
-  static const Schema& SpillSchema();
+  static const Schema& SpillSchema(const BoundPlan&);
   size_t SpillExtent() const;
-  Batch EncodePartials(const std::shared_ptr<QueryBudget>&, size_t& position, size_t max_rows,
+  Batch EncodePartials(const std::shared_ptr<QueryBudget>&, const Schema& frame_schema, size_t& position, size_t max_rows,
                        size_t byte_target, size_t prefix = 0) const;
   static void PartitionPartials(const Batch&, unsigned level, Buckets&);
   void MergePartials(const Batch&);

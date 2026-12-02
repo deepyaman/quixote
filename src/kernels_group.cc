@@ -236,7 +236,7 @@ Batch ReduceGroups(const std::shared_ptr<QueryBudget>& budget, BudgetResource* r
   columns.reserve(plan.schema.fields.size());
   for (std::size_t c = 0; c < plan.keys.size(); ++c) {
     if (plan.keys[c]->type.has_byte_offsets()) {
-      columns.push_back(MakeStrings(budget,count,[&](size_t r) -> StringValue {
+      columns.push_back(MakeStrings(budget, count, plan.keys[c]->type.offset_width(), [&](size_t r) -> StringValue {
         if (!groups.Valid(begin+r)[c]) return {};
         return groups.strings.Get(groups.Key(begin+r)[c]);
       }));
@@ -265,7 +265,7 @@ Batch ReduceGroups(const std::shared_ptr<QueryBudget>& budget, BudgetResource* r
     const auto* state = groups.accumulators().data() + begin * aggregates + c;
     const auto& expr = *plan.values[c];
     if (field.type.has_byte_offsets()) {
-      columns.push_back(MakeStrings(budget,count,[&](size_t r) -> StringValue {
+      columns.push_back(MakeStrings(budget, count, field.type.offset_width(), [&](size_t r) -> StringValue {
         auto& a = state[r*aggregates];
         return a.count ? StringValue(groups.aggregate_storage.strings[a.sum]) : std::nullopt;
       }));

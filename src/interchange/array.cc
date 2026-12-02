@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "internal.h"
-#include "batch.h"
+#include "utf8.h"
 #include "vendor/arrow/bit_util.h"
 #include <cstring>
 #include <limits>
@@ -52,7 +52,7 @@ Batch ReadArray(const ArrowSchema* schema, ArrowArray* array) {
   const bool root = std::strcmp(schema->format, "+s") == 0;
   auto check_column = [](const ArrowArray* values, Type type) {
     const bool offsets = type.has_byte_offsets();
-    CheckArray(values, offsets ? 3 : 2, 0, offsets ? 32 : ValueBitWidth(type));
+    CheckArray(values, offsets ? 3 : 2, 0, offsets ? type.offset_width() * 8 : ValueBitWidth(type));
   };
   if (root) {
     CheckArray(array, 1, schema->n_children, 1);
@@ -91,17 +91,17 @@ Batch ReadArray(const ArrowSchema* schema, ArrowArray* array) {
   };
   for (std::size_t i = 0; i < native_schema.fields.size(); ++i) {
     const auto* child = root ? array->children[i] : array;
-    if (array->length == 0) { columns.push_back({}); continue; }
+    if (array->length == 0 && !child->buffers[1]) { columns.push_back({}); continue; }
     const uint64_t offset = child->offset + (root ? array->offset : 0);
     const uint64_t end = offset + array->length;
     const auto bitmap_bytes = end / 8 + (end % 8 != 0);
     const auto type = native_schema.fields[i].type;
     if (type.has_byte_offsets()) {
-      int32_t last;
-      std::memcpy(&last, static_cast<const char*>(child->buffers[1]) + end * 4, 4);
+      const auto width = type.offset_width();
+      const auto last = StringOffset(static_cast<const std::byte*>(child->buffers[1]), end, width);
       if (last < 0) throw EngineError(ErrorCode::Invalid, "negative UTF-8 end offset");
       columns.push_back({import(child->buffers[2], last), import(child->buffers[0], bitmap_bytes),
-                         offset, 0, import(child->buffers[1], CheckedSize(end + 1, 4))});
+                         offset, 0, import(child->buffers[1], CheckedSize(end + 1, width)), width});
       continue;
     }
     const auto value_bytes = type == Type::Boolean ? bitmap_bytes : CheckedSize(end, ValueBitWidth(type) / 8);
@@ -131,7 +131,7 @@ void WriteArray(const Batch& batch, ArrowArray* out) {
     auto child = std::make_unique<ExportedArray>(batch);
     child->buffers = {column.validity.data(), column.values.data()};
     if (batch.schema().fields[i].type.has_byte_offsets()) {
-      static constexpr int32_t empty = 0;
+      static constexpr int64_t empty = 0;
       child->buffers = {column.validity.data(),
                         column.offsets.size() ? static_cast<const void*>(column.offsets.data()) : &empty,
                         column.values.data()};

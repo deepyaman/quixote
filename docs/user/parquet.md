@@ -43,16 +43,23 @@ prevents the scan.
 | Feature | Reader | Writer |
 | --- | --- | --- |
 | Boolean, all signed and unsigned integer widths, Float32, Float64, Utf8, Date32 | Required or optional fields | Preserves field nullability |
-| Binary | Unannotated BYTE_ARRAY | BYTE_ARRAY |
+| Binary, LargeBinary | Unannotated BYTE_ARRAY | BYTE_ARRAY |
+| LargeUtf8 | BYTE_ARRAY with STRING or UTF8 annotation | BYTE_ARRAY with STRING annotation |
+| Date64 | Parquet DATE reads as Date32 | INT32 with DATE annotation. Values must be midnight and fit Date32. |
 | Timestamp | INT64 with TIMESTAMP(MICROS) or legacy TIMESTAMP_MICROS | TIMESTAMP(MICROS), preserving the UTC flag |
 | Decimal128 | Annotated INT32, INT64 or fixed-length bytes (1 to 16) | Chooses physical storage by precision |
 | Boolean encoding | PLAIN and RLE | PLAIN |
-| PLAIN and dictionary | Reads both for the other supported types, including dictionary fallback | PLAIN for all supported types. Dictionary for Int8, Int16, Int32, all unsigned integers, Float32, Float64, Utf8, Binary and Timestamp when smaller |
+| PLAIN and dictionary | Reads both for the other supported types, including dictionary fallback | PLAIN for all supported types. Dictionary for Int8, Int16, Int32, all unsigned integers, Float32, Float64, strings, bytes, Date64 and Timestamp when smaller |
 | BYTE_STREAM_SPLIT | FLOAT, DOUBLE, INT32, INT64 and fixed-length decimal bytes | For Float32 and Float64 pages without dictionary encoding, uses BYTE_STREAM_SPLIT when it compresses smaller than PLAIN |
 | DELTA_BINARY_PACKED | INT32 and INT64 storage, including dates and integer-backed decimals | Can choose delta for integer storage |
-| DELTA_BYTE_ARRAY and DELTA_LENGTH_BYTE_ARRAY | Utf8 and Binary | Can choose either |
+| DELTA_BYTE_ARRAY and DELTA_LENGTH_BYTE_ARRAY | Both offset widths for strings and bytes | Can choose either |
 | Data pages | V1 and V2 | V2 |
 | Compression | Uncompressed, Zstd, Snappy, LZ4_RAW, Gzip | Same |
+
+Parquet stores dates in whole days. Writing a non-midnight Date64 raises an
+error. To discard the time explicitly, cast the column to Date32 before writing.
+For large strings and bytes, the writer stores the Arrow offset width in
+`ARROW:schema`. Files without this metadata read as Utf8 or Binary.
 
 The `"lz4"` option uses raw LZ4 blocks. The reader rejects legacy Hadoop-framed LZ4.
 
@@ -64,7 +71,7 @@ files are unsupported.
 - Row-group null counts and usable min/max bounds can rule out entire groups
   before the scan reads their pages. For example, a date range can exclude a
   group whose latest date is too early. Quixote writes these statistics for
-  narrow and unsigned integers, Binary, Timestamp, Float32 and Float64.
+  narrow and unsigned integers, Binary, LargeBinary, LargeUtf8, Date64, Timestamp, Float32 and Float64.
   Unsigned pruning uses type-ordered bounds. Floating-point bounds exclude
   NaNs. The scan keeps groups that may contain a NaN matching the filter.
 - Quixote writes a page offset index for each column and a column index with

@@ -68,8 +68,8 @@ void GatherStringOffsets(const std::byte* offsets, std::span<const uint32_t> sel
 
 Column GatherStrings(const std::shared_ptr<QueryBudget>& budget, const Column& column,
                      std::span<const uint32_t> selection) {
-  if (selection.empty() || column.validity.size())
-    return MakeStrings(budget, selection.size(), [&](size_t i) { return StringAt(column, selection[i]); });
+  if (column.offset_width == 8 || selection.empty() || column.validity.size())
+    return MakeStrings(budget, selection.size(), column.offset_width, [&](size_t i) { return StringAt(column, selection[i]); });
   const auto* src = column.values.data();
   const auto* offsets = column.offsets.data() + 4 * column.offset;
   auto out_offsets = MutableBuffer::Allocate(budget, CheckedSize(selection.size() + 1, 4));
@@ -88,6 +88,18 @@ Column GatherStrings(const std::shared_ptr<QueryBudget>& budget, const Column& c
 }
 
 bool ConvertNumeric(Int128 input, Type from, Type to, Int128& result) {
+  if (from == Type::Date64() || to == Type::Date64()) {
+    constexpr int64_t day_ms = 86400000;
+    result = input;
+    if (from == Type::Date32) result *= day_ms;
+    if (to == Type::Date32) {
+      result = input / day_ms - (input % day_ms < 0);
+      return result >= INT32_MIN && result <= INT32_MAX;
+    }
+    if (from.id() == TypeId::Timestamp) result = input / 1000 - (input % 1000 < 0);
+    if (to.id() == TypeId::Timestamp) result *= 1000;
+    return result >= INT64_MIN && result <= INT64_MAX;
+  }
   if (to == Type::Float32) {
     float value;
     if (from.is_floating()) {

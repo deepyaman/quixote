@@ -11,8 +11,7 @@ Python or C++, then collect the result, stream its batches or write a Parquet fi
 
 ## Current scope
 
-The query engine supports nullable signed and unsigned 8-, 16-, 32- and 64-bit integers, Float32, Float64, Boolean, Date32,
-Decimal128 and Utf8 columns.
+The query engine supports nullable signed and unsigned 8-, 16-, 32- and 64-bit integers, Float32, Float64, Boolean, Date32, Date64, Timestamp, Decimal128, Utf8, LargeUtf8, Binary and LargeBinary columns.
 
 - Filter rows, select columns and compute expressions.
 - Compute sum, count, average, minimum and maximum across all rows or by group.
@@ -26,8 +25,7 @@ The standalone [Parquet reader and writer](parquet.md#supported-files) support
 plain, dictionary and delta encodings. Scans can skip row groups, filter
 dictionary IDs and use runtime filters from joins.
 
-The current APIs have no SQL parser, nested types, window functions, right or
-full outer joins, or disk spilling. The Python distribution, `quixote-engine`,
+Use the expression API to write queries over flat columns. The Python distribution, `quixote-engine`,
 has no PyPI release yet. See [behavior and limits](semantics.md) for type,
 ordering and memory rules. The source checkout includes Python query plans for
 TPC-H Q1 through Q22 in `benchmarks/tpch/`.

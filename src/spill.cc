@@ -177,15 +177,20 @@ void SpillWriter::Write(SpillFile& file, const Batch& batch, const std::shared_p
     bitmap(column.validity, offset);
     const auto values = std::span(column.values.data(), column.values.size());
     if (type.has_byte_offsets()) {
-      const auto first = rows ? StringOffset(column.offsets, offset) : 0;
-      const auto last = rows ? StringOffset(column.offsets, offset + rows) : 0;
-      const auto bytes = CheckedSize(rows+1, 4);
+      const auto first = rows ? StringOffset(column, offset) : 0;
+      const auto last = rows ? StringOffset(column, offset + rows) : 0;
+      const auto width = type.offset_width();
+      const auto bytes = CheckedSize(rows+1, width);
       if (!first && rows) {
-        buffer(std::span(column.offsets.data(), column.offsets.size()).subspan(offset*4, bytes));
+        buffer(std::span(column.offsets.data(), column.offsets.size()).subspan(offset * width, bytes));
       } else {
         auto offsets = MutableBuffer::Allocate(budget, bytes);
-        auto* data = reinterpret_cast<int32_t*>(offsets.data());
-        for (size_t i = 0; i <= rows; ++i) data[i] = rows ? StringOffset(column.offsets, offset+i) - first : 0;
+        auto rebase = [&]<class Offset>() {
+          auto* data = reinterpret_cast<Offset*>(offsets.data());
+          for (size_t i = 0; i <= rows; ++i) data[i] = rows ? StringOffset(column, offset+i) - first : 0;
+        };
+        if (width == 8) rebase.template operator()<int64_t>();
+        else rebase.template operator()<int32_t>();
         buffer({offsets.data(), bytes});
       }
       buffer(values.subspan(first, last-first));
@@ -256,7 +261,10 @@ std::optional<Batch> SpillReader::Next(const SpillFile& file, const Schema& sche
       throw EngineError(ErrorCode::IO, "invalid spill value width");
     column.value_width = width;
     column.validity = buffer();
-    if (field.type.has_byte_offsets()) column.offsets = buffer();
+    if (field.type.has_byte_offsets()) {
+      column.offset_width = field.type.offset_width();
+      column.offsets = buffer();
+    }
     column.values = buffer();
   }
   const auto checksum = hash.value;

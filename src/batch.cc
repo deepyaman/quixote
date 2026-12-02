@@ -24,6 +24,7 @@ std::size_t ValueBitWidth(Type type) {
   switch (type.id()) {
     case TypeId::UInt64:
     case TypeId::Float64:
+    case TypeId::kDate64:
     case TypeId::Timestamp:
     case TypeId::Int64: return 64;
     case TypeId::Int8: case TypeId::UInt8: return 8;
@@ -73,6 +74,7 @@ void ValidateColumn(const Field& field, uint64_t rows, const Column& column, boo
   switch (field.type.id()) {
     case TypeId::UInt64:
     case TypeId::Float64:
+    case TypeId::kDate64:
     case TypeId::Timestamp:
     case TypeId::Int64: bytes = CheckedSize(static_cast<std::size_t>(end), 8); break;
     case TypeId::UInt32:
@@ -80,16 +82,19 @@ void ValidateColumn(const Field& field, uint64_t rows, const Column& column, boo
     case TypeId::Int32:
     case TypeId::Date32: bytes = CheckedSize(static_cast<std::size_t>(end), 4); break;
     case TypeId::Decimal128: bytes = CheckedSize(static_cast<std::size_t>(end), column.value_width ? column.value_width : 16); break;
+    case TypeId::kLargeUtf8:
+    case TypeId::kLargeBinary:
     case TypeId::Binary:
     case TypeId::Utf8: {
       bytes = 0;
       if (!rows && !end && !column.offsets.size()) break;
-      if (column.offsets.size() < CheckedSize(Add(end, 1), 4))
+      if (column.offset_width != field.type.offset_width() ||
+          column.offsets.size() < CheckedSize(Add(end, 1), column.offset_width))
         throw EngineError(ErrorCode::Invalid, "truncated UTF-8 offsets");
-      auto previous = StringOffset(column.offsets, column.offset);
+      auto previous = StringOffset(column, column.offset);
       if (previous < 0) throw EngineError(ErrorCode::Invalid, "negative UTF-8 offset");
       for (auto i = column.offset; i < end; ++i) {
-        auto next = StringOffset(column.offsets, i+1);
+        auto next = StringOffset(column, i+1);
         if (next < previous) throw EngineError(ErrorCode::Invalid, "descending UTF-8 offsets");
         previous = next;
       }
@@ -247,7 +252,7 @@ Batch ImportBatch(const std::shared_ptr<QueryBudget>& budget, BudgetResource* sc
   for (const auto& column : Columns(input)) {
     columns.push_back({column.values.ImportInto(budget->state()->ledger, owners),
                        column.validity.ImportInto(budget->state()->ledger, owners), column.offset, 0,
-                       column.offsets.ImportInto(budget->state()->ledger, owners)});
+                       column.offsets.ImportInto(budget->state()->ledger, owners), column.offset_width});
   }
   return MakeBatch(budget, input.schema(), input.num_rows(), columns);
 }

@@ -198,6 +198,9 @@ Expr Expr::IsIn(std::vector<InValue> values) const {
     } else if (auto binary = std::get_if<BinaryValue>(&value)) {
       type = Type::Binary();
       list->strings.push_back(std::move(binary->bytes));
+    } else if (auto date = std::get_if<DateValue>(&value)) {
+      type = Type::Date64();
+      list->integers.push_back(date->millis);
     } else if (auto time = std::get_if<TimestampValue>(&value)) {
       type = time->utc ? Type::TimestampUtc() : Type::TimestampUs();
       list->integers.push_back(time->micros);
@@ -261,7 +264,11 @@ void Widen(Binding& operand, Type target) {
   if (operand.field.type == target) return;
   auto cast = std::make_shared<BoundExpr>(BoundExpr{
       Op::Cast, target, operand.field.nullable, 0, 0, operand.expr});
-  if (operand.expr->op == Op::Literal) {
+  if (operand.expr->op == Op::Literal && target.has_byte_offsets()) {
+    cast->op = Op::Literal;
+    cast->text = operand.expr->text;
+    cast->left.reset();
+  } else if (operand.expr->op == Op::Literal) {
     const auto input = LiteralNumber(*operand.expr);
     Int128 lane;
     if (!ConvertNumeric(input, operand.field.type, target, lane))
@@ -287,7 +294,14 @@ Type CommonInteger(Type a, Type b, bool comparison = false) {
 
 void Promote(Binding& left, Binding& right, bool comparison = false) {
   const auto a = left.field.type, b = right.field.type;
-  if (a == b || !Numeric(a) || !Numeric(b)) return;
+  if (a == b) return;
+  if ((a.is_text() && b.is_text()) || (a.is_binary() && b.is_binary()) || (a.is_date() && b.is_date())) {
+    const Type target = a.is_date() ? Type::Date64() : a.offset_width() == 8 ? a : b;
+    Widen(left, target);
+    Widen(right, target);
+    return;
+  }
+  if (!Numeric(a) || !Numeric(b)) return;
   Type target;
   if (a.integer_bits() && b.integer_bits()) target = CommonInteger(a, b, comparison);
   else if (a == Type::Float32 || b == Type::Float32 ||
@@ -462,15 +476,15 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         break;
       case Op::DateTrunc:
         name = "date_trunc";
-        if (type != Type::Date32 && type.id() != TypeId::Timestamp)
-          throw EngineError(ErrorCode::Type, "date_trunc requires Date32 or Timestamp");
-        if (type == Type::Date32 && static_cast<DateUnit>(node.value) > DateUnit::Day)
-          throw EngineError(ErrorCode::Invalid, "invalid Date32 truncation unit: " + node.name);
+        if (!type.is_date() && type.id() != TypeId::Timestamp)
+          throw EngineError(ErrorCode::Type, "date_trunc requires Date32, Date64 or Timestamp");
+        if (type.is_date() && static_cast<DateUnit>(node.value) > DateUnit::Day)
+          throw EngineError(ErrorCode::Invalid, "invalid date truncation unit: " + node.name);
         result->type = type;
         break;
       case Op::Month: name = "month"; break;
       case Op::Day: name = "day"; break;
-      case Op::DateAddDays: name = "date_add_days"; break;
+      case Op::DateAddDays: result->type = type; name = "date_add_days"; break;
       case Op::DateDiffDays: name = "date_diff_days"; break;
       case Op::Length: name = "length"; break;
       case Op::ByteLength: name = "byte_length"; break;
@@ -482,11 +496,17 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       case Op::Concat: name = "concat"; break;
       case Op::IsIn: {
         const auto& list = *node.membership;
-        const Type expected = type.integer_bits() ? Type::Int64 : type;
-        if ((!expected.has_byte_offsets() && expected != Type::Int64 && expected.id() != TypeId::Timestamp) ||
+        const Type expected = type.integer_bits() ? Type::Int64 : type.is_text() ? Type::Utf8 :
+            type.is_binary() ? Type::Binary() : type.is_date() ? Type::Date64() : type;
+        if ((!expected.has_byte_offsets() && expected != Type::Int64 && !expected.is_date() && expected.id() != TypeId::Timestamp) ||
             (list.element_type && *list.element_type != expected))
           throw EngineError(ErrorCode::Type, "is_in requires matching literal types");
-        result->membership = node.membership;
+        if (type == Type::Date32 && list.element_type) {
+          auto days = std::make_shared<InList>(list);
+          std::erase_if(days->integers, [](Int128 ms) { return ms % 86400000 != 0; });
+          for (auto& ms : days->integers) ms /= 86400000;
+          result->membership = std::move(days);
+        } else result->membership = node.membership;
         result->nullable |= list.has_null;
         name = "is_in"; break;
       }
@@ -499,12 +519,13 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       case Op::Substr: name = "substr"; break;
       default: throw EngineError(ErrorCode::Internal, "unknown scalar operation");
     }
+    if (result->type == Type::Utf8 && type.is_text()) result->type = type;
     std::string arguments = left.field.name;
-    if (node.op <= Op::DateDiffDays && type != Type::Date32 &&
+    if (node.op <= Op::DateDiffDays && !type.is_date() &&
         !(node.op <= Op::Day && type.id() == TypeId::Timestamp))
-      throw EngineError(ErrorCode::Type, name + " requires Date32");
-    if (node.op >= Op::StartsWith && node.op <= Op::Concat && type != Type::Utf8 &&
-        !(node.op == Op::ByteLength && type == Type::Binary()))
+      throw EngineError(ErrorCode::Type, name + " requires a date");
+    if (node.op >= Op::StartsWith && node.op <= Op::Concat && !type.is_text() &&
+        !(node.op == Op::ByteLength && type.is_binary()))
       throw EngineError(ErrorCode::Type, name + " requires UTF-8");
     if (node.op == Op::Replace || node.op == Op::SplitPart) arguments += ", '" + LiteralName(node.name) + "'";
     if (node.op == Op::SplitPart) arguments += ", " + std::to_string(node.value);
@@ -513,10 +534,11 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       const auto rhs = right.field.type;
       if (node.op == Op::DateAddDays && rhs != Type::Int32 && rhs != Type::Int64)
         throw EngineError(ErrorCode::Type, "date_add_days requires Int32 or Int64 days");
-      if (node.op == Op::DateDiffDays && rhs != Type::Date32)
-        throw EngineError(ErrorCode::Type, "date_diff_days requires a Date32 start date");
-      if (node.op == Op::Concat && rhs != Type::Utf8)
+      if (node.op == Op::DateDiffDays && !rhs.is_date())
+        throw EngineError(ErrorCode::Type, "date_diff_days requires a date as its start");
+      if (node.op == Op::Concat && !rhs.is_text())
         throw EngineError(ErrorCode::Type, "concat requires UTF-8");
+      if (node.op == Op::Concat && rhs.offset_width() == 8) result->type = rhs;
       result->right = right.expr;
       result->nullable |= right.field.nullable;
       arguments += ", " + right.field.name;
@@ -538,13 +560,17 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     const auto time_storage = [](Type t) { return t == Type::Int64 || t.id() == TypeId::Timestamp; };
     const bool timestamp_cast = node.op == Op::Cast && time_storage(left.field.type) && time_storage(node.type);
     const auto text_or_bool_cast = [](Type a, Type b) {
-      return (a == Type::Float32 || a.integer_bits()) && (b == Type::Boolean || b == Type::Utf8);
+      return (a == Type::Float32 || a.integer_bits()) && (b == Type::Boolean || b.is_text());
     };
     const bool scalar_cast = node.op == Op::Cast &&
         (text_or_bool_cast(left.field.type, node.type) || text_or_bool_cast(node.type, left.field.type));
-    if (scalar_cast && node.type == Type::Utf8) result->op = left.field.type.integer_bits() ? Op::FormatInteger : Op::FormatFloat32;
-    if (scalar_cast && left.field.type == Type::Utf8) result->op = node.type.integer_bits() ? Op::ParseInteger : Op::ParseFloat32;
-    if (!scalar_cast && !timestamp_cast && (!Numeric(left.field.type) || (node.op == Op::Cast && !Numeric(node.type))))
+    if (scalar_cast && node.type.is_text()) result->op = left.field.type.integer_bits() ? Op::FormatInteger : Op::FormatFloat32;
+    if (scalar_cast && left.field.type.is_text()) result->op = node.type.integer_bits() ? Op::ParseInteger : Op::ParseFloat32;
+    const auto from = left.field.type, to = node.type;
+    const auto date_peer = [&](Type t) { return time_storage(t) || t == Type::Date32; };
+    const bool date_cast = (from == Type::Date64() && date_peer(to)) || (to == Type::Date64() && date_peer(from));
+    const bool offset_cast = (from.is_text() && to.is_text()) || (from.is_binary() && to.is_binary());
+    if (!scalar_cast && !timestamp_cast && !(node.op == Op::Cast && (date_cast || offset_cast)) && (!Numeric(left.field.type) || (node.op == Op::Cast && !Numeric(node.type))))
       throw EngineError(ErrorCode::Type, "numeric operand required");
     result->left = left.expr;
     result->type = binding.field.type = node.op == Op::Cast ? node.type : left.field.type;
@@ -585,7 +611,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
   if (!decimals && (left.field.type != right.field.type ||
       (arithmetic && !Numeric(left.field.type)) ||
       (!arithmetic && node.op != Op::Equal && node.op != Op::NotEqual &&
-       !Numeric(left.field.type) && !left.field.type.has_byte_offsets() && left.field.type.id() != TypeId::Timestamp && left.field.type != Type::Date32))) {
+       !Numeric(left.field.type) && !left.field.type.has_byte_offsets() && left.field.type.id() != TypeId::Timestamp && !left.field.type.is_date()))) {
     throw EngineError(ErrorCode::Type, "expression operand types do not match");
   }
   result->left = left.expr;
@@ -624,7 +650,10 @@ Binding BindCoalesce(const ExprNode& root, const BoundPlan& input, const BindRed
   auto type = terms.front().field.type;
   if (!std::ranges::all_of(terms, [type](const Binding& term) { return term.field.type == type; })) {
     const auto all = [&](auto pred) { return std::ranges::all_of(terms, [&](const Binding& b) { return pred(b.field.type); }); };
-    if (all([](Type t) { return t.integer_bits(); })) {
+    if (all([](Type t) { return t.is_text(); })) type = Type::LargeUtf8();
+    else if (all([](Type t) { return t.is_binary(); })) type = Type::LargeBinary();
+    else if (all([](Type t) { return t.is_date(); })) type = Type::Date64();
+    else if (all([](Type t) { return t.integer_bits(); })) {
       for (const auto& term : terms) type = CommonInteger(type, term.field.type);
     } else if (all(Numeric) &&
                (std::ranges::any_of(terms, [](const Binding& b) { return b.field.type == Type::Float32; }) ||

@@ -392,7 +392,7 @@ class Plan final : public ScanPlan {
           bytes.Add(column.logical_string_bytes, 3);
           // Dictionary entries each occupy at least a four-byte PLAIN length.
           bytes.Add(column.uncompressed_bytes / 4, 3 * sizeof(StringValue) + sizeof(int32_t));
-          bytes.Add(group.rows, sizeof(StringValue) + 6 * sizeof(int32_t) + 2);
+          bytes.Add(group.rows, sizeof(StringValue) + 5 * sizeof(int32_t) + metadata.schema.fields[i].type.offset_width() + 2);
         } else {
           // Two published/active batches and the decoder's replacement.
           bytes.Add(std::min<int64_t>(32768, group.rows), 3 * (sizeof(Int128) + 1));

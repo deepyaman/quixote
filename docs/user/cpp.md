@@ -33,7 +33,8 @@ Start with `Session::FromTable`, `Session::FromSource` or
 an Int64 literal, `LitInt8(-128)` for Int8, `LitUInt64(UINT64_MAX)` for UInt64, `LitFloat32(1.5f)` for `Type::Float32`, `LitUtf8("west")` for text and `LitDecimal("0.05")` for
 an exact decimal. For opaque bytes, pass a length-aware `std::string_view` to
 `LitBinary`. Use `LitTimestamp({micros, true})` for UTC and
-`LitTimestamp({micros, false})` for a naive timestamp. Check their types with
+`LitTimestamp({micros, false})` for a naive timestamp. Use `Type::Date64()`, `Type::LargeUtf8()` and `Type::LargeBinary()` for
+millisecond dates and 64-bit byte offsets. Check timestamp and binary types with
 `Type::Binary()`, `Type::TimestampUtc()` and `Type::TimestampUs()`.
 Dates use `std::chrono::sys_days`.
 

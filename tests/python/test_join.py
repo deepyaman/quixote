@@ -681,6 +681,9 @@ def spill_key_cases():
         "utc": (pa.timestamp("us", tz="UTC"), datetime(1960, 1, 2, tzinfo=UTC),
                 datetime(2001, 2, 3, tzinfo=UTC)),
         "decimal": (pa.decimal128(27, 2), Decimal("-123456789012345678901.23"), Decimal("1.23")),
+        "large_utf8": (pa.large_string(), "雪", ""),
+        "large_binary": (pa.large_binary(), b"\xff", b""),
+        "date64": (pa.date64(), date(1960, 1, 2), date(2001, 2, 3)),
         "utf8": (pa.string(), "雪", ""),
         "binary": (pa.binary(), b"\x00\xff", b""),
     }
@@ -720,7 +723,7 @@ def test_join_spill_quota_and_small_build(tmp_path):
 
 
 @pytest.mark.parametrize("phase", ["build", "probe", "output"])
-@pytest.mark.parametrize("key_type", [pa.uint64(), pa.int32()])
+@pytest.mark.parametrize("key_type", [pa.uint64(), pa.int32(), pa.date64()])
 def test_cancel_spilled_join(tmp_path, phase, key_type):
     import threading
 

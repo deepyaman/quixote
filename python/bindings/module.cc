@@ -353,7 +353,10 @@ void Bind(nb::module_& module) {
           } else values.emplace_back(static_cast<int64_t>(n));
         } else if (nb::isinstance(item, nb::module_::import_("datetime").attr("datetime")))
           values.emplace_back(TimestampLiteral(item));
-        else throw nb::type_error("is_in expects integers, strings, bytes, datetimes or None");
+        else if (nb::isinstance(item, nb::module_::import_("datetime").attr("date"))) {
+          const auto date = nb::module_::import_("datetime").attr("date");
+          values.emplace_back(DateValue{(nb::cast<int64_t>(date.attr("toordinal")(item)) - 719163) * 86400000});
+        } else throw nb::type_error("is_in expects integers, strings, bytes, dates, datetimes or None");
       }
       return self.IsIn(std::move(values));
     }, "values"_a)

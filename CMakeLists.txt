@@ -161,7 +161,7 @@ install(FILES third_party/licenses/arrow-NOTICE.txt
 if(QUIXOTE_BUILD_PARQUET)
   include(cmake/Zstd.cmake)
   add_library(quixote_parquet STATIC src/parquet/scan.cc src/parquet/column.cc src/parquet/write_file.cc
-    src/parquet/write.cc src/parquet/write_metadata.cc
+    src/parquet/write.cc src/parquet/write_metadata.cc src/parquet/arrow_schema.cc
     src/parquet/block_codec.cc src/parquet/gzip_codec.cc src/parquet/page.cc src/parquet/file_metadata.cc src/parquet/rle.cc src/parquet/delta.cc
     src/parquet/write_values.cc src/parquet/write_delta.cc src/vendor/parquet/parquet_types.cpp
     src/vendor/thrift/protocol/TProtocol.cpp
@@ -175,7 +175,7 @@ if(QUIXOTE_BUILD_PARQUET)
   endif()
   add_library(Quixote::parquet ALIAS quixote_parquet)
   set_target_properties(quixote_parquet PROPERTIES EXPORT_NAME parquet)
-  target_include_directories(quixote_parquet PRIVATE src)
+  target_include_directories(quixote_parquet PRIVATE src third_party/arrow-ipc)
   target_link_libraries(quixote_parquet PUBLIC Quixote::core)
   if(APPLE)
     # A host's earlier dylib can satisfy codec references before archive search.

@@ -43,7 +43,7 @@ int Compare(Type type, Cell a, Cell b) {
 
 Column Pack(const std::shared_ptr<QueryBudget>& budget, Type type, std::span<const Cell> cells) {
   if (type.has_byte_offsets())
-    return MakeStrings(budget, cells.size(), [&](size_t i) -> StringValue {
+    return MakeStrings(budget, cells.size(), type.offset_width(), [&](size_t i) -> StringValue {
       return cells[i].valid ? StringValue(cells[i].text) : std::nullopt;
     });
   const size_t bytes = (cells.size() + 7) / 8;

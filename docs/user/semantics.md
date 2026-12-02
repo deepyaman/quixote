@@ -23,12 +23,16 @@ there is none. The chosen value can vary with execution order.
 | Int8, Int16, Int32, Int64 | Addition, subtraction, multiplication and negation wrap at the result width. Scalar and grouped sums return Int64. |
 | UInt8, UInt16, UInt32, UInt64 | Addition, subtraction and multiplication wrap at the result width. Scalar and grouped sums return UInt64, modulo 2⁶⁴. Unsigned negation requires a cast. |
 | Float32, Float64 | Arithmetic, comparisons and reductions. NaNs compare equal to each other and sort after numbers in ascending order. |
-| Utf8 | Bytewise comparisons, sorting, grouping and string operations. |
-| Binary | Raw bytes, including NUL. Compares in unsigned byte order. Use `byte_length()` to count bytes. |
+| Utf8, LargeUtf8 | Bytewise comparisons, sorting, grouping and string operations. |
+| Binary, LargeBinary | Raw bytes, including NUL. Compares in unsigned byte order. Use `byte_length()` to count bytes. |
 | Timestamp | Signed microseconds since 1970-01-01, timezone-naive or UTC. Comparisons and join keys require matching timezone types. |
 | Boolean | Equality, null tests and three-valued logic. |
-| Date32 | Signed days since 1970-01-01. Supports comparisons, calendar parts and day arithmetic. |
+| Date32, Date64 | Signed days or milliseconds since 1970-01-01. Date64 comparisons use the stored milliseconds. Both support calendar parts and day arithmetic. |
 | Decimal128 | Precision 1 to 38 and scale 0 to precision. Supports exact addition, subtraction and multiplication. |
+
+LargeUtf8 and LargeBinary use signed 64-bit byte offsets. Cast between offset
+widths within either type. A cast to Utf8 or Binary fails if the output array
+would exceed 2,147,483,647 bytes.
 
 Integer arithmetic uses the wider operand type when signedness matches. For mixed
 signedness it uses the smallest signed type that can hold both ranges. Combining
@@ -78,19 +82,24 @@ These operations preserve nulls.
 Casting a timestamp to Int64 gives its signed microsecond count. Casting that
 count to a naive or UTC timestamp preserves the value.
 
-For a Date32 or Timestamp column `d`, `d.year()` returns the Gregorian year as Int64.
+Casting Date64 to Date32 floors to the start of the day. For example,
+`-1` millisecond becomes 1969-12-31. Casting to Timestamp preserves the
+milliseconds as microseconds. Casting back floors to the preceding millisecond.
+Both casts check the destination range.
+
+For a Date32, Date64 or Timestamp column `d`, `d.year()` returns the Gregorian year as Int64.
 `d.month()` (1–12) and `d.day()` (1–31) return Int32.
 Timestamp columns also support `hour()`, `minute()` and `second()`, all returning
 Int32. Use `date_trunc("year")`, `"month"` or `"day"` on either type. Timestamps
 also accept `"hour"`, `"minute"` and `"second"`. Truncation returns the start of
 that period in the input type and timezone. An unrepresentable start raises an overflow error.
-For Date32 columns, `d.date_add_days(n)` accepts signed Int32 or Int64 days
-and returns Date32.
+For date columns, `d.date_add_days(n)` accepts signed Int32 or Int64 days
+and preserves the input type and any time within the day.
 A result outside the signed 32-bit day range raises an overflow error.
 `end.date_diff_days(start)` returns the signed number of days from start to
 end as Int64. These date operations propagate nulls.
 
-For integer, string, binary and timestamp columns, `is_in(values)` returns null for null inputs.
+For integer, string, binary, date and timestamp columns, `is_in(values)` returns null for null inputs.
 A missing value returns null if the list contains null, and false otherwise.
 
 String expressions support `starts_with`, `ends_with`, and `contains`.
@@ -113,7 +122,7 @@ respectively. Tabs and line breaks are preserved. `s.concat(t)` joins two
 strings and returns null if either input is null. All unary string operations
 return null for a null input.
 
-Group keys may be integers, floating-point numbers, Utf8, Binary, Boolean, Timestamp or Date32. Null keys form their own groups.
+Group keys may be integers, floating-point numbers, strings, bytes, Boolean, Timestamp or dates. Null keys form their own groups.
 Use `group_by(*keys).agg()` or C++ `GroupBy(keys, {})` for one row per distinct tuple.
 Use `distinct()` or C++ `Distinct()` to compare all columns, including decimals.
 Rows with nulls in the same positions compare equal when their other values match.

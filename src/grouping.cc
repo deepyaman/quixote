@@ -596,7 +596,7 @@ bool GroupState::MapBytePairs(std::span<const Column> input, uint64_t begin, uin
     if (key->op != Op::Column || !key->type.has_byte_offsets()) return false;
   const auto& a = input[plan.keys[0]->column];
   const auto& b = input[plan.keys[1]->column];
-  if (a.validity.size() || b.validity.size()) return false;
+  if (a.offset_width == 8 || b.offset_width == 8 || a.validity.size() || b.validity.size()) return false;
 
   const auto* adata = a.values.data();
   const auto* bdata = b.values.data();
@@ -1292,6 +1292,7 @@ namespace {
 // A null destination measures the record before its final buffer is allocated.
 struct Record {
   std::byte* data;
+  uint8_t offset_width;
   size_t size = 0;
 
   void Append(std::span<const std::byte> bytes) {
@@ -1300,7 +1301,8 @@ struct Record {
   }
   template<class T> void Put(const T& value) { Append(std::as_bytes(std::span(&value, 1))); }
   void PutText(std::string_view text) {
-    Put(static_cast<uint32_t>(text.size()));
+    if (offset_width == 8) Put(static_cast<uint64_t>(text.size()));
+    else Put(static_cast<uint32_t>(text.size()));
     Append(std::as_bytes(std::span(text)));
   }
 };
@@ -1311,8 +1313,8 @@ template<class T> T Take(std::string_view& record) {
   record.remove_prefix(sizeof(T));
   return value;
 }
-std::string_view TakeText(std::string_view& record) {
-  const auto n = Take<uint32_t>(record);
+std::string_view TakeText(std::string_view& record, uint8_t width) {
+  const auto n = width == 8 ? Take<uint64_t>(record) : Take<uint32_t>(record);
   if (n > record.size()) throw EngineError(ErrorCode::IO, "short grouped spill field");
   const auto result = record.substr(0, n);
   record.remove_prefix(n);
@@ -1320,7 +1322,10 @@ std::string_view TakeText(std::string_view& record) {
 }
 }  // namespace
 
-const Schema& GroupState::SpillSchema() {
+const Schema& GroupState::SpillSchema(const BoundPlan& plan) {
+  static const Schema wide{{{"partial", Type::LargeBinary(), false, {}}}, {}};
+  const auto large = [](const auto& e) { return e->type.offset_width() == 8; };
+  if (std::ranges::any_of(plan.keys, large) || std::ranges::any_of(plan.values, large)) return wide;
   static const Schema schema{{{"partial", Type::Binary(), false, {}}}, {}};
   return schema;
 }
@@ -1332,12 +1337,13 @@ size_t GroupState::SpillExtent() const {
   return size();
 }
 
-Batch GroupState::EncodePartials(const std::shared_ptr<QueryBudget>& budget, size_t& position,
+Batch GroupState::EncodePartials(const std::shared_ptr<QueryBudget>& budget, const Schema& frame_schema, size_t& position,
                                  size_t max_rows, size_t byte_target, size_t prefix) const {
   const bool single_count = aggregate_count_ == 1 &&
       (plan.values[0]->op == Op::Count || plan.values[0]->op == Op::CountRows);
+  const auto width = frame_schema.fields.front().type.offset_width();
   auto encode = [&](size_t row, std::byte* destination) -> size_t {
-    Record record{destination};
+    Record record{destination, width};
     std::span<const int64_t> keys;
     std::span<const uint8_t> valid;
     Accumulator dense;
@@ -1363,7 +1369,8 @@ Batch GroupState::EncodePartials(const std::shared_ptr<QueryBudget>& budget, siz
       keys = Key(row);
       valid = Valid(row);
     }
-    record.Put(uint32_t{0});
+    if (width == 8) record.Put(uint64_t{0});
+    else record.Put(uint32_t{0});
     for (size_t c = 0; c < (prefix ? prefix : key_count_); ++c) {
       if (!valid.empty() && !valid[c]) {
         record.Put(uint8_t{0});
@@ -1378,9 +1385,11 @@ Batch GroupState::EncodePartials(const std::shared_ptr<QueryBudget>& budget, siz
         record.Put(keys[c]);
       }
     }
-    // A complete record must fit one signed 32-bit Binary offset.
-    const uint32_t key_bytes = static_cast<uint32_t>(record.size - sizeof(uint32_t));
-    if (destination) std::memcpy(destination, &key_bytes, sizeof(key_bytes));
+    if (destination) {
+      Record header{destination, width};
+      if (width == 8) header.Put(static_cast<uint64_t>(record.size - width));
+      else header.Put(static_cast<uint32_t>(record.size - width));
+    }
     if (prefix && !aggregate_count_) record.Put(Accumulator{.count = 1});
     else for (size_t c = 0; c < aggregate_count_; ++c) {
       auto acc = accumulators_.empty() ? dense : accumulators_[row * aggregate_count_ + c];
@@ -1415,33 +1424,37 @@ Batch GroupState::EncodePartials(const std::shared_ptr<QueryBudget>& budget, siz
 
   // Give an oversized row its own frame. The partition writer can forward
   // it intact, keeping just the arena and the serialized payload live.
-  std::pmr::vector<int32_t> offsets(1, 0, resource_);
-  const auto begin = position;
-  const auto end = std::min(SpillExtent(), begin + max_rows);
-  for (; position < end; ++position) {
-    const auto bytes = encode(position, nullptr);
-    if (!bytes) continue;
-    const size_t used = offsets.back();
-    if (used && (used >= byte_target || bytes > byte_target - used)) break;
-    if (bytes > INT32_MAX - used)
-      throw EngineError(ErrorCode::ResourceLimit, "group spill record exceeds binary offset range");
-    offsets.push_back(static_cast<int32_t>(used + bytes));
-  }
-  auto data = MutableBuffer::Allocate(budget, offsets.back());
-  if (data.size()) {
-    auto* out = data.data();
-    for (size_t row = begin; row < position; ++row) out += encode(row, out);
-  }
-  Column column{std::move(data).Freeze(), {}, 0, 0, Buffer::Copy(budget, std::as_bytes(std::span(offsets)))};
-  return MakeSinkBatch(budget, SpillSchema(), offsets.size() - 1, {&column, 1});
+  auto frame = [&]<class Offset>() {
+    std::pmr::vector<Offset> offsets(1, 0, resource_);
+    const auto begin = position;
+    const auto end = std::min(SpillExtent(), begin + max_rows);
+    for (; position < end; ++position) {
+      const auto bytes = encode(position, nullptr);
+      if (!bytes) continue;
+      const size_t used = offsets.back();
+      if (used && (used >= byte_target || bytes > byte_target - used)) break;
+      if (bytes > std::numeric_limits<Offset>::max() - used)
+        throw EngineError(ErrorCode::ResourceLimit, "group spill record exceeds binary offset range");
+      offsets.push_back(static_cast<Offset>(used + bytes));
+    }
+    auto data = MutableBuffer::Allocate(budget, offsets.back());
+    if (data.size()) {
+      auto* out = data.data();
+      for (size_t row = begin; row < position; ++row) out += encode(row, out);
+    }
+    Column column{std::move(data).Freeze(), {}, 0, 0, Buffer::Copy(budget, std::as_bytes(std::span(offsets))), width};
+    return MakeSinkBatch(budget, frame_schema, offsets.size() - 1, {&column, 1});
+  };
+  return width == 8 ? frame.template operator()<int64_t>() : frame.template operator()<int32_t>();
 }
 
 void GroupState::PartitionPartials(const Batch& batch, unsigned level, Buckets& buckets) {
   std::pmr::string seeded(buckets.get_allocator().resource());
+  const auto width = Columns(batch)[0].offset_width;
   const StringColumnView records(Columns(batch)[0]);
   for (size_t row = 0; row < batch.num_rows(); ++row) {
     auto record = records.Get(row).value();
-    auto key = TakeText(record);
+    auto key = TakeText(record, width);
     if (level) {
       seeded.assign(reinterpret_cast<const char*>(&level), sizeof(level));
       seeded.append(key);
@@ -1456,6 +1469,7 @@ void GroupState::MergePartials(const Batch& batch) {
   GroupState partial(resource_, plan, resource_);
   partial.accumulators_.resize(aggregate_count_);
   partial.decimal_sums_.resize(decimal_count_);
+  const auto width = Columns(batch)[0].offset_width;
   const StringColumnView records(Columns(batch)[0]);
   scratch.keys.resize(key_count_);
   scratch.valid.resize(key_count_);
@@ -1464,7 +1478,7 @@ void GroupState::MergePartials(const Batch& batch) {
   const bool decimal_sum = aggregate_count_ == 1 && plan.values[0]->op == Op::Sum && decimal_count_;
   for (size_t r = 0; r < batch.num_rows(); ++r) {
     auto record = records.Get(r).value();
-    auto key = TakeText(record);
+    auto key = TakeText(record, width);
     GroupHash hash = 0;
     for (size_t c = 0; c < key_count_; ++c) {
       const auto tag = Take<uint8_t>(key);
@@ -1473,9 +1487,9 @@ void GroupState::MergePartials(const Batch& batch) {
       if (valid && InternedGroupKey(plan.keys[c]->type)) {
         if (tag != 1) throw EngineError(ErrorCode::IO, "invalid grouped spill string tag");
 #if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
-        value = strings.Intern(TakeText(key));
+        value = strings.Intern(TakeText(key, width));
 #else
-        value = InternKey(TakeText(key));
+        value = InternKey(TakeText(key, width));
 #endif
       } else if (tag == 1) value = Take<int32_t>(key);
       else if (tag == 2) value = Take<int64_t>(key);
@@ -1523,7 +1537,7 @@ void GroupState::MergePartials(const Batch& batch) {
         // Compare the frame's bytes directly with the current winner. Only
         // the winning value needs owned storage while the frame is live.
         auto& target = accumulators_[id * aggregate_count_ + c];
-        AccumulateExtended(expr, Vector{.string_literal = TakeText(record)}, 0, target, nullptr, aggregate_storage);
+        AccumulateExtended(expr, Vector{.string_literal = TakeText(record, width)}, 0, target, nullptr, aggregate_storage);
         target.count += acc.count - 1;
         acc.count = 0;  // Already merged, including the other contributing rows.
       }

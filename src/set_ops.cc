@@ -65,7 +65,7 @@ bool SetRowCursor::Select(const Batch& groups, SetKind kind, uint64_t memory_lim
         const auto type = fields[c].type;
         if (type.has_byte_offsets()) {
           auto text = StringAt(columns[c], row_);
-          row_bytes += sizeof(int32_t) + (text ? text->size() : 0);
+          row_bytes += type.offset_width() + (text ? text->size() : 0);
         } else {
           row_bytes += (ValueBitWidth(type) + 7) / 8;
         }

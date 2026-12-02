@@ -42,6 +42,7 @@ Int128 Value(Type type, const Column& column, uint64_t row) {
       if (column.value_width == 4) return Load<int32_t>(column, row);
       if (column.value_width == 8) return Load<int64_t>(column, row);
       return Load<Int128>(column, row);
+    case TypeId::kDate64:
     case TypeId::Timestamp:
     case TypeId::Int64: return Load<int64_t>(column, row);
   }
@@ -61,7 +62,7 @@ class SortRanks {
     return plan.order.size() >= 2 && plan.order.size() <= 8 &&
         std::ranges::all_of(plan.order, [&](const auto& key) {
           const auto type = plan.schema.fields[key.column].type;
-          return type == Type::Int64 || type.id() == TypeId::Timestamp || type == Type::Int32 || type == Type::Date32 || type.has_byte_offsets();
+          return type == Type::Int64 || type == Type::Date64() || type.id() == TypeId::Timestamp || type == Type::Int32 || type == Type::Date32 || type.has_byte_offsets();
         });
   }
 
@@ -121,7 +122,7 @@ class SortRanks {
           }
           return true;
         };
-        const bool wide = type == Type::Int64 || type.id() == TypeId::Timestamp;
+        const bool wide = type == Type::Int64 || type == Type::Date64() || type.id() == TypeId::Timestamp;
         const bool encoded = wide ? integers.template operator()<int64_t>() : integers.template operator()<int32_t>();
         if (!encoded) return false;
       }
@@ -456,7 +457,7 @@ class SortState {
       if (type.has_byte_offsets()) {
         const auto& column = columns[i];
         const auto index = column.offset + row;
-        bytes += 5u + (StringOffset(column.offsets, index+1) - StringOffset(column.offsets, index));
+        bytes += 1u + column.offset_width + (StringOffset(column, index+1) - StringOffset(column, index));
       } else bytes += 1 + (ValueBitWidth(type)+7)/8;
     }
     return bytes;
@@ -688,7 +689,7 @@ class SortState {
         else if (type == Type::UInt64) screen.template operator()<uint64_t>();
         else if (type == Type::Int32 || type == Type::Date32 || incoming.value_width == 4)
           screen.template operator()<int32_t>();
-        else if (type == Type::Int64 || type.id() == TypeId::Timestamp || incoming.value_width == 8)
+        else if (type == Type::Int64 || type == Type::Date64() || type.id() == TypeId::Timestamp || incoming.value_width == 8)
           screen.template operator()<int64_t>();
         else screen.template operator()<Int128>();
       } else {
@@ -719,7 +720,7 @@ class SortState {
           views.reserve(batches_.size());
           for (const auto& batch : batches_) views.emplace_back(Columns(batch)[c]);
         }
-        columns.push_back(MakeStrings(budget_, count, [&](size_t i) {
+        columns.push_back(MakeStrings(budget_, count, field.type.offset_width(), [&](size_t i) {
           const auto& row = rows[i];
           return views.empty() ? StringAt(Columns(batches_[row.batch])[c], row.row)
                                : views[row.batch].Get(row.row);

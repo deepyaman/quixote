@@ -48,6 +48,9 @@ Field ReadField(const ArrowSchema* schema, bool primitive) {
   auto view = View(schema);
   Type type;
   switch (view.type) {
+    case NANOARROW_TYPE_DATE64: type = Type::Date64(); break;
+    case NANOARROW_TYPE_LARGE_BINARY: type = Type::LargeBinary(); break;
+    case NANOARROW_TYPE_LARGE_STRING: type = Type::LargeUtf8(); break;
     case NANOARROW_TYPE_INT8: type = Type::Int8; break;
     case NANOARROW_TYPE_INT16: type = Type::Int16; break;
     case NANOARROW_TYPE_UINT8: type = Type::UInt8; break;
@@ -130,6 +133,9 @@ void WriteSchema(const Schema& schema, ArrowSchema* out) {
       throw EngineError(ErrorCode::Invalid, "C Data column names cannot contain NUL");
     }
     switch (field.type.id()) {
+      case TypeId::kDate64: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_DATE64), error); break;
+      case TypeId::kLargeBinary: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_LARGE_BINARY), error); break;
+      case TypeId::kLargeUtf8: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_LARGE_STRING), error); break;
       case TypeId::Int8: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_INT8), error); break;
       case TypeId::Int16: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_INT16), error); break;
       case TypeId::UInt8: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_UINT8), error); break;

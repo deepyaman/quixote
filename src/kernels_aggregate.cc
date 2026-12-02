@@ -64,7 +64,7 @@ Batch Reduce(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resourc
     const auto value = std::bit_cast<int64_t>(sum ? state[c].sum : state[c].count);
     const auto& expr = *plan.values[c];
     if (expr.type.has_byte_offsets()) {
-      columns.push_back(MakeStrings(budget,1,[&](size_t) -> StringValue {
+      columns.push_back(MakeStrings(budget, 1, expr.type.offset_width(), [&](size_t) -> StringValue {
         return state[c].count ? StringValue(aggregate_storage.strings[state[c].sum]) : std::nullopt;
       }));
       continue;

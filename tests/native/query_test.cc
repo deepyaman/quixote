@@ -1153,7 +1153,7 @@ void StringFlushWriters() {
       // One row per morsel keeps every bounded key below the 1 MiB allowance.
       auto& key = keys.emplace_back((oversized && i == 4) ? 1 << 20 : 64 << 10, 'k');
       key += std::to_string(i);
-      auto col = MakeStrings(storage, 1, [&](size_t) -> StringValue { return key; });
+      auto col = MakeStrings(storage, 1, 4, [&](size_t) -> StringValue { return key; });
       batches.push_back(MakeBatch(storage, schema, 1, {&col, 1}));
     }
     auto repeated = batches;
@@ -1443,7 +1443,7 @@ void ConditionalStringScratchAcrossBatches() {
   auto project_batch = [&](int64_t first, StringValue second) {
     const std::array<int64_t, 2> numbers{first, 0};
     const std::array<Column, 2> input{Column{Buffer::Copy(budget, std::as_bytes(std::span(numbers)))},
-        MakeStrings(budget, 2, [&](size_t i) { return i == 0 ? StringValue("first") : second; })};
+        MakeStrings(budget, 2, 4, [&](size_t i) { return i == 0 ? StringValue("first") : second; })};
     return Project(budget, &resource, scratch, plan, input, 0, 2, {});
   };
 
@@ -1583,8 +1583,8 @@ void SetCountGroupOffsetLimits() {
   KernelScratch scratch(&resource);
   const std::string large(1 << 20, 'x');
   constexpr size_t chunk = 8;
-  const auto data = MakeStrings(budget, chunk, [&](size_t) -> StringValue { return large; });
-  const auto nulls = MakeStrings(budget, chunk, [](size_t) -> StringValue { return {}; });
+  const auto data = MakeStrings(budget, chunk, 4, [&](size_t) -> StringValue { return large; });
+  const auto nulls = MakeStrings(budget, chunk, 4, [](size_t) -> StringValue { return {}; });
   std::vector<Cell> ids(4096);
   for (size_t i = 0; i < ids.size(); ++i) ids[i] = i;
   const auto ordinals = FixtureBatch(Schema{{schema.fields.back()}}, {ids});
@@ -1618,10 +1618,10 @@ void SetOperationOffsetLimits() {
   const Schema count_schema{{schema.fields[2], schema.fields[3]}};
   auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 8 << 20);
   const std::string large(1 << 20, 'x');
-  const auto text = MakeStrings(budget, 2, [&](size_t row) -> StringValue {
+  const auto text = MakeStrings(budget, 2, 4, [&](size_t row) -> StringValue {
     return row == 0 ? std::string_view(large) : "short";
   });
-  const auto binary = MakeStrings(budget, 2, [&](size_t row) -> StringValue {
+  const auto binary = MakeStrings(budget, 2, 4, [&](size_t row) -> StringValue {
     return row == 1 ? std::string_view(large) : std::string_view("\0", 1);
   });
   for (auto kind : {SetKind::ExceptAll, SetKind::IntersectAll}) {

@@ -112,7 +112,7 @@ Batch Project(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resour
       auto value = Evaluate(scratch, expr, input, begin, count, selection);
       if (AnyErrors(value, {}, count, selection, false))
         throw EngineError(ErrorCode::Invalid, "string expression operand overflow");
-      columns.push_back(MakeStrings(budget, rows, [&](size_t i) -> StringValue {
+      columns.push_back(MakeStrings(budget, rows, expr.type.offset_width(), [&](size_t i) -> StringValue {
         auto row = filtered ? (*selection)[i] : i;
         return IsValid(value, row) ? ReadString(value, row) : std::nullopt;
       }));

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "integer.h"
 #include "write_metadata.h"
+#include "arrow_schema.h"
 #include "quixote/error.h"
 #include "vendor/parquet/parquet_types.h"
 #include "vendor/thrift/protocol/TCompactProtocol.h"
@@ -70,7 +71,7 @@ format::Type::type PhysicalType(Type type) {
   if (type.has_byte_offsets()) return format::Type::BYTE_ARRAY;
   if (type == Type::Float32) return format::Type::FLOAT;
   if (type == Type::Float64) return format::Type::DOUBLE;
-  if ((type.integer_bits() && type.integer_bits() <= 32) || type == Type::Date32) return format::Type::INT32;
+  if ((type.integer_bits() && type.integer_bits() <= 32) || type.is_date()) return format::Type::INT32;
   if (type.id() == TypeId::Decimal128) {
     if (type.precision() <= 9) return format::Type::INT32;
     if (type.precision() > 18) return format::Type::FIXED_LEN_BYTE_ARRAY;
@@ -214,7 +215,7 @@ void AppendFooter(ByteBuffer& bytes, const Schema& schema, ParquetCompression co
       p.writeFieldBegin("logicalType", T_STRUCT, 10);
       logical.write(&p);
     }
-    if (field.type == Type::Utf8) {
+    if (field.type.is_text()) {
       I32(p, 6, format::ConvertedType::UTF8);
       p.writeFieldBegin("logicalType", T_STRUCT, 10);
       format::LogicalType logical;
@@ -234,7 +235,7 @@ void AppendFooter(ByteBuffer& bytes, const Schema& schema, ParquetCompression co
       p.writeFieldBegin("logicalType", T_STRUCT, 10);
       logical.write(&p);
     }
-    if (field.type == Type::Date32 || field.type.id() == TypeId::Decimal128) {
+    if (field.type.is_date() || field.type.id() == TypeId::Decimal128) {
       const bool decimal = field.type.id() == TypeId::Decimal128;
       I32(p, 6, decimal ? format::ConvertedType::DECIMAL : format::ConvertedType::DATE);
       if (decimal) { I32(p, 7, field.type.scale()); I32(p, 8, field.type.precision()); }
@@ -280,7 +281,7 @@ void AppendFooter(ByteBuffer& bytes, const Schema& schema, ParquetCompression co
       I64(p, 9, column.offset + column.dictionary_bytes);
       if (column.dictionary_bytes) I64(p, 11, column.offset);
       const auto type = schema.fields[c].type;
-      if (NeedsIntegerAnnotation(type) || type.is_floating() || type == Type::Binary() || type.id() == TypeId::Timestamp) {
+      if (NeedsIntegerAnnotation(type) || type.is_floating() || type.is_binary() || type == Type::LargeUtf8() || type == Type::Date64() || type.id() == TypeId::Timestamp) {
         p.writeFieldBegin("statistics", T_STRUCT, 12);
         p.writeStructBegin("Statistics");
         I64(p, 3, column.null_count);
@@ -312,7 +313,17 @@ void AppendFooter(ByteBuffer& bytes, const Schema& schema, ParquetCompression co
     p.writeListEnd(); I64(p, 2, uncompressed); I64(p, 3, rows[r]);
     I64(p, 5, columns[r * fields].offset); I64(p, 6, compressed); End(p);
   }
-  p.writeListEnd(); String(p, 6, "Quixote");
+  p.writeListEnd();
+  if (std::ranges::any_of(schema.fields, [](const Field& f) { return f.type.offset_width() == 8; })) {
+    p.writeFieldBegin("key_value_metadata", T_LIST, 5);
+    p.writeListBegin(T_STRUCT, 1);
+    p.writeStructBegin("KeyValue");
+    String(p, 1, "ARROW:schema");
+    String(p, 2, EncodeArrowSchema(schema));
+    End(p);
+    p.writeListEnd();
+  }
+  String(p, 6, "Quixote");
   {
     p.writeFieldBegin("column_orders", T_LIST, 7);
     p.writeListBegin(T_STRUCT, fields);

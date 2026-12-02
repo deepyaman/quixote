@@ -13,9 +13,10 @@
 namespace quixote {
 namespace detail { struct ExprNode; struct ExprAccess; }
 // std::monostate denotes SQL NULL in a membership list.
+struct DateValue { int64_t millis; };
 struct BinaryValue { std::string bytes; };
 struct TimestampValue { int64_t micros; bool utc = false; };
-struct InValue : std::variant<std::monostate, int64_t, uint64_t, std::string, BinaryValue, TimestampValue> {
+struct InValue : std::variant<std::monostate, int64_t, uint64_t, std::string, BinaryValue, TimestampValue, DateValue> {
   using variant::variant;
   // A narrow unsigned integer fits both 64-bit alternatives.
   template <std::unsigned_integral T>

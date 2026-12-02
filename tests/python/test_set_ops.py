@@ -38,6 +38,9 @@ def test_set_ops_all_types(name, keep, workers):
          -0., float("nan"), b"a\0b", "a\0雪", -100, -17, 123, Decimal("18446744073709551616.00")]
     b = [False, 127, 32767, 2**31-1, 2**63-1, 0, 1, 2, 2**63, float("nan"), 0.,
          b"a\0c", "a\0é", 2, 1, -1, Decimal("0.00")]
+    types.extend([pa.date64(), pa.large_string(), pa.large_binary()])
+    a.extend([-86400000, "left", b"\0"])
+    b.extend([86400000, "right", b"\xff"])
     matches = [a[:i] + [v] + a[i+1:] for i, v in enumerate(b)]
     nulls = [None] * len(types)
     lrows = [a, a, a, nulls, nulls, b, *matches]
@@ -110,10 +113,11 @@ def test_set_schema(name):
 
 
 @pytest.mark.parametrize(("name", "keep"), MODES)
-def test_spilled_multiplicities(tmp_path, name, keep):
+@pytest.mark.parametrize("dtype", [pa.string(), pa.large_string()])
+def test_spilled_multiplicities(tmp_path, name, keep, dtype):
     n = 70001
-    left = pa.record_batch({"x": [str(i % n) for i in range(2*n+3)]})
-    right = pa.record_batch({"x": [str(i) for i in range(0, n, 2)] * 3})
+    left = pa.record_batch({"x": pa.array([str(i % n) for i in range(2*n+3)], dtype)})
+    right = pa.record_batch({"x": pa.array([str(i) for i in range(0, n, 2)] * 3, dtype)})
     with make_runtime(cpu_threads=2, spill_directory=tmp_path) as rt, qe.Session(rt) as s, duckdb.connect() as db:
         q = operation(s.from_arrow(left), s.from_arrow(right), name, keep)
         with q.stream(memory_limit="6 MiB") as stream:

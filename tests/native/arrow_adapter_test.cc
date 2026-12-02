@@ -67,9 +67,9 @@ void FailureBoundaries() {
   try { FromArrow(std::shared_ptr<arrow::RecordBatch>{}); }
   catch (const EngineError& e) { rejected = e.code() == ErrorCode::Invalid; }
   CHECK(rejected);
-  arrow::LargeBinaryBuilder builder; CHECK(builder.Append("unsupported").ok());
+  arrow::DurationBuilder builder(arrow::duration(arrow::TimeUnit::SECOND), arrow::default_memory_pool()); CHECK(builder.Append(42).ok());
   auto strings = builder.Finish().ValueOrDie();
-  auto batch = arrow::RecordBatch::Make(arrow::schema({arrow::field("s", arrow::large_binary())}), 1, {strings});
+  auto batch = arrow::RecordBatch::Make(arrow::schema({arrow::field("s", arrow::duration(arrow::TimeUnit::SECOND))}), 1, {strings});
   rejected = false;
   try { FromArrow(batch); }
   catch (const EngineError& e) { rejected = e.code() == ErrorCode::NotImplemented; }

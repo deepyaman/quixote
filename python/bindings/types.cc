@@ -35,6 +35,9 @@ nb::tuple MetadataTuple(const Metadata& metadata) {
 std::string TypeName(Type type) {
   switch (type.id()) {
     case TypeId::Timestamp: return type == Type::TimestampUtc() ? "timestamp(us, UTC)" : "timestamp(us)";
+    case TypeId::kDate64: return "date64";
+    case TypeId::kLargeUtf8: return "large_utf8";
+    case TypeId::kLargeBinary: return "large_binary";
     case TypeId::Binary: return "binary";
     case TypeId::Int8: return "int8";
     case TypeId::Int16: return "int16";
@@ -75,6 +78,9 @@ void BindTypes(nb::module_& module) {
     .value("Float32", TypeId::Float32)
     .value("Float64", TypeId::Float64)
     .value("Timestamp", TypeId::Timestamp)
+    .value("DATE64", TypeId::kDate64)
+    .value("LARGE_UTF8", TypeId::kLargeUtf8)
+    .value("LARGE_BINARY", TypeId::kLargeBinary)
     .value("Binary", TypeId::Binary)
     .value("Utf8", TypeId::Utf8)
     .value("Int64", TypeId::Int64)
@@ -82,6 +88,9 @@ void BindTypes(nb::module_& module) {
     .value("Date32", TypeId::Date32)
     .value("Decimal128", TypeId::Decimal128);
   nb::class_<Type>(module, "Type", "Read-only type descriptor. Compare by value; descriptors are unhashable.\nUse fixed-width integers, float32, float64, utf8, boolean, date32 or decimal128(precision, scale). Use binary() for bytes and timestamp('us', tz=None) for microseconds.")
+    .def_static("date64", &Type::Date64)
+    .def_static("large_utf8", &Type::LargeUtf8)
+    .def_static("large_binary", &Type::LargeBinary)
     .def_static("binary", &Type::Binary)
     .def_static("timestamp", [](const std::string& unit, nb::object tz) {
       if (unit != "us") throw nb::value_error("timestamp requires microseconds (us)");

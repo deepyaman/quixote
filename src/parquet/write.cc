@@ -220,7 +220,7 @@ class ColumnEncoder {
     const auto type = schema.fields[*column_index].type;
     if (type == Type::Boolean)
       return EncodeBooleans(slices, rows, schema.fields[*column_index].nullable, options);
-    if ((type.integer_bits() && type != Type::Int64) || type.is_floating() || type.has_byte_offsets() || type.id() == TypeId::Timestamp)
+    if ((type.integer_bits() && type != Type::Int64) || type.is_floating() || type.has_byte_offsets() || type == Type::Date64() || type.id() == TypeId::Timestamp)
       return EncodeDictionaryOrDelta(slices, rows, schema.fields[*column_index], options);
     if (type.id() == TypeId::Decimal128) {
       if (type.precision() <= 9) return EncodeValues<uint32_t, true>(slices, rows, schema, options);
@@ -508,7 +508,7 @@ class ColumnEncoder {
           upper_.assign(*hi);
         }
       } else {
-        const size_t width = std::max<size_t>(4, lo->size());
+        const size_t width = type == Type::Date64() ? 4 : std::max<size_t>(4, lo->size());
         IntegerBound(lower_, IntegerValue(type, *lo), width);
         IntegerBound(upper_, IntegerValue(type, *hi), width);
       }
@@ -616,7 +616,7 @@ uint64_t WriterWorkingBytes(const Schema& schema, const ParquetWriteOptions& opt
   total.Add(input.variable_bytes, 32); // payload trials, retained min/max and footer copies
   total.Add(rows, 4 * sizeof(Slice));
   for (const auto& field : schema.fields) {
-    const auto width = field.type.has_byte_offsets() ? sizeof(int32_t) : FixedPayloadWidth(field.type);
+    const auto width = field.type.has_byte_offsets() ? field.type.offset_width() : FixedPayloadWidth(field.type);
     total.Add(rows, 24 * width + 4 * sizeof(Column)); // two groups and their borrowed batch descriptors
     total.Add(pages, 512);
     WorkingBound footer(limit);
@@ -740,7 +740,7 @@ class Writer final : public QuerySink {
                                     {}, found->nan_count};
         const auto type = schema_.fields[next_write_].type;
         if (found->column_index_usable && (NeedsIntegerAnnotation(type) || type.is_floating() ||
-            type == Type::Binary() || type.id() == TypeId::Timestamp)) {
+            type.is_binary() || type == Type::LargeUtf8() || type == Type::Date64() || type.id() == TypeId::Timestamp)) {
           for (const auto& page : found->pages) {
             auto lo = page.Lower(found->bounds), hi = page.Upper(found->bounds);
             if (page.all_null || (type.is_floating() && lo.empty())) continue;
@@ -832,7 +832,7 @@ class Writer final : public QuerySink {
       if (type.has_byte_offsets()) {
         const auto& column = Columns(batch)[i];
         const auto first = column.offset + begin;
-        payload.Add(StringOffset(column.offsets, first + count) - StringOffset(column.offsets, first));
+        payload.Add(StringOffset(column, first + count) - StringOffset(column, first));
         payload.Add(count, sizeof(int32_t));
       } else {
         payload.Add(count, FixedPayloadWidth(type));

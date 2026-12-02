@@ -636,10 +636,10 @@ def test_colliding_oversized_group_keys(spill_path):
 
 
 @pytest.mark.parametrize("op", ["min", "max"])
-@pytest.mark.parametrize("type_", [pa.string(), pa.binary()])
+@pytest.mark.parametrize("type_", [pa.string(), pa.binary(), pa.large_string(), pa.large_binary()])
 def test_oversized_extremum_spill(spill_path, type_, op):
     value = "a\x00b" * (512 * 1024)
-    if pa.types.is_binary(type_):
+    if pa.types.is_binary(type_) or pa.types.is_large_binary(type_):
         value = value.encode()
     data = pa.table({"k": [1, 1], "v": pa.array([value, None], type_)})
     with qe.Runtime(cpu_threads=1, spill_directory=spill_path) as rt, qe.Session(rt) as s:
@@ -650,9 +650,10 @@ def test_oversized_extremum_spill(spill_path, type_, op):
         assert rt.stats()["spilled_bytes"] == 0 < rt.stats()["total_spilled_bytes"]
 
 
-def test_external_groups_large_binary_keys(spill_path):
+@pytest.mark.parametrize("dtype", [pa.binary(), pa.large_binary()])
+def test_external_groups_large_binary_keys(spill_path, dtype):
     keys = [i.to_bytes(4, "little") + bytes(2048) for i in range(4000)]
-    batch = pa.record_batch({"k": pa.array(keys, pa.binary())})
+    batch = pa.record_batch({"k": pa.array(keys, dtype)})
     with qe.Runtime(spill_directory=spill_path) as rt, qe.Session(rt) as session:
         data = pa.Table.from_batches([batch, batch])
         query = session.from_arrow(data).group_by("k").agg(qe.count_rows().alias("n"))

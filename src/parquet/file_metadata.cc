@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "profile.h"
 #include "file_metadata.h"
+#include "arrow_schema.h"
 #include "integer.h"
 #include "file.h"
 #include "scan_predicate.h"
@@ -677,10 +678,17 @@ FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std:
       if (std::ranges::find(selected, index) == selected.end())
         throw EngineError(ErrorCode::Invalid, "unexpected Parquet column: " + std::string(name));
   }
+  LargeFields large;
+  for (const auto& kv : parsed.key_value_metadata)
+    if (kv.key == "ARROW:schema" && kv.__isset.value) large = ReadLargeFields(kv.value);
   for (auto index : selected) {
     const auto& field = parsed.schema[index + 1];
     ValueEncoding encoding{};
-    const auto type = ReadType(field, encoding);
+    auto type = ReadType(field, encoding);
+    if (type.has_byte_offsets()) {
+      auto it = std::ranges::find(large, field.name, &LargeFields::value_type::first);
+      if (it != large.end() && type.is_text() == it->second.is_text()) type = it->second;
+    }
     result.encodings.push_back(encoding);
     result.schema.fields.push_back({field.name, type,
         field.repetition_type == format::FieldRepetitionType::OPTIONAL, {}});

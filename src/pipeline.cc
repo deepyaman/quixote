@@ -27,13 +27,14 @@ size_t SetCountBatchRows(const GroupState& groups, size_t begin, size_t count, u
   if (count <= 1) return count;
   struct ByteKey { size_t column, bytes; };
   std::pmr::vector<ByteKey> keys(groups.scratch.ids.get_allocator().resource());
-  uint64_t row_bytes = 0;
+  uint64_t row_bytes = 0, end_offsets = 0;
   const auto& fields = groups.plan.schema.fields;
   for (size_t c = 0; c < fields.size(); ++c) {
     const auto type = fields[c].type;
     if (type.has_byte_offsets()) {
       keys.push_back({c, 0});
-      row_bytes += sizeof(int32_t);
+      row_bytes += type.offset_width();
+      end_offsets += type.offset_width();
     } else {
       row_bytes += (ValueBitWidth(type) + 7) / 8;
     }
@@ -41,7 +42,6 @@ size_t SetCountBatchRows(const GroupState& groups, size_t begin, size_t count, u
   }
   // Each offsets buffer also has a final entry. Even when a single group
   // exceeds the target, its independently valid columns can form one batch.
-  const auto end_offsets = keys.size() * sizeof(int32_t);
   uint64_t remaining = byte_target - std::min<uint64_t>(byte_target, end_offsets);
   count = std::min<uint64_t>(count, std::max<uint64_t>(1, remaining / row_bytes));
   if (keys.empty() || count == 1) return count;
@@ -200,8 +200,8 @@ struct GroupSpill {
     uint64_t begin = 0, rows = 0;
     Selection selection;
   };
-  GroupSpill(std::pmr::memory_resource* resource, size_t contexts, uint64_t limit)
-      : memory(resource), partitions(fanout, resource), prefixes(fanout, resource),
+  GroupSpill(std::pmr::memory_resource* resource, size_t contexts, uint64_t limit, const BoundPlan& plan)
+      : frame_schema(GroupState::SpillSchema(plan)), memory(resource), partitions(fanout, resource), prefixes(fanout, resource),
         runs(resource), replays(resource), tails(contexts, resource), flush_offsets(contexts, resource),
         deferred_bitmaps(contexts, resource), input_bytes(limit / contexts / 16) {}
 
@@ -217,7 +217,7 @@ struct GroupSpill {
         const auto offset = column.offset + begin;
         const auto first = offset + (selection ? selection->front() : 0);
         const auto end = offset + (selection ? (*selection)[count - 1] + 1 : count);
-        const uint64_t bytes = StringOffset(column.offsets, end) - StringOffset(column.offsets, first);
+        const uint64_t bytes = StringOffset(column, end) - StringOffset(column, first);
         if (bytes > available) {
           fits = false;
           break;
@@ -283,8 +283,8 @@ struct GroupSpill {
         parts.emplace_back(p, frame);
         break;
       }
-      const auto column = GatherColumn(budget, GroupState::SpillSchema().fields[0], Columns(frame)[0], buckets[p]);
-      parts.emplace_back(p, MakeSinkBatch(budget, GroupState::SpillSchema(), buckets[p].size(), {&column, 1}));
+      const auto column = GatherColumn(budget, frame_schema.fields[0], Columns(frame)[0], buckets[p]);
+      parts.emplace_back(p, MakeSinkBatch(budget, frame_schema, buckets[p].size(), {&column, 1}));
     }
     query.StartIO(context, [this, &files, budget, parts = std::move(parts)] {
       for (const auto& [p, frame] : parts) {
@@ -296,6 +296,7 @@ struct GroupSpill {
   }
 
   Phase phase = Phase::Input;
+  const Schema& frame_schema;
   GroupMemory memory;
   Files partitions, prefixes;
   std::pmr::vector<Run> runs;
@@ -473,7 +474,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         [](const auto& value) { return WideAggregate(*value); });
     for (std::size_t i = 0; i < contexts; ++i) locals_.emplace_back(resource_.get());
     if (!groups_.empty() && budget_->state()->ledger->spill) {
-      spill_ = std::allocate_shared<GroupSpill>(ResourceAllocator<GroupSpill>(resource_), resource_.get(), contexts, budget_->state()->limit);
+      spill_ = std::allocate_shared<GroupSpill>(ResourceAllocator<GroupSpill>(resource_), resource_.get(), contexts, budget_->state()->limit, *plan_);
       moment_bytes_per_group_ = sizeof(Moments) * std::ranges::count_if(plan_->values, [](const auto& e) { return IsVariance(e->op); });
       has_variable_groups_ = std::ranges::any_of(plan_->keys, [](const auto& expr) {
         return InternedGroupKey(expr->type);
@@ -1443,7 +1444,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     if (position < state.SpillExtent()) {
       const size_t bytes = std::min<uint64_t>(8 << 20, budget_->state()->limit / groups_.size() / 64);
       lock.unlock();
-      auto batch = state.EncodePartials(budget_, position, std::max<size_t>(16384, bytes / 32), bytes);
+      auto batch = state.EncodePartials(budget_, spill.frame_schema, position, std::max<size_t>(16384, bytes / 32), bytes);
       spill.Write(query, budget_, spill.partitions, batch, 0, resource_.get(), index);
       return InvokeResult::Ready;
     }
@@ -1495,9 +1496,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         replay.read_pending = true;
         lock.unlock();
         ProfileScope reading(output_->op, "GroupBy.Spill");
-        query.StartIO(index, [&replay, &file, budget = budget_] {
+        query.StartIO(index, [&replay, &file, &spill, budget = budget_] {
           try {
-            replay.frame = replay.reader.Next(file, GroupState::SpillSchema(), budget);
+            replay.frame = replay.reader.Next(file, spill.frame_schema, budget);
           } catch (const EngineError& error) {
             if (error.code() != ErrorCode::ResourceLimit) throw;
             replay.limited = true;
@@ -1564,7 +1565,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         auto& state = bitmap ? *bitmap : *group.state;
         if (position < state.SpillExtent()) {
           const size_t prefix = &state.plan == plan_.get() ? 0 : plan_->keys.size();
-          auto batch = state.EncodePartials(budget_, position, 16384, frame_bytes, prefix);
+          auto batch = state.EncodePartials(budget_, spill.frame_schema, position, 16384, frame_bytes, prefix);
           spill.Write(query, budget_, spill.partitions, batch, 0, resource_.get());
           return InvokeResult::Ready;
         }
@@ -1619,7 +1620,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       ProfileScope read(output_->op, "GroupBy.Spill");
       query.StartIO(0, [&spill, budget = budget_] {
         auto& file = spill.runs.back().file;
-        spill.frame = spill.reader.Next(*file, GroupState::SpillSchema(), budget);
+        spill.frame = spill.reader.Next(*file, spill.frame_schema, budget);
         if (!spill.frame) file.reset();
       });
       return InvokeResult::Ready;
@@ -1685,7 +1686,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       // Each unique full tuple contributes one row to the prefix count. The
       // second disk pass combines prefixes even when their suffixes were skewed.
       ProfileScope write(output_->op, "GroupBy.Spill");
-      auto batch = target.EncodePartials(budget_, position, 4096, frame_bytes, prefix_->keys.size());
+      auto batch = target.EncodePartials(budget_, spill.frame_schema, position, 4096, frame_bytes, prefix_->keys.size());
       spill.Write(query, budget_, spill.prefixes, batch, 0, resource_.get());
     } else {
       std::lock_guard lock(output_->mutex);
@@ -1961,7 +1962,7 @@ static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_p
         for (const auto& batch : input->table->batches()) {
           if (!batch.num_rows()) continue;
           const auto& col = Columns(batch)[value->column];
-          variable.Add(StringOffset(col.offsets, col.offset + batch.num_rows()) - StringOffset(col.offsets, col.offset));
+          variable.Add(StringOffset(col, col.offset + batch.num_rows()) - StringOffset(col, col.offset));
         }
       }
       bound = SinkProducerBound{0, input->table->num_rows(), variable.bytes()};

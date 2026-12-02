@@ -14,6 +14,13 @@ T LoadInteger(std::string_view value) {
 }
 Int128 IntegerValue(Type type, std::string_view value) {
   switch (type.id()) {
+    case TypeId::kDate64: {
+      const auto ms = LoadInteger<int64_t>(value);
+      if (ms % 86400000) throw EngineError(ErrorCode::Invalid, "Parquet DATE requires midnight Date64 values");
+      const auto day = ms / 86400000;
+      if (day < INT32_MIN || day > INT32_MAX) throw EngineError(ErrorCode::Invalid, "Parquet DATE overflow");
+      return day;
+    }
     case TypeId::Int8: return LoadInteger<int8_t>(value);
     case TypeId::UInt8: return LoadInteger<uint8_t>(value);
     case TypeId::Int16: return LoadInteger<int16_t>(value);
@@ -33,7 +40,7 @@ void AppendValue(Type type, std::string_view value, Bytes& out) {
     for (unsigned shift = 0; shift < 32; shift += 8) out.push_back(std::byte(size >> shift));
   }
   int32_t physical;
-  if (type.integer_bits() && type.integer_bits() < 32) {
+  if (type == Type::Date64() || (type.integer_bits() && type.integer_bits() < 32)) {
     physical = static_cast<int32_t>(IntegerValue(type, value));
     value = {reinterpret_cast<const char*>(&physical), sizeof(physical)};
   }
@@ -76,7 +83,7 @@ ValueEncoding EncodePageValues(Type type, std::span<const std::string_view> valu
   if (!type.has_byte_offsets())
     for (auto value : values) AppendValue(type, value, output);
   Bytes trial(resource);
-  if (type == Type::Int32) {
+  if (type == Type::Int32 || type == Type::Date64()) {
     if constexpr (std::endian::native == std::endian::little) {
       if (TryEncodeDelta(output, 32, trial)) {
         output.swap(trial);

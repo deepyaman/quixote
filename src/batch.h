@@ -6,11 +6,17 @@
 namespace quixote::detail {
 std::size_t ValueBitWidth(Type type);
 struct Column {
+  Column() = default;
+  Column(Buffer values, Buffer validity = {}, uint64_t offset = 0, uint8_t value_width = 0,
+         Buffer offsets = {}, uint8_t offset_width = 4)
+      : values(std::move(values)), validity(std::move(validity)), offset(offset),
+        value_width(value_width), offset_width(offset_width), offsets(std::move(offsets)) {}
   Buffer values;
   Buffer validity;
   uint64_t offset = 0;
   // Nonzero only for narrow private decimal scan values; published batches use 0.
   uint8_t value_width = 0;
+  uint8_t offset_width = 4;
   Buffer offsets{};
 };
 

@@ -81,7 +81,7 @@ std::optional<StringPredicate> StringPredicate::Bind(const BoundExpr& predicate)
     case Op::IsIn: case Op::StartsWith: case Op::EndsWith: case Op::Contains: case Op::Like: break;
     default: return {};
   }
-  if (column->op != Op::Column || column->type != Type::Utf8) return {};
+  if (column->op != Op::Column || !column->type.is_text()) return {};
   return StringPredicate{e, column->column, negate};
 }
 
@@ -137,7 +137,7 @@ std::shared_ptr<const BoundExpr> CommonStringKeys(const BoundExpr& disjunction) 
     auto column = term->left;
     auto literal = term->right;
     if (column->op == Op::Literal) std::swap(column, literal);
-    if (column->op != Op::Column || column->type != Type::Utf8 || literal->op != Op::Literal ||
+    if (column->op != Op::Column || !column->type.is_text() || literal->op != Op::Literal ||
         (key && key->column != column->column)) return false;
     key = column;
     list.strings.push_back(literal->text);

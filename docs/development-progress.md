@@ -4,6 +4,19 @@ Updated 2026-12-02. Development uses feature branches and PRs against `main`.
 Frozen source/binary manifests identify tested revisions. The
 [development goal](development-goal.md) remains active as `quixote#hmn6`.
 
+## Date64 and large Arrow string and binary columns
+
+Queries preserve millisecond dates and 64-bit byte offsets through Arrow
+interchange, expressions, joins, grouping, sorting and spilling.
+An explicit Date64-to-Date32 cast floors to the UTC day. The Parquet writer
+rejects non-midnight values and dates outside the signed 32-bit day range.
+Parquet DATE reads as Date32. Arrow schema metadata preserves large string
+and binary types in Parquet.
+
+On Linux, 45 native tests, 1,765 Python tests and seven ASan/UBSan targets
+passed. The staged package matched all 110 TPC-H results at SF 0.01 and
+0.1 against DuckDB 2.0.1. Parquet round trips used PyArrow 26.0.0.
+
 ## SF 100 nation joins and supplier grouping
 
 Q07 now classifies the two nation rows before joining suppliers and customers.

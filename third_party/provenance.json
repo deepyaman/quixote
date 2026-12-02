@@ -81,6 +81,16 @@
     ]
   },
   {
+    "component": "Arrow IPC schema and FlatBuffers headers",
+    "commit": "9b34c4a6a8856212b885f6a1e934795af04f3192",
+    "version": "FlatBuffers 24.3.6",
+    "source": ["cpp/src/generated", "cpp/thirdparty/flatbuffers/include/flatbuffers"],
+    "copy": "third_party/arrow-ipc",
+    "selected": ["Message_generated.h", "Schema_generated.h", "SparseTensor_generated.h", "Tensor_generated.h", "flatbuffers"],
+    "license": "Apache-2.0",
+    "edits": ["Removed trailing whitespace on three lines. Used privately by the standalone Parquet component."]
+  },
+  {
     "component": "Parquet generated Thrift types",
     "commit": "9b34c4a6a8856212b885f6a1e934795af04f3192",
     "generator": "Thrift 0.23.0",

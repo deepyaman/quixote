@@ -52,7 +52,8 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
   A Python integer passed to `qe.lit` uses Int64. Use typed literals such as
   `qe.lit_int8(-128)` and `qe.lit_uint64(2**64 - 1)`. Cast with descriptors
   such as `qe.uint16`. Integer membership lists accept the full UInt64 range.
-  Use `qe.Type.binary()`, `qe.Type.timestamp("us")` or
+  Use `qe.Type.date64()`, `qe.Type.large_utf8()`, `qe.Type.large_binary()`,
+  `qe.Type.binary()`, `qe.Type.timestamp("us")` or
   `qe.Type.timestamp("us", tz="UTC")` to compare schema descriptors.
 - Use `qe.col("ordered").date_add_days(7)` to add a week and
   `qe.col("shipped").date_diff_days(qe.col("ordered"))` to count elapsed days.

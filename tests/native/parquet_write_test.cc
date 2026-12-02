@@ -246,12 +246,12 @@ void ByteArraySizeStatistics(const std::filesystem::path& dir) {
     labels[i] = "étiquette " + std::to_string(1000 + i);
     bytes[i] = {static_cast<char>(i), '\0'};
   }
-  const auto text = MakeStrings(budget, rows, [&](size_t i) -> StringValue {
+  const auto text = MakeStrings(budget, rows, 4, [&](size_t i) -> StringValue {
     if (i < group_rows) return i % 4 == 0 ? StringValue{} : StringValue(i % 2 ? wide : other);
     if (i < 2 * group_rows) return labels[i - group_rows];
     return i == rows - 1 ? StringValue("end") : StringValue{};
   });
-  const auto binary = MakeStrings(budget, rows, [&](size_t i) -> StringValue {
+  const auto binary = MakeStrings(budget, rows, 4, [&](size_t i) -> StringValue {
     if (i < group_rows) return i % 2 ? StringValue(raw) : StringValue{};
     if (i < 2 * group_rows) return bytes[i - group_rows];
     return i == rows - 1 ? StringValue(raw) : StringValue("");
@@ -549,8 +549,8 @@ void FilteredSourceBackpressure(const std::filesystem::path& dir) {
       auto batch = [&](size_t rows, size_t probe, size_t width) {
         std::string predicate(probe, 'A'), value(width, 'a');
         std::array<Column, 2> columns{
-            MakeStrings(budget, rows, [&](size_t) { return StringValue(predicate); }),
-            MakeStrings(budget, rows, [&](size_t) { return StringValue(value); })};
+            MakeStrings(budget, rows, 4, [&](size_t) { return StringValue(predicate); }),
+            MakeStrings(budget, rows, 4, [&](size_t) { return StringValue(value); })};
         return MakeBatch(budget, schema_, rows, columns);
       };
       batches_.push_back(batch(256, 2, 3000));
