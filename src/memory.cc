@@ -194,9 +194,10 @@ struct ProfiledBudgetState final : BudgetState {
       : BudgetState(std::move(ledger), limit, grant), profile(profile) {}
   void ReserveLocked(uint64_t bytes) override {
     BudgetState::ReserveLocked(bytes);
-    profile.peak_working = std::max(profile.peak_working, used);
-    if (auto* op = ProfileScope::Current(); op && &op->owner == &profile)
-      op->op.peak_working_bytes = std::max(op->op.peak_working_bytes, used);
+    if (used > profile.peak_working) profile.peak_working = used;
+    if (auto* op = ProfileScope::Current(); op && &op->owner == &profile &&
+        used > op->op.peak_working_bytes)
+      op->op.peak_working_bytes = used;
   }
   QueryProfiler& profile;
 };

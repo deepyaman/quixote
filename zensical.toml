@@ -12,6 +12,7 @@ nav = [
   { "Python" = "python.md" },
   { "C++" = "cpp.md" },
   { "Parquet" = "parquet.md" },
+  { "Profiling" = "profiling.md" },
   { "Behavior and limits" = "semantics.md" },
 ]
 
@@ -28,6 +29,6 @@ full_output = "llms-full.txt"
 
 [project.plugins.llmstxt.sections]
 Start = ["index.md", "installation.md"]
-Queries = ["python.md", "cpp.md", "parquet.md"]
+Queries = ["python.md", "cpp.md", "parquet.md", "profiling.md"]
 Behavior = ["semantics.md"]
 

@@ -1749,13 +1749,20 @@ void BoundedProfileSpans() {
       op->Output(1);
       profiler.Span("scan", op->op.id, 1, 2, 1, 1, 0);
     }
+    {
+      ProfileScope outer(op);
+      ProfileScope read(op, "scan", ProfilePhase::Read);
+      read.bytes = 64;
+    }
+    CHECK(op->op.io_reads == 1 && op->op.io_bytes == 64 && op->op.io_ns > 0);
+    CHECK(op->op.cpu_ns > 0 && op->op.wall_ns >= op->op.io_ns);
     const auto recording = ledger->stats().working_live_bytes;
     CHECK(recording > before && recording < limit);
     profiler.Seal();
     auto result = profiler.TakeSnapshot();
-    CHECK(result->spans.size() > 1 && result->spans.size() + result->spans_dropped == 66001);
+    CHECK(result->spans.size() > 1 && result->spans.size() + result->spans_dropped == 66002);
     if (limit == (1U << 20)) CHECK(result->spans.size() < 65537);
-    else CHECK(result->spans.size() == 65537 && result->spans_dropped == 464);
+    else CHECK(result->spans.size() == 65537 && result->spans_dropped == 465);
     CHECK(result->operators.front().rows_out == 66000);
     CHECK(result->peak_working_bytes >= recording + (result->spans.size() - 1) * sizeof(TraceSpan));
     CHECK(result->peak_working_bytes <= limit && ledger->stats().working_live_bytes == 0);

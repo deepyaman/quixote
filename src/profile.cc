@@ -56,17 +56,47 @@ ProfileSlot* QueryProfiler::Operator(std::string name, std::string detail) {
   return slot.get();
 }
 void ProfileScope::Start(const char* name, ProfilePhase phase) {
+  if (!name && phase == ProfilePhase::Work && Current() == slot_) {
+    // The enclosing scope already owns this interval, including its children.
+    slot_ = nullptr;
+    return;
+  }
   child_wall_ = child_cpu_ = 0;
   name_ = name;
   phase_ = phase;
   previous_ = current_;
   current_ = this;
   start_ = Wall() - slot_->owner.origin;
-  cpu_ = QueryProfiler::ThreadCpu();
+  // The outer scope measures this operator's CPU. A nested phase needs
+  // a separate CPU reading only if it can still publish its own trace span.
+  cpu_ = previous_ && previous_->slot_ == slot_ && (!name || slot_->owner.TraceFull())
+      ? UINT64_MAX : QueryProfiler::ThreadCpu();
 }
 void ProfileScope::End() {
-  auto cpu = QueryProfiler::ThreadCpu() - cpu_;
-  auto end = Wall() - slot_->owner.origin;
+  const auto cpu = cpu_ == UINT64_MAX ? 0 : QueryProfiler::ThreadCpu() - cpu_;
+  Finish(Wall() - slot_->owner.origin, cpu);
+}
+void ProfileScope::SwitchWork(ProfileSlot& next) {
+  if (slot_ == &next) return;
+  if (!slot_) {
+    slot_ = &next;
+    Start(nullptr, ProfilePhase::Work);
+    return;
+  }
+  const auto cpu = QueryProfiler::ThreadCpu();
+  const auto wall = Wall() - slot_->owner.origin;
+  Finish(wall, cpu - cpu_);
+  slot_ = &next;
+  if (Current() == &next) {
+    slot_ = nullptr;
+    return;
+  }
+  current_ = this;
+  start_ = wall;
+  cpu_ = cpu;
+  child_wall_ = child_cpu_ = 0;
+}
+void ProfileScope::Finish(uint64_t end, uint64_t cpu) {
   auto elapsed = end - start_;
   current_ = previous_;
   auto& op = slot_->op;

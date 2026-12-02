@@ -32,11 +32,14 @@ class ProfileScope {
       : slot_(slot) { if (slot) Start(name, phase); }
   ~ProfileScope() { if (slot_) End(); }
   ProfileScope(const ProfileScope&) = delete;
+  // Consecutive work phases on one worker have a single clock boundary.
+  void SwitchWork(ProfileSlot& next);
   static ProfileSlot* Current() { return current_ ? current_->slot_ : nullptr; }
   uint64_t rows = 0, bytes = 0;
  private:
   void Start(const char* name, ProfilePhase phase);
   void End();
+  void Finish(uint64_t end, uint64_t cpu);
   static inline thread_local ProfileScope* current_ = nullptr;
   ProfileSlot* slot_;
   ProfileScope* previous_;
@@ -53,6 +56,9 @@ class QueryProfiler {
   ProfileSlot* Operator(std::string name, std::string detail = {});
   uint64_t Now() const;
   static uint64_t ThreadCpu();
+  bool TraceFull() const {
+    return next_.load(std::memory_order_relaxed) >= record_limit_.load(std::memory_order_relaxed);
+  }
   std::atomic<uint64_t> task_cpu{0};
   std::shared_ptr<const QueryProfile> TakeSnapshot() { return std::move(snapshot_); }
   void Span(const char* name, uint32_t op, uint64_t start, uint64_t end,

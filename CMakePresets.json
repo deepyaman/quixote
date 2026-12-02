@@ -50,6 +50,15 @@
       }
     },
     {
+      "name": "profile",
+      "inherits": "parquet",
+      "binaryDir": "${sourceDir}/build/profile",
+      "cacheVariables": {
+        "CMAKE_C_FLAGS_RELWITHDEBINFO": "-O2 -g1 -fno-omit-frame-pointer -DNDEBUG",
+        "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O2 -g1 -fno-omit-frame-pointer -DNDEBUG"
+      }
+    },
+    {
       "name": "tbb",
       "inherits": "dev",
       "binaryDir": "${sourceDir}/build/tbb",
@@ -60,6 +69,7 @@
     }
   ],
   "buildPresets": [
+    {"name": "profile", "configurePreset": "profile"},
     {"name": "parquet", "configurePreset": "parquet"},
     {
       "name": "dev",

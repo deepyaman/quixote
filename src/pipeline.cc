@@ -702,10 +702,12 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         scan_work.scratch = &local.scratch;
         scan_work.selection = &local.selection;
       }
-      auto next = [&] {
-        ProfileScope scan(output_->scan_op);
-        return scan_->Next(query, index, remaining, scan_work);
-      }();
+      if (output_->scan_op) work_phase.emplace(output_->scan_op);
+      auto next = scan_->Next(query, index, remaining, scan_work);
+      if (work_phase) {
+        if (next.status == ScanStatus::Ready) work_phase->SwitchWork(*output_->op);
+        else work_phase.reset();
+      }
       if (auto* scan = output_->scan_op; scan && (next.status == ScanStatus::Ready || next.status == ScanStatus::Skipped)) {
         scan->Input(next.rows);
         if (output_->filter_op) scan->Output(next.rows);
@@ -740,7 +742,6 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         }
         return InvokeResult::Waiting;
       }
-      if (output_->op) work_phase.emplace(output_->op);
       if (!next.rows || next.rows > remaining)
         throw EngineError(ErrorCode::Internal, "scan batch exceeds invocation row budget or is empty");
       if (prune_ranges_) {
