@@ -202,10 +202,9 @@ void SparseIntegerJoinPayloads() {
   auto dimension = session.FromTable(Table::FromBatches(build, {FixtureBatch(build, {keys, payload}),
       FixtureBatch(build, {{{}, low + 8}, {-1, -2}}, 3)}));
   auto joined = ScanParquet(session, path).Join(dimension, {"k"}, {"id"}, JoinType::Inner);
-  auto result = joined.Collect();
+  CHECK(Values(joined.Collect(), 2) == (std::vector<Cell>{1, -2, 0, n - 1, 1, -2}));
   CHECK(Values(joined.Select({Col("k")}).Collect()) ==
         (std::vector<Cell>{low + 8, low + 8, low, low + 8 * (n - 1), low + 8, low + 8}));
-  CHECK(Values(result, 2) == (std::vector<Cell>{1, -2, 0, n - 1, 1, -2}));
 }
 
 void SparseBuildPrunesInteriorPages() {
