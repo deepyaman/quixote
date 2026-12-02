@@ -21,7 +21,7 @@ toward the runtime’s caller-held memory until you release it.
 
 ## Save and compare profiles
 
-From the source checkout, run a TPC-H query against a generated dataset:
+Run a TPC-H query from the source checkout against a generated dataset.
 
 ```sh
 uv run --no-sync python benchmarks/tpch/profile.py --scale 10 --query Q09 \
@@ -37,7 +37,9 @@ a Quixote query. Set `--threads`, `--io-threads`, `--memory-limit-gib` and
 Read `summary.txt` for the top five operators by share of query CPU.
 The bundle includes counters in `profile.json`, OTLP in `otel.json`, a
 Perfetto timeline in `trace.json` and run settings in `metadata.json`.
-Capture the second run in another directory, then compare the counters:
+Use `--cpu-profile` with the `profile` CMake preset
+to collect native CPU samples. Capture a second run in another directory to
+compare the counters.
 
 ```sh
 uv run --no-sync python benchmarks/tpch/profile.py \

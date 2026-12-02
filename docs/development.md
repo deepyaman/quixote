@@ -67,37 +67,6 @@ uv pip install --no-build-isolation --no-deps -e .
 QUIXOTE_TEST_PARQUET=1 uv run --no-sync pytest
 ```
 
-## Sample native query CPU
-
-Use the `profile` preset to build the Parquet-enabled Python module with
-`-O2 -g1 -fno-omit-frame-pointer`. Stage the module beside its Python package.
-Run the profiler from the checkout using a uv environment with the dev and
-interop groups and no editable install:
-
-```sh
-uv run --no-sync python scripts/workspace.py check
-cmake --preset profile
-cmake --build --preset profile --target _native
-mkdir -p build/profile-stage/quixote
-cp python/quixote/__init__.py build/profile/_native*.so build/profile-stage/quixote/
-PYTHONPATH="$PWD/build/profile-stage" uv run --no-sync python benchmarks/tpch/profile.py \
-  --scale 10 --query Q09 --data-dir build/tpch-data/sf10 --threads 8 --io-threads 2 \
-  --cpu-profile --out build/q09-cpu
-```
-
-Linux needs the gperftools headers, `libprofiler`, a C compiler and one of
-`pprof`, `google-pprof` or `go tool pprof`. For a local installation, set
-`QUIXOTE_PROFILER_LIBRARY` to the absolute path of `libprofiler.so` and
-add the profiler's bin directory to `PATH`. The runner registers new workers,
-sets `CPUPROFILE_PER_THREAD_TIMERS=1` and samples during collection.
-Read `pprof_top_self.txt` for samples in each function and
-`pprof_top_cum.txt` for samples including callees. Keep the sampled module
-at its original path to inspect `cpu.prof` again.
-
-On macOS, install Xcode and select it with `xcode-select`. The runner takes a
-separate whole-process Time Profiler recording, including Python startup, and
-writes `xctrace_top.txt`. Use a counter-only run for wall-time comparisons.
-
 The lock includes build dependencies and optional Arrow/Polars test consumers.
 The package itself has no Python runtime dependencies. Native configuration uses
 the venv's Python and installed nanobind; it never downloads dependencies.
@@ -205,6 +174,37 @@ this Python executable. Set `QUIXOTE_TEST_EXTENSION_DIR` to that sanitizer build
 Interpreter leak detection is disabled for this mixed third-party process;
 ASan/UBSan checks remain enabled on the engine, bindings and test extension.
 Native CTest continues to use the ordinary sanitizer preset.
+
+## Sample native query CPU
+
+Use the `profile` preset to build the Parquet-enabled Python module with
+`-O2 -g1 -fno-omit-frame-pointer`. Stage the module beside its Python package.
+Run the profiler from the checkout using a uv environment with the dev and
+interop groups and no editable install:
+
+```sh
+uv run --no-sync python scripts/workspace.py check
+cmake --preset profile
+cmake --build --preset profile --target _native
+mkdir -p build/profile-stage/quixote
+cp python/quixote/__init__.py build/profile/_native*.so build/profile-stage/quixote/
+PYTHONPATH="$PWD/build/profile-stage" uv run --no-sync python benchmarks/tpch/profile.py \
+  --scale 10 --query Q09 --data-dir build/tpch-data/sf10 --threads 8 --io-threads 2 \
+  --cpu-profile --out build/q09-cpu
+```
+
+Linux needs the gperftools headers, `libprofiler`, binutils, a C compiler and one of
+`pprof`, `google-pprof` or `go tool pprof`. For a local installation, set
+`QUIXOTE_PROFILER_LIBRARY` to the absolute path of `libprofiler.so` and
+add the profiler's bin directory to `PATH`. The runner registers new workers,
+sets `CPUPROFILE_PER_THREAD_TIMERS=1` and samples during collection.
+Read `pprof_top_self.txt` for samples in each function and
+`pprof_top_cum.txt` for samples including callees. Keep the sampled module
+at its original path to inspect `cpu.prof` again.
+
+On macOS, install Xcode and select it with `xcode-select`. The runner takes a
+separate whole-process Time Profiler recording, including Python startup, and
+writes `xctrace_top.txt`. Use a counter-only run for wall-time comparisons.
 
 ## Optional Arrow adapter and full installation check
 

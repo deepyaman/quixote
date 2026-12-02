@@ -32,6 +32,7 @@ def test_custom_query_and_compare(tmp_path):
     meta = json.loads((out / "metadata.json").read_text())
     assert (meta["threads"], meta["io_threads"], meta["rows"], meta["golden"]) == (2, 1, 9, None)
     assert meta["native_sha256"] and meta["git_sha"]
+    assert meta["cpu_sampling"] is None
     assert json.loads((out / "otel.json").read_text())["resourceSpans"]
     assert json.loads((out / "trace.json").read_text())["traceEvents"]
     new = tmp_path / "head"
@@ -81,7 +82,7 @@ def test_parquet_golden_and_mismatch(tmp_path):
 
 
 @pytest.mark.parametrize("args", [("--query", "Q23"), ("--query", "Q09,Q09"),
-                                   ("--threads", "0"), ("--scale", "7")])
+                                   ("--query", "Q06", "--threads", "0"), ("--query", "Q06", "--scale", "7")])
 def test_bad_arguments(tmp_path, args):
     assert run(*args, "--out", tmp_path / "bad", check=False).returncode
 

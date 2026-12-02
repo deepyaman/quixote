@@ -5,6 +5,8 @@ import argparse
 import ctypes
 from ctypes.util import find_library
 import hashlib
+from importlib import import_module
+import inspect
 import json
 import os
 from pathlib import Path
@@ -63,6 +65,10 @@ def compare(base, head, markdown):
             print("  ".join(value.ljust(w) for value, w in zip(row, widths)).rstrip())
 
 
+def native_image():
+    return Path(inspect.getfile(import_module("quixote._native"))).resolve()
+
+
 def sample_linux(query, path):
     lib = ctypes.CDLL(os.environ["QUIXOTE_PROFILER_LIBRARY"])
     lib.ProfilerStart.argtypes = [ctypes.c_char_p]
@@ -78,7 +84,6 @@ def capture(args, query_id, out, *, linux_sampling=False, replay=False):
     import pyarrow as pa
     import pyarrow.parquet as pq
     import quixote as qe
-    from quixote import _native
     from benchmarks.tpch.eval import _make_audited_context, _verified_table_paths
     from benchmarks.tpch.queries import TPCH_QUERIES
     from benchmarks.tpch.compare import compare_tables
@@ -141,7 +146,7 @@ def capture(args, query_id, out, *, linux_sampling=False, replay=False):
             share = 100 * op["cpu_ns"] / total if total else 0
             lines.append(f"{share:6.2f}%  {op['id']} {op['name']}  {op['detail']}")
         (out / "summary.txt").write_text("\n".join(lines) + "\n")
-        with Path(_native.__file__).open("rb") as image:
+        with native_image().open("rb") as image:
             image_hash = hashlib.file_digest(image, "sha256").hexdigest()
         sha = subprocess.check_output(["git", "-C", ROOT, "rev-parse", "HEAD"], text=True).strip()
         dirty = subprocess.check_output(["git", "-C", ROOT, "status", "--porcelain"], text=True)
@@ -151,6 +156,12 @@ def capture(args, query_id, out, *, linux_sampling=False, replay=False):
                         spill_enabled=args.spill_dir is not None, collect_wall_ns=wall_ns,
                         total_wall_ms=profile.total_wall_ms, total_cpu_ms=profile.total_cpu_ms, rows=table.num_rows,
                         golden=None if golden is None else dict(rows=golden.num_rows, matched=True))
+        if linux_sampling:
+            metadata["cpu_sampling"] = {"tool": "gperftools", "scope": "collect"}
+        elif args.cpu_profile and sys.platform == "darwin":
+            metadata["cpu_sampling"] = {"tool": "xctrace", "scope": "whole-process replay"}
+        else:
+            metadata["cpu_sampling"] = None
         (out / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
 
 
@@ -189,7 +200,6 @@ def cpu_capture(args, query_id, out):
         return
     if not sys.platform.startswith("linux"):
         raise ValueError("CPU sampling requires Linux or macOS")
-    from quixote import _native
 
     lib = os.environ.get("QUIXOTE_PROFILER_LIBRARY") or find_library("profiler")
     if not lib:
@@ -203,7 +213,9 @@ def cpu_capture(args, query_id, out):
         pprof = ["go", "tool", "pprof"]
     if not pprof:
         raise ValueError("install pprof, google-pprof or Go and add it to PATH")
-    sections = subprocess.check_output(["readelf", "--wide", "--sections", _native.__file__], text=True)
+    if not shutil.which("readelf"):
+        raise ValueError("install binutils to inspect the native module's line symbols")
+    sections = subprocess.check_output(["readelf", "--wide", "--sections", native_image()], text=True)
     if ".debug_line " not in sections:
         raise ValueError("the loaded Quixote module lacks line symbols; stage the profile preset build")
     # Register threads before Quixote creates its CPU and I/O pools.

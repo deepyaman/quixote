@@ -4,6 +4,76 @@ Updated 2026-12-01. Development uses feature branches and PRs against `main`.
 Frozen source/binary manifests identify tested revisions. The
 [development goal](development-goal.md) remains active as `quixote#hmn6`.
 
+## Profiling overhead and SF 100 bottlenecks
+
+The [profiling CLI](user/profiling.md) captures operator counters and native
+samples for the same query. The Linux SF 10 enabled-path target remains open.
+Five alternating blocks at eight CPU and two I/O threads compared the native
+code at `9e36e50` with `29e6f5b` using `-O2`. Each mode matched all 110
+DuckDB results per scale. Percentages are median paired differences in the
+sum of the 22 query times.
+
+| Scale | Off vs. base wall | Off vs. base CPU | On vs. off wall | On vs. off CPU |
+| --- | ---: | ---: | ---: | ---: |
+| SF 1 | −2.66% | −1.91% | +2.09% | +2.86% |
+| SF 10 | −0.66% | −0.87% | +5.83% | +6.36% |
+
+SF 10 enabled wall changes ranged from −6.99% to +13.08%. A second
+five-block series with fixed CPU placement gave +11.14% wall and +8.85%
+CPU at SF 10. With profiling disabled, the fixed-placement SF 1 median
+increased 2.55% wall. Zero disabled-path regression remains unverified.
+
+The baseline SF 10 per-thread CPU profile attributed 1.335 of 41.630 sampled
+CPU seconds to the thread CPU clock, including its callees. The new code
+shares adjacent scan and projection timestamps and skips redundant nested
+CPU reads. The SF 10 probe counted zero thread CPU clock calls with profiling
+off and 1,833,487 with it on. A separate SF 1 Q09 probe found four steady-clock
+calls from condition-variable waits with profiling off on both revisions.
+In a five-block diagnostic, substituting a monotonic clock for the thread CPU
+clock reduced median wall time by 4.14% relative to normal profiling. That
+substitution includes time blocked and cannot measure operator CPU accurately.
+
+### SF 100 bottlenecks
+
+The eight configurations below used eight CPU and eight I/O threads.
+Wall, worker CPU, peak working memory and I/O come from one unsampled
+`-O2` execution per configuration. Spill measures bytes written and summed
+operator spill time. Table names identify scans and numbers identify operators
+in the saved profiles. All eight counter runs and all eight sampled replays
+matched the DuckDB results.
+
+| Query / cap | Wall s | CPU s | Peak MiB | Read MiB | Groups skipped / seen | Pages skipped / seen | Spill MiB / ms | Top three operators (% of query CPU) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Q09 / 8 GiB | 9.07 | 57.47 | 1,759 | 7,712 | 0 / 12,964 | 0 / 63,744 | 0 / 0 | lineitem #2 54.7%, join #18 16.0%, partsupp #4 5.5% |
+| Q21 / 8 GiB | 9.10 | 52.12 | 1,861 | 7,931 | 0 / 20,588 | 0 / 77,785 | 0 / 0 | lineitem #0 25.6%, lineitem #5 22.7%, group #16 14.7% |
+| Q17 / 8 GiB | 3.70 | 25.93 | 161 | 7,120 | 0 / 18,603 | 0 / 46,657 | 0 / 0 | lineitem #0 55.8%, lineitem #2 33.9%, join #9 1.1% |
+| Q07 / 8 GiB | 4.04 | 27.81 | 484 | 5,843 | 0 / 11,668 | 0 / 50,780 | 0 / 0 | lineitem #3 62.8%, orders #12 14.1%, join #19 8.0% |
+| Q14 / 8 GiB | 2.96 | 18.99 | 874 | 5,287 | 1 / 9,454 | 0 / 37,202 | 0 / 0 | lineitem #0 81.0%, join #5 7.9%, part #3 3.9% |
+| Q18 / 8 GiB | 1.65 | 11.99 | 29 | 2,030 | 0 / 11,651 | 0 / 27,848 | 0 / 0 | orders #2 46.8%, lineitem #4 28.3%, group #5 16.8% |
+| Q09 / 2 GiB | 13.31 | 67.02 | 777 | 7,712 | 0 / 12,964 | 0 / 63,744 | 1,428 / 1,134 | lineitem #2 45.9%, join #20 15.9%, join #18 13.6% |
+| Q21 / 2 GiB | 37.91 | 92.89 | 1,045 | 7,931 | 0 / 20,588 | 0 / 77,785 | 1,786 / 2,025 | lineitem #0 23.5%, group #16 21.0%, group #21 15.5% |
+
+The symbol build used the same source with line symbols and frame pointers. Each row lists the five highest self-sample counts among functions that pprof identified by a qualified Quixote C++ name. The reports also retain inlined functions, codec and system frames.
+
+| Query / cap | Quixote functions in descending self-sample order |
+| --- | --- |
+| Q09 / 8 GiB | `BuildStore::Gather`, `ColumnReader::ReadSelectedTyped`, `GregorianDate`, `ReadLane`, `BuildRows::operator[]` |
+| Q21 / 8 GiB | `GroupState::InternKey`, `GatherColumn`, `ReadLane`, `EvaluateExprOp`, `BuildStore::Gather` |
+| Q17 / 8 GiB | `RuntimeMaskAvx2`, `AccumulateExtended`, `Pipeline::InvokeBatch`, `DictionaryIdsValidAvx2`, `State::SelectScanRows lambda` |
+| Q07 / 8 GiB | `IntegerIndex::Compare`, `BuildStore::Gather`, `ColumnReader::ReadSelectedTyped`, `GatherColumn`, `SwissTable::extract_group_ids_imp` |
+| Q14 / 8 GiB | `BuildStore::Gather`, `SelectRanges`, `DecimalSum::AddWords`, `RangeMask`, `DictionaryIdsValidAvx2` |
+| Q18 / 8 GiB | `SumFilter::Accepts`, `GroupState::PruneOrderedRange`, `GroupState::AccumulateNarrowSum`, `ColumnReader::ReadSelectedTyped`, `GatherAvx2` |
+| Q09 / 2 GiB | `BuildStore::Probe`, `GraceJoin::WriteInput lambda`, `GregorianDate`, `Buffer::data`, `SwissTable::grow_double` |
+| Q21 / 2 GiB | `GroupState::InternKey`, `GroupState::FindOrInsert`, `StringPool::Get`, `BuildStore::Gather`, `IntegerIndex::Compare` |
+
+Zstandard decompression accounted for the largest sample share under a Quixote
+caller in every configuration. The two lineitem scans in Q17 together used
+89.8% of worker CPU. Q14 skipped one row group and none of the eight runs
+skipped a page. At 2 GiB, Q21 wrote 1,786 MiB and took 37.91 s, up from
+9.10 s at 8 GiB. Key interning led its Quixote self samples at both limits.
+
+## Earlier qualification
+
 **Opt-in query profiles on Linux x86-64.** C++ and Python report operator
 counters and a bounded timeline for collection, streaming and Parquet writes.
 A fused filter and partial sum reports both its elapsed time and the number
