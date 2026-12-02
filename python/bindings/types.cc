@@ -52,6 +52,7 @@ void BindTypes(nb::module_& module) {
     .value("Float32", TypeId::Float32)
     .value("Float64", TypeId::Float64)
     .value("Timestamp", TypeId::Timestamp)
+    .value("MAP", TypeId::kMap)
     .value("STRUCT", TypeId::kStruct)
     .value("LIST", TypeId::kList)
     .value("LARGE_LIST", TypeId::kLargeList)
@@ -65,6 +66,11 @@ void BindTypes(nb::module_& module) {
     .value("Date32", TypeId::Date32)
     .value("Decimal128", TypeId::Decimal128);
   nb::class_<Type>(module, "Type", "Read-only type descriptor. Compare by value; descriptors are unhashable.\nUse fixed-width integers, float32, float64, utf8, boolean, date32 or decimal128(precision, scale). Use binary() for bytes and timestamp('us', tz=None) for microseconds.")
+    .def_static("map_", nb::overload_cast<Type, Type, bool>(&Type::Map),
+                "key_type"_a, "value_type"_a, nb::kw_only(), "keys_sorted"_a = false)
+    .def_prop_ro("key_field", [](const Type& t) { return t.key_field(); })
+    .def_prop_ro("item_field", [](const Type& t) { return t.item_field(); })
+    .def_prop_ro("keys_sorted", &Type::keys_sorted)
     .def_static("struct", &Type::Struct, "fields"_a)
     .def_static("list_", nb::overload_cast<Type>(&Type::List), "item"_a)
     .def_static("list_", nb::overload_cast<Field>(&Type::List), "item"_a)

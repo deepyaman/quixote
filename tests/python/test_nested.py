@@ -166,16 +166,20 @@ def test_nested_parquet_preserves_destination(tmp_path):
     with qe.Runtime() as rt, qe.Session(rt) as session:
         session.from_arrow(pa.table({"x": [1]})).sink_parquet(path)
         original = path.read_bytes()
-        with pytest.raises((NotImplementedError, ValueError, TypeError), match="nested|[Ss]truct"):
-            session.from_arrow(batch()).sink_parquet(path, overwrite=True)
+        bad = pa.table({"dates": pa.array([[0], [1]], pa.list_(pa.date64()))})
+        with pytest.raises(ValueError, match="midnight|whole days"):
+            session.from_arrow(bad).sink_parquet(path, row_group_rows=1, page_rows=1, overwrite=True)
         assert path.read_bytes() == original
 
 
 @pytest.mark.parametrize("operator", ["sort", "join"])
 @pytest.mark.parametrize("cancel", [False, True])
-def test_nested_spill(tmp_path, operator, cancel):
+@pytest.mark.parametrize("map_payload", [False, True])
+def test_nested_spill(tmp_path, operator, cancel, map_payload):
     n = 160_000
     payload = pa.array(([[], None, [1, None], [2, 3]] * (n // 4)), pa.list_(pa.int64()))
+    if map_payload:
+        payload = pa.array([[], None, [(1, None)], [(2, 3)]] * (n // 4), pa.map_(pa.int64(), pa.int64()))
     data = pa.table({"k": range(n), "payload": payload})
     with qe.Runtime(cpu_threads=1, spill_directory=tmp_path) as rt, qe.Session(rt) as s:
         q = s.from_arrow(data)
@@ -332,9 +336,12 @@ def test_group_spills_nested_any_value(tmp_path):
 
 
 @pytest.mark.parametrize("how", ["left", "right", "full", "semi", "anti"])
-def test_keyed_join_spills_nested_payload(tmp_path, how):
+@pytest.mark.parametrize("map_payload", [False, True])
+def test_keyed_join_spills_nested_payload(tmp_path, how, map_payload):
     n = 100_000
     values = pa.array([[None], [], None, [4]] * (n // 4), pa.list_(pa.int64()))
+    if map_payload:
+        values = pa.array([[(1, None)], [], None, [(2, 4)]] * (n // 4), pa.map_(pa.int64(), pa.int64()))
     left = pa.table({"i": range(n), "p": values})
     right = pa.table({"j": range(4, n + 4), "v": values})
     with qe.Runtime(cpu_threads=1, spill_directory=tmp_path) as rt, qe.Session(rt) as s:
@@ -511,7 +518,7 @@ def test_stream_nested_batch_validation_scales_with_visible_rows():
         assert shared_time < split_time * 5, (shared_time, split_time)
 
 
-@pytest.mark.parametrize("shape", ["struct", "list", "large_list", "fixed_list"])
+@pytest.mark.parametrize("shape", ["struct", "list", "large_list", "fixed_list", "map"])
 def test_group_spills_wide_nested_winners(tmp_path, shape):
     n = 200
     strings = [f"{i:04d}" + "x" * (64 * 1024 - 4) for i in range(n)]
@@ -519,6 +526,8 @@ def test_group_spills_wide_nested_winners(tmp_path, shape):
         values = pa.StructArray.from_arrays([pa.array(strings)], names=["text"])
     elif shape == "list":
         values = pa.array([[text] for text in strings], pa.list_(pa.string()))
+    elif shape == "map":
+        values = pa.array([[("k", text)] for text in strings], pa.map_(pa.string(), pa.string()))
     elif shape == "fixed_list":
         # Arrow bits expand to scalar records and 64-bit offsets in a saved winner.
         offsets = pa.array(range(0, (n + 1) * 4096, 4096), pa.int32())

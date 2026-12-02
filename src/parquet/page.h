@@ -33,7 +33,7 @@ class ReadAheadPolicy {
 struct Page {
   Buffer data;
   int32_t type = 0, encoding = 0, num_values = 0, uncompressed_size = 0;
-  int32_t definition_encoding = 0, num_rows = 0, num_nulls = 0;
+  int32_t definition_encoding = 0, repetition_encoding = 0, num_rows = 0, num_nulls = 0;
   int32_t definition_bytes = 0, repetition_bytes = 0;
   bool compressed = true, skipped = false;
   size_t backing_bytes = 0;  // Full allocation, or unknown for an externally supplied window.

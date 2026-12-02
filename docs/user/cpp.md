@@ -122,3 +122,8 @@ Pass a `Field` to either list constructor to preserve the item name, nullability
 and metadata. Use `StructField`, `ListLength`, `ListElement` and `ListContains`
 on expressions. `StructPack({{"id", Col("id")}, {"items", Col("items")}})`
 constructs a non-null struct in the given order.
+
+Build a map with `Type::Map(key_type, item_type)`. The overload taking two
+fields preserves their names, nullability and metadata. The key field must
+be required. Pass `true` as the third argument for sorted keys. Use
+`MapKeys()`, `MapValues()`, `MapGet(key)` or `ListLength()` on a map expression.

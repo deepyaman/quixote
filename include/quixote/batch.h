@@ -14,7 +14,7 @@
 namespace quixote {
 using Metadata = std::vector<std::pair<std::string, std::string>>;
 enum class TypeId : uint8_t { Int64, Boolean, Date32, Decimal128, Int32, Float64, Utf8, Timestamp, Binary, Float32,
-                              Int8, Int16, UInt8, UInt16, UInt32, UInt64, kDate64, kLargeUtf8, kLargeBinary, kStruct, kList, kLargeList };
+                              Int8, Int16, UInt8, UInt16, UInt32, UInt64, kDate64, kLargeUtf8, kLargeBinary, kStruct, kList, kLargeList, kMap };
 struct Field;
 class QUIXOTE_EXPORT Type {
  public:
@@ -52,7 +52,13 @@ class QUIXOTE_EXPORT Type {
   constexpr int scale() const noexcept { return scale_; }
   constexpr bool operator==(const Type& other) const;
   bool is_list() const { return id_ == TypeId::kList || id_ == TypeId::kLargeList; }
-  bool is_nested() const { return id_ == TypeId::kStruct || is_list(); }
+  bool has_list_offsets() const { return is_list() || id_ == TypeId::kMap; }
+  bool is_nested() const { return id_ == TypeId::kStruct || has_list_offsets(); }
+  static Type Map(Field key, Field item, bool keys_sorted = false);
+  static Type Map(Type key, Type item, bool keys_sorted = false);
+  const Field& key_field() const;
+  const Field& item_field() const;
+  bool keys_sorted() const { return keys_sorted_; }
   static Type Struct(std::vector<Field> fields);
   static Type List(Field item);
   static Type List(Type item);
@@ -67,6 +73,7 @@ class QUIXOTE_EXPORT Type {
   TypeId id_ = TypeId::Int64;
   uint8_t precision_ = 0, scale_ = 0;
   bool utc_ = false;
+  bool keys_sorted_ = false;
   uint8_t depth_ = 0;
   // Scalar descriptors stay literal types in C++20. Only nested types construct a shared owner.
   std::optional<std::shared_ptr<const std::vector<Field>>> fields_;
@@ -93,7 +100,7 @@ struct Field {
   bool operator==(const Field&) const = default;
 };
 inline constexpr bool Type::operator==(const Type& o) const {
-  return id_ == o.id_ && utc_ == o.utc_ && precision_ == o.precision_ && scale_ == o.scale_ &&
+  return id_ == o.id_ && utc_ == o.utc_ && keys_sorted_ == o.keys_sorted_ && precision_ == o.precision_ && scale_ == o.scale_ &&
          (fields_ == o.fields_ || (fields_ && o.fields_ && **fields_ == **o.fields_));
 }
 struct Schema {

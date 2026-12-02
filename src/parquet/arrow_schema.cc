@@ -58,6 +58,10 @@ std::vector<uint8_t> Unbase64(std::string_view in) {
 }
 
 std::pair<ipc::Type, fb::Offset<void>> ArrowType(fb::FlatBufferBuilder& b, Type t) {
+  if (t.id() == TypeId::kMap) return {ipc::Type_Map, ipc::CreateMap(b, t.keys_sorted()).Union()};
+  if (t.id() == TypeId::kStruct) return {ipc::Type_Struct_, ipc::CreateStruct_(b).Union()};
+  if (t.id() == TypeId::kList) return {ipc::Type_List, ipc::CreateList(b).Union()};
+  if (t.id() == TypeId::kLargeList) return {ipc::Type_LargeList, ipc::CreateLargeList(b).Union()};
   if (t.integer_bits()) return {ipc::Type_Int, ipc::CreateInt(b, t.integer_bits(), !t.is_unsigned_integer()).Union()};
   if (t.is_floating()) return {ipc::Type_FloatingPoint, ipc::CreateFloatingPoint(
       b, t == Type::Float32 ? ipc::Precision_SINGLE : ipc::Precision_DOUBLE).Union()};
@@ -76,12 +80,17 @@ std::pair<ipc::Type, fb::Offset<void>> ArrowType(fb::FlatBufferBuilder& b, Type 
 
 std::string EncodeArrowSchema(const Schema& schema) {
   fb::FlatBufferBuilder b;
-  std::vector<fb::Offset<ipc::Field>> fields;
-  for (const auto& f : schema.fields) {
-    const auto [kind, value] = ArrowType(b, f.type);
-    fields.push_back(ipc::CreateField(b, b.CreateString(f.name), f.nullable, kind, value));
-  }
-  const auto arrow = ipc::CreateSchema(b, ipc::Endianness_Little, b.CreateVector(fields));
+  auto encode = [&](auto& self, std::span<const Field> input) -> fb::Offset<fb::Vector<fb::Offset<ipc::Field>>> {
+    std::vector<fb::Offset<ipc::Field>> fields;
+    for (const auto& f : input) {
+      auto children = self(self, f.type.fields());
+      const auto [kind, value] = ArrowType(b, f.type);
+      fields.push_back(ipc::CreateField(b, b.CreateString(f.name), f.nullable, kind, value, 0, children));
+    }
+    return b.CreateVector(fields);
+  };
+  const auto fields = encode(encode, schema.fields);
+  const auto arrow = ipc::CreateSchema(b, ipc::Endianness_Little, fields);
   b.Finish(ipc::CreateMessage(b, ipc::MetadataVersion_V5, ipc::MessageHeader_Schema, arrow.Union()));
   const auto size = (size_t(b.GetSize()) + 7) & ~size_t{7};
   if (size > INT32_MAX) throw EngineError(ErrorCode::ResourceLimit, "Arrow IPC schema exceeds format limit");
@@ -92,7 +101,7 @@ std::string EncodeArrowSchema(const Schema& schema) {
   return Base64(frame);
 }
 
-LargeFields ReadLargeFields(std::string_view encoded) {
+std::vector<ArrowFieldHint> ReadArrowHints(std::string_view encoded) {
   const auto frame = Unbase64(encoded);
   if (frame.size() < 8) Invalid();
   auto word = [&](size_t i) { return fb::ReadScalar<uint32_t>(frame.data() + i); };
@@ -104,13 +113,24 @@ LargeFields ReadLargeFields(std::string_view encoded) {
   if (!ipc::VerifyMessageBuffer(verifier)) Invalid();
   const auto* arrow = ipc::GetMessage(data)->header_as_Schema();
   if (!arrow || !arrow->fields()) Invalid();
-  LargeFields fields;
-  for (const auto* f : *arrow->fields()) {
-    // An IPC dictionary field's type describes its decoded values.
-    if (!f->name()) continue;
-    if (f->type_type() == ipc::Type_LargeUtf8) fields.emplace_back(f->name()->str(), Type::LargeUtf8());
-    if (f->type_type() == ipc::Type_LargeBinary) fields.emplace_back(f->name()->str(), Type::LargeBinary());
-  }
+  auto read = [&](auto& self, const ipc::Field& f) -> ArrowFieldHint {
+    ArrowFieldHint hint{f.name() ? f.name()->str() : ""};
+    switch (f.type_type()) {
+      case ipc::Type_LargeUtf8: hint.kind = TypeId::kLargeUtf8; break;
+      case ipc::Type_LargeBinary: hint.kind = TypeId::kLargeBinary; break;
+      case ipc::Type_LargeList: hint.kind = TypeId::kLargeList; break;
+      case ipc::Type_Map:
+        if (!f.type_as_Map()) Invalid();
+        hint.kind = TypeId::kMap;
+        hint.sorted = f.type_as_Map()->keysSorted();
+        break;
+      default: break;
+    }
+    if (f.children()) for (auto* child : *f.children()) hint.children.push_back(self(self, *child));
+    return hint;
+  };
+  std::vector<ArrowFieldHint> fields;
+  for (const auto* f : *arrow->fields()) fields.push_back(read(read, *f));
   return fields;
 }
 }

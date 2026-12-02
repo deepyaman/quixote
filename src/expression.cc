@@ -19,6 +19,10 @@ Expr StructPack(std::vector<std::pair<std::string, Expr>> fields) {
 Expr Expr::StructField(std::string name) const {
   return detail::ExprAccess::Make({detail::Op::StructField, std::move(name), 0, {}, node_});
 }
+Expr Expr::MapKeys() const { return detail::ExprAccess::Make({detail::Op::MapKeys, {}, 0, {}, node_}); }
+Expr Expr::MapValues() const { return detail::ExprAccess::Make({detail::Op::MapValues, {}, 0, {}, node_}); }
+Expr Expr::MapGet(Expr key) const { return detail::ExprAccess::Make({detail::Op::MapGet, {}, 0, {}, node_, key.node_}); }
+Expr Expr::MapGet(std::nullopt_t) const { return detail::ExprAccess::Make({detail::Op::MapGet, {}, 0, {}, node_}); }
 Expr Expr::ListLength() const { return detail::ExprAccess::Make({detail::Op::ListLength, {}, 0, {}, node_}); }
 Expr Expr::ListElement(int64_t i) const { return detail::ExprAccess::Make({detail::Op::ListElement, {}, i, {}, node_}); }
 Expr Expr::ListContains(std::nullopt_t) const {
@@ -363,6 +367,10 @@ Type NestedCommonType(const Type& a, const Type& b) {
     f.nullable |= g.nullable;
     fields.push_back(std::move(f));
   }
+  if (a.id() == TypeId::kMap) {
+    const auto entries = fields.front().type.fields();
+    return Type::Map(entries[0], entries[1], a.keys_sorted() && b.keys_sorted());
+  }
   if (!a.is_list()) return Type::Struct(std::move(fields));
   return a.id() == TypeId::kList ? Type::List(std::move(fields[0])) : Type::LargeList(std::move(fields[0]));
 }
@@ -501,12 +509,31 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     result->type = field.type;
     return {result, std::move(field)};
   }
+  if (node.op == Op::MapGet || node.op == Op::MapKeys || node.op == Op::MapValues) {
+    const auto& map = left.field.type;
+    if (map.id() != TypeId::kMap) throw EngineError(ErrorCode::Type, "map expression requires a map");
+    result->left = left.expr;
+    const bool lookup = node.op == Op::MapGet;
+    const auto& field = node.op == Op::MapKeys ? map.key_field() : map.item_field();
+    result->type = lookup ? field.type : Type::List(Field{"item", field.type, field.nullable, field.metadata});
+    result->nullable = lookup || left.field.nullable;
+    if (node.right) {
+      result->right = Bind(*node.right, input, false, extract).expr;
+      const auto& key = map.key_field().type;
+      const auto& needle = result->right->type;
+      if (key != needle && !(key.integer_bits() && needle.integer_bits()) &&
+          !(key.is_text() && needle.is_text()) && !(key.is_binary() && needle.is_binary()))
+        throw EngineError(ErrorCode::Type, "map_get requires a compatible key");
+    }
+    const auto name = lookup ? "map_get" : node.op == Op::MapKeys ? "map_keys" : "map_values";
+    return {result, {std::string(name) + "(" + left.field.name + ")", result->type, result->nullable}};
+  }
   if (node.op == Op::ListLength || node.op == Op::ListElement || node.op == Op::ListContains) {
-    if (!left.field.type.is_list()) throw EngineError(ErrorCode::Type, "list expression requires a list");
+    if (!left.field.type.is_list() && !(node.op == Op::ListLength && left.field.type.has_list_offsets())) throw EngineError(ErrorCode::Type, "list expression requires a list");
     result->left = left.expr;
     result->value = node.value;
     result->nullable = left.field.nullable || node.op != Op::ListLength;
-    const auto& item = left.field.type.value_field().type;
+    const auto& item = left.field.type.fields().front().type;
     const char* name = "list_length";
     if (node.op == Op::ListElement) { result->type = item; name = "list_element"; }
     if (node.op == Op::ListContains) {

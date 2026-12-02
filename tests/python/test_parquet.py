@@ -350,15 +350,14 @@ def test_errors_and_budget(tmp_path):
             assert runtime.stats()["active_reserved_bytes"] == 0
 
 
-def test_nested_required_field_is_rejected(tmp_path):
+def test_nested_required_field(tmp_path):
     path = tmp_path / "nested.parquet"
     inner = pa.field("x", pa.int64(), nullable=False)
     array = pa.StructArray.from_arrays([pa.array([1, 2])], fields=[inner])
     table = pa.Table.from_arrays([array], schema=pa.schema([pa.field("group", array.type, nullable=False)]))
     pq.write_table(table, path, compression="zstd")
     with make_runtime() as runtime, qe.Session(runtime) as session:
-        with pytest.raises(NotImplementedError):
-            session.scan_parquet(str(path))
+        assert pa.table(session.scan_parquet(path).collect()).equals(table)
 
 
 @pytest.mark.parametrize("codec", ["zstd", "snappy", "lz4"])

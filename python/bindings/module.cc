@@ -324,6 +324,11 @@ void Bind(nb::module_& module) {
     .def("date_add_days", [](const Expr& self, nb::handle days) { return self.DateAddDays(Expression(days)); }, "days"_a)
     .def("date_diff_days", [](const Expr& self, nb::handle start) { return self.DateDiffDays(Expression(start)); }, "start"_a)
     .def("struct_field", &Expr::StructField, "name"_a)
+    .def("map_keys", &Expr::MapKeys)
+    .def("map_values", &Expr::MapValues)
+    .def("map_get", [](const Expr& self, nb::handle key) {
+      return key.is_none() ? self.MapGet(std::nullopt) : self.MapGet(Expression(key));
+    }, nb::arg("key").none())
     .def("list_length", &Expr::ListLength)
     .def("list_element", [](const Expr& self, nb::handle i) {
       if (!PyLong_Check(i.ptr()) || PyBool_Check(i.ptr())) throw nb::type_error("list index must be an integer");

@@ -10,6 +10,7 @@ struct NestedRow {
   uint64_t row = 0;
   const Vector* packed_fields = nullptr;
   std::string_view encoded;
+  const BoundExpr* map_projection = nullptr;
 };
 struct NestedScratch {
   explicit NestedScratch(std::pmr::memory_resource* r) : rows(r), fields(r) {}

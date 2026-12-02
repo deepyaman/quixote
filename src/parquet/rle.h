@@ -16,6 +16,9 @@ class RleDecoder {
   void Skip(uint32_t count);
   // Only a final bit-packed group may pad the logical value count.
   bool finished() const { return input_.empty() && (!remaining_ || (packed_ && remaining_ < 8)); }
+  // DuckDB pads the last packed run of levels to a 256-value block.
+  // No encoded run may follow this padding.
+  bool FinishedLevels() const { return finished() || (input_.empty() && packed_ && remaining_ < 256); }
   unsigned width() const { return width_; }
   bool ConsumeRepeated(uint32_t value, uint32_t count);
  private:

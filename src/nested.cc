@@ -35,12 +35,12 @@ void BoundEncodedColumn(WorkingBound& bytes, const Type& type, const Column& col
   if (!rows) return;
   const auto start = col.offset + begin;
   bytes.Add(rows);  // Validity tag for each non-null cell.
-  if (type.is_list() || type.has_byte_offsets()) {
+  if (type.has_list_offsets() || type.has_byte_offsets()) {
     const auto first = StringOffset(col, start), last = StringOffset(col, start + rows);
-    if (type.is_list()) {
+    if (type.has_list_offsets()) {
       bytes.Add(rows, sizeof(uint64_t));  // First offset of each list.
       bytes.Add(last - first, sizeof(uint64_t));
-      BoundEncodedColumn(bytes, type.value_field().type, col.children->columns[0], first, last - first);
+      BoundEncodedColumn(bytes, type.fields().front().type, col.children->columns[0], first, last - first);
     } else bytes.Add(last - first);
   } else if (type.is_nested()) {
     bytes.Add(rows, sizeof(uint64_t));
@@ -67,7 +67,8 @@ bool BoundEncodedWinner(WorkingBound& bytes, const BoundExpr& expr, std::span<co
   } else if (expr.op == Op::Literal) {
     bytes.Add(rows);
     bytes.Add(rows, expr.text.size());
-  } else if (expr.op == Op::StructField || expr.op == Op::ListElement || expr.op == Op::NullIf) {
+  } else if (expr.op == Op::StructField || expr.op == Op::ListElement || expr.op == Op::MapKeys ||
+             expr.op == Op::MapValues || expr.op == Op::MapGet || expr.op == Op::NullIf) {
     return BoundEncodedWinner(bytes, *expr.left, columns, begin, rows);
   } else if (expr.op == Op::IfElse || expr.op == Op::Coalesce) {
     const bool conditional = expr.op == Op::IfElse;
@@ -89,7 +90,7 @@ void AppendCell(std::pmr::string& out, const Type& type, const CellValue& value)
     return;
   }
   const auto base = out.size();
-  const uint64_t n = type.is_list() ? ListSize(value.nested) : type.fields().size();
+  const uint64_t n = type.has_list_offsets() ? ListSize(value.nested) : type.fields().size();
   const auto header = CheckedSize(n + 1, sizeof(uint64_t));
   if (header > out.max_size() - base) throw EngineError(ErrorCode::ResourceLimit, "nested value too large");
   out.resize(base + header);
@@ -97,7 +98,7 @@ void AppendCell(std::pmr::string& out, const Type& type, const CellValue& value)
   for (uint64_t i = 0; i <= n; ++i) {
     uint64_t offset = out.size() - base;
     std::memcpy(out.data() + base + i * sizeof(offset), &offset, sizeof(offset));
-    if (i < n) AppendCell(out, type.fields()[type.is_list() ? 0 : i].type, ChildAt(type, value.nested, i));
+    if (i < n) AppendCell(out, type.fields()[type.has_list_offsets() ? 0 : i].type, ChildAt(type, value.nested, i));
   }
 }
 CellValue DecodeCell(const Type& type, std::string_view bytes) {
@@ -107,7 +108,7 @@ CellValue DecodeCell(const Type& type, std::string_view bytes) {
   if (type.is_nested()) {
     const auto header = Word(bytes, 0);
     if (header < 8 || header % 8 || header > bytes.size() ||
-        (!type.is_list() && header / 8 - 1 != type.fields().size()))
+        (!type.has_list_offsets() && header / 8 - 1 != type.fields().size()))
       throw EngineError(ErrorCode::IO, "invalid nested aggregate header");
     return {.valid = true, .nested = {.encoded = bytes}};
   }
@@ -122,24 +123,30 @@ uint64_t ListSize(NestedRow v) {
   return StringOffset(*v.column, i+1) - StringOffset(*v.column, i);
 }
 CellValue ChildAt(const Type& type, NestedRow v, uint64_t i) {
+  if (const auto* projection = v.map_projection) {
+    v.map_projection = nullptr;
+    const auto& map = projection->left->type;
+    const auto pair = ChildAt(map, v, i);
+    return ChildAt(map.fields().front().type, pair.nested, projection->op == Op::MapValues);
+  }
   if (!v.encoded.empty()) {
     auto first = Word(v.encoded, i), last = Word(v.encoded, i+1);
     if (last < first || last > v.encoded.size()) throw EngineError(ErrorCode::IO, "invalid nested aggregate offset");
-    return DecodeCell(type.fields()[type.is_list() ? 0 : i].type, v.encoded.substr(first, last-first));
+    return DecodeCell(type.fields()[type.has_list_offsets() ? 0 : i].type, v.encoded.substr(first, last-first));
   }
   if (v.packed_fields) return CellAt(type.fields()[i].type, v.packed_fields[i], v.row);
   const auto row = v.column->offset + v.row;
-  if (type.is_list())
-    return CellAt(type.value_field().type, v.column->children->columns[0], StringOffset(*v.column, row) + i);
+  if (type.has_list_offsets())
+    return CellAt(type.fields().front().type, v.column->children->columns[0], StringOffset(*v.column, row) + i);
   return CellAt(type.fields()[i].type, v.column->children->columns[i], row);
 }
 bool CellsEqual(const Type& type, const CellValue& a, const CellValue& b) {
   if (!a.valid || !b.valid) return a.valid == b.valid;
   if (type.is_nested()) {
-    const auto n = type.is_list() ? ListSize(a.nested) : type.fields().size();
-    if (type.is_list() && n != ListSize(b.nested)) return false;
+    const auto n = type.has_list_offsets() ? ListSize(a.nested) : type.fields().size();
+    if (type.has_list_offsets() && n != ListSize(b.nested)) return false;
     for (uint64_t i = 0; i < n; ++i) {
-      if (!CellsEqual(type.fields()[type.is_list() ? 0 : i].type,
+      if (!CellsEqual(type.fields()[type.has_list_offsets() ? 0 : i].type,
                       ChildAt(type, a.nested, i), ChildAt(type, b.nested, i))) return false;
     }
     return true;
@@ -166,7 +173,7 @@ Column PackCells(const std::shared_ptr<QueryBudget>& budget, const Type& type, s
     }
     bits::SetBitTo(reinterpret_cast<uint8_t*>(valid.data()), i, false);
   };
-  if (type.is_list()) {
+  if (type.has_list_offsets()) {
     auto offsets = MutableBuffer::Allocate(budget, CheckedSize(count+1, type.offset_width()));
     auto pack = [&]<class Offset>() {
       auto* ends = reinterpret_cast<Offset*>(offsets.data());
@@ -182,7 +189,7 @@ Column PackCells(const std::shared_ptr<QueryBudget>& budget, const Type& type, s
       }
       result.children = NestedColumns::Make(budget, type, ends[count], [&](size_t) {
         size_t parent = 0;
-        return PackCells(budget, type.value_field().type, ends[count], [&](size_t j) {
+        return PackCells(budget, type.fields().front().type, ends[count], [&](size_t j) {
           if (j < uint64_t(ends[parent]) || j >= uint64_t(ends[parent+1]))
             parent = std::upper_bound(ends, ends+count+1, static_cast<Offset>(j)) - ends - 1;
           return ChildAt(type, get(parent).nested, j - ends[parent]);
@@ -227,10 +234,10 @@ uint64_t ColumnRangeBytes(const Type& type, const Column& col, uint64_t start, u
   if (!count) return 0;
   start += col.offset;
   uint64_t size = count;
-  if (type.is_list() || type.has_byte_offsets()) {
+  if (type.has_list_offsets() || type.has_byte_offsets()) {
     auto first = StringOffset(col, start), last = StringOffset(col, start + count);
     size += CheckedSize(count, type.offset_width());
-    return size + (type.is_list() ? ColumnRangeBytes(type.value_field().type, col.children->columns[0],
+    return size + (type.has_list_offsets() ? ColumnRangeBytes(type.fields().front().type, col.children->columns[0],
                                                     first, last-first) : uint64_t(last-first));
   }
   if (!type.is_nested()) return size + CheckedSize(count, (ValueBitWidth(type)+7)/8);
@@ -304,7 +311,23 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
       const auto left = CellAt(type,a,row);
       const auto v = left.nested;
       if (expr.op == Op::StructField) value = ChildAt(type, v, expr.column);
-      else if (expr.op == Op::ListLength) value = {true, Int128(ListSize(v))};
+      else if (expr.op == Op::MapKeys || expr.op == Op::MapValues) {
+        value = left;
+        value.nested.map_projection = &expr;
+      } else if (expr.op == Op::MapGet) {
+        failed = expr.right && error(b);
+        if (expr.right && !failed && IsValid(b, row)) {
+          const auto needle = CellAt(expr.right->type, b, row);
+          const auto& pair = type.fields().front().type;
+          for (uint64_t i = 0, n = ListSize(v); i < n; ++i) {
+            auto entry = ChildAt(type, v, i);
+            if (CellsEqual(type.key_field().type, ChildAt(pair, entry.nested, 0), needle)) {
+              value = ChildAt(pair, entry.nested, 1);
+              break;
+            }
+          }
+        }
+      } else if (expr.op == Op::ListLength) value = {true, Int128(ListSize(v))};
       else if (expr.op == Op::ListElement) {
         const int64_t n = ListSize(v);
         auto i = expr.value < 0 ? n + expr.value : expr.value;
@@ -317,7 +340,7 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
           if (n) {
             const auto needle = CellAt(expr.right->type,b,row);
             for (uint64_t i = 0; i < n; ++i) {
-              if (CellsEqual(type.value_field().type, ChildAt(type, v, i), needle)) { value.number = 1; break; }
+              if (CellsEqual(type.fields().front().type, ChildAt(type, v, i), needle)) { value.number = 1; break; }
             }
           }
         }

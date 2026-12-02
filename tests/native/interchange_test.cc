@@ -638,8 +638,66 @@ void NestedListSlices() {
   out.release(&out);
 }
 
+void MapSlice() {
+  auto release_schema = [](ArrowSchema* s) { s->release = nullptr; };
+  auto release_array = [](ArrowArray* a) { a->release = nullptr; };
+  ArrowSchema key{"l", "key", nullptr, 0, 0, nullptr, nullptr, release_schema};
+  ArrowSchema value{"l", "value", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, release_schema};
+  ArrowSchema* pair_fields[] = {&key, &value};
+  ArrowSchema entries{"+s", "entries", nullptr, 0, 2, pair_fields, nullptr, release_schema};
+  ArrowSchema* children[] = {&entries};
+  ArrowSchema schema{"+m", "m", nullptr, ARROW_FLAG_MAP_KEYS_SORTED | ARROW_FLAG_NULLABLE, 1, children, nullptr, release_schema};
+  int32_t offsets[] = {0, 1, 3};
+  int64_t keys[] = {99, 42, 7, 8, 9}, values[] = {42, 10, 20, 30};
+  const uint8_t all_valid = 255, has_null = 247;
+  const void* kb[] = {&all_valid, keys};
+  const void* vb[] = {nullptr, values};
+  const void* eb[] = {nullptr};
+  const void* mb[] = {nullptr, offsets};
+  ArrowArray k{4, -1, 1, 2, 0, kb, nullptr, nullptr, release_array};
+  ArrowArray v{4, 0, 0, 2, 0, vb, nullptr, nullptr, release_array};
+  ArrowArray* fields[] = {&k, &v};
+  ArrowArray e{3, 0, 1, 1, 2, eb, fields, nullptr, release_array};
+  ArrowArray* arrays[] = {&e};
+  ArrowArray array{1, 0, 1, 2, 1, mb, arrays, nullptr, release_array};
+  auto batch = ImportArray(&schema, &array);
+  CHECK(batch.schema().fields[0].type == Type::Map(Type::Int64, Type::Int64, true));
+  auto runtime = Runtime::Make({1, 1, 2 << 20});
+  Session session(runtime, 1 << 20);
+  auto q = session.FromTable(Table::FromBatches(batch.schema(), {batch}));
+  auto map = Col("m");
+  auto found = q.Select({map.MapGet(Lit(int64_t{8})), map.MapKeys().ListElement(1),
+                         map.MapValues().ListElement(1), map.ListLength()}).Collect();
+  CHECK(Values(found, 0) == (std::vector<Cell>{20}));
+  CHECK(Values(found, 1) == (std::vector<Cell>{9}));
+  CHECK(Values(found, 2) == (std::vector<Cell>{30}));
+  CHECK(Values(found, 3) == (std::vector<Cell>{2}));
+  ArrowSchema exported{}; ArrowArray out{};
+  ExportArray(batch, &exported, &out);
+  CHECK(exported.children[0]->flags & ARROW_FLAG_MAP_KEYS_SORTED);
+  CHECK(out.children[0]->buffers[1] == offsets && out.children[0]->offset == 1);
+  CHECK(out.children[0]->children[0]->offset == 1);
+  CHECK(out.children[0]->children[0]->children[0]->buffers[1] == keys);
+  exported.release(&exported); out.release(&out);
+  for (int i = 0; i < 5; ++i) {
+    array.release = release_array; schema.release = release_schema;
+    kb[0] = i == 0 || i == 4 ? &has_null : &all_valid;
+    const uint8_t no_entries = 0;
+    eb[0] = i == 3 ? &no_entries : nullptr;
+    e.null_count = i == 3 ? -1 : 0;
+    mb[0] = i == 4 ? &no_entries : nullptr;
+    array.null_count = i == 4 ? 1 : 0;
+    entries.flags = i == 1 ? ARROW_FLAG_NULLABLE : 0;
+    key.flags = i == 2 ? ARROW_FLAG_NULLABLE : 0;
+    bool rejected = false;
+    try { (void)ImportArray(&schema, &array); }
+    catch (const EngineError& ex) { rejected = ex.code() == ErrorCode::Invalid; }
+    CHECK(rejected && schema.release && array.release);
+  }
+}
+
 int main() {
-  try { ReplayEmptyListStream(); NestedListSlices(); ImportAndExport(); TimestampArrays(); DateArrays(); StringSlices<int32_t>(false); StringSlices<int32_t>(true); StringSlices<int64_t>(false); StringSlices<int64_t>(true); RejectedOwnership(); Streams(); ReplayEmptyLargeStream(); PrimitiveAndEmpty();
+  try { MapSlice(); ReplayEmptyListStream(); NestedListSlices(); ImportAndExport(); TimestampArrays(); DateArrays(); StringSlices<int32_t>(false); StringSlices<int32_t>(true); StringSlices<int64_t>(false); StringSlices<int64_t>(true); RejectedOwnership(); Streams(); ReplayEmptyLargeStream(); PrimitiveAndEmpty();
         AliasesAndChildMove(); MetadataAndNames(); FailedStreamImportAndClose(); AllocationRollback(); ErrorMapping();
         CancelDuringForeignCall(); ThrowingReleaseIsContained(); PrivateSinkStorageDoesNotExport();
         SortReleasesForeignInputOutsidePublication(); }

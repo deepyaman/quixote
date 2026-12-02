@@ -4,6 +4,7 @@
 #include "batch.h"
 #include "file.h"
 #include "column.h"
+#include "nested_reader.h"
 #include "utf8.h"
 #include "file_metadata.h"
 #include "range_selection.h"
@@ -242,6 +243,7 @@ class State final : public ScanState {
   const SelectedRows* replay_ = nullptr;
   std::pmr::vector<size_t> saved_columns_{&resource_};
   DecodedPages* pages_ = nullptr;
+  bool nested_selected_ = false;
   bool preserve_storage_;
   bool search_page_bounds_ = false;
   std::atomic<std::size_t> next_group_{0};
@@ -328,7 +330,8 @@ class Plan final : public ScanPlan {
   std::pair<std::shared_ptr<ScanPlan>, std::shared_ptr<ScanPlan>>
   ReusePagesWith(const ScanPlan& next, bool complete_semi_probe) const override {
     const auto* peer = dynamic_cast<const Plan*>(&next);
-    if (!peer) return {};
+    if (!peer || std::ranges::any_of(schema().fields, [](const auto& f) { return f.type.is_nested(); }) ||
+        std::ranges::any_of(peer->schema().fields, [](const auto& f) { return f.type.is_nested(); })) return {};
     const auto* first = dynamic_cast<const LocalFile*>(file.get());
     const auto* second = dynamic_cast<const LocalFile*>(peer->file.get());
     if (!first || !second || !first->SameFile(*second)) return {};
@@ -369,7 +372,8 @@ class Plan final : public ScanPlan {
   const Schema& schema() const override { return metadata.schema; }
   std::optional<SinkProducerBound> SinkBound(const ScanProjection& projection, size_t contexts,
                                             uint64_t retained_rows, uint64_t cap) const override {
-    if (projection.filtering || coverage || reuse) return {};
+    if (projection.filtering || coverage || reuse || std::ranges::any_of(projection.outputs,
+        [&](auto c) { return schema().fields[c].type.is_nested(); })) return {};
     uint64_t largest = 0, rows = 0, largest_pages = 0, smallest_group = UINT64_MAX;
     WorkingBound variable(cap);
     for (const auto& group : metadata.groups) {
@@ -532,6 +536,7 @@ State::State(const Plan& plan, std::shared_ptr<QueryBudget> budget,
     output_columns_.push_back(found - selected_.begin());
     if (found == selected_.end()) selected_.push_back(c);
   }
+  nested_selected_ = std::ranges::any_of(selected_, [&](auto c) { return plan.schema().fields[c].type.is_nested(); });
   // Encoded columns can remain IDs through selection only when the remaining
   // predicates do not need a UTF-8 view of them.
   for (const auto& expr : predicates_) {
@@ -602,7 +607,7 @@ uint64_t ReductionWorkingBytes(const Plan& plan,
     std::span<const std::size_t> selected, std::size_t eager_columns,
     std::size_t output_columns, std::size_t contexts, uint64_t cap) {
   const auto& metadata = plan.metadata;
-  for (auto c : selected) if (metadata.schema.fields[c].type.has_byte_offsets()) return cap;
+  for (auto c : selected) if (metadata.schema.fields[c].type.has_byte_offsets() || metadata.schema.fields[c].type.is_nested()) return cap;
   uint64_t largest_group = 0;
   for (const auto& group : metadata.groups) {
     if (!group.rows) continue;
@@ -644,7 +649,7 @@ uint64_t ReductionWorkingBytes(const Plan& plan,
 void State::PlanReadGroup(Context& context) {
   context.group_bytes = 0;
   context.has_body = false;
-  if (!adaptive_io_ || selected_.size() < 2 || selected_.size() > 32768) return;
+  if (nested_selected_ || !adaptive_io_ || selected_.size() < 2 || selected_.size() > 32768) return;
   const auto& group = plan_.metadata.groups[context.group];
   // Reuse bounded row scratch for physical order, independent of projection.
   auto& order = context.indices;
@@ -829,7 +834,7 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
     }
     context.layout = &layout;
     context.observe_keys = plan_.coverage != nullptr;
-    context.checked_payload_index = group.indexes.empty();
+    context.checked_payload_index = nested_selected_ || group.indexes.empty();
     context.slice = 0;
     context.row = context.payload_row = 0;
 #if defined(__APPLE__)
@@ -841,6 +846,14 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
     context.columns.reserve(selected_.size());
     for (auto c : selected_) {
       const auto& column = group.columns[c];
+      const auto& field = layout.schema.fields[c];
+      if (field.type.is_nested()) {
+        ColumnReader reader(budget_, context.decoder, field.type, field.nullable, group.rows, Codec::Uncompressed, {});
+        reader.SetNestedReader(std::allocate_shared<NestedReader>(std::pmr::polymorphic_allocator<NestedReader>(&resource_),
+            budget_, context.decoder, field, group.rows, layout.leaves[c], group.nested[c], layout.footer_start));
+        context.columns.push_back({PageInput(budget_, 0, 0), std::move(reader)});
+        continue;
+      }
       column.Validate(group.rows, layout.footer_start);
       auto* cache = plan_.save_pages && !plan_.cached_columns[c] ? nullptr : pages_;
       context.columns.push_back({PageInput(budget_, column.offset, column.length),
@@ -849,7 +862,7 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
               group.rows, column.codec, layout.encodings[c], cache, cache && plan_.save_pages)});
     }
     context.active = true;
-    if (!group.indexes.empty() && (search_page_bounds_ || !work.runtime_filters.empty()) && !replay_ && !context.observe_keys &&
+    if (!nested_selected_ && !group.indexes.empty() && (search_page_bounds_ || !work.runtime_filters.empty()) && !replay_ && !context.observe_keys &&
         std::ranges::any_of(std::span(selected_).first(eager_columns_), [&](size_t c) {
           const auto& indexes = group.indexes[c];
           return indexes.bounds.valid(layout.footer_start) && indexes.offsets.valid(layout.footer_start);
@@ -1220,7 +1233,7 @@ void State::ReadPending(Context& context) {
   // the existing adjacent filter-body pairs, which need no extra storage.
   const bool allow_gap = chunk_limit && context.columns.size() <= 16;
   size_t pair_end = 0;
-  if (context.selection) pair_end = 0; // A gap may contain an excluded page.
+  if (context.selection || nested_selected_) pair_end = 0; // A gap may contain an excluded page.
   else if (context.vectored && allow_gap) pair_end = context.columns.size();
   else if (context.vectored && context.pair_filters) pair_end = eager_columns_;
   for (size_t a = 0; a < context.columns.size(); ++a) {
@@ -1293,7 +1306,7 @@ ScanStatus State::Prepare(QueryState& query, Context& context, std::size_t index
     // Finish a suspended owner before another column can replace its decoder state.
     const bool resumed = context.decoder.pending();
     if (resumed) for (auto& column : cursors) {
-      if (!column.reader.decoding()) continue;
+      if (!column.reader.owns_zstd_decoder()) continue;
       while (!column.reader.Prepare(column.input, work.decode_bytes, skip_rows)) {
         if (!column.reader.decoding()) break;
         if (query.IsTerminal()) return ScanStatus::Waiting;

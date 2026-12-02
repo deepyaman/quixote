@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "write.h"
+#include "nested.h"
+#include "dremel.h"
 #include "block_codec.h"
 #include "gzip_codec.h"
 #include "integer.h"
@@ -195,6 +197,45 @@ struct PageCursor {
     }
   }
 };
+// A missing group or an empty repeated field still contributes one level
+// pair to every descendant leaf. Only a fully defined scalar has value bytes.
+template<class Emit>
+void Shred(const Field& field, const Column& column, uint64_t row, std::span<const size_t> path,
+           int def, int rep_depth, int rep, Emit& emit) {
+  const auto pos = column.offset + row;
+  if (column.validity.size() && !bits::GetBit(reinterpret_cast<const uint8_t*>(column.validity.data()), pos)) {
+    if (!field.nullable) throw EngineError(ErrorCode::Invalid, "null required Parquet field");
+    emit(def, rep, nullptr, 0);
+    return;
+  }
+  def += field.nullable;
+  if (path.empty()) { emit(def, rep, &column, row); return; }
+  const auto child = path.front();
+  const auto& next = field.type.fields()[child];
+  const auto& values = column.children->columns[child];
+  if (field.type.has_list_offsets()) {
+    const auto first = StringOffset(column, pos), end = StringOffset(column, pos + 1);
+    if (first == end) emit(def, rep, nullptr, 0);
+    for (auto i = first; i < end; ++i)
+      Shred(next, values, i, path.subspan(1), def + 1, rep_depth + 1,
+            i == first ? rep : rep_depth + 1, emit);
+  } else Shred(next, values, pos, path.subspan(1), def, rep_depth, rep, emit);
+}
+
+void EncodeLevels(Bytes& out, std::span<const uint8_t> values, unsigned maximum) {
+  if (!maximum) return;
+  const unsigned width = std::bit_width(maximum);
+  const auto groups = (values.size() + 7) / 8;
+  Varint(out, groups * 2 + 1);
+  size_t bit = out.size() * 8;
+  out.resize(out.size() + groups * width, std::byte{});
+  for (auto value : values) {
+    const auto word = uint32_t(value) << (bit % 8);
+    out[bit / 8] |= std::byte(word);
+    if (bit % 8 + width > 8) out[bit / 8 + 1] |= std::byte(word >> 8);
+    bit += width;
+  }
+}
 class ColumnEncoder {
  public:
   using allocator_type = std::pmr::polymorphic_allocator<std::byte>;
@@ -207,21 +248,23 @@ class ColumnEncoder {
     pages.clear();
     bounds.clear();
     column_index_usable = true;
-    null_count = nan_count = 0;
+    level_count = null_count = nan_count = 0;
     byte_array_data_bytes = 0;
     column_index = index; ready = false; uncompressed = 0; encodings = 0;
     column_rows_ = slice_index_ = slice_offset_ = 0;
   }
-  bool Encode(std::span<const Slice> slices, uint64_t rows, const Schema& schema, const ParquetWriteOptions& options) {
+  bool Encode(std::span<const Slice> slices, uint64_t rows, const Schema& schema, const ParquetLeaf& leaf, const ParquetWriteOptions& options) {
+    source_index_ = leaf.root;
     if (pages.empty()) pages.reserve((rows - 1) / options.page_rows + 1);
     pages.push_back({static_cast<int64_t>(column_rows_)});
     lower_.clear();
     upper_.clear();
-    const auto type = schema.fields[*column_index].type;
+    if (!leaf.children.empty()) return EncodeNested(slices, rows, schema.fields[source_index_], leaf, options);
+    const auto type = schema.fields[source_index_].type;
     if (type == Type::Boolean)
-      return EncodeBooleans(slices, rows, schema.fields[*column_index].nullable, options);
+      return EncodeBooleans(slices, rows, schema.fields[source_index_].nullable, options);
     if ((type.integer_bits() && type != Type::Int64) || type.is_floating() || type.has_byte_offsets() || type == Type::Date64() || type.id() == TypeId::Timestamp)
-      return EncodeDictionaryOrDelta(slices, rows, schema.fields[*column_index], options);
+      return EncodeDictionaryOrDelta(slices, rows, schema.fields[source_index_], options);
     if (type.id() == TypeId::Decimal128) {
       if (type.precision() <= 9) return EncodeValues<uint32_t, true>(slices, rows, schema, options);
       if (type.precision() <= 18) return EncodeValues<uint64_t, true>(slices, rows, schema, options);
@@ -233,7 +276,7 @@ class ColumnEncoder {
   template <class Word, bool Decimal = false>
   bool EncodeValues(std::span<const Slice> slices, uint64_t rows, const Schema& schema, const ParquetWriteOptions& options) {
     const auto count = std::min<uint64_t>(options.page_rows, rows - column_rows_);
-    const auto& field = schema.fields[*column_index];
+    const auto& field = schema.fields[source_index_];
     // This path can encode directly from borrowed native words or a delta cursor.
     // Reduce each source slice without materializing a second values buffer.
     Int128 low = 0, high = 0;
@@ -241,7 +284,7 @@ class ColumnEncoder {
     uint64_t left = count, begin = slice_offset_;
     for (size_t i = slice_index_; left; ++i, begin = 0) {
       const auto& slice = slices[i];
-      const auto& col = Columns(slice.batch)[*column_index];
+      const auto& col = Columns(slice.batch)[source_index_];
       const auto at = col.offset + slice.begin + begin;
       const auto n = std::min(left, slice.count - begin);
       auto reduce = [&]<class T>() {
@@ -279,7 +322,7 @@ class ColumnEncoder {
         auto* levels = nullable ? reinterpret_cast<uint8_t*>(levels_.data()) + level_prefix : nullptr;
         while (row < count) {
           const auto& slice = slices[next_slice];
-          const auto& column = Columns(slice.batch)[*column_index];
+          const auto& column = Columns(slice.batch)[source_index_];
           const auto index = column.offset + slice.begin + next_offset;
           const auto length = std::min(count - row, slice.count - next_offset);
           valid_rows += nullable ? CopyLevels(column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr,
@@ -287,7 +330,7 @@ class ColumnEncoder {
           row += length; next_offset += length;
           if (next_offset == slice.count) { ++next_slice; next_offset = 0; }
         }
-        PageCursor cursor{slices, *column_index, slice_index_, slice_offset_, count, field.type};
+        PageCursor cursor{slices, source_index_, slice_index_, slice_offset_, count, field.type};
         auto read = +[](void* opaque, std::span<std::byte> output) {
           static_cast<PageCursor*>(opaque)->Read<Word, Decimal>(output);
         };
@@ -295,7 +338,7 @@ class ColumnEncoder {
           encoding = Delta;
         } else {
           // A rejected trial may have consumed a prefix; replay only for PLAIN.
-          cursor = {slices, *column_index, slice_index_, slice_offset_, count, field.type};
+          cursor = {slices, source_index_, slice_index_, slice_offset_, count, field.type};
           raw_.resize(valid_rows * sizeof(Word));
           cursor.Read<Word, Decimal>(raw_);
           input = raw_;
@@ -308,7 +351,7 @@ class ColumnEncoder {
       if (!selected && !nullable) {
       const auto& slice = slices[slice_index_];
       if (count <= slice.count - slice_offset_) {
-        const auto& column = Columns(slice.batch)[*column_index];
+        const auto& column = Columns(slice.batch)[source_index_];
         const auto index = column.offset + slice.begin + slice_offset_;
         // The row group's batch leases remain live through chunk publication.
         input = {column.values.data() + index * sizeof(Word), count * sizeof(Word)};
@@ -322,7 +365,7 @@ class ColumnEncoder {
     if (!borrowed && !selected) raw_.resize(count * sizeof(Word));
     while (row < count) {
       const auto& slice = slices[slice_index_];
-      const auto& column = Columns(slice.batch)[*column_index];
+      const auto& column = Columns(slice.batch)[source_index_];
       const auto index = column.offset + slice.begin + slice_offset_;
       const auto length = std::min(count - row, slice.count - slice_offset_);
       const auto* values = column.values.data() + index * sizeof(Word);
@@ -408,7 +451,7 @@ class ColumnEncoder {
     uint64_t row = 0, present = 0;
     while (row < count) {
       const auto& slice = slices[slice_index_];
-      const auto& column = Columns(slice.batch)[*column_index];
+      const auto& column = Columns(slice.batch)[source_index_];
       const auto index = column.offset + slice.begin + slice_offset_;
       const auto length = std::min(count - row, slice.count - slice_offset_);
       const auto* values = reinterpret_cast<const uint8_t*>(column.values.data());
@@ -459,6 +502,52 @@ class ColumnEncoder {
     }
   }
 
+  bool EncodeNested(std::span<const Slice> slices, uint64_t rows, const Field& root,
+                    const ParquetLeaf& leaf, const ParquetWriteOptions& options) {
+    auto* resource = raw_.get_allocator().resource();
+    std::pmr::vector<uint8_t> defs(resource), reps(resource);
+    std::pmr::vector<std::string_view> values(resource);
+    const auto& type = leaf.type;
+    size_t present = 0;
+    raw_.clear();
+    auto emit = [&](int def, int rep, const Column* col, uint64_t row) {
+      if (defs.size() >= INT32_MAX) throw EngineError(ErrorCode::ResourceLimit, "too many Parquet page levels");
+      defs.push_back(def);
+      reps.push_back(rep);
+      if (!col) return;
+      if (type == Type::Boolean) {
+        if (!(present % 8)) raw_.push_back(std::byte{});
+        if (CellAt(type, *col, row).number) raw_.back() |= std::byte(1u << (present % 8));
+      } else if (type.id() == TypeId::Decimal128) {
+        const auto number = UInt128(CellAt(type, *col, row).number);
+        const int width = type.precision() <= 9 ? 4 : type.precision() <= 18 ? 8 : 16;
+        for (int j = 0; j < width; ++j) raw_.push_back(std::byte(number >> (8 * (width == 16 ? 15-j : j))));
+      } else if (type.has_byte_offsets()) values.push_back(*StringAt(*col, row));
+      else {
+        const auto width = ValueBitWidth(type) / 8;
+        values.emplace_back(reinterpret_cast<const char*>(col->values.data()) + (col->offset + row) * width, width);
+      }
+      ++present;
+    };
+    const auto count = std::min<uint64_t>(options.page_rows, rows - column_rows_);
+    for (uint64_t i = 0; i < count; ++i) {
+      const auto& slice = slices[slice_index_];
+      Shred(root, Columns(slice.batch)[leaf.root], slice.begin + slice_offset_, leaf.children, 0, 0, 0, emit);
+      if (++slice_offset_ == slice.count) { ++slice_index_; slice_offset_ = 0; }
+    }
+    levels_.clear();
+    EncodeLevels(levels_, reps, leaf.repetition);
+    const auto rep_bytes = levels_.size();
+    EncodeLevels(levels_, defs, leaf.definition);
+    auto encoding = Plain;
+    if (!values.empty()) encoding = EncodeDictionaryPage(type, values, options);
+    column_index_usable = false;
+    if (defs.size() > static_cast<uint64_t>(INT64_MAX - level_count))
+      throw EngineError(ErrorCode::ResourceLimit, "Parquet leaf count exceeds format limit");
+    level_count += defs.size();
+    return FinishPage(rows, defs.size(), present, encoding, raw_, options.compression, encoded_,
+                      0, rep_bytes, count);
+  }
   bool EncodeDictionaryOrDelta(std::span<const Slice> slices, uint64_t rows, const Field& field,
                                const ParquetWriteOptions& options) {
     const auto count = std::min<uint64_t>(options.page_rows, rows - column_rows_);
@@ -468,7 +557,7 @@ class ColumnEncoder {
     std::pmr::vector<std::string_view> values(raw_.get_allocator().resource());
     while (row < count) {
       const auto& slice = slices[slice_index_];
-      const auto& column = Columns(slice.batch)[*column_index];
+      const auto& column = Columns(slice.batch)[source_index_];
       auto index = column.offset + slice.begin + slice_offset_;
       StringValue value;
       if (field.type.has_byte_offsets())
@@ -513,8 +602,15 @@ class ColumnEncoder {
         IntegerBound(upper_, IntegerValue(type, *hi), width);
       }
     }
+    auto encoding = EncodeDictionaryPage(field.type, values, options);
+    return FinishPage(rows, count, valid_rows, encoding, raw_, options.compression, encoded_,
+                      field.type.is_floating() && encoding == Plain ? ValueBitWidth(field.type) / 8 : 0);
+  }
+
+  ValueEncoding EncodeDictionaryPage(Type type, std::span<const std::string_view> values,
+                                     const ParquetWriteOptions& options) {
     Bytes dictionary(raw_.get_allocator().resource());
-    auto encoding = EncodePageValues(field.type, values, !column_rows_, dictionary_, dictionary, raw_,
+    auto encoding = EncodePageValues(type, values, !column_rows_, dictionary_, dictionary, raw_,
                                      byte_array_data_bytes);
     if (!dictionary.empty()) {
       std::span<const std::byte> payload = dictionary;
@@ -528,13 +624,12 @@ class ColumnEncoder {
       dictionary_bytes = chunk.size();
       encodings |= Plain;
     }
-    return FinishPage(rows, count, valid_rows, encoding, raw_, options.compression, encoded_,
-                      field.type.is_floating() && encoding == Plain ? ValueBitWidth(field.type) / 8 : 0);
+    return encoding;
   }
 
   bool FinishPage(uint64_t rows, size_t count, size_t valid_rows, ValueEncoding encoding,
-                  std::span<const std::byte> values, ParquetCompression compression, Bytes& scratch, size_t split_width = 0) {
-    if (values.size() > size_t(INT32_MAX) - levels_.size())
+                  std::span<const std::byte> values, ParquetCompression compression, Bytes& scratch, size_t split_width = 0, size_t repetition_bytes = 0, uint32_t logical_rows = 0) {
+    if (levels_.size() > INT32_MAX || values.size() > size_t(INT32_MAX) - levels_.size())
       throw EngineError(ErrorCode::ResourceLimit, "Parquet data page exceeds format size limit");
     const auto raw_values = values.size();
     bool compressed = false;
@@ -565,7 +660,8 @@ class ColumnEncoder {
       }
     }
     const auto before = chunk.size();
-    AppendPageHeader(chunk, count, count - valid_rows, levels_.size(), raw_values, values.size(), compressed, encoding);
+    AppendPageHeader(chunk, count, count - valid_rows, levels_.size(), raw_values, values.size(), compressed, encoding,
+                     repetition_bytes, logical_rows ? logical_rows : count);
     uncompressed += chunk.size() - before + levels_.size() + raw_values;
     encodings |= encoding;
     chunk.Append(levels_);
@@ -581,9 +677,13 @@ class ColumnEncoder {
     page.nulls = count - valid_rows;
     page.all_null = !valid_rows;
     null_count += page.nulls;
-    column_rows_ += count;
+    column_rows_ += logical_rows ? logical_rows : count;
     return column_rows_ == rows;
   }
+ public:
+  int64_t level_count = 0;
+ private:
+  size_t source_index_ = 0;
   Bytes raw_, levels_, encoded_;
   Compressor compressor_;
   WriteDictionary dictionary_;
@@ -616,6 +716,7 @@ uint64_t WriterWorkingBytes(const Schema& schema, const ParquetWriteOptions& opt
   total.Add(input.variable_bytes, 32); // payload trials, retained min/max and footer copies
   total.Add(rows, 4 * sizeof(Slice));
   for (const auto& field : schema.fields) {
+    if (field.type.is_nested()) return limit;
     const auto width = field.type.has_byte_offsets() ? field.type.offset_width() : FixedPayloadWidth(field.type);
     total.Add(rows, 24 * width + 4 * sizeof(Column)); // two groups and their borrowed batch descriptors
     total.Add(pages, 512);
@@ -633,7 +734,7 @@ class Writer final : public QuerySink {
  public:
   Writer(std::shared_ptr<BudgetResource> resource, std::shared_ptr<BudgetState> budget, Schema schema,
          std::shared_ptr<WriteFile> file, ParquetWriteOptions options, std::size_t preparations)
-      : resource_(std::move(resource)), budget_(std::move(budget)), schema_(std::move(schema)),
+      : resource_(std::move(resource)), budget_(std::move(budget)), schema_(std::move(schema)), layout_(schema_),
         file_(std::move(file)), options_(options),
         groups_{Group(resource_.get()), Group(resource_.get())},
         group_rows_(resource_.get()), summaries_(resource_.get()),
@@ -681,8 +782,8 @@ class Writer final : public QuerySink {
       if (group.rows == options_.row_group_rows || (eof_ && group.rows)) {
         group.overlap = encoders_.size() > 1 && output.producer_bound &&
                         CanOverlap(output.producer_bound->working_bytes, group, 0);
-        if (encoders_.size() == 1 && summaries_.size() + schema_.fields.size() > summaries_.capacity())
-          summaries_.reserve(std::max(2 * summaries_.size(), summaries_.size() + schema_.fields.size()));
+        if (encoders_.size() == 1 && summaries_.size() + layout_.leaves.size() > summaries_.capacity())
+          summaries_.reserve(std::max(2 * summaries_.size(), summaries_.size() + layout_.leaves.size()));
         ++sealed_;
         lock.unlock(); query.Wake(); return InvokeResult::Ready;
       }
@@ -708,8 +809,8 @@ class Writer final : public QuerySink {
       for (size_t i = 0; i < sealed_; ++i) {
         const auto slot = (front_ + i) % 2;
         auto& group = groups_[slot];
-        if (group.claimed == schema_.fields.size()) continue;
-        if (!group.overlap && (i || index >= schema_.fields.size())) continue;
+        if (group.claimed == layout_.leaves.size()) continue;
+        if (!group.overlap && (i || index >= layout_.leaves.size())) continue;
         encoder.Start(group.claimed++);
         encoder.group_slot = slot;
         break;
@@ -718,7 +819,7 @@ class Writer final : public QuerySink {
     }
     const auto& group = groups_[encoder.group_slot];
     lock.unlock();
-    if (!encoder.Encode(group.slices, group.rows, schema_, options_)) return InvokeResult::Ready;
+    if (!encoder.Encode(group.slices, group.rows, schema_, layout_.leaves[*encoder.column_index], options_)) return InvokeResult::Ready;
     lock.lock(); encoder.ready = true; lock.unlock();
     query.Wake(); return InvokeResult::Waiting;
   }
@@ -738,7 +839,8 @@ class Writer final : public QuerySink {
                                     found->uncompressed, found->encodings, found->dictionary_bytes, found->null_count,
                                     found->byte_array_data_bytes,
                                     {}, found->nan_count};
-        const auto type = schema_.fields[next_write_].type;
+        summary.level_count = found->level_count;
+        const auto type = layout_.leaves[next_write_].type;
         if (found->column_index_usable && (NeedsIntegerAnnotation(type) || type.is_floating() ||
             type.is_binary() || type == Type::LargeUtf8() || type == Type::Date64() || type.id() == TypeId::Timestamp)) {
           for (const auto& page : found->pages) {
@@ -763,7 +865,7 @@ class Writer final : public QuerySink {
         // previous I/O buffers before starting another column.
         wait_for_chunk_ = encoders_.size() == 1 && budget_->limit < EncoderAllowance(options_);
         summaries_.push_back(std::move(summary)); found->column_index.reset(); found->ready = false;
-        if (++next_write_ == schema_.fields.size()) {
+        if (++next_write_ == layout_.leaves.size()) {
           auto& group = groups_[front_];
           if (auto* op = ProfileScope::Current()) {
             chunk->group_start = group.profile_start;
@@ -822,14 +924,16 @@ class Writer final : public QuerySink {
     const auto affordable = remaining / EncoderAllowance(options_);
     if (remaining / 3 >= budget_->used && affordable >= preparations) return preparations;
     // Columns in one group can still encode in parallel at an intermediate grant.
-    return std::clamp<uint64_t>(affordable, 1, std::min(preparations, schema_.fields.size()));
+    return std::clamp<uint64_t>(affordable, 1, std::min(preparations, layout_.leaves.size()));
   }
   uint64_t SliceBytes(const Batch& batch, uint64_t begin, uint64_t count) const {
     if (!count) return 0;
     WorkingBound payload(budget_->limit);
     for (size_t i = 0; i < schema_.fields.size(); ++i) {
       const auto type = schema_.fields[i].type;
-      if (type.has_byte_offsets()) {
+      if (type.is_nested()) {
+        payload.Add(ColumnRangeBytes(type, Columns(batch)[i], begin, count));
+      } else if (type.has_byte_offsets()) {
         const auto& column = Columns(batch)[i];
         const auto first = column.offset + begin;
         payload.Add(StringOffset(column, first + count) - StringOffset(column, first));
@@ -850,7 +954,7 @@ class Writer final : public QuerySink {
     if (sealed_ && &group != &groups_[front_]) need.Add(groups_[front_].bytes, 12);
     need.Add(encoders_.size(), EncoderAllowance(options_));
     const uint64_t pages = (uint64_t(options_.row_group_rows) + options_.page_rows - 1) / options_.page_rows;
-    need.Add(schema_.fields.size(), pages * 512 + 4 * sizeof(ColumnSummary));
+    need.Add(layout_.leaves.size(), pages * 512 + 4 * sizeof(ColumnSummary));
     need.Add(summaries_.size(), 2 * sizeof(ColumnSummary));
     need.Add(group_rows_.size() + 2, 2 * sizeof(int64_t));
     need.Add(group.slices.size() + 1, 2 * sizeof(Slice));
@@ -866,6 +970,7 @@ class Writer final : public QuerySink {
   std::shared_ptr<BudgetResource> resource_;
   std::shared_ptr<BudgetState> budget_;
   Schema schema_;
+  ParquetSchema layout_;
   std::shared_ptr<WriteFile> file_;
   ParquetWriteOptions options_;
   std::array<Group, 2> groups_;
@@ -886,8 +991,6 @@ class Writer final : public QuerySink {
 SinkExecution StartWrite(const Query& query, std::shared_ptr<WriteFile> file,
                          ParquetWriteOptions options, ExecutionOptions execution) {
   const auto& schema = QueryAccess::OutputSchema(query);
-  for (const auto& f : schema.fields) if (f.type.is_nested())
-    throw EngineError(ErrorCode::NotImplemented, "nested Parquet columns are unsupported: " + f.name);
   if (!file || schema.fields.empty() || schema.fields.size() >= INT32_MAX || !options.row_group_rows ||
       options.row_group_rows > INT32_MAX || !options.page_rows || options.page_rows > options.row_group_rows ||
       options.page_rows > INT32_MAX / 17 ||

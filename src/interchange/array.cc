@@ -52,8 +52,8 @@ Batch ReadArray(const ArrowSchema* schema, ArrowArray* array) {
   const bool root = std::strcmp(schema->format, "+s") == 0;
   auto check_column = [](auto& self, const ArrowArray* values, const Type& type) -> void {
     if (type.is_nested()) {
-      CheckArray(values, type.is_list() ? 2 : 1, type.fields().size(),
-                 type.is_list() ? type.offset_width() * 8 : 1);
+      CheckArray(values, type.has_list_offsets() ? 2 : 1, type.fields().size(),
+                 type.has_list_offsets() ? type.offset_width() * 8 : 1);
       for (size_t i = 0; i < type.fields().size(); ++i)
         self(self, values->children[i], type.fields()[i].type);
       return;
@@ -109,7 +109,7 @@ Batch ReadArray(const ArrowSchema* schema, ArrowArray* array) {
     // An empty byte array has no referenced bytes, even if its first offset
     // is nonzero. Export supplies a zero offset for this canonical empty view.
     if (!rows && type.has_byte_offsets()) return column;
-    if (type.has_byte_offsets() || type.is_list()) {
+    if (type.has_byte_offsets() || type.has_list_offsets()) {
       if (rows && !child->buffers[1]) throw EngineError(ErrorCode::Invalid, "missing Arrow offsets");
       column.offsets = import(child->buffers[1], CheckedSize(end + 1, column.offset_width));
       if (type.has_byte_offsets()) {
@@ -119,10 +119,22 @@ Batch ReadArray(const ArrowSchema* schema, ArrowArray* array) {
       }
     }
     if (type.is_nested()) {
-      const uint64_t length = type.is_list() ? child->children[0]->length : end;
+      const uint64_t length = type.has_list_offsets() ? child->children[0]->length : end;
       column.children = NestedColumns::Make(budget, type, length, [&](size_t i) {
         return self(self, type.fields()[i].type, child->children[i], 0, length);
       });
+      if (type.id() == TypeId::kMap && length) {
+        const auto& entries = column.children->columns.front();
+        const auto& key = entries.children->columns.front();
+        auto require_valid = [&](const Column& values, uint64_t offset) {
+          if (values.validity.size() &&
+              ArrowBitCountSet(reinterpret_cast<const uint8_t*>(values.validity.data()),
+                               values.offset + offset, length) != static_cast<int64_t>(length))
+            throw EngineError(ErrorCode::Invalid, "map entries and keys must be non-null");
+        };
+        require_valid(entries, 0);
+        require_valid(key, entries.offset);
+      }
     } else if (!type.has_byte_offsets()) {
       const auto bytes = type == Type::Boolean ? bitmap_bytes : CheckedSize(end, ValueBitWidth(type) / 8);
       column.values = import(child->buffers[1], bytes);
@@ -152,7 +164,7 @@ void WriteArray(const Batch& batch, ArrowArray* out) {
       throw EngineError(ErrorCode::Invalid, "C Data column offset overflows");
     auto child = std::make_unique<ExportedArray>(batch);
     child->buffers.push_back(column.validity.data());
-    if (type.has_byte_offsets() || type.is_list()) {
+    if (type.has_byte_offsets() || type.has_list_offsets()) {
       static constexpr int64_t empty = 0;
       child->buffers.push_back(column.offsets.size() ? static_cast<const void*>(column.offsets.data()) : &empty);
     }

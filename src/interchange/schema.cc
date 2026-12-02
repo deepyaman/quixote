@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "internal.h"
 #include <cerrno>
+#include <cstring>
 #include <limits>
 #include <unordered_set>
 
@@ -21,6 +22,13 @@ ArrowSchemaView View(const ArrowSchema* schema) {
     if (!schema->children[i] || !schema->children[i]->release) {
       throw EngineError(ErrorCode::Invalid, "missing or released child schema");
     }
+  }
+  if (std::strcmp(schema->format, "+m") == 0) {
+    if (schema->n_children != 1) throw EngineError(ErrorCode::Invalid, "map requires one entries field");
+    const auto* entries = schema->children[0];
+    if (!entries->format || entries->n_children != 2 || !entries->children ||
+        !entries->children[0] || !entries->children[1])
+      throw EngineError(ErrorCode::Invalid, "map requires key and value fields");
   }
   ArrowSchemaView view{}; ArrowError error{};
   Check(ArrowSchemaViewInit(&view, schema, &error), error);
@@ -54,6 +62,12 @@ Field ReadField(const ArrowSchema* schema, bool primitive, unsigned depth = 0) {
       for (int64_t i = 0; i < schema->n_children; ++i)
         fields.push_back(ReadField(schema->children[i], false, depth + 1));
       type = Type::Struct(std::move(fields));
+      break;
+    }
+    case NANOARROW_TYPE_MAP: {
+      const auto* entries = schema->children[0];
+      auto pair = ReadField(entries, false, depth + 1);
+      type = Type::Map(pair.type.fields()[0], pair.type.fields()[1], schema->flags & ARROW_FLAG_MAP_KEYS_SORTED);
       break;
     }
     case NANOARROW_TYPE_LIST: case NANOARROW_TYPE_LARGE_LIST: {
@@ -122,6 +136,11 @@ void WriteField(const Field& field, ArrowSchema* child) {
     throw EngineError(ErrorCode::Invalid, "C Data column names cannot contain NUL");
   }
   switch (field.type.id()) {
+    case TypeId::kMap:
+      Check(ArrowSchemaSetType(child, NANOARROW_TYPE_MAP), error);
+      WriteField(field.type.key_field(), child->children[0]->children[0]);
+      WriteField(field.type.item_field(), child->children[0]->children[1]);
+      break;
     case TypeId::kStruct: case TypeId::kList: case TypeId::kLargeList: {
       if (field.type.is_list())
         Check(ArrowSchemaSetType(child, field.type.id() == TypeId::kList ? NANOARROW_TYPE_LIST : NANOARROW_TYPE_LARGE_LIST), error);
@@ -158,6 +177,7 @@ void WriteField(const Field& field, ArrowSchema* child) {
   }
   Check(ArrowSchemaSetName(child, field.name.c_str()), error);
   child->flags = field.nullable ? ARROW_FLAG_NULLABLE : 0;
+  if (field.type.keys_sorted()) child->flags |= ARROW_FLAG_MAP_KEYS_SORTED;
   WriteMetadata(field.metadata, child);
 }
 }  // namespace

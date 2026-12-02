@@ -127,3 +127,8 @@ List expressions support `list_length()`, `list_element(index)` and
 Inspect child descriptors through `type.fields`, `list_type.value_field` and
 `list_type.value_type`. Construct them with `qe.Type.struct([qe.Field("id", qe.Type.int64)])`,
 `qe.Type.list_(item)` and `qe.Type.large_list(item)`.
+
+Declare a map with `qe.Type.map_(key_type, value_type, keys_sorted=True)`.
+Inspect `key_field`, `item_field` and `keys_sorted` on the type. Use
+`qe.col("labels").map_get("region")` to look up a value. Use `map_keys()`,
+`map_values()` or `list_length()` to get the keys, values or entry count.

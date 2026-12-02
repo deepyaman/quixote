@@ -29,6 +29,23 @@ Type Type::List(Field item) { return Type(TypeId::kList, {std::move(item)}); }
 Type Type::List(Type item) { return List(Field{"item", std::move(item)}); }
 Type Type::LargeList(Field item) { return Type(TypeId::kLargeList, {std::move(item)}); }
 Type Type::LargeList(Type item) { return LargeList(Field{"item", std::move(item)}); }
+Type Type::Map(Field key, Field item, bool sorted) {
+  if (key.nullable) throw EngineError(ErrorCode::Invalid, "map keys must be non-nullable");
+  Type result(TypeId::kMap, {{"entries", Struct({std::move(key), std::move(item)}), false}});
+  result.keys_sorted_ = sorted;
+  return result;
+}
+Type Type::Map(Type key, Type item, bool sorted) {
+  return Map({"key", std::move(key), false}, {"value", std::move(item)}, sorted);
+}
+const Field& Type::key_field() const {
+  if (id_ != TypeId::kMap) throw EngineError(ErrorCode::Type, "key_field requires a map");
+  return fields().front().type.fields()[0];
+}
+const Field& Type::item_field() const {
+  if (id_ != TypeId::kMap) throw EngineError(ErrorCode::Type, "item_field requires a map");
+  return fields().front().type.fields()[1];
+}
 std::span<const Field> Type::fields() const {
   return fields_ ? std::span<const Field>(**fields_) : std::span<const Field>{};
 }
@@ -46,6 +63,7 @@ std::string Type::ToString() const {
       }
       return name + ">";
     }
+    case TypeId::kMap: return "map<" + key_field().type.ToString() + ", " + item_field().type.ToString() + (keys_sorted() ? ", keys_sorted>" : ">");
     case TypeId::Timestamp: return *this == Type::TimestampUtc() ? "timestamp(us, UTC)" : "timestamp(us)";
     case TypeId::kDate64: return "date64";
     case TypeId::kLargeUtf8: return "large_utf8";
@@ -138,9 +156,9 @@ void ValidateRequired(const Field& f, const Column& c, uint64_t first, uint64_t 
   const auto start = c.offset + first, end = start + count;
   auto children = [&](uint64_t begin, uint64_t stop) {
     if (!c.children || begin == stop) return;
-    if (f.type.is_list()) {
+    if (f.type.has_list_offsets()) {
       const auto lo = StringOffset(c, begin), hi = StringOffset(c, stop);
-      ValidateRequired(f.type.value_field(), c.children->columns.front(), lo, hi-lo);
+      ValidateRequired(f.type.fields().front(), c.children->columns.front(), lo, hi-lo);
     } else {
       for (size_t i = 0; i < f.type.fields().size(); ++i)
         ValidateRequired(f.type.fields()[i], c.children->columns[i], begin, stop-begin);
@@ -167,11 +185,11 @@ void ValidateColumn(const Field& field, uint64_t rows, const Column& column, boo
   auto bitmap_size = end / 8 + (end % 8 != 0);
   std::size_t bytes;
   switch (field.type.id()) {
-    case TypeId::kStruct: case TypeId::kList: case TypeId::kLargeList: {
+    case TypeId::kStruct: case TypeId::kList: case TypeId::kLargeList: case TypeId::kMap: {
       bytes = 0;
       if (!column.children || column.children->type != field.type)
         throw EngineError(ErrorCode::Invalid, "nested children differ from schema");
-      if (!field.type.is_list()) {
+      if (!field.type.has_list_offsets()) {
         if (end > column.children->length)
           throw EngineError(ErrorCode::Invalid, "struct child is shorter than parent");
       } else if (rows || column.offsets.size()) {

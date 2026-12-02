@@ -177,7 +177,7 @@ void SpillWriter::Write(SpillFile& file, const Batch& batch, const std::shared_p
     if (type.id() == TypeId::kStruct) {
       for (size_t i = 0; i < type.fields().size(); ++i)
         self(self, column.children->columns[i], type.fields()[i].type, offset, rows);
-    } else if (type.has_byte_offsets() || type.is_list()) {
+    } else if (type.has_byte_offsets() || type.has_list_offsets()) {
       const auto first = rows ? StringOffset(column, offset) : 0;
       const auto last = rows ? StringOffset(column, offset + rows) : 0;
       const auto width = type.offset_width();
@@ -194,9 +194,9 @@ void SpillWriter::Write(SpillFile& file, const Batch& batch, const std::shared_p
         else rebase.template operator()<int32_t>();
         buffer({offsets.data(), bytes});
       }
-      if (type.is_list()) {
+      if (type.has_list_offsets()) {
         word(last-first);
-        self(self, column.children->columns.front(), type.value_field().type, first, last-first);
+        self(self, column.children->columns.front(), type.fields().front().type, first, last-first);
       } else buffer(values.subspan(first, last-first));
     } else if (type == Type::Boolean) {
       bitmap(column.values, offset, rows);
@@ -267,12 +267,12 @@ std::optional<Batch> SpillReader::Next(const SpillFile& file, const Schema& sche
       throw EngineError(ErrorCode::IO, "invalid spill value width");
     column.value_width = width;
     column.validity = buffer();
-    if (field.type.has_byte_offsets() || field.type.is_list()) {
+    if (field.type.has_byte_offsets() || field.type.has_list_offsets()) {
       column.offset_width = field.type.offset_width();
       column.offsets = buffer();
     }
     if (field.type.is_nested()) {
-      const auto child_length = field.type.is_list() ? word() : length;
+      const auto child_length = field.type.has_list_offsets() ? word() : length;
       column.children = NestedColumns::Make(budget, field.type, child_length, [&](size_t i) {
         return self(self, field.type.fields()[i], child_length);
       });

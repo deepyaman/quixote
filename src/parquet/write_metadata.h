@@ -75,10 +75,11 @@ struct ColumnSummary {
   std::shared_ptr<ChunkBounds> bounds;
   int64_t nan_count = 0;
   int32_t locations_size = 0, bounds_size = 0;
+  int64_t level_count = 0;
 };
 void AppendDictionaryHeader(ByteBuffer&, int32_t entries, int32_t raw_size, int32_t encoded_size);
 void AppendPageHeader(ByteBuffer&, int32_t rows, int32_t nulls, int32_t levels,
-    int32_t raw_values, int32_t encoded_values, bool compressed, ValueEncoding);
+    int32_t raw_values, int32_t encoded_values, bool compressed, ValueEncoding, int32_t repetitions = 0, int32_t row_count = -1);
 int CompareBounds(Type, std::string_view, std::string_view);
 void AppendIndexes(ByteBuffer&, Type, std::span<const PageSummary>, std::string_view values, bool bounds, ColumnSummary&);
 void AppendFooter(ByteBuffer&, const Schema&, ParquetCompression,

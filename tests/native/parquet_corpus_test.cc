@@ -637,6 +637,123 @@ void BlockCodecRoundtrip() {
   }
 }
 
+// Legacy bare REPEATED INT32, split in the middle of the second list:
+// [], [10, 20, 30], [40]. A V1 page need not begin at a row boundary.
+void RepeatedLeafAcrossPages() {
+  namespace fmt = parquet_format;
+  namespace thrift = quixote_thrift::thrift;
+  using Transport = thrift::transport::TMemoryBuffer;
+  using Protocol = thrift::protocol::TCompactProtocolT<Transport>;
+  char dir[] = "quixote-repeated-XXXXXX";
+  CHECK(mkdtemp(dir));
+  struct Cleanup { const char* dir; ~Cleanup() { std::filesystem::remove_all(dir); } } cleanup{dir};
+  auto path = (std::filesystem::path(dir) / "lists.parquet").string();
+  auto runtime = MakeTestRuntime({1, 1, 16 << 20});
+  Session session(runtime, 8 << 20);
+  for (bool annotated : {false, true}) for (bool bad_repetition : {false, true}) {
+    auto wire = std::make_shared<Transport>();
+    Protocol protocol(wire);
+    const uint8_t magic[] = {'P','A','R','1'};
+    wire->write(magic, 4);
+    auto page = [&](uint8_t count, uint8_t rep_bits, uint8_t def_bits, std::initializer_list<uint8_t> values) {
+      std::vector<uint8_t> body{2,0,0,0,3,rep_bits,2,0,0,0,3,def_bits};
+      for (auto v : values) body.insert(body.end(), {v,0,0,0});
+      fmt::DataPageHeader data;
+      data.__set_num_values(count);
+      data.__set_encoding(fmt::Encoding::PLAIN);
+      data.__set_definition_level_encoding(fmt::Encoding::RLE);
+      data.__set_repetition_level_encoding(fmt::Encoding::RLE);
+      fmt::PageHeader header;
+      header.__set_type(fmt::PageType::DATA_PAGE);
+      header.__set_uncompressed_page_size(body.size());
+      header.__set_compressed_page_size(body.size());
+      header.__set_data_page_header(data);
+      header.write(&protocol);
+      wire->write(body.data(), body.size());
+    };
+    page(3, bad_repetition ? 6 : 4, 6, {10,20});
+    uint8_t* bytes;
+    uint32_t second_offset, footer_offset;
+    wire->getBuffer(&bytes, &second_offset);
+    page(2, 1, 3, {30,40});
+    wire->getBuffer(&bytes, &footer_offset);
+    if (!annotated && !bad_repetition) {
+      auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+      BudgetResource resource(budget);
+      ZstdDecoder decoder(budget);
+      ParquetLeaf layout{0, {}, {}, Type::Int32, 1, 1};
+      PageLevels levels(&resource, layout);
+      ColumnReader reader(budget, decoder, Type::Int32, true, 2, Codec::Uncompressed, {4, false});
+      reader.SetPageLevels(levels);
+      PageInput input(budget, second_offset, footer_offset - second_offset);
+      size_t quantum = SIZE_MAX;
+      const std::byte* payload = nullptr;
+      while (!reader.Prepare(input, quantum)) {
+        auto dest = input.read_buffer();
+        std::memcpy(dest.data(), bytes + input.read_offset(), dest.size());
+        if (input.read_offset() + dest.size() == footer_offset)
+          payload = dest.data() + dest.size() - 8;
+        input.CompleteRead();
+      }
+      std::pmr::vector<int16_t> scratch(&resource);
+      CHECK(reader.Read(2, scratch).values.data() == payload);
+    }
+    fmt::SchemaElement root, list, leaf;
+    root.__set_name("schema"); root.__set_num_children(1);
+    list.__set_name("xs"); list.__set_num_children(1);
+    list.__set_repetition_type(fmt::FieldRepetitionType::REQUIRED);
+    list.__set_converted_type(fmt::ConvertedType::LIST);
+    leaf.__set_name(annotated ? "element" : "xs");
+    leaf.__set_repetition_type(fmt::FieldRepetitionType::REPEATED);
+    leaf.__set_type(fmt::Type::INT32);
+    fmt::ColumnMetaData meta;
+    meta.__set_type(fmt::Type::INT32);
+    meta.__set_path_in_schema(annotated ? std::vector<std::string>{"xs","element"} : std::vector<std::string>{"xs"});
+    meta.__set_num_values(5);
+    meta.__set_encodings({fmt::Encoding::RLE, fmt::Encoding::PLAIN});
+    meta.__set_codec(fmt::CompressionCodec::UNCOMPRESSED);
+    meta.__set_data_page_offset(4);
+    meta.__set_total_compressed_size(footer_offset - 4);
+    meta.__set_total_uncompressed_size(footer_offset - 4);
+    fmt::ColumnChunk chunk; chunk.__set_meta_data(meta);
+    fmt::RowGroup group; group.__set_num_rows(3); group.__set_columns({chunk});
+    fmt::FileMetaData footer;
+    footer.__set_version(1);
+    footer.schema = {root};
+    if (annotated) footer.schema.push_back(list);
+    footer.schema.push_back(leaf);
+    footer.__set_num_rows(3); footer.__set_row_groups({group});
+    footer.write(&protocol);
+    uint32_t length;
+    wire->getBuffer(&bytes, &length);
+    {
+      std::ofstream out(path, std::ios::binary);
+      out.write(reinterpret_cast<const char*>(bytes), length);
+      uint32_t footer_bytes = length - footer_offset;
+      for (unsigned i = 0; i < 4; ++i) out.put(static_cast<char>(footer_bytes >> (8*i)));
+      out.write("PAR1", 4);
+    }
+    auto scan = ScanParquet(session, path);
+    if (bad_repetition) {
+      bool rejected = false;
+      try { (void)scan.Collect(); }
+      catch (const EngineError& e) { rejected = e.code() == ErrorCode::Invalid; }
+      CHECK(rejected);
+    } else {
+      auto xs = Col("xs");
+      auto got = scan.Select({xs.ListLength(), xs.ListElement(-1).Cast(Type::Int64)}).Collect();
+      CHECK(Values(got) == (std::vector<Cell>{0, 3, 1}));
+      CHECK(Values(got, 1) == (std::vector<Cell>{{}, 30, 40}));
+      auto destination = (std::filesystem::path(dir) / "rewrite.parquet").string();
+      auto packed = StructPack({{"xs", xs}, {"n", xs.ListLength()}}).Alias("s");
+      WriteParquet(scan.Select({packed}), destination, {.row_group_rows=2, .page_rows=1, .overwrite=true});
+      auto back = ScanParquet(session, destination);
+      CHECK(Values(back.Select({Col("s").StructField("xs").ListElement(1).Cast(Type::Int64)}).Collect()) ==
+            (std::vector<Cell>{{}, 20, {}}));
+    }
+  }
+}
+
 // Replace just the footer of a real file. A successful fetch with data reads
 // distinguishes a conservative fallback from a metadata-only rejection.
 void CheckStatisticsOrdering(const std::filesystem::path& path) {
@@ -809,6 +926,7 @@ int main(int argc, char** argv) {
   SparseBuildPrunesInteriorPages();
   IndexedPageReads();
   FilteredReadPairs();
+  RepeatedLeafAcrossPages();
   SplitPageLengths();
   BlockCodecRoundtrip();
   CheckStatisticsOrdering(root.parent_path() / "tpch_q6.parquet");

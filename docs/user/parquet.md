@@ -36,10 +36,18 @@ In C++, pass a path or a `std::vector<std::string>` of paths to `ScanParquet`. W
 
 ## Supported files
 
-Parquet reads and writes require a flat schema. Use Arrow C Data or C Stream
-for Struct, List and LargeList columns. Select columns by name to omit unsupported fields such as
-nanosecond timestamps. A nested or repeated field anywhere in the schema
-prevents the scan.
+Struct, List, LargeList and Map can contain any supported scalar or nested
+type. A null struct, a struct with all-null fields, an empty list and a list
+with one null element each retain their meaning. Select a top-level column
+by name to read its children together. A filter on a sibling scalar column
+can skip whole row groups before reading those children.
+
+The writer uses standard Parquet LIST and MAP annotations. The reader also
+accepts older two-level lists and bare repeated fields. Embedded Arrow
+schema metadata preserves LargeList, LargeUtf8, LargeBinary and the sorted
+map key flag. Readers that ignore this metadata use their own offset widths.
+Each selected nested column is assembled one row group at a time against the
+query memory limit. Reduce the row group size when writing very large values.
 
 | Feature | Reader | Writer |
 | --- | --- | --- |
@@ -59,8 +67,6 @@ prevents the scan.
 
 Parquet stores dates in whole days. Writing a non-midnight Date64 raises an
 error. To discard the time explicitly, cast the column to Date32 before writing.
-For large strings and bytes, the writer stores the Arrow offset width in
-`ARROW:schema`. Files without this metadata read as Utf8 or Binary.
 
 The `"lz4"` option uses raw LZ4 blocks. The reader rejects legacy Hadoop-framed LZ4.
 

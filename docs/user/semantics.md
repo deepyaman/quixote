@@ -30,6 +30,7 @@ there is none. The chosen value can vary with execution order.
 | Date32, Date64 | Signed days or milliseconds since 1970-01-01. Date64 comparisons use the stored milliseconds. Both support calendar parts and day arithmetic. |
 | Decimal128 | Precision 1 to 38 and scale 0 to precision. Supports exact addition, subtraction and multiplication. |
 | Struct | Ordered named fields. Extracting a field from a null struct returns null regardless of the child's stored value. |
+| Map | Ordered key-value pairs with required keys. Values can be nullable. |
 | List, LargeList | Ordered elements of one type, including nested values. List uses signed 32-bit offsets and LargeList uses signed 64-bit offsets. |
 
 A null list and an empty list are distinct. List length counts null elements.
@@ -38,7 +39,14 @@ element returns null. Membership ignores null elements, returns false for an
 empty list, and returns null for a null list or a null needle in a nonempty list.
 Equality compares fields or elements in order. Two null children compare equal.
 A null value at the outermost level gives a null comparison result.
-Nested types can contain up to 32 struct or list levels. Sort, join and group
+Map keys and values keep entry order. Map length counts entries, including
+those with null values. A null map gives null for length, keys and values.
+An empty map has length zero and yields two empty lists. Map lookup returns
+null for a missing key, a null key or a null map. Arrow maps can contain
+duplicate keys. Quixote returns the first matching entry. DuckDB 2.0.1
+rejects duplicate keys and null keys when constructing a map.
+
+Nested types support up to 32 levels, including the entries struct in a map. Sort, join and group
 by a scalar key to carry nested data through a query.
 
 LargeUtf8 and LargeBinary use signed 64-bit byte offsets. Cast between offset
@@ -317,7 +325,7 @@ release all exported objects.
 | A query exceeds its budget | Use streaming for a large output, or increase the query budget and runtime limit together. Streaming still needs enough working memory for pages and group tables. |
 | A second query cannot start while you hold results | Release unneeded results and retry. Raising the runtime limit allows more admission space. |
 | An imported stream cannot run a second time | Import the producer again. A PyArrow RecordBatch input is repeatable; an imported Table uses its one-shot stream interface. |
-| A Parquet field is unsupported | For a flat schema, pass `columns=[...]` with only the fields you need. Nested schemas cannot be read. |
+| A Parquet field is unsupported | Pass `columns=[...]` with the top-level fields you need. Every leaf in a selected field must have a supported type. |
 | Output already exists | Choose another path or explicitly pass `overwrite=True`. Failed writes preserve the existing destination. |
 
 ## Disk spilling

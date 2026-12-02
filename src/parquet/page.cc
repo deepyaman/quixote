@@ -148,6 +148,7 @@ bool PageInput::PreparePage(uint64_t skip_rows) {
         page_.num_values = header.data_page_header.num_values;
         page_.encoding = header.data_page_header.encoding;
         page_.definition_encoding = header.data_page_header.definition_level_encoding;
+        page_.repetition_encoding = header.data_page_header.repetition_level_encoding;
         break;
       case parquet_format::PageType::DATA_PAGE_V2: {
         if (!header.__isset.data_page_header_v2) Invalid("missing Parquet V2 data header");

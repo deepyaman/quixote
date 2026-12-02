@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "integer.h"
+#include "dremel.h"
 #include "write_metadata.h"
 #include "arrow_schema.h"
 #include "quixote/error.h"
@@ -94,11 +95,12 @@ void AppendDictionaryHeader(ByteBuffer& bytes, int32_t entries, int32_t raw, int
 }
 
 void AppendPageHeader(ByteBuffer& bytes, int32_t rows, int32_t nulls, int32_t levels,
-                      int32_t raw_values, int32_t encoded_values, bool compressed, ValueEncoding encoding) {
+                      int32_t raw_values, int32_t encoded_values, bool compressed, ValueEncoding encoding,
+                      int32_t repetitions, int32_t row_count) {
   format::DataPageHeaderV2 data;
-  data.__set_num_values(rows); data.__set_num_nulls(nulls); data.__set_num_rows(rows);
+  data.__set_num_values(rows); data.__set_num_nulls(nulls); data.__set_num_rows(row_count < 0 ? rows : row_count);
   data.__set_encoding(WireEncoding(encoding));
-  data.__set_definition_levels_byte_length(levels); data.__set_repetition_levels_byte_length(0);
+  data.__set_definition_levels_byte_length(levels - repetitions); data.__set_repetition_levels_byte_length(repetitions);
   data.__set_is_compressed(compressed);
   format::PageHeader header;
   header.__set_type(format::PageType::DATA_PAGE_V2);
@@ -193,13 +195,32 @@ void AppendIndexes(ByteBuffer& bytes, Type type, std::span<const PageSummary> pa
 void AppendFooter(ByteBuffer& bytes, const Schema& schema, ParquetCompression codec,
                   std::span<const int64_t> rows, std::span<const ColumnSummary> columns, int64_t index_offset) {
   if (rows.size() > INT32_MAX) throw EngineError(ErrorCode::ResourceLimit, "too many Parquet row groups");
-  const auto begin = bytes.size(), fields = schema.fields.size();
+  const ParquetSchema layout(schema);
+  const auto begin = bytes.size(), fields = layout.leaves.size();
   Compact p(std::make_shared<Output>(bytes));
   p.writeStructBegin("FileMetaData"); I32(p, 1, 2);
-  p.writeFieldBegin("schema", T_LIST, 2); p.writeListBegin(T_STRUCT, fields + 1);
-  p.writeStructBegin("SchemaElement"); String(p, 4, "schema"); I32(p, 5, fields); End(p);
-  for (const auto& field : schema.fields) {
+  p.writeFieldBegin("schema", T_LIST, 2); p.writeListBegin(T_STRUCT, layout.nodes.size() + 1);
+  p.writeStructBegin("SchemaElement"); String(p, 4, "schema"); I32(p, 5, schema.fields.size()); End(p);
+  for (const auto& node : layout.nodes) {
+    const auto& field = node.field;
     p.writeStructBegin("SchemaElement");
+    if (node.children) {
+      I32(p, 3, node.repeated ? format::FieldRepetitionType::REPEATED :
+                field.nullable ? format::FieldRepetitionType::OPTIONAL : format::FieldRepetitionType::REQUIRED);
+      String(p, 4, field.name);
+      I32(p, 5, node.children);
+      if (field.type.has_list_offsets()) {
+        const bool map = field.type.id() == TypeId::kMap;
+        I32(p, 6, map ? format::ConvertedType::MAP : format::ConvertedType::LIST);
+        format::LogicalType logical;
+        if (map) logical.__set_MAP(format::MapType{});
+        else logical.__set_LIST(format::ListType{});
+        p.writeFieldBegin("logicalType", T_STRUCT, 10);
+        logical.write(&p);
+      }
+      End(p);
+      continue;
+    }
     I32(p, 1, PhysicalType(field.type));
     if (field.type.id() == TypeId::Decimal128 && field.type.precision() > 18) I32(p, 2, 16);
     I32(p, 3, field.nullable ? format::FieldRepetitionType::OPTIONAL : format::FieldRepetitionType::REQUIRED);
@@ -267,20 +288,20 @@ void AppendFooter(ByteBuffer& bytes, const Schema& schema, ParquetCompression co
       uncompressed += column.uncompressed; compressed += column.compressed;
       p.writeStructBegin("ColumnChunk"); I64(p, 2, 0); // No out-of-footer ColumnMetaData.
       p.writeFieldBegin("meta_data", T_STRUCT, 3); p.writeStructBegin("ColumnMetaData");
-      I32(p, 1, PhysicalType(schema.fields[c].type));
+      I32(p, 1, PhysicalType(layout.leaves[c].type));
       const unsigned encoding_count = std::popcount(column.encodings);
-      p.writeFieldBegin("encodings", T_LIST, 2); p.writeListBegin(T_I32, encoding_count + schema.fields[c].nullable);
+      p.writeFieldBegin("encodings", T_LIST, 2); p.writeListBegin(T_I32, encoding_count + (layout.leaves[c].definition != 0));
       for (auto encoding : {Plain, Delta, Dictionary, DeltaLength, DeltaBytes, ByteStreamSplit})
         if (column.encodings & encoding) p.writeI32(WireEncoding(encoding));
-      if (schema.fields[c].nullable) p.writeI32(format::Encoding::RLE);
+      if ((layout.leaves[c].definition != 0)) p.writeI32(format::Encoding::RLE);
       p.writeListEnd();
-      p.writeFieldBegin("path_in_schema", T_LIST, 3); p.writeListBegin(T_STRING, 1);
-      p.writeString(schema.fields[c].name); p.writeListEnd();
+      p.writeFieldBegin("path_in_schema", T_LIST, 3); p.writeListBegin(T_STRING, layout.leaves[c].path.size());
+      for (const auto& part : layout.leaves[c].path) p.writeString(part); p.writeListEnd();
       I32(p, 4, WireCodec(codec));
-      I64(p, 5, rows[r]); I64(p, 6, column.uncompressed); I64(p, 7, column.compressed);
+      I64(p, 5, column.level_count ? column.level_count : rows[r]); I64(p, 6, column.uncompressed); I64(p, 7, column.compressed);
       I64(p, 9, column.offset + column.dictionary_bytes);
       if (column.dictionary_bytes) I64(p, 11, column.offset);
-      const auto type = schema.fields[c].type;
+      const auto type = layout.leaves[c].type;
       if (NeedsIntegerAnnotation(type) || type.is_floating() || type.is_binary() || type == Type::LargeUtf8() || type == Type::Date64() || type.id() == TypeId::Timestamp) {
         p.writeFieldBegin("statistics", T_STRUCT, 12);
         p.writeStructBegin("Statistics");
@@ -314,7 +335,7 @@ void AppendFooter(ByteBuffer& bytes, const Schema& schema, ParquetCompression co
     I64(p, 5, columns[r * fields].offset); I64(p, 6, compressed); End(p);
   }
   p.writeListEnd();
-  if (std::ranges::any_of(schema.fields, [](const Field& f) { return f.type.offset_width() == 8; })) {
+  if (std::ranges::any_of(schema.fields, [](const Field& f) { return f.type.offset_width() == 8 || f.type.is_nested(); })) {
     p.writeFieldBegin("key_value_metadata", T_LIST, 5);
     p.writeListBegin(T_STRUCT, 1);
     p.writeStructBegin("KeyValue");

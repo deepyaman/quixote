@@ -4,12 +4,26 @@ Updated 2026-12-02. Development uses feature branches and PRs against `main`.
 Frozen source/binary manifests identify tested revisions. The
 [development goal](development-goal.md) remains active as `quixote#hmn6`.
 
+## Maps and nested Parquet
+
+Arrow C Data and Stream preserve map buffers and the sorted-key flag.
+Queries can project keys and values, look up a key and carry maps through
+spilling operators. The standalone Parquet reader and writer support structs,
+lists, large lists and maps with scalar or nested children. The reader checks
+that sibling leaves agree on parent validity and list lengths.
+
+Linux qualification covered all 45 native tests, the installed Python suite,
+10 GCC ASan/UBSan targets and 16 relocated SDK consumer tests. PyArrow 26.0.0
+and DuckDB 2.0.1 each read and wrote nested files across all scalar types.
+The installed wheel matched 110 fresh DuckDB results at each of TPC-H SF 0.01
+and 0.1. The guide passed its strict build, 16 HTTP routes, 11 Python examples
+and the installed C++ quickstart.
+
 ## Nested Arrow columns
 
 Queries accept Struct, List and LargeList columns through Arrow C Data and
 C Stream. A parent null masks child values during field access and comparison.
-Sort, joins, grouping and windows preserve nested payloads. Nested Parquet
-columns require a separate implementation of repetition and definition levels.
+Sort, joins, grouping and windows preserve nested payloads.
 
 On Linux, 45 native tests, 1,870 Python tests and eight GCC ASan/UBSan
 targets passed, including the Parquet corpus. Tests forced Grace spill for

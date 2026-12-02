@@ -1819,7 +1819,7 @@ void FooterInterpretation() {
       case 8: metadata.row_groups[0].num_rows = -1; expected = ErrorCode::Invalid; break;
       case 9: chunk.num_values = 4; expected = ErrorCode::Invalid; break;
       case 10: field.__set_converted_type(format::ConvertedType::UINT_64); break;
-      case 11: field.__set_repetition_type(format::FieldRepetitionType::REPEATED); expected = ErrorCode::NotImplemented; break;
+      case 11: field.__set_repetition_type(format::FieldRepetitionType::REPEATED); expected = ErrorCode::Invalid; break;
       case 12: field.__set_converted_type(format::ConvertedType::TIMESTAMP_MICROS); break;
       case 13: metadata.schema[0].num_children = 2; expected = ErrorCode::Invalid; break;
       case 14: metadata.version = 3; expected = ErrorCode::NotImplemented; break;
@@ -1862,7 +1862,7 @@ void FooterInterpretation() {
     } catch (const EngineError& error) { actual = error.code(); }
     if (actual != expected)
       throw std::runtime_error("unexpected result for footer case " + std::to_string(test));
-    if (expected == ErrorCode::Invalid && test != 9) {
+    if (expected == ErrorCode::Invalid && test != 9 && test != 11) {
       file->planned = false;
       bool rejected = false;
       try { (void)parquet_scan::MakeScan(file, RuntimeAccess::Ledger(RuntimeAccess::Bind(session)),

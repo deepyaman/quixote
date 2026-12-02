@@ -47,6 +47,15 @@ class ZstdDecoder {
 
 // Flat numeric storage. Prepare may suspend for input or codec work. Reads consume only
 // the prepared page, so hydration never performs I/O or crosses a page boundary.
+struct PageLevels {
+  PageLevels(std::pmr::memory_resource* resource, const ParquetLeaf& leaf)
+      : definitions(resource), repetitions(resource), max_def(leaf.definition), max_rep(leaf.repetition) {}
+  std::pmr::vector<int16_t> definitions, repetitions;
+  int16_t max_def, max_rep;
+  int32_t Decode(const Page&, std::span<const uint8_t> bytes, bool v2);
+};
+
+class NestedReader;
 class ColumnReader {
  public:
   struct ReadBuffers {
@@ -57,7 +66,10 @@ class ColumnReader {
       Codec, ValueEncoding, DecodedPages* pages = nullptr, bool save_pages = false);
   // False means codec suspension when decoding(), otherwise a pending input read.
   bool Prepare(PageInput&, std::size_t& decode_bytes, uint64_t skip_rows = 0);
-  bool decoding() const { return decoding_; }
+  void SetPageLevels(PageLevels& levels) { page_levels_ = &levels; }
+  bool decoding() const;
+  bool owns_zstd_decoder() const;
+  void SetNestedReader(std::shared_ptr<NestedReader> reader) { assembled_ = std::move(reader); }
   // Reserve decoded payloads without advancing the page. A validity buffer
   // means Read may also need count entries of shared definition-level scratch.
   ReadBuffers ReserveRead(uint32_t count) const;
@@ -89,6 +101,9 @@ class ColumnReader {
                       std::optional<std::span<const uint32_t>> selection = {});
   bool boolean_rle_ = false;
   uint32_t boolean_offset_ = 0;
+  std::shared_ptr<NestedReader> assembled_;
+  int64_t nested_offset_ = 0;
+  PageLevels* page_levels_ = nullptr;
   int32_t expected_booleans_ = -1;
   Column ReadStrings(uint32_t count, std::pmr::vector<int16_t>& levels,
                      std::optional<std::span<const uint32_t>> selection = {});

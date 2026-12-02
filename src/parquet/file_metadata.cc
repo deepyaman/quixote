@@ -611,6 +611,88 @@ void ColumnRange::Validate(int64_t rows, int64_t footer_start) const {
     Invalid("Parquet column range exceeds data region");
 }
 
+namespace {
+struct WireNode {
+  const format::SchemaElement& field;
+  size_t first_leaf;
+  std::vector<WireNode> children;
+};
+
+WireNode ReadNode(std::span<const format::SchemaElement> schema, size_t& index,
+                  std::vector<size_t>& leaves, std::vector<std::vector<std::string>>& paths,
+                  std::vector<std::string>& path) {
+  if (index >= schema.size() || path.size() > 64) Invalid("invalid Parquet schema nesting");
+  const auto pos = index++;
+  const auto& field = schema[pos];
+  if (!field.__isset.repetition_type || field.repetition_type < format::FieldRepetitionType::REQUIRED ||
+      field.repetition_type > format::FieldRepetitionType::REPEATED) Invalid("invalid Parquet field repetition");
+  path.push_back(field.name);
+  WireNode node{field, leaves.size()};
+  if (field.__isset.type) {
+    if (field.__isset.num_children || field.type < format::Type::BOOLEAN ||
+        field.type > format::Type::FIXED_LEN_BYTE_ARRAY) Invalid("invalid Parquet leaf type");
+    leaves.push_back(pos);
+    paths.push_back(path);
+  } else {
+    if (!field.__isset.num_children || field.num_children <= 0 ||
+        size_t(field.num_children) > schema.size() - index) Invalid("invalid Parquet group size");
+    for (int i = 0; i < field.num_children; ++i)
+      node.children.push_back(ReadNode(schema, index, leaves, paths, path));
+  }
+  path.pop_back();
+  return node;
+}
+
+Field ResolveField(const WireNode& node, const ArrowFieldHint* hint, std::vector<ValueEncoding>& encodings,
+                   bool repeated_element = false) {
+  const auto& f = node.field;
+  const bool nullable = f.repetition_type == format::FieldRepetitionType::OPTIONAL;
+  const auto repeated = format::FieldRepetitionType::REPEATED;
+  if (f.repetition_type == repeated && !repeated_element) {
+    auto item = ResolveField(node, hint ? hint->Child(0) : nullptr, encodings, true);
+    return {f.name, Type::List(std::move(item)), false};
+  }
+  const bool list = f.logicalType.__isset.LIST || (f.__isset.converted_type && f.converted_type == format::ConvertedType::LIST);
+  const bool map = f.logicalType.__isset.MAP || (f.__isset.converted_type &&
+      (f.converted_type == format::ConvertedType::MAP || f.converted_type == format::ConvertedType::MAP_KEY_VALUE));
+  if (list || map) {
+    if (list == map || node.children.size() != 1 || node.children[0].field.repetition_type != repeated)
+      Invalid("invalid Parquet repeated container");
+    const auto& wrapper = node.children.front();
+    const auto* item_hint = hint ? hint->Child(0) : nullptr;
+    if (map) {
+      if (wrapper.children.size() != 2 || wrapper.children[0].field.repetition_type != format::FieldRepetitionType::REQUIRED ||
+          wrapper.children[1].field.repetition_type == repeated) Invalid("invalid Parquet map entries");
+      auto key = ResolveField(wrapper.children[0], item_hint ? item_hint->Child(0) : nullptr, encodings);
+      auto value = ResolveField(wrapper.children[1], item_hint ? item_hint->Child(1) : nullptr, encodings);
+      if (item_hint && item_hint->Child(0)) key.name = item_hint->Child(0)->name;
+      if (item_hint && item_hint->Child(1)) value.name = item_hint->Child(1)->name;
+      return {f.name, Type::Map(std::move(key), std::move(value), hint && hint->sorted), nullable};
+    }
+    // The historical array and <name>_tuple groups are themselves elements.
+    const bool wrapped = wrapper.children.size() == 1 && wrapper.children[0].field.repetition_type != repeated &&
+                         wrapper.field.name != "array" &&
+                         wrapper.field.name != f.name + "_tuple";
+    auto item = wrapped ? ResolveField(wrapper.children[0], item_hint, encodings)
+                        : ResolveField(wrapper, item_hint, encodings, true);
+    if (item_hint) item.name = item_hint->name;
+    return {f.name, hint && hint->kind == TypeId::kLargeList ? Type::LargeList(std::move(item)) :
+                                                               Type::List(std::move(item)), nullable};
+  }
+  if (!node.children.empty()) {
+    std::vector<Field> fields;
+    for (size_t i = 0; i < node.children.size(); ++i)
+      fields.push_back(ResolveField(node.children[i], hint ? hint->Child(i) : nullptr, encodings));
+    return {f.name, Type::Struct(std::move(fields)), nullable};
+  }
+  ValueEncoding encoding{};
+  auto type = ReadType(f, encoding);
+  encodings.push_back(encoding);
+  if (hint && type == Type::Utf8 && hint->kind == TypeId::kLargeUtf8) type = Type::LargeUtf8();
+  if (hint && type == Type::Binary() && hint->kind == TypeId::kLargeBinary) type = Type::LargeBinary();
+  return {f.name, type, nullable};
+}
+}
 FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std::string>>& columns,
                           bool require_all) {
   const auto size = file.size();
@@ -646,27 +728,27 @@ FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std:
   if (root.__isset.type || !root.__isset.num_children || root.num_children < 0)
     Invalid("invalid Parquet schema root");
   std::unordered_map<std::string_view, std::size_t> positions;
-  for (std::size_t i = 1; i < parsed.schema.size(); ++i) {
-    const auto& field = parsed.schema[i];
-    if (!field.__isset.type || field.__isset.num_children) Unsupported("nested Parquet is unsupported");
-    if (!field.__isset.repetition_type) Invalid("missing Parquet field repetition");
-    if (field.repetition_type == format::FieldRepetitionType::REPEATED) Unsupported("nested Parquet is unsupported");
-    if (field.repetition_type != format::FieldRepetitionType::REQUIRED &&
-        field.repetition_type != format::FieldRepetitionType::OPTIONAL) Invalid("invalid Parquet field repetition");
-    if (field.type < format::Type::BOOLEAN || field.type > format::Type::FIXED_LEN_BYTE_ARRAY)
-      Invalid("invalid Parquet physical type");
-    if (!positions.emplace(field.name, i - 1).second) Invalid("duplicate Parquet field name");
+  std::vector<WireNode> roots;
+  std::vector<size_t> leaves;
+  std::vector<std::vector<std::string>> paths;
+  std::vector<std::string> path;
+  size_t pos = 1;
+  for (int i = 0; i < root.num_children; ++i) {
+    auto node = ReadNode(parsed.schema, pos, leaves, paths, path);
+    if (!positions.emplace(node.field.name, i).second) Invalid("duplicate Parquet field name");
+    roots.push_back(std::move(node));
   }
-  if (static_cast<std::size_t>(root.num_children) != parsed.schema.size() - 1)
-    Invalid("Parquet schema child count disagrees");
+  if (pos != parsed.schema.size()) Invalid("Parquet schema child count disagrees");
   std::vector<std::size_t> selected;
+  std::vector<bool> included(roots.size());
   if (columns) {
     selected.reserve(columns->size());
     for (const auto& name : *columns) {
       const auto found = positions.find(name);
       if (found == positions.end()) throw EngineError(ErrorCode::Invalid, "unknown Parquet column: " + name);
-      if (std::find(selected.begin(), selected.end(), found->second) != selected.end())
+      if (included[found->second])
         throw EngineError(ErrorCode::Invalid, "duplicate Parquet column: " + name);
+      included[found->second] = true;
       selected.push_back(found->second);
     }
   } else {
@@ -675,42 +757,52 @@ FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std:
   }
   if (require_all && selected.size() != positions.size()) {
     for (const auto& [name, index] : positions)
-      if (std::ranges::find(selected, index) == selected.end())
+      if (!included[index])
         throw EngineError(ErrorCode::Invalid, "unexpected Parquet column: " + std::string(name));
   }
-  LargeFields large;
+  std::vector<ArrowFieldHint> hints;
   for (const auto& kv : parsed.key_value_metadata)
-    if (kv.key == "ARROW:schema" && kv.__isset.value) large = ReadLargeFields(kv.value);
+    if (kv.key == "ARROW:schema" && kv.__isset.value) hints = ReadArrowHints(kv.value);
+  std::unordered_map<std::string_view, const ArrowFieldHint*> hints_by_name;
+  for (const auto& hint : hints) hints_by_name.emplace(hint.name, &hint);
+  std::vector<size_t> selected_leaves, owners;
   for (auto index : selected) {
-    const auto& field = parsed.schema[index + 1];
-    ValueEncoding encoding{};
-    auto type = ReadType(field, encoding);
-    if (type.has_byte_offsets()) {
-      auto it = std::ranges::find(large, field.name, &LargeFields::value_type::first);
-      if (it != large.end() && type.is_text() == it->second.is_text()) type = it->second;
+    const auto hint = hints_by_name.find(roots[index].field.name);
+    std::vector<ValueEncoding> encodings;
+    auto field = ResolveField(roots[index], hint == hints_by_name.end() ? nullptr : hint->second, encodings);
+    const auto owner = result.schema.fields.size();
+    result.schema.fields.push_back(field);
+    result.encodings.push_back(encodings.front());
+    auto& nested = result.leaves.emplace_back();
+    if (field.type.is_nested()) {
+      auto layout = ParquetSchema(Schema{{field}});
+      for (size_t l = 0; l < layout.leaves.size(); ++l)
+        nested.push_back({std::move(layout.leaves[l]), encodings[l]});
     }
-    result.encodings.push_back(encoding);
-    result.schema.fields.push_back({field.name, type,
-        field.repetition_type == format::FieldRepetitionType::OPTIONAL, {}});
+    for (size_t l = 0; l < encodings.size(); ++l) {
+      selected_leaves.push_back(roots[index].first_leaf + l);
+      owners.push_back(owner);
+    }
   }
   int64_t rows = 0;
   result.groups.reserve(parsed.row_groups.size());
   for (const auto& group : parsed.row_groups) {
     if (group.num_rows < 0 || group.num_rows > std::numeric_limits<int64_t>::max() - rows)
       Invalid("invalid Parquet row count");
-    if (group.columns.size() != positions.size()) Invalid("Parquet column count disagrees with schema");
+    if (group.columns.size() != leaves.size()) Invalid("Parquet column count disagrees with schema");
     RowGroup out{group.num_rows, static_cast<uint64_t>(rows), {}};
-    out.columns.reserve(selected.size());
+    out.columns.resize(selected.size());
+    if (std::ranges::any_of(result.leaves, [](const auto& l) { return !l.empty(); })) out.nested.resize(selected.size());
     for (std::size_t i = 0; i < group.columns.size(); ++i) {
       const auto& chunk = group.columns[i];
       const bool encrypted = chunk.__isset.crypto_metadata || chunk.__isset.encrypted_column_metadata;
       if (!chunk.__isset.meta_data && !encrypted) Invalid("missing Parquet column metadata");
       const auto& column = chunk.meta_data;
-      const auto& field = parsed.schema[i + 1];
-      if (!encrypted && (column.type != field.type || column.path_in_schema.size() != 1 ||
-          column.path_in_schema[0] != field.name)) Invalid("Parquet column disagrees with schema");
+      const auto& field = parsed.schema[leaves[i]];
+      if (!encrypted && (column.type != field.type || column.path_in_schema != paths[i])) Invalid("Parquet column disagrees with schema");
     }
-    for (auto index : selected) {
+    for (size_t leaf = 0; leaf < selected_leaves.size(); ++leaf) {
+      const auto index = selected_leaves[leaf], owner = owners[leaf];
       const auto& chunk = group.columns[index];
       const bool encrypted = chunk.__isset.crypto_metadata || chunk.__isset.encrypted_column_metadata;
       const auto& column = chunk.meta_data;
@@ -733,16 +825,20 @@ FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std:
                    (encoding == format::Encoding::DELTA_BINARY_PACKED &&
                     (column.type == format::Type::INT32 || column.type == format::Type::INT64));
           });
-      out.columns.push_back({offset, column.total_compressed_size, column.num_values, codec,
-          !chunk.file_path.empty(), encrypted, supported});
-      auto& range = out.columns.back();
-      const bool type_order = parsed.column_orders.size() == positions.size() &&
+      ColumnRange range_data{offset, column.total_compressed_size, column.num_values, codec,
+          !chunk.file_path.empty(), encrypted, supported};
+      if (!result.leaves[owner].empty()) {
+        out.nested[owner].push_back(std::move(range_data));
+        continue;
+      }
+      auto& range = out.columns[owner] = std::move(range_data);
+      const bool type_order = parsed.column_orders.size() == leaves.size() &&
           parsed.column_orders[index].__isset.TYPE_ORDER &&
           !parsed.column_orders[index].__isset.IEEE_754_TOTAL_ORDER &&
           !parsed.column_orders[index].__isset.INT96_TIMESTAMP_ORDER;
       if (chunk.__isset.offset_index_offset && chunk.__isset.offset_index_length) {
         if (out.indexes.empty()) out.indexes.resize(selected.size());
-        auto& indexes = out.indexes[out.columns.size() - 1];
+        auto& indexes = out.indexes[owner];
         indexes.data_offset = column.data_page_offset;
         indexes.offsets = {chunk.offset_index_offset, chunk.offset_index_length};
         if (type_order && chunk.__isset.column_index_offset && chunk.__isset.column_index_length)
@@ -765,7 +861,7 @@ FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std:
       if (stats.__isset.null_count && stats.null_count >= 0 && stats.null_count <= group.num_rows)
         range.null_count = stats.null_count;
       // Legacy signed order agrees with Boolean (0/1) and signed integer storage.
-      const auto type = result.schema.fields[out.columns.size() - 1].type;
+      const auto type = result.schema.fields[owner].type;
       const bool legacy = !type.is_unsigned_integer() &&
           (column.type == format::Type::BOOLEAN || column.type == format::Type::INT32 || column.type == format::Type::INT64);
       if (type.is_floating() && stats.__isset.nan_count &&

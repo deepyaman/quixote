@@ -2,6 +2,7 @@
 #pragma once
 #include <optional>
 #include "scan.h"
+#include "dremel.h"
 
 namespace quixote::detail::parquet_scan {
 class File;
@@ -39,11 +40,14 @@ struct RowGroup {
   std::vector<ColumnRange> columns;
   size_t file_index = 0;
   std::vector<ColumnIndexes> indexes; // Empty for unindexed files.
+  std::vector<std::vector<ColumnRange>> nested;
 };
+struct NestedLeaf { ParquetLeaf path; ValueEncoding encoding; };
 struct FileLayout {
   Schema schema;
   std::vector<ValueEncoding> encodings;
   int64_t footer_start;
+  std::vector<std::vector<NestedLeaf>> leaves;
 };
 struct FileMetadata : FileLayout {
   std::vector<RowGroup> groups;
