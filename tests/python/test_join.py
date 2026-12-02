@@ -296,6 +296,14 @@ def test_parquet_narrow_decimal_join_and_sink(tmp_path, precision):
         query.sink_parquet(dest)
         with query.stream() as stream:
             streamed = pa.RecordBatchReader.from_stream(stream).read_all()
+        # Probe several build batches at once, then mix the private Parquet
+        # width with an Arrow decimal128 batch of the same logical type.
+        extra = session.from_arrow(pa.table({"k": pa.array([Decimal("-9.75")], data["k"].type),
+                                            "id": [4]}))
+        for right, last in ((scan, None), (scan.union_all(extra), Decimal("-9.75"))):
+            left = session.from_arrow(pa.table({"id": [3, 0, 1, 2, 4]}))
+            actual = pa.table(left.join(right, on="id", how="left").collect())["k"]
+            assert actual.to_pylist() == [Decimal("3.25"), None, Decimal("-2.50"), None, last]
     assert streamed.equals(pq.read_table(dest))
     assert streamed["id_right"].to_pylist() == [1, None, 3]
     assert streamed["k_right"].to_pylist() == data["k"].to_pylist()
@@ -381,6 +389,20 @@ def test_integer_build_null_keys_after_unfiltered_batch():
         probe = session.from_arrow(pa.table({"k": [5, 7]}))
         result = pa.table(probe.join(session.from_arrow(build), "k").collect())
     assert result["v"].to_pylist() == [11, 15, 10, 13, 14]
+
+
+@pytest.mark.parametrize("middle,tail", [(4, 4), (1, 4), (4, 1)])
+def test_composite_slot_run_boundaries(middle, tail):
+    keys = [(leading, trailing) for leading, n in ((1, 4), (3, middle), (4, tail))
+            for trailing in [0, 1, 1, 2][:n]]
+    build = pa.table({"a": [a for a, _ in keys], "b": [b for _, b in keys], "v": range(len(keys))})
+    build = pa.Table.from_batches(build.to_batches(max_chunksize=3))
+    probes = [(4, 2), (3, 1), (1, 1), (2, 0), (3, 2), (4, 1)]
+    left = pa.table({"a": [a for a, _ in probes], "b": [b for _, b in probes]})
+    expected = [v for pair in probes for v in ([i for i, key in enumerate(keys) if key == pair] or [None])]
+    with make_runtime(cpu_threads=1) as rt, qe.Session(rt) as session:
+        result = session.from_arrow(left).join(session.from_arrow(build), ["a", "b"], how="left").collect()
+    assert pa.table(result)["v"].to_pylist() == expected
 
 
 @pytest.mark.parametrize("workers", [1, 8])

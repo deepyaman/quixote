@@ -398,7 +398,7 @@ class IntegerIndex {
     // point directly into the two staged key arrays. Bound both the slot
     // space and the work needed to check the trailing key.
     if (paired_ && span <= Int128(first_.size()) * 8 &&
-        span * sizeof(uint32_t) <= query.budget()->state()->limit / 16) {
+        (span + 1) * sizeof(uint32_t) <= query.budget()->state()->limit / 16) {
       size_t run = 1;
       bool short_runs = true;
       for (size_t i = 1; i < first_.size(); ++i) {
@@ -410,7 +410,7 @@ class IntegerIndex {
         }
       }
       if (short_runs) {
-        slots_.resize(static_cast<size_t>(span), missing);
+        slots_.resize(static_cast<size_t>(span) + 1);
         return 1;
       }
     }
@@ -451,15 +451,25 @@ class IntegerIndex {
       next[row] = following;
     };
     if (paired_ && !slots_.empty()) {
-      for (size_t i = first_.size(); i-- > 0;) {
-        if ((i % 32768) == 0 && query.IsTerminal()) return;
-        auto& slot = slots_[uint64_t(first_[i]) - uint64_t(range_.low)];
-        if (!membership_ && slot != missing) {
-          const auto match = FindPair(slot, first_[i], second_[i]);
-          if (match != missing) link(Payload(i), Payload(match));
+      // Adjacent slots delimit the trailing keys for a leading key. A hole
+      // has equal offsets. Duplicate links keep their original input order.
+      size_t filled = 0;
+      for (size_t start = 0; start < first_.size();) {
+        if (query.IsTerminal()) return;
+        size_t end = start + 1;
+        while (end < first_.size() && first_[end] == first_[start]) ++end;
+        const auto slot = uint64_t(first_[start]) - uint64_t(range_.low);
+        std::fill(slots_.begin() + filled, slots_.begin() + slot + 1, start);
+        filled = slot + 1;
+        if (!membership_) {
+          for (size_t i = start; i + 1 < end; ++i) {
+            const auto match = FindPair(i + 1, end, second_[i]);
+            if (match != missing) link(Payload(i), Payload(match));
+          }
         }
-        slot = static_cast<uint32_t>(i);
+        start = end;
       }
+      slots_.back() = static_cast<uint32_t>(first_.size());
       return;
     }
     if (!slots_.empty()) {
@@ -528,17 +538,23 @@ class IntegerIndex {
       return;
     }
     if (!slots_.empty()) {
-      LookupJoinSlots(slots_, range_.low, std::span(lanes.first).first(count), s.groups.data());
+      const auto slots = std::span(slots_).first(slots_.size() - size_t(paired_));
+      LookupJoinSlots(slots, range_.low, std::span(lanes.first).first(count), s.groups.data());
       if (paired_) {
         if (first_.size() >= kPrefetchRows) {
           for (const auto row : std::span(s.groups).first(count)) {
             if (row == missing) continue;
-            __builtin_prefetch(first_.data() + row, 0, 1);
             __builtin_prefetch(second_.data() + row, 0, 1);
           }
         }
         for (uint32_t i = 0; i < count; ++i) {
-          const auto row = s.valid[i] ? FindPair(s.groups[i], lanes.first[i], lanes.second[i]) : missing;
+          const auto start = s.groups[i];
+          if (!s.valid[i] || start == missing) {
+            s.groups[i] = missing;
+            continue;
+          }
+          const auto slot = uint64_t(lanes.first[i]) - uint64_t(range_.low);
+          const auto row = FindPair(start, slots_[slot + 1], lanes.second[i]);
           s.groups[i] = row == missing ? missing : membership_ ? 0 : Payload(row);
         }
         return;
@@ -584,8 +600,8 @@ class IntegerIndex {
   }
 
  private:
-  uint32_t FindPair(uint32_t start, int64_t first, int64_t second) const {
-    for (size_t i = start; i < first_.size() && first_[i] == first; ++i)
+  uint32_t FindPair(size_t start, size_t end, int64_t second) const {
+    for (size_t i = start; i < end; ++i)
       if (second_[i] == second) return static_cast<uint32_t>(i);
     return missing;
   }
@@ -959,19 +975,13 @@ class BuildStore {
       return MakeSinkBatch(budget, schema, pairs.size(), columns);
     }
     const auto nright = plan_.right.plan->schema.fields.size();
-    std::pmr::vector<Row> locations(&resource);
-    if (rows_.size() >= kPrefetchRows) {
-      locations.reserve(pairs.size());
-      for (auto pair : pairs)
-        locations.push_back(pair.right == missing ? Row{missing, 0} : rows_[pair.right]);
-    }
     for (; out < schema.fields.size(); ++out) {
       const auto c = source(out) - nleft;
       const auto& field = schema.fields[out];
       auto visit = [&](size_t i, auto get_value) {
         const auto id = pairs[i].right;
         if (id == missing) return false;
-        const auto ref = locations.empty() ? rows_[id] : locations[i];
+        const auto ref = rows_[id];
         const auto& col = views_[size_t(ref.batch) * nright + c];
         const auto row = col.offset + ref.offset;
         if (col.valid && !bits::GetBit(col.valid, row)) return false;
@@ -992,7 +1002,7 @@ class BuildStore {
           });
           return value;
         };
-        if (locations.empty()) {
+        if (rows_.size() < kPrefetchRows) {
           columns.push_back(MakeStrings(budget, pairs.size(), get_string));
         } else {
           // Offsets and bytes can be in unrelated build batches. Resolve each
