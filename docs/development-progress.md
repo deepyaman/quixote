@@ -7758,3 +7758,49 @@ workspaces and frozen research evidence remain intact. The
 contains the inventory, verification and recovery limits. This is checkout
 allocated usage; hard links into external caches prevent equating it with global
 filesystem space recovered.
+
+## Wave 30A selective Parquet scans
+
+At scale factor 100, Q17 reads the same lineitem keys and quantities twice.
+The second scan can now reuse the first scan's selected positions and values
+when both runtime filters accept exactly the same keys and the file is unchanged.
+The join still checks every candidate. In five alternating Linux runs against
+`0822692b`, median Q17 wall time fell from 3.58 s to 2.49 s. The scan profile
+recorded 4,569 MiB read, down from 7,120 MiB, and 18,297 fewer data pages
+visited. All 9,149 lineitem row groups lacked page indexes. Both versions
+reported zero pages pruned on this input.
+
+On indexed files, the scan can use payload offsets after the row filter finds
+a gap, including after it has already read the first payload page. It can skip
+the compressed bytes without reading the page header. For a gap within a
+decoded dictionary page, the reader advances past unneeded IDs in the encoded
+stream. The existing scan context supplies the budgeted Zstandard decoder.
+Row-group statistics and page bounds already prune disjoint runtime key ranges.
+
+| Linux workload | Base median wall | Wave 30A median wall | Median paired change |
+| --- | ---: | ---: | ---: |
+| SF 1, all 22 queries | 681.53 ms | 686.58 ms | -2.36% |
+| SF 10, all 22 queries | 6,031.64 ms | 5,669.31 ms | -3.73% |
+| SF 100, seven queries | 28,494.17 ms | 26,685.05 ms | -4.19% |
+
+Each build matched 110/110 DuckDB reference results at SF 1 and SF 10 and
+35/35 at SF 100. Times are medians of block totals. The last column takes
+the median percentage difference within each pair. At SF 100, paired wall
+time changed by -0.03% for Q01, -0.40% for Q06 and +1.06% for Q09.
+
+A seven-pair repeat on fixed cores put SF 100 Q01 at -1.07% and Q06 at
++0.34%. At SF 10, Q07 was slower in both series (+8.12% and +9.75%).
+Q06 moved from +0.34% to +7.28% with fixed placement. The measurements do
+not establish zero regression across queries.
+In a six-block SF 10 repeat that ran the baseline twice per block and balanced
+the execution order, Q06 was +0.02% and Q07 was +1.61% relative to the mean
+of both baseline runs.
+
+The indexed sparse-read fixture returned both expected rows and reduced reads
+from 35 calls and 531,416 bytes to 21 calls and 289,023 bytes. Linux passed
+45 native tests, six GCC ASan/UBSan tests and 1,717 Python tests with no skips
+using DuckDB 2.0.1 and PyArrow 26.0.0. The SIMD audit found 12 AVX2 objects,
+zero baseline leaks and zero NEON symmetry gaps. Apple Clang compiled the
+five changed C++ translation units for arm64 with a macOS 15.0 minimum.
+The Linux capsule preserves the measured engine at `998d9de`, operator
+comparisons, CPU samples, timing blocks, memory counters and input manifests.
