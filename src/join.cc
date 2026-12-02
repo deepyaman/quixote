@@ -173,6 +173,7 @@ class BuildRows {
   }
 
   uint32_t size() const { return size_; }
+  uint32_t start(uint32_t batch) const { return starts_[batch]; }
 
  private:
   static constexpr uint32_t kPage = 64;
@@ -529,6 +530,13 @@ class IntegerIndex {
     if (!slots_.empty()) {
       LookupJoinSlots(slots_, range_.low, std::span(lanes.first).first(count), s.groups.data());
       if (paired_) {
+        if (first_.size() >= kPrefetchRows) {
+          for (const auto row : std::span(s.groups).first(count)) {
+            if (row == missing) continue;
+            __builtin_prefetch(first_.data() + row, 0, 1);
+            __builtin_prefetch(second_.data() + row, 0, 1);
+          }
+        }
         for (uint32_t i = 0; i < count; ++i) {
           const auto row = s.valid[i] ? FindPair(s.groups[i], lanes.first[i], lanes.second[i]) : missing;
           s.groups[i] = row == missing ? missing : membership_ ? 0 : Payload(row);
@@ -617,14 +625,22 @@ class IntegerIndex {
   static void Compare(int n, const uint16_t* selection, const uint32_t* ids,
                       uint32_t* mismatches, uint16_t* out, void* opaque) {
     auto& k = *static_cast<Keys*>(opaque);
-    *mismatches = 0;
+    if (k.index.first_.size() >= kPrefetchRows) {
+      for (int i = 0; i < n; ++i) {
+        const auto ref = k.part.chains[ids[selection ? selection[i] : i]].first;
+        __builtin_prefetch(k.index.first_.data() + ref, 0, 1);
+        if (k.second) __builtin_prefetch(k.index.second_.data() + ref, 0, 1);
+      }
+    }
+    uint32_t missed = 0;
     for (int i = 0; i < n; ++i) {
       const auto slot = selection ? selection[i] : i;
       const auto lane = k.lanes[slot];
       const auto ref = k.part.chains[ids[slot]].first;
       if (k.first[lane] != k.index.first_[ref] ||
-          (k.second && k.second[lane] != k.index.second_[ref])) out[(*mismatches)++] = slot;
+          (k.second && k.second[lane] != k.index.second_[ref])) out[missed++] = slot;
     }
+    *mismatches = missed;
   }
   static void Find(Keys& keys, uint32_t count, IntegerLanes& lanes, Lookup& s) {
     for (uint32_t i = 0; i < count; ++i) {
@@ -667,7 +683,7 @@ struct PayloadView {
 class BuildStore {
  public:
   BuildStore(const JoinPlan& plan, std::pmr::memory_resource* r)
-      : integer_(plan, r), plan_(plan), batches_(r), views_(r), key_columns_(r),
+      : integer_(plan, r), plan_(plan), batches_(r), views_(r), widths_(r), key_columns_(r),
         rows_(r), next_(r), chains_(r), index_(r) {}
 
   void ReserveStaged(const std::pmr::deque<Batch>& staged, QueryState& query) {
@@ -715,7 +731,14 @@ class BuildStore {
       for (auto key : plan_.right_keys) key_columns_.push_back(Columns(batch)[key]);
     } else {
       batches_.push_back(batch);
-      for (const auto& col : Columns(batch)) views_.emplace_back(col);
+      const auto cols = Columns(batch);
+      if (batches_.size() == 1 && std::ranges::any_of(cols, &Column::value_width)) {
+        for (const auto& col : cols) widths_.push_back(col.value_width);
+      }
+      for (size_t c = 0; c < cols.size(); ++c) {
+        views_.emplace_back(cols[c]);
+        if (!widths_.empty() && widths_[c] != cols[c].value_width) widths_[c] = 0;
+      }
     }
     rows_.Append(static_cast<uint32_t>(batch.num_rows()));
     if (integer_.enabled || plan_.type == JoinType::Cross) return;
@@ -919,10 +942,13 @@ class BuildStore {
 
     const auto first_batch = pairs.front().right == missing ? missing : rows_[pairs.front().right].batch;
     bool same_batch = first_batch != missing;
-    for (size_t i = 0; i < pairs.size() && same_batch; ++i) {
-      const auto right = pairs[i].right;
-      same_batch = right != missing && rows_[right].batch == first_batch;
-      if (same_batch) offsets[i] = rows_[right].offset;
+    if (same_batch) {
+      const auto start = rows_.start(first_batch);
+      const auto count = batches_[first_batch].num_rows();
+      for (size_t i = 0; i < pairs.size(); ++i) {
+        offsets[i] = pairs[i].right - start;
+        if (offsets[i] >= count) { same_batch = false; break; }
+      }
     }
     if (same_batch) {
       const auto data = Columns(batches_[first_batch]);
@@ -933,13 +959,19 @@ class BuildStore {
       return MakeSinkBatch(budget, schema, pairs.size(), columns);
     }
     const auto nright = plan_.right.plan->schema.fields.size();
+    std::pmr::vector<Row> locations(&resource);
+    if (rows_.size() >= kPrefetchRows) {
+      locations.reserve(pairs.size());
+      for (auto pair : pairs)
+        locations.push_back(pair.right == missing ? Row{missing, 0} : rows_[pair.right]);
+    }
     for (; out < schema.fields.size(); ++out) {
       const auto c = source(out) - nleft;
       const auto& field = schema.fields[out];
       auto visit = [&](size_t i, auto get_value) {
         const auto id = pairs[i].right;
         if (id == missing) return false;
-        const auto& ref = rows_[id];
+        const auto ref = locations.empty() ? rows_[id] : locations[i];
         const auto& col = views_[size_t(ref.batch) * nright + c];
         const auto row = col.offset + ref.offset;
         if (col.valid && !bits::GetBit(col.valid, row)) return false;
@@ -947,7 +979,7 @@ class BuildStore {
         return true;
       };
       if (field.type.has_byte_offsets()) {
-        columns.push_back(MakeStrings(budget, pairs.size(), [&](size_t i) -> StringValue {
+        auto get_string = [&](size_t i) -> StringValue {
           StringValue value;
           visit(i, [&](const PayloadView& col, uint64_t row) {
             const auto start = swiss_util::SafeLoadAs<int32_t>(col.offsets + row * 4);
@@ -959,11 +991,22 @@ class BuildStore {
                 std::string_view(reinterpret_cast<const char*>(col.data + start), end - start);
           });
           return value;
-        }));
+        };
+        if (locations.empty()) {
+          columns.push_back(MakeStrings(budget, pairs.size(), get_string));
+        } else {
+          // Offsets and bytes can be in unrelated build batches. Resolve each
+          // string once and let the sizing pass overlap the payload reads.
+          std::pmr::vector<StringValue> strings(&resource);
+          strings.reserve(pairs.size());
+          for (size_t i = 0; i < pairs.size(); ++i) strings.push_back(get_string(i));
+          columns.push_back(MakeStrings(budget, pairs.size(), [&](size_t i) { return strings[i]; }));
+        }
         continue;
       }
       const auto bitmap = (pairs.size() + 7) / 8;
-      const auto width = ValueBitWidth(field.type) / 8;
+      const uint8_t narrow = widths_.empty() ? 0 : widths_[c];
+      const auto width = narrow ? narrow : ValueBitWidth(field.type) / 8;
       auto values = MutableBuffer::Allocate(budget, width ? width * pairs.size() : bitmap);
       auto* data = values.data();
       if (!width) std::memset(data, 0, bitmap);
@@ -999,7 +1042,7 @@ class BuildStore {
         }
       };
       VisitPayloadWidth(width, copy);
-      columns.push_back({std::move(values).Freeze(), std::move(validity).Freeze()});
+      columns.push_back({std::move(values).Freeze(), std::move(validity).Freeze(), 0, narrow});
     }
     return MakeSinkBatch(budget, schema, pairs.size(), columns);
   }
@@ -1052,6 +1095,7 @@ class BuildStore {
   const JoinPlan& plan_;
   std::pmr::vector<Batch> batches_;
   std::pmr::vector<PayloadView> views_;
+  std::pmr::vector<uint8_t> widths_;
   std::pmr::vector<Column> key_columns_;
   BuildRows rows_;
   std::pmr::vector<uint32_t> next_;
@@ -1420,8 +1464,13 @@ class GraceJoin {
     const auto& key = Columns(slice)[keys.front()];
     if (keys.size() == 1 && (type == Type::Int32 || type == Type::Int64)) {
       const auto hash = [&]<class T>() {
-        for (uint32_t i = 0; i < n; ++i)
-          add(i, Mix(UINT64_C(0x9e3779b97f4a7c15) + uint64_t(Read<T>(key, i))), Valid(key, i));
+        const auto* values = key.values.data() + key.offset * sizeof(T);
+        const auto* valid = key.validity.size() ? reinterpret_cast<const uint8_t*>(key.validity.data()) : nullptr;
+        for (uint32_t i = 0; i < n; ++i) {
+          const auto value = swiss_util::SafeLoadAs<T>(values + i * sizeof(T));
+          add(i, Mix(UINT64_C(0x9e3779b97f4a7c15) + uint64_t(value)),
+              !valid || bits::GetBit(valid, key.offset + i));
+        }
       };
       if (type == Type::Int32) hash.template operator()<int32_t>();
       else hash.template operator()<int64_t>();

@@ -69,6 +69,30 @@ void ConsecutiveBuildWithinBudget() {
   CHECK(Values(result, 1) == (std::vector<Cell>{49999, -50000, 0, {}}));
 }
 
+void CollidingIntegerKeys() {
+  // Multiplication by the integer hash multiplier maps these three keys to
+  // 0, 1 and 2. They have the same high 32 bits used by the SwissTable.
+  constexpr int64_t k = 614540362697595703;
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"id", Type::Int64, false, {}}}, {}};
+  auto runtime = MakeTestRuntime({1, 1, 8 << 20});
+  Session session(runtime, 4 << 20);
+  auto right = session.FromTable(Table::FromBatches(schema, {
+      FixtureBatch(schema, {{k, 0}, {10, 20}}), FixtureBatch(schema, {{0, k}, {30, 40}})}));
+  auto left = session.FromTable(Table::FromBatches(schema, {
+      FixtureBatch(schema, {{0, 2 * k, k}, {1, 2, 3}})}));
+  auto result = left.Join(right, {"k"}, {"k"}, JoinType::Left).Collect({.profile = true});
+  CHECK(Values(result, 3) == (std::vector<Cell>{20, 30, {}, 10, 40}));
+  const auto profile = result.profile();
+  CHECK(profile);
+  const auto op = std::ranges::find(profile->operators, "HashJoin", &OperatorProfile::name);
+  CHECK(op != profile->operators.end() && op->build_rows == 4 && op->probe_rows == 3);
+  for (auto phase : {"HashJoin.Build", "HashJoin.Probe"})
+    CHECK(std::ranges::any_of(profile->spans, [&](const TraceSpan& span) {
+      return span.operator_id == op->id && span.name == phase && span.rows > 0;
+    }));
+  CHECK(op->spill_bytes_written == 0 && op->spill_ns == 0);
+}
+
 void CancelDuringBuild() {
   auto runtime = MakeTestRuntime({1, 1, 8 << 20});
   Session session(runtime, 4 << 20);
@@ -436,6 +460,7 @@ void DuplicateChainAcrossBatches() {
 }  // namespace
 
 int main() {
+  CollidingIntegerKeys();
   ConsecutiveBuildWithinBudget();
   RepeatedStringOffsets();
   CancelDuringBuild();

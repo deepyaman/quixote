@@ -70,6 +70,45 @@ def test_utf8_gather_repeats_build_rows_in_probe_order():
     assert result["label"].to_pylist() == ["雪", "", "雪"]
 
 
+@pytest.mark.parametrize("large_build", [False, True])
+def test_gather_sliced_build_payloads_across_row_pages(large_build):
+    from decimal import Decimal
+
+    schema = pa.schema([
+        pa.field("k", pa.int32(), nullable=False), pa.field("n", pa.int8(), nullable=False),
+        ("d", pa.decimal128(26, 2)), ("f", pa.float32()), ("s", pa.string()), ("b", pa.bool_()),
+    ])
+    batches = []
+    start = 0
+    for length in (63, 2, 1, 61, 2, 68):
+        ids = range(start - 1, start + length)
+        columns = [
+            list(ids), [i % 100 for i in ids],
+            [None if i % 7 == 0 else Decimal(10**21 + i).scaleb(-2) for i in ids],
+            [None if i % 5 == 0 else i / 4 for i in ids],
+            [None if i % 3 == 0 else f"雪{i}" for i in ids],
+            [None if i % 4 == 0 else bool(i & 1) for i in ids],
+        ]
+        batches.append(pa.record_batch(columns, schema=schema).slice(1))
+        start += length
+    if large_build:
+        padding = pa.record_batch([
+            pa.repeat(pa.scalar(value, field.type), 65536)
+            for field, value in zip(schema, [-1, 0, None, None, None, None])
+        ], schema=schema)
+        batches.extend([padding] * 16)
+    build = pa.Table.from_batches(batches)
+    ids = [128, 0, 127, 64, 63, 196, 65, 66, 126, 64, 400]
+    with make_runtime(cpu_threads=1) as rt, qe.Session(rt) as session:
+        probe = session.from_arrow(pa.table({"key": pa.array(ids, pa.int32())}))
+        result = pa.table(probe.join(session.from_arrow(build), left_on="key", right_on="k",
+                                     how="left").collect())
+    expected = build.take(pa.array(ids[:-1] + [None]))
+    for name in build.column_names:
+        assert result.schema.field(name).nullable
+        assert result[name].equals(expected[name])
+
+
 def test_q21_residual_and_downstream_stages():
     with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
         orders = session.from_arrow(pa.record_batch({"k": [1, 2, 3], "supplier": [10, 20, 30]}))
@@ -238,17 +277,19 @@ def test_decimal_and_date_key_payloads_and_arrow_metadata():
     assert result["d_r"].to_pylist() == batch["d"].to_pylist()
 
 
-def test_parquet_narrow_decimal_join_and_sink(tmp_path):
+@pytest.mark.parametrize("precision", [9, 18])
+def test_parquet_narrow_decimal_join_and_sink(tmp_path, precision):
     import os
     from decimal import Decimal
     import pyarrow.parquet as pq
 
     if not os.environ.get("QUIXOTE_TEST_PARQUET"):
         pytest.skip("Parquet component")
-    data = pa.table({"k": pa.array([Decimal("-2.50"), None, Decimal("3.25")], pa.decimal128(9, 2)),
+    data = pa.table({"k": pa.array([Decimal("-2.50"), None, Decimal("3.25")], pa.decimal128(precision, 2)),
                      "id": [1, 2, 3]})
     source, dest = tmp_path / "values.parquet", tmp_path / "pairs.parquet"
-    pq.write_table(data, source, store_decimal_as_integer=True, use_dictionary=False, compression="zstd")
+    pq.write_table(data, source, row_group_size=1, store_decimal_as_integer=True,
+                   use_dictionary=False, compression="zstd")
     with make_runtime(cpu_threads=4, io_threads=1) as runtime, qe.Session(runtime) as session:
         scan = session.scan_parquet(source)
         query = scan.join(scan, "k", how="left")
@@ -657,11 +698,13 @@ def test_join_spill_quota_and_small_build(tmp_path):
 
 
 @pytest.mark.parametrize("phase", ["build", "probe", "output"])
-def test_cancel_spilled_join(tmp_path, phase):
+@pytest.mark.parametrize("key_type", [pa.uint64(), pa.int32()])
+def test_cancel_spilled_join(tmp_path, phase, key_type):
     import threading
 
     entered, release = threading.Event(), threading.Event()
-    batch = pa.record_batch({"k": pa.array(range(2**63, 2**63 + 4096), pa.uint64())})
+    start = 2**63 if key_type == pa.uint64() else -2048
+    batch = pa.record_batch({"k": pa.array(range(start, start + 4096), key_type)})
     data = pa.Table.from_batches([batch] * 64)
     with make_runtime(cpu_threads=8, io_threads=2, spill_directory=tmp_path.resolve()) as rt, qe.Session(rt) as s:
         def batches():
@@ -687,7 +730,8 @@ def test_cancel_spilled_join(tmp_path, phase):
                 release.set()
             with pytest.raises(qe.CancelledError):
                 next(stream)
-        assert rt.stats()["spilled_bytes"] == 0
+        stats = rt.stats()
+        assert stats["spilled_bytes"] == stats["working_live_bytes"] == stats["active_reserved_bytes"] == 0
         assert list(tmp_path.iterdir()) == []
 
 
