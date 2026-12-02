@@ -1391,6 +1391,18 @@ void ConditionalProjection() {
 }
 
 void DateAndStringExpressions() {
+  {
+    const Schema schema{{{"d", Type::Date32, true}}};
+    auto runtime = MakeTestRuntime({1, 1, 4 << 20});
+    Session session(runtime, 2 << 20);
+    auto dates = session.FromTable(Table::FromBatches(schema, {
+        FixtureBatch(schema, {{INT32_MIN, -25202, {}, 0, 47846, INT32_MAX}}, 3, true)}));
+    const auto d = Col("d");
+    auto parts = dates.Select({d.Year(), d.Month().Cast(Type::Int64), d.Day().Cast(Type::Int64)}).Collect();
+    CHECK(Values(parts, 0) == (std::vector<Cell>{-5877641, 1901, {}, 1970, 2100, 5881580}));
+    CHECK(Values(parts, 1) == (std::vector<Cell>{6, 1, {}, 1, 12, 7}));
+    CHECK(Values(parts, 2) == (std::vector<Cell>{23, 1, {}, 1, 31, 11}));
+  }
   const Schema schema{{{"d", Type::Date32, true}, {"n", Type::Int64, true}}};
   auto runtime = MakeTestRuntime({1, 1, 4 << 20});
   Session session(runtime, 2 << 20);

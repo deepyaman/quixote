@@ -208,7 +208,11 @@ class GroupState {
   std::pmr::vector<uint64_t> packed_rows_;
   bool compact_sums_ = false;
   std::pmr::vector<KeyRange> ranges_;
-  std::pmr::vector<uint32_t> intern_cache_;
+  struct InternEntry {
+    uint32_t id = 0, length = 0;
+    char bytes[24]{};
+  };
+  std::pmr::vector<InternEntry> intern_cache_;
 #endif
   std::pmr::vector<std::size_t> decimal_indices_;
   std::pmr::vector<DecimalSum> decimal_sums_;

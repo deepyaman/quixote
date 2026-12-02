@@ -375,14 +375,25 @@ bool GroupState::AccumulateDense(std::span<const Column> input, uint64_t begin, 
 int64_t GroupState::InternKey(std::string_view text) {
   const auto hash = std::hash<std::string_view>{}(text);
   if (!intern_cache_.empty()) {
-    const auto entry = intern_cache_[hash & (intern_cache_.size() - 1)];
-    if (entry && strings.Get(entry - 1) == text) return entry - 1;
+    const auto& entry = intern_cache_[hash & (intern_cache_.size() - 1)];
+    if (entry.id && entry.length == text.size()) {
+      // Short keys fit beside the ID, avoiding two dependent loads through
+      // the pool's reverse index on a hit. Always compare the complete key.
+      const auto cached = text.size() <= sizeof(entry.bytes)
+          ? std::string_view(entry.bytes, entry.length) : strings.Get(entry.id - 1);
+      if (cached == text) return entry.id - 1;
+    }
   }
   const auto id = strings.Intern(text);
   if (id >= 16 && size_t(id) >= intern_cache_.size() / 2 && intern_cache_.size() < 131072)
     intern_cache_.resize(std::max<size_t>(64, intern_cache_.size() * 2));
-  if (!intern_cache_.empty() && id < UINT32_MAX)
-    intern_cache_[hash & (intern_cache_.size() - 1)] = static_cast<uint32_t>(id + 1);
+  if (!intern_cache_.empty() && id < UINT32_MAX && text.size() <= UINT32_MAX) {
+    auto& entry = intern_cache_[hash & (intern_cache_.size() - 1)];
+    entry.id = static_cast<uint32_t>(id + 1);
+    entry.length = static_cast<uint32_t>(text.size());
+    if (!text.empty() && text.size() <= sizeof(entry.bytes))
+      std::memcpy(entry.bytes, text.data(), text.size());
+  }
   return id;
 }
 
@@ -1522,7 +1533,7 @@ void GroupState::DropLookup() {
   std::pmr::vector<uint32_t>(resource_).swap(slots_);
   std::pmr::vector<uint64_t>(resource_).swap(distinct_bits_);
   std::pmr::vector<KeyRange>(resource_).swap(ranges_);
-  std::pmr::vector<uint32_t>(resource_).swap(intern_cache_);
+  std::pmr::vector<InternEntry>(resource_).swap(intern_cache_);
 #endif
   scratch = GroupScratch(resource_);
 }

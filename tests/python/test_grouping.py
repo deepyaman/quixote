@@ -1060,3 +1060,31 @@ def test_spilled_statistics_and_any_value(spill_path):
             s.cancel()
         assert rt.stats()["spilled_bytes"] == 0
         assert list(spill_path.iterdir()) == []
+
+
+def test_spilled_composite_string_keys_and_profile(spill_path):
+    duckdb = pytest.importorskip("duckdb")
+
+    # Similar prefixes and suffixes, embedded NULs and equal bytes in distinct
+    # batches exercise dictionary translation when disk partitions are merged.
+    n = 48001
+    keys = [None if i % 193 == 0 else f"{i % 5}\0supplier-{i % 7919:09d}" for i in range(n)]
+    batch = pa.record_batch({"k": keys, "i": pa.array(range(n), pa.int32())}).slice(1)
+    data = pa.Table.from_batches([batch, batch])
+    with duckdb.connect(config={"threads": 1}) as db:
+        db.register("items", data)
+        expected = db.sql("select k, i, count(*) as n from items group by k, i order by i").to_arrow_table()
+    with make_runtime(cpu_threads=4, spill_directory=spill_path) as rt, qe.Session(rt) as session:
+        grouped = session.from_arrow(data).group_by("k", "i").agg(qe.count_rows().alias("n"))
+        result = grouped.collect(memory_limit="8 MiB", max_contexts=4, profile=True)
+        actual = pa.table(result).sort_by("i")
+        assert actual.equals(expected.cast(actual.schema))
+        profile = result.profile
+        op, = [op for op in profile.operators if op["name"] == "GroupBy"]
+        assert op["spill_bytes_written"] == profile.total_spilled_bytes > 0
+        assert op["spill_ns"] > 0 and op["spill_bytes_read"] > 0
+        assert any(s["name"] == "GroupBy.Merge" and s["rows"] for s in profile.spans)
+        assert profile.peak_working_bytes <= 8 << 20
+        del result, actual
+        assert rt.stats()["spilled_bytes"] == rt.stats()["working_live_bytes"] == 0
+    assert list(spill_path.iterdir()) == []

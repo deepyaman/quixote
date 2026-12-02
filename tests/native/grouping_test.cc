@@ -595,6 +595,32 @@ void SpilledCountsAndCancellation() {
     CHECK(runtime->stats().spilled_bytes == 0);
     CHECK(std::filesystem::is_empty(path));
   }
+  // With two contexts and one CPU worker, cancellation can run between frame
+  // merges. The second context must actually participate in disk reduction.
+  {
+    using namespace quixote::detail;
+    auto runtime = MakeTestRuntime({1, 1, 16 << 20, path});
+    Session session(runtime, 4 << 20);
+    const auto binding = RuntimeAccess::Bind(session);
+    auto profiler = std::make_shared<QueryProfiler>(RuntimeAccess::Ledger(binding), 1, 1);
+    auto input = std::make_shared<MergeInput>(batch);
+    auto plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()}));
+    auto output = std::make_shared<OutputState>();
+    output->profiler = profiler.get();
+    auto pipeline = MakePipeline(std::make_shared<Input>(input), plan, output, false, 2, 4 << 20);
+    bool cancelled_in_replay = false;
+    auto running = RuntimeAccess::Start(binding, [&, body = std::move(pipeline.invoke)](QueryState& state, size_t index) {
+      auto result = body(state, index);
+      if (index == 1 && result == InvokeResult::Ready && std::atomic_ref(output->op->op.spill_bytes_read).load())
+        cancelled_in_replay = true;
+      if (cancelled_in_replay || output->batch) state.Cancel();
+      return result;
+    }, {}, [output] { output->Fail(); }, 2, {}, false, profiler);
+    try { running->Wait(); CHECK(false); }
+    catch (const EngineError& e) { CHECK(e.code() == ErrorCode::Cancelled); }
+    CHECK(cancelled_in_replay);
+    CHECK(runtime->stats().spilled_bytes == 0);
+  }
   // A decrease after EOF marks the release of a repartitioned parent.
   // Four more invocations put the executor in its child's read/merge loop.
   for (bool merge : {false, true}) {

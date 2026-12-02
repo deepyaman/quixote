@@ -79,13 +79,47 @@ struct CivilDate { int64_t year, month, day; };
 CivilDate GregorianDate(int64_t days) {
   const auto z = days + 719468;
   const auto era = (z >= 0 ? z : z - 146096) / 146097;
-  const auto day = z - era * 146097;
+  // The day within a 400-year era is always in [0, 146096].
+  const auto day = static_cast<uint32_t>(z - era * 146097);
   const auto year = (day - day / 1460 + day / 36524 - day / 146096) / 365;
   const auto ordinal = day - (365 * year + year / 4 - year / 100);
   const auto march_month = (5 * ordinal + 2) / 153;
   return {era * 400 + year + (ordinal >= 306),
-          march_month + (march_month < 10 ? 3 : -9),
+          static_cast<int>(march_month) + (march_month < 10 ? 3 : -9),
           ordinal - (153 * march_month + 2) / 5 + 1};
+}
+
+// From January 1901 through December 2100 the starts of successive
+// years follow a four-year cycle. The omitted leap day in 2100 changes
+// the start of 2101, which is outside this interval.
+constexpr uint32_t first_cycle_day = static_cast<uint32_t>(-25202);  // 1901-01-01
+constexpr uint32_t cycle_days = 47847 + 25202;  // Ends at 2101-01-01, exclusive.
+
+uint32_t CycleYear(uint32_t offset) { return 1901 + (4 * offset + 3) / 1461; }
+
+int64_t ExtractYear(int64_t days) {
+  const auto offset = static_cast<uint32_t>(days) - first_cycle_day;
+  return offset < cycle_days ? CycleYear(offset) : GregorianDate(days).year;
+}
+
+void ExtractYears(const Vector& dates, std::span<int64_t> years) {
+  constexpr size_t width = 16;
+  size_t row = 0;
+  for (; years.size() - row >= width; row += width) {
+    std::array<uint32_t, width> offsets;
+    std::memcpy(offsets.data(), dates.values + (dates.offset + row) * sizeof(uint32_t), sizeof(offsets));
+    uint32_t largest = 0;
+    for (auto& offset : offsets) {
+      offset -= first_cycle_day;
+      largest = std::max(largest, offset);
+    }
+    if (largest < cycle_days) {
+      for (size_t i = 0; i < width; ++i) years[row + i] = CycleYear(offsets[i]);
+    } else {
+      for (size_t i = 0; i < width; ++i) years[row + i] = ExtractYear(LoadLane<int32_t>(dates, row + i));
+    }
+  }
+  for (; row < years.size(); ++row) years[row] = ExtractYear(LoadLane<int32_t>(dates, row));
 }
 
 constexpr int64_t second_us = 1000000, minute_us = 60 * second_us,
@@ -224,6 +258,11 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
     result.kind = expr.type == Type::UInt64 ? Vector::UInt64 : Vector::Integers;
     result.values = reinterpret_cast<const std::byte*>(out.values.data());
   }
+  if (expr.op == Op::Year && left.kind == Vector::Integers32 && !left.validity &&
+      !left.errors && !selection) {
+    ExtractYears(left, out.values);
+    return result;
+  }
   if (expr.nullable) {
     out.validity.assign((count + 7) / 8, 0);
     result.validity = out.validity.data();
@@ -336,8 +375,11 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
         case Op::Year: case Op::Month: case Op::Day: {
           int64_t days = ReadLane(left, row);
           if (expr.left->type.id() == TypeId::Timestamp) days = FloorQuotient(days, day_us);
-          auto date = GregorianDate(days);
-          out.values[row] = expr.op == Op::Year ? date.year : expr.op == Op::Month ? date.month : date.day;
+          if (expr.op == Op::Year) out.values[row] = ExtractYear(days);
+          else {
+            const auto date = GregorianDate(days);
+            out.values[row] = expr.op == Op::Month ? date.month : date.day;
+          }
           break;
         }
         case Op::Hour: case Op::Minute: case Op::Second: {
