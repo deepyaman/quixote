@@ -81,10 +81,18 @@ def test_parquet_golden_and_mismatch(tmp_path):
     assert not (tmp_path / "bad" / "metadata.json").exists()
 
 
-@pytest.mark.parametrize("args", [("--query", "Q23"), ("--query", "Q09,Q09"),
-                                   ("--query", "Q06", "--threads", "0"), ("--query", "Q06", "--scale", "7")])
-def test_bad_arguments(tmp_path, args):
-    assert run(*args, "--out", tmp_path / "bad", check=False).returncode
+@pytest.mark.parametrize("queries", ["Q23", "Q09,Q09"])
+def test_rejects_invalid_query_list(tmp_path, queries):
+    result = run("--query", queries, "--out", tmp_path / "out", check=False)
+    assert result.returncode != 0
+    assert result.stderr.rstrip().endswith("use distinct query names Q01 through Q22, or all")
+
+
+@pytest.mark.parametrize("option", ["--threads", "--io-threads", "--memory-limit-gib"])
+def test_rejects_nonpositive_resource_limit(tmp_path, option):
+    result = run("--query", "Q06", option, "0", "--out", tmp_path / "out", check=False)
+    assert result.returncode != 0
+    assert result.stderr.strip() == "profile: thread counts and memory limit must be positive"
 
 
 def test_custom_script_contract(tmp_path):
