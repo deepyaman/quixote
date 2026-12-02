@@ -151,15 +151,16 @@ def q07(session: qe.Session, tables_dir: Path) -> qe.Query:
     nations = scan("nation", "n_nationkey", "n_name").filter(
         col("n_name").is_in(["FRANCE", "GERMANY"])
     )
+    nations = nations.select("n_nationkey", (col("n_name") == "FRANCE").alias("in_france"))
     suppliers = (
         scan("supplier", "s_suppkey", "s_nationkey")
         .join(nations, left_on="s_nationkey", right_on="n_nationkey")
-        .select("s_suppkey", (col("n_name") == "FRANCE").alias("supplier_in_france"))
+        .select("s_suppkey", col("in_france").alias("supplier_in_france"))
     )
     customers = (
         scan("customer", "c_custkey", "c_nationkey")
         .join(nations, left_on="c_nationkey", right_on="n_nationkey")
-        .select("c_custkey", (col("n_name") == "FRANCE").alias("customer_in_france"))
+        .select("c_custkey", col("in_france").alias("customer_in_france"))
     )
     orders = (
         scan("orders", "o_orderkey", "o_custkey")
