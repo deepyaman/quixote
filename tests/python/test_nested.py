@@ -509,3 +509,65 @@ def test_stream_nested_batch_validation_scales_with_visible_rows():
         split_time = min(read([small] * slices) for _ in range(2))
         shared_time = min(read([large]) for _ in range(2))
         assert shared_time < split_time * 5, (shared_time, split_time)
+
+
+@pytest.mark.parametrize("shape", ["struct", "list", "large_list", "fixed_list"])
+def test_group_spills_wide_nested_winners(tmp_path, shape):
+    n = 200
+    strings = [f"{i:04d}" + "x" * (64 * 1024 - 4) for i in range(n)]
+    if shape == "struct":
+        values = pa.StructArray.from_arrays([pa.array(strings)], names=["text"])
+    elif shape == "list":
+        values = pa.array([[text] for text in strings], pa.list_(pa.string()))
+    elif shape == "fixed_list":
+        # Arrow bits expand to scalar records and 64-bit offsets in a saved winner.
+        offsets = pa.array(range(0, (n + 1) * 4096, 4096), pa.int32())
+        values = pa.ListArray.from_arrays(offsets, pa.repeat(pa.scalar(True), n * 4096))
+    else:
+        typ = pa.large_list(pa.struct([("data", pa.binary()), ("count", pa.int8())]))
+        values = pa.array([[{"data": text.encode(), "count": i % 100}]
+                           for i, text in enumerate(strings)], typ)
+    # A single imported batch must be split before its winners fill the arena.
+    batch = pa.record_batch({"k": range(n), "v": values})
+    with qe.Runtime(cpu_threads=1, spill_directory=tmp_path) as rt, qe.Session(rt) as s:
+        plan = s.from_arrow(batch).group_by("k").agg(qe.col("v").any_value().alias("v"))
+        with plan.stream(memory_limit="8 MiB") as stream:
+            result = pa.table(stream).sort_by("k")
+        with duckdb.connect(config={"threads": 1}) as db:
+            db.register("t", batch)
+            expected = db.sql("select k, any_value(v) as v from t group by k order by k").to_arrow_table()
+            assert result.equals(expected.cast(batch.schema))
+        stats = rt.stats()
+        assert stats["total_spilled_bytes"] > 0
+        assert stats["working_live_bytes"] == stats["active_reserved_bytes"] == stats["spilled_bytes"] == 0
+        assert not list(tmp_path.iterdir())
+
+
+def test_group_spill_oversized_nested_winner_releases_budget(tmp_path):
+    rows = [["x" * (64 * 1024)]] * 100 + [["x" * (9 * 1024**2)]]
+    values = pa.array(rows, pa.list_(pa.string()))
+    with qe.Runtime(cpu_threads=1, spill_directory=tmp_path) as rt, qe.Session(rt) as s:
+        q = s.from_arrow(pa.record_batch({"k": range(len(rows)), "v": values}))
+        grouped = q.group_by("k").agg(qe.col("v").any_value().alias("v"))
+        with pytest.raises(qe.ResourceLimitError):
+            with grouped.stream(memory_limit="8 MiB") as stream:
+                list(stream)
+        stats = rt.stats()
+        assert stats["total_spilled_bytes"] > 0
+        assert stats["working_live_bytes"] == stats["active_reserved_bytes"] == stats["spilled_bytes"] == 0
+        assert not list(tmp_path.iterdir())
+
+
+def test_group_spills_computed_nested_winners(tmp_path):
+    text = "x" * (64 * 1024)
+    with qe.Runtime(cpu_threads=1, spill_directory=tmp_path) as rt, qe.Session(rt) as s:
+        data = s.from_arrow(pa.record_batch({"k": range(200)}))
+        # The large field is a literal, so the input has no offsets buffer for it.
+        value = qe.struct_(text=qe.lit(text), id=qe.col("k"))
+        grouped = data.group_by("k").agg(value.any_value().alias("v"))
+        with grouped.stream(memory_limit="8 MiB") as stream:
+            out = pa.table(stream).sort_by("k")
+        assert out["v"].combine_chunks().field("id").equals(pa.array(range(200)))
+        assert out["v"].combine_chunks().field("text").equals(pa.repeat(pa.scalar(text), 200))
+        assert rt.stats()["total_spilled_bytes"] > 0
+        assert not list(tmp_path.iterdir())

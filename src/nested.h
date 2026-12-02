@@ -26,6 +26,8 @@ CellValue CellAt(const Type&, const Column&, uint64_t row);
 CellValue CellAt(const Type&, const Vector&, uint64_t row);
 CellValue ChildAt(const Type& parent, NestedRow, uint64_t index);
 uint64_t ListSize(NestedRow);
+bool BoundEncodedWinner(WorkingBound&, const BoundExpr&, std::span<const Column>,
+                        uint64_t begin, uint64_t rows);
 void AppendCell(std::pmr::string&, const Type&, const CellValue&);
 CellValue DecodeCell(const Type&, std::string_view);
 bool CellsEqual(const Type&, const CellValue&, const CellValue&);

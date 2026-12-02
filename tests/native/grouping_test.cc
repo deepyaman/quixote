@@ -588,10 +588,34 @@ void SharedInputReleasedBeforeGroupedOutput(const std::filesystem::path& path) {
   CHECK(output->batch && output->batch->num_rows() > 0);
 }
 
+void SpillWideNestedWinners(const std::filesystem::path& path) {
+  auto runtime = MakeTestRuntime({1, 1, 64 << 20, path});
+  Session session(runtime, 32 << 20);
+  const Schema schema{{{"k", Type::Int64}}};
+  std::vector<Cell> keys;
+  Rows expected;
+  for (int64_t i = 0; i < 200; ++i) {
+    keys.emplace_back(i);
+    expected.push_back({i, i, 64 * 1024});
+  }
+  auto input = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {keys})}));
+  auto payload = StructPack({{"id", Col("k")}, {"s", LitUtf8(std::string(64 * 1024, 'x'))}});
+  auto batch = input.Select({Col("k"), payload.Alias("v")}).Collect();
+  CHECK(batch.batches().size() == 1);
+  auto result = session.FromTable(batch).GroupBy({Col("k")}, {Col("v").AnyValue().Alias("v")})
+      .Select({Col("k"), Col("v").StructField("id"), Col("v").StructField("s").ByteLength()})
+      .Collect({.memory_limit = 8 << 20});
+  CHECK(SortedRows(result) == expected);
+  const auto stats = runtime->stats();
+  CHECK(stats.total_spilled_bytes > 0 && stats.spilled_bytes == 0 && stats.working_live_bytes == 0);
+  CHECK(std::filesystem::is_empty(path));
+}
+
 void SpilledCountsAndCancellation() {
   char name[] = "/tmp/quixote-grouping-XXXXXX";
   CHECK(mkdtemp(name));
   const auto path = std::filesystem::canonical(name);
+  SpillWideNestedWinners(path);
   SharedInputReleasedBeforeGroupedOutput(path);
   const Schema schema{{{"k", Type::Int64, true, {}}}, {}};
   std::vector<Cell> keys(48001);

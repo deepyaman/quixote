@@ -26,7 +26,60 @@ uint64_t Word(std::string_view bytes, size_t i) {
   std::memcpy(&n, bytes.data() + i * sizeof(n), sizeof(n));
   return n;
 }
+
+// Bound AppendCell's representation over a contiguous range. Buffer offsets
+// include any masked children, so the estimate can be made without reading
+// values or walking individual list elements.
+void BoundEncodedColumn(WorkingBound& bytes, const Type& type, const Column& col,
+                        uint64_t begin, uint64_t rows) {
+  if (!rows) return;
+  const auto start = col.offset + begin;
+  bytes.Add(rows);  // Validity tag for each non-null cell.
+  if (type.is_list() || type.has_byte_offsets()) {
+    const auto first = StringOffset(col, start), last = StringOffset(col, start + rows);
+    if (type.is_list()) {
+      bytes.Add(rows, sizeof(uint64_t));  // First offset of each list.
+      bytes.Add(last - first, sizeof(uint64_t));
+      BoundEncodedColumn(bytes, type.value_field().type, col.children->columns[0], first, last - first);
+    } else bytes.Add(last - first);
+  } else if (type.is_nested()) {
+    bytes.Add(rows, sizeof(uint64_t));
+    for (size_t c = 0; c < type.fields().size(); ++c) {
+      bytes.Add(rows, sizeof(uint64_t));  // End offset of this field.
+      BoundEncodedColumn(bytes, type.fields()[c].type, col.children->columns[c], start, rows);
+    }
+  } else bytes.Add(rows, sizeof(Int128));
 }
+}  // namespace
+
+bool BoundEncodedWinner(WorkingBound& bytes, const BoundExpr& expr, std::span<const Column> columns,
+                        uint64_t begin, uint64_t rows) {
+  if (expr.op == Op::Column) {
+    BoundEncodedColumn(bytes, expr.type, columns[expr.column], begin, rows);
+  } else if (expr.op == Op::StructPack) {
+    bytes.Add(rows, 1 + sizeof(uint64_t));
+    for (const auto& field : expr.fields) {
+      bytes.Add(rows, sizeof(uint64_t));
+      if (!BoundEncodedWinner(bytes, *field, columns, begin, rows)) return false;
+    }
+  } else if (!expr.type.is_nested() && !expr.type.has_byte_offsets()) {
+    bytes.Add(rows, 1 + sizeof(Int128));
+  } else if (expr.op == Op::Literal) {
+    bytes.Add(rows);
+    bytes.Add(rows, expr.text.size());
+  } else if (expr.op == Op::StructField || expr.op == Op::ListElement || expr.op == Op::NullIf) {
+    return BoundEncodedWinner(bytes, *expr.left, columns, begin, rows);
+  } else if (expr.op == Op::IfElse || expr.op == Op::Coalesce) {
+    const bool conditional = expr.op == Op::IfElse;
+    return BoundEncodedWinner(bytes, *(conditional ? expr.right : expr.left), columns, begin, rows) &&
+           BoundEncodedWinner(bytes, *(conditional ? expr.otherwise : expr.right), columns, begin, rows);
+  } else {
+    // Some computed strings can expand beyond their inputs.
+    return false;
+  }
+  return true;
+}
+
 void AppendCell(std::pmr::string& out, const Type& type, const CellValue& value) {
   if (!value.valid) return;  // An empty extent denotes null, including in a struct slot.
   out.push_back(1);
