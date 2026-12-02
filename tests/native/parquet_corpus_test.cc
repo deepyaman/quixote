@@ -650,13 +650,18 @@ void RepeatedLeafAcrossPages() {
   auto path = (std::filesystem::path(dir) / "lists.parquet").string();
   auto runtime = MakeTestRuntime({1, 1, 16 << 20});
   Session session(runtime, 8 << 20);
-  for (bool annotated : {false, true}) for (bool bad_repetition : {false, true}) {
+  enum class Pages { Normal, TrailingIndex, LeadingIndex, InterleavedIndex, BadRepetition,
+                     ExtraData, EmptyData, LateDictionary, ShortHeader, ShortBody };
+  for (bool annotated : {false, true}) for (auto pages : {
+      Pages::Normal, Pages::TrailingIndex, Pages::LeadingIndex, Pages::InterleavedIndex,
+      Pages::BadRepetition, Pages::ExtraData, Pages::EmptyData, Pages::LateDictionary, Pages::ShortHeader, Pages::ShortBody}) {
     auto wire = std::make_shared<Transport>();
     Protocol protocol(wire);
     const uint8_t magic[] = {'P','A','R','1'};
     wire->write(magic, 4);
     auto page = [&](uint8_t count, uint8_t rep_bits, uint8_t def_bits, std::initializer_list<uint8_t> values) {
-      std::vector<uint8_t> body{2,0,0,0,3,rep_bits,2,0,0,0,3,def_bits};
+      std::vector<uint8_t> body(8, 0);  // Two zero-length level streams for an empty V1 page.
+      if (count) body = {2,0,0,0,3,rep_bits,2,0,0,0,3,def_bits};
       for (auto v : values) body.insert(body.end(), {v,0,0,0});
       fmt::DataPageHeader data;
       data.__set_num_values(count);
@@ -671,13 +676,69 @@ void RepeatedLeafAcrossPages() {
       header.write(&protocol);
       wire->write(body.data(), body.size());
     };
-    page(3, bad_repetition ? 6 : 4, 6, {10,20});
     uint8_t* bytes;
-    uint32_t second_offset, footer_offset;
+    uint32_t first_offset, second_offset, footer_offset;
+    auto index_page = [&](int32_t size, int32_t stored) {
+      fmt::PageHeader header;
+      header.__set_type(fmt::PageType::INDEX_PAGE);
+      header.__set_index_page_header({});
+      header.__set_compressed_page_size(size);
+      header.__set_uncompressed_page_size(size);
+      header.write(&protocol);
+      std::vector<uint8_t> body(stored, 0);
+      if (stored) wire->write(body.data(), stored);
+    };
+    auto dictionary_page = [&] {
+      fmt::DictionaryPageHeader dictionary;
+      dictionary.__set_num_values(1);
+      dictionary.__set_encoding(fmt::Encoding::PLAIN);
+      fmt::PageHeader header;
+      header.__set_type(fmt::PageType::DICTIONARY_PAGE);
+      header.__set_dictionary_page_header(dictionary);
+      header.__set_compressed_page_size(4);
+      header.__set_uncompressed_page_size(4);
+      header.write(&protocol);
+      const uint8_t value[] = {10, 0, 0, 0};
+      wire->write(value, sizeof(value));
+    };
+    if (pages == Pages::LateDictionary) dictionary_page();
+    if (pages == Pages::LeadingIndex) index_page(3, 3);
+    wire->getBuffer(&bytes, &first_offset);
+    page(3, pages == Pages::BadRepetition ? 6 : 4, 6, {10,20});
+    if (pages == Pages::InterleavedIndex) index_page(13, 13);
     wire->getBuffer(&bytes, &second_offset);
     page(2, 1, 3, {30,40});
+    if (pages == Pages::TrailingIndex) {
+      index_page(40000, 40000);  // Spans the reader's initial I/O window.
+      index_page(0, 0);
+    } else if (pages == Pages::ExtraData) {
+      page(1, 0, 1, {50});
+    } else if (pages == Pages::EmptyData) {
+      page(0, 0, 0, {});
+    } else if (pages == Pages::LateDictionary) {
+      dictionary_page();
+    } else if (pages == Pages::ShortBody) {
+      index_page(8, 7);
+    } else if (pages == Pages::ShortHeader) {
+      const uint8_t partial[] = {0x15};
+      wire->write(partial, sizeof(partial));
+    }
     wire->getBuffer(&bytes, &footer_offset);
-    if (!annotated && !bad_repetition) {
+    if (!annotated && pages == Pages::LeadingIndex) {
+      auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
+      PageInput input(budget, 4, footer_offset - 4);
+      const PageLocation first{first_offset, 0, static_cast<int32_t>(second_offset - first_offset), 3};
+      input.UseLocations({&first, 1});
+      for (auto expected : {fmt::PageType::INDEX_PAGE, fmt::PageType::DATA_PAGE}) {
+        while (!input.Prepare()) {
+          auto dest = input.read_buffer();
+          std::memcpy(dest.data(), bytes + input.read_offset(), dest.size());
+          input.CompleteRead();
+        }
+        CHECK(input.Take().type == expected);
+      }
+    }
+    if (!annotated && pages == Pages::Normal) {
       auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 1 << 20);
       BudgetResource resource(budget);
       ZstdDecoder decoder(budget);
@@ -712,7 +773,9 @@ void RepeatedLeafAcrossPages() {
     meta.__set_num_values(5);
     meta.__set_encodings({fmt::Encoding::RLE, fmt::Encoding::PLAIN});
     meta.__set_codec(fmt::CompressionCodec::UNCOMPRESSED);
-    meta.__set_data_page_offset(4);
+    meta.__set_data_page_offset(first_offset);
+    if (pages == Pages::LeadingIndex) meta.__set_index_page_offset(4);
+    if (pages == Pages::LateDictionary) meta.__set_dictionary_page_offset(4);
     meta.__set_total_compressed_size(footer_offset - 4);
     meta.__set_total_uncompressed_size(footer_offset - 4);
     fmt::ColumnChunk chunk; chunk.__set_meta_data(meta);
@@ -734,16 +797,19 @@ void RepeatedLeafAcrossPages() {
       out.write("PAR1", 4);
     }
     auto scan = ScanParquet(session, path);
-    if (bad_repetition) {
+    if (pages == Pages::BadRepetition || pages == Pages::ExtraData || pages == Pages::EmptyData ||
+        pages == Pages::LateDictionary || pages == Pages::ShortHeader || pages == Pages::ShortBody) {
       bool rejected = false;
       try { (void)scan.Collect(); }
       catch (const EngineError& e) { rejected = e.code() == ErrorCode::Invalid; }
       CHECK(rejected);
     } else {
       auto xs = Col("xs");
-      auto got = scan.Select({xs.ListLength(), xs.ListElement(-1).Cast(Type::Int64)}).Collect();
+      auto got = scan.Select({xs.ListLength(), xs.ListElement(-1).Cast(Type::Int64),
+                              xs.ListElement(0).Cast(Type::Int64).Alias("first")}).Collect();
       CHECK(Values(got) == (std::vector<Cell>{0, 3, 1}));
       CHECK(Values(got, 1) == (std::vector<Cell>{{}, 30, 40}));
+      CHECK(Values(got, 2) == (std::vector<Cell>{{}, 10, 40}));
       auto destination = (std::filesystem::path(dir) / "rewrite.parquet").string();
       auto packed = StructPack({{"xs", xs}, {"n", xs.ListLength()}}).Alias("s");
       WriteParquet(scan.Select({packed}), destination, {.row_group_rows=2, .page_rows=1, .overwrite=true});

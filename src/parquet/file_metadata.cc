@@ -808,6 +808,7 @@ FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std:
       const auto& column = chunk.meta_data;
       int64_t offset = column.data_page_offset;
       if (column.__isset.dictionary_page_offset) offset = std::min(offset, column.dictionary_page_offset);
+      if (column.__isset.index_page_offset) offset = std::min(offset, column.index_page_offset);
       const auto codec = ReadCodec(column.codec);
       const bool supported =
           std::all_of(column.encodings.begin(), column.encodings.end(), [&](auto encoding) {

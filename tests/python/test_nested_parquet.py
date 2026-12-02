@@ -218,3 +218,76 @@ def test_nested_float_chunk_statistics(tmp_path, typ):
         if expected is not None:
             # hex() distinguishes the sign of zero at either end of a bound.
             assert (stats.min.hex(), stats.max.hex()) == (expected[0].hex(), expected[1].hex())
+
+
+@pytest.mark.parametrize("precision,coefficient", [
+    (9, 1 << 32), (9, 1 << 96), (18, -(1 << 64)), (19, 1 << 96), (38, -(10**38)),
+])
+def test_nested_decimal_precision_and_masks(tmp_path, precision, coefficient):
+    dtype = pa.decimal128(precision, 2)
+    data = b"".join(x.to_bytes(16, "little", signed=True) for x in (coefficient, coefficient, -123, 456))
+    amounts = pa.Array.from_buffers(dtype, 4, [pa.py_buffer(b"\x0d"), pa.py_buffer(data)])
+    lists = pa.ListArray.from_arrays(range(5), amounts)
+    records = pa.StructArray.from_arrays([lists], names=["amounts"], mask=pa.array([True, False, False, False]))
+    path = tmp_path / "amounts.parquet"
+    with qe.Runtime() as rt, qe.Session(rt) as session:
+        session.from_arrow(pa.table({"s": records})).sink_parquet(path, page_rows=1, row_group_rows=2)
+        assert pq.read_table(path)["s"].to_pylist() == [
+            None, {"amounts": [None]}, {"amounts": [Decimal("-1.23")]}, {"amounts": [Decimal("4.56")]},
+        ]
+        original = path.read_bytes()
+        with pytest.raises(ValueError, match="Parquet decimal value exceeds its precision"):
+            session.from_arrow(pa.table({"amounts": lists})).sink_parquet(path, overwrite=True)
+        assert path.read_bytes() == original
+
+
+def test_flat_fixed_decimal_precision(tmp_path):
+    dtype = pa.decimal128(38, 0)
+    raw = pa.py_buffer((10**38).to_bytes(16, "little", signed=True))
+    amount = pa.Array.from_buffers(dtype, 1, [None, raw])
+    with qe.Runtime() as rt, qe.Session(rt) as session:
+        with pytest.raises(ValueError, match="Parquet decimal value exceeds its precision"):
+            session.from_arrow(pa.table({"amount": amount})).sink_parquet(tmp_path / "invalid.parquet")
+
+
+def test_nested_leaf_statistics_match_flat_pages(tmp_path):
+    # Both files have the same leaf events per page. The repeated file groups
+    # each pair of events into a list, so its top-level row count is half as large.
+    cases = [
+        (pa.bool_(), False, True),
+        *[(typ, -42, 71) for typ in (pa.int8(), pa.int16(), pa.int32(), pa.int64())],
+        *[(typ, 42, 2**typ.bit_width - 1) for typ in (pa.uint8(), pa.uint16(), pa.uint32(), pa.uint64())],
+        (pa.float32(), -1.25, 4.5), (pa.float64(), -2.5, 9.25),
+        (pa.string(), "", "é"), (pa.large_string(), "a", "z"), (pa.binary(), b"", b"\xff"),
+        (pa.large_binary(), b"A", b"Z"), (pa.binary(), b"a", b"z" * 257),
+        (pa.date32(), -42, 100), (pa.date64(), -86400000, 172800000),
+        (pa.timestamp("us"), -2345, 3456),
+        *[(pa.decimal128(p, 2), Decimal("-12.34"), Decimal("56.78")) for p in (9, 18, 38)],
+    ]
+    arrays = [pa.array([hi, lo, None, None, lo, hi], typ) for typ, lo, hi in cases]
+    names = [f"f{i}" for i in range(len(cases))]
+    flat = pa.record_batch(arrays, names=names)
+    pairs = pa.ListArray.from_arrays([0, 2, 4, 6], pa.StructArray.from_arrays(arrays, names=names))
+    nested = pa.record_batch({"pairs": pairs})
+    a, b = tmp_path / "flat.parquet", tmp_path / "pairs.parquet"
+    with qe.Runtime() as rt, qe.Session(rt) as session:
+        session.from_arrow(flat).sink_parquet(a, row_group_rows=4, page_rows=2)
+        session.from_arrow(nested).sink_parquet(b, row_group_rows=2, page_rows=1)
+
+    left, right = pq.read_metadata(a), pq.read_metadata(b)
+    assert left.num_row_groups == right.num_row_groups == 2
+    for i in range(2):
+        for j in range(len(names)):
+            f, n = left.row_group(i).column(j), right.row_group(i).column(j)
+            assert f.has_column_index == n.has_column_index, cases[j]
+            assert f.has_offset_index and n.has_offset_index
+            assert f.statistics == n.statistics, cases[j]
+    with duckdb.connect(config={"threads": 1}) as db:
+        def bounds(path):
+            return db.execute("""
+                SELECT row_group_id, column_id, page_id, null_page, null_count,
+                       min_value, max_value, boundary_order
+                FROM parquet_page_index(?) ORDER BY row_group_id, column_id, page_id
+            """, [str(path)]).fetchall()
+
+        assert bounds(a) == bounds(b)

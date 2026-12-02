@@ -140,11 +140,15 @@ uint64_t CopyLevels(const uint8_t* validity, uint64_t index, uint64_t length,
   }
   return count;
 }
+void CheckDecimalPrecision(Int128 coefficient, Type type) {
+  if (!FitsDecimal(coefficient, type))
+    throw EngineError(ErrorCode::Invalid, "Parquet decimal value exceeds its precision");
+}
+
 struct PageCursor {
   std::span<const Slice> slices;
   std::size_t column, slice_index;
   uint64_t slice_offset, remaining;
-  Type type;
   template<class Word, bool Decimal> void Read(std::span<std::byte> output) {
     while (!output.empty()) {
       if (!remaining || slice_index == slices.size())
@@ -159,14 +163,12 @@ struct PageCursor {
       uint64_t count = 0;
       if constexpr (Decimal) {
         length = std::min(length, uint64_t(output.size() / sizeof(Word)));
-        bool invalid = false;
         auto pack = [&]<class Source>() {
           for (uint64_t i = 0; i < length; ++i) {
             if (!validity || bits::GetBit(validity, index + i)) {
               Source source;
               std::memcpy(&source, values + i * sizeof(Source), sizeof(Source));
               const Int128 value = source;
-              invalid |= !FitsDecimal(value, type);
               const auto word = static_cast<Word>(value);
               std::memcpy(output.data() + count * sizeof(Word), &word, sizeof(Word));
               ++count;
@@ -176,7 +178,6 @@ struct PageCursor {
         if (source_width == 4) pack.template operator()<int32_t>();
         else if (source_width == 8) pack.template operator()<int64_t>();
         else pack.template operator()<Int128>();
-        if (invalid) throw EngineError(ErrorCode::Invalid, "Parquet decimal value exceeds its precision");
       } else if constexpr (sizeof(Word) == 8) {
         const auto selected = SelectValuesNative(values, validity, index, length,
             output.data(), output.size() / sizeof(Word));
@@ -268,7 +269,7 @@ class ColumnEncoder {
     if (type.id() == TypeId::Decimal128) {
       if (type.precision() <= 9) return EncodeValues<uint32_t, true>(slices, rows, schema, options);
       if (type.precision() <= 18) return EncodeValues<uint64_t, true>(slices, rows, schema, options);
-      return EncodeValues<UInt128>(slices, rows, schema, options);
+      return EncodeValues<UInt128, true>(slices, rows, schema, options);
     }
     return type == Type::Date32 ? EncodeValues<uint32_t>(slices, rows, schema, options)
                                 : EncodeValues<uint64_t>(slices, rows, schema, options);
@@ -306,6 +307,10 @@ class ColumnEncoder {
       left -= n;
     }
     if (any) {
+      if constexpr (Decimal) {
+        CheckDecimalPrecision(low, field.type);
+        CheckDecimalPrecision(high, field.type);
+      }
       IntegerBound(lower_, low, sizeof(Word));
       IntegerBound(upper_, high, sizeof(Word));
     }
@@ -330,7 +335,7 @@ class ColumnEncoder {
           row += length; next_offset += length;
           if (next_offset == slice.count) { ++next_slice; next_offset = 0; }
         }
-        PageCursor cursor{slices, source_index_, slice_index_, slice_offset_, count, field.type};
+        PageCursor cursor{slices, source_index_, slice_index_, slice_offset_, count};
         auto read = +[](void* opaque, std::span<std::byte> output) {
           static_cast<PageCursor*>(opaque)->Read<Word, Decimal>(output);
         };
@@ -338,7 +343,7 @@ class ColumnEncoder {
           encoding = Delta;
         } else {
           // A rejected trial may have consumed a prefix; replay only for PLAIN.
-          cursor = {slices, source_index_, slice_index_, slice_offset_, count, field.type};
+          cursor = {slices, source_index_, slice_index_, slice_offset_, count};
           raw_.resize(valid_rows * sizeof(Word));
           cursor.Read<Word, Decimal>(raw_);
           input = raw_;
@@ -465,14 +470,17 @@ class ColumnEncoder {
       slice_offset_ += length;
       if (slice_offset_ == slice.count) { ++slice_index_; slice_offset_ = 0; }
     }
-    if (present) {
-      const auto ones = std::accumulate(raw_.begin(), raw_.end(), size_t{},
-          [](size_t total, std::byte b) { return total + std::popcount(uint8_t(b)); });
-      lower_.assign(1, ones == present);
-      upper_.assign(1, ones != 0);
-    }
+    UpdateBooleanBounds(present);
     raw_.resize((present + 7) / 8);
     return FinishPage(rows, count, present, Plain, raw_, options.compression, encoded_);
+  }
+
+  void UpdateBooleanBounds(size_t present) {
+    if (!present) return;
+    const auto ones = std::accumulate(raw_.begin(), raw_.end(), size_t{},
+        [](size_t total, std::byte b) { return total + std::popcount(uint8_t(b)); });
+    lower_.assign(1, ones == present);
+    upper_.assign(1, ones != 0);
   }
 
   template <class Float>
@@ -508,6 +516,8 @@ class ColumnEncoder {
     std::pmr::vector<uint8_t> defs(resource), reps(resource);
     std::pmr::vector<std::string_view> values(resource);
     const auto& type = leaf.type;
+    const int decimal_width = type.precision() <= 9 ? 4 : type.precision() <= 18 ? 8 : 16;
+    Int128 low = 0, high = 0;
     size_t present = 0;
     raw_.clear();
     auto emit = [&](int def, int rep, const Column* col, uint64_t row) {
@@ -519,9 +529,15 @@ class ColumnEncoder {
         if (!(present % 8)) raw_.push_back(std::byte{});
         if (CellAt(type, *col, row).number) raw_.back() |= std::byte(1u << (present % 8));
       } else if (type.id() == TypeId::Decimal128) {
-        const auto number = UInt128(CellAt(type, *col, row).number);
-        const int width = type.precision() <= 9 ? 4 : type.precision() <= 18 ? 8 : 16;
-        for (int j = 0; j < width; ++j) raw_.push_back(std::byte(number >> (8 * (width == 16 ? 15-j : j))));
+        const auto coefficient = CellAt(type, *col, row).number;
+        CheckDecimalPrecision(coefficient, type);
+        if (!present || coefficient < low) low = coefficient;
+        if (!present || coefficient > high) high = coefficient;
+        const auto number = static_cast<UInt128>(coefficient);
+        for (int j = 0; j < decimal_width; ++j) {
+          const int byte = decimal_width == 16 ? 15 - j : j;
+          raw_.push_back(std::byte(number >> (8 * byte)));
+        }
       } else if (type.has_byte_offsets()) values.push_back(*StringAt(*col, row));
       else {
         const auto width = ValueBitWidth(type) / 8;
@@ -540,8 +556,16 @@ class ColumnEncoder {
     const auto rep_bytes = levels_.size();
     EncodeLevels(levels_, defs, leaf.definition);
     auto encoding = Plain;
-    if (!values.empty()) encoding = EncodeDictionaryPage(type, values, options);
-    column_index_usable = false;
+    if (type == Type::Boolean) {
+      UpdateBooleanBounds(present);
+    } else if (type.id() == TypeId::Decimal128) {
+      if (present) {
+        IntegerBound(lower_, low, decimal_width);
+        IntegerBound(upper_, high, decimal_width);
+      }
+    } else {
+      encoding = EncodeDictionaryPage(type, values, options);
+    }
     if (defs.size() > static_cast<uint64_t>(INT64_MAX - level_count))
       throw EngineError(ErrorCode::ResourceLimit, "Parquet leaf count exceeds format limit");
     level_count += defs.size();
@@ -579,8 +603,16 @@ class ColumnEncoder {
         slice_offset_ = 0;
       }
     }
-    if (!field.type.is_floating() && !values.empty()) {
-      const auto type = field.type;
+    auto encoding = EncodeDictionaryPage(field.type, values, options);
+    return FinishPage(rows, count, valid_rows, encoding, raw_, options.compression, encoded_,
+                      field.type.is_floating() && encoding == Plain ? ValueBitWidth(field.type) / 8 : 0);
+  }
+
+  ValueEncoding EncodeDictionaryPage(Type type, std::span<const std::string_view> values,
+                                     const ParquetWriteOptions& options) {
+    if (type == Type::Float32) UpdateFloatBounds<float>(values);
+    else if (type == Type::Float64) UpdateFloatBounds<double>(values);
+    else if (!values.empty()) {
       auto less = [type](std::string_view a, std::string_view b) {
         return type.has_byte_offsets() ? a < b : IntegerValue(type, a) < IntegerValue(type, b);
       };
@@ -599,15 +631,6 @@ class ColumnEncoder {
         IntegerBound(upper_, IntegerValue(type, *hi), width);
       }
     }
-    auto encoding = EncodeDictionaryPage(field.type, values, options);
-    return FinishPage(rows, count, valid_rows, encoding, raw_, options.compression, encoded_,
-                      field.type.is_floating() && encoding == Plain ? ValueBitWidth(field.type) / 8 : 0);
-  }
-
-  ValueEncoding EncodeDictionaryPage(Type type, std::span<const std::string_view> values,
-                                     const ParquetWriteOptions& options) {
-    if (type == Type::Float32) UpdateFloatBounds<float>(values);
-    else if (type == Type::Float64) UpdateFloatBounds<double>(values);
     Bytes dictionary(raw_.get_allocator().resource());
     auto encoding = EncodePageValues(type, values, !column_rows_, dictionary_, dictionary, raw_,
                                      byte_array_data_bytes);
@@ -840,8 +863,8 @@ class Writer final : public QuerySink {
                                     {}, found->nan_count};
         summary.level_count = found->level_count;
         const auto type = layout_.leaves[next_write_].type;
-        if (type.is_floating() || (found->column_index_usable && (NeedsIntegerAnnotation(type) ||
-            type.is_binary() || type == Type::LargeUtf8() || type == Type::Date64() || type.id() == TypeId::Timestamp))) {
+        if (found->column_index_usable && (NeedsIntegerAnnotation(type) || type.is_floating() ||
+            type.is_binary() || type == Type::LargeUtf8() || type == Type::Date64() || type.id() == TypeId::Timestamp)) {
           for (const auto& page : found->pages) {
             auto lo = page.Lower(found->bounds), hi = page.Upper(found->bounds);
             if (page.all_null || (type.is_floating() && lo.empty())) continue;

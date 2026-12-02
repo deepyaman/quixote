@@ -25,7 +25,7 @@ Int128 IntegerValue(Type type, std::string_view value) {
     case TypeId::UInt8: return LoadInteger<uint8_t>(value);
     case TypeId::Int16: return LoadInteger<int16_t>(value);
     case TypeId::UInt16: return LoadInteger<uint16_t>(value);
-    case TypeId::Int32: return LoadInteger<int32_t>(value);
+    case TypeId::Date32: case TypeId::Int32: return LoadInteger<int32_t>(value);
     case TypeId::UInt32: return LoadInteger<uint32_t>(value);
     case TypeId::UInt64: return LoadInteger<uint64_t>(value);
     default: return LoadInteger<int64_t>(value);

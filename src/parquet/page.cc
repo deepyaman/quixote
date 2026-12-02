@@ -101,15 +101,25 @@ bool PageInput::Prepare(uint64_t skip_rows) {
   }
   if (data && !window_.size()) { Request(loc.size); return false; }
   if (!PreparePage(skip_rows)) return false;
-  if (page_bytes_ != remaining_ ||
-      (data ? page_.num_values != loc.rows || (page_.type != parquet_format::PageType::DATA_PAGE &&
-                                              page_.type != parquet_format::PageType::DATA_PAGE_V2)
-            : page_.type != parquet_format::PageType::DICTIONARY_PAGE))
-    Invalid("Parquet page disagrees with offset index");
+  if (data) {
+    if (page_bytes_ != remaining_ || page_.num_values != loc.rows ||
+        (page_.type != parquet_format::PageType::DATA_PAGE && page_.type != parquet_format::PageType::DATA_PAGE_V2))
+      Invalid("Parquet page disagrees with offset index");
+  } else if (page_.type != parquet_format::PageType::DICTIONARY_PAGE && page_.type != parquet_format::PageType::INDEX_PAGE) {
+    Invalid("unexpected Parquet page before indexed data");
+  }
   return true;
 }
 
-bool PageInput::PreparePage(uint64_t skip_rows) {
+bool PageInput::FinishChunk() {
+  while (remaining_) {
+    if (!PreparePage(0, true)) return false;
+    Take();
+  }
+  return true;
+}
+
+bool PageInput::PreparePage(uint64_t skip_rows, bool trailing) {
   if (pending()) throw EngineError(ErrorCode::Internal, "page input resumed before read completion");
   if (!header_bytes_) {
     if (!window_.size()) { Request(kLookahead); return false; }
@@ -165,6 +175,10 @@ bool PageInput::PreparePage(uint64_t skip_rows) {
       default: break;  // Unknown/index page bodies are skipped by the column cursor.
     }
   }
+  // The length was checked against the column range. No decoder uses the
+  // opaque index payload, even when it spans several read windows.
+  if (page_.type == parquet_format::PageType::INDEX_PAGE) return true;
+  if (trailing) Invalid("extra pages after declared Parquet leaf count");
   // Flat data pages carry their logical row count in the header. A payload
   // page entirely before the first surviving row needs no body read.
   if (skip_rows && page_.num_values > 0 && uint64_t(page_.num_values) <= skip_rows &&
@@ -186,7 +200,7 @@ bool PageInput::PreparePage(uint64_t skip_rows) {
 }
 
 Page PageInput::Take() {
-  if (!page_.skipped) {
+  if (!page_.skipped && page_.type != parquet_format::PageType::INDEX_PAGE) {
     page_.data = window_.Slice(header_bytes_, page_bytes_ - header_bytes_);
     page_.backing_bytes = backing_bytes_;
   }

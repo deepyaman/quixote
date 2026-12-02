@@ -60,6 +60,8 @@ class PageInput {
   }
   bool Prepare(uint64_t skip_rows = 0);
   Page Take();
+  // A sequential chunk can contain index pages after its final leaf value.
+  bool FinishChunk();
   int64_t page_offset() const { return offset_; }
   void EnableReadAhead() noexcept {
 #if defined(__APPLE__)
@@ -74,7 +76,7 @@ class PageInput {
   void AdvanceRead(std::size_t bytes);
   void CompleteRead();
  private:
-  bool PreparePage(uint64_t skip_rows);
+  bool PreparePage(uint64_t skip_rows, bool trailing = false);
   void Request(std::size_t bytes);
   std::shared_ptr<QueryBudget> budget_;
   int64_t offset_, remaining_;

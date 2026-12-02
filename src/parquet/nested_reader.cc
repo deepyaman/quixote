@@ -196,19 +196,24 @@ bool NestedReader::Prepare(PageInput& input, size_t& quantum) {
   if (!assembly_) return true;
   auto& a = *assembly_;
   if (!a.reader) a.Begin(input);
-  if (!a.reader->Prepare(input, quantum)) {
-    a.computing = a.reader->decoding();
-    return false;
+  const auto expected = a.ranges[a.leaf].values;
+  if (a.events < expected) {
+    if (!a.reader->Prepare(input, quantum)) {
+      a.computing = a.reader->decoding();
+      return false;
+    }
+    const auto n = a.reader->BatchSize();
+    const auto first = a.levels->definitions.size() - a.reader->PageRowsLeft();
+    auto values = a.reader->Read(n, a.scratch);
+    for (size_t i = 0; i < n; ++i)
+      a.Append(a.levels->definitions[first+i], a.levels->repetitions[first+i], i);
+    a.SavePage(std::move(values), n);
   }
-  const auto n = a.reader->BatchSize();
-  const auto first = a.levels->definitions.size() - a.reader->PageRowsLeft();
-  auto values = a.reader->Read(n, a.scratch);
-  for (size_t i = 0; i < n; ++i)
-    a.Append(a.levels->definitions[first+i], a.levels->repetitions[first+i], i);
-  a.SavePage(std::move(values), n);
-  if (a.events == a.ranges[a.leaf].values) {
-    if (input.page_offset() != a.ranges[a.leaf].offset + a.ranges[a.leaf].length)
-      Invalid("extra pages after declared Parquet leaf count");
+  if (a.events == expected) {
+    if (!input.FinishChunk()) {
+      a.computing = false;
+      return false;
+    }
     a.FinishLeaf();
   }
   if (a.leaf < a.leaves.size()) { a.computing = true; return false; }
