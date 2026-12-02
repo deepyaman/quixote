@@ -323,6 +323,17 @@ void Bind(nb::module_& module) {
     .def("day", &Expr::Day)
     .def("date_add_days", [](const Expr& self, nb::handle days) { return self.DateAddDays(Expression(days)); }, "days"_a)
     .def("date_diff_days", [](const Expr& self, nb::handle start) { return self.DateDiffDays(Expression(start)); }, "start"_a)
+    .def("struct_field", &Expr::StructField, "name"_a)
+    .def("list_length", &Expr::ListLength)
+    .def("list_element", [](const Expr& self, nb::handle i) {
+      if (!PyLong_Check(i.ptr()) || PyBool_Check(i.ptr())) throw nb::type_error("list index must be an integer");
+      auto index = PyLong_AsLongLong(i.ptr());
+      if (PyErr_Occurred()) throw nb::python_error();
+      return self.ListElement(index);
+    }, "index"_a)
+    .def("list_contains", [](const Expr& self, nb::handle v) {
+      return v.is_none() ? self.ListContains(std::nullopt) : self.ListContains(Expression(v));
+    }, nb::arg("value").none())
     .def("length", &Expr::Length)
     .def("byte_length", &Expr::ByteLength)
     .def("lower", &Expr::Lower)
@@ -413,6 +424,11 @@ void Bind(nb::module_& module) {
     for (auto arg : args) expressions.push_back(Expression(arg));
     return Coalesce(std::move(expressions));
   }, "Return the first non-null value from two or more arguments of identical type.");
+  module.def("struct_", [](nb::kwargs fields) {
+    std::vector<std::pair<std::string, Expr>> values;
+    for (auto [name, value] : fields) values.emplace_back(nb::cast<std::string>(name), Expression(value));
+    return StructPack(std::move(values));
+  });
   module.def("null_if", [](nb::handle a, nb::handle b) {
     return NullIf(Expression(a), Expression(b));
   }, "a"_a, "b"_a);

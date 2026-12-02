@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "kernels_visit.h"
+#include "nested.h"
 
 namespace quixote::detail {
 // Raw views borrow the invocation's input or scratch. Integer loads use memcpy
 // because foreign Arrow buffers need not be aligned. Booleans in scratch use
 // int64 lanes; packing is confined to materialized Arrow output.
-Vector ColumnVector(Type type, const Column& column, uint64_t begin) {
+Vector ColumnVector(const Type& type, const Column& column, uint64_t begin) {
   Vector::Kind kind;
+  if (type.is_nested()) return {.validity = reinterpret_cast<const uint8_t*>(column.validity.data()),
+      .offset = column.offset + begin, .nested_column = &column};
   switch (type.id()) {
     case TypeId::kLargeBinary: case TypeId::kLargeUtf8:
     case TypeId::Binary: case TypeId::Utf8: kind = Vector::Scalar; break;
@@ -58,6 +61,9 @@ Vector Evaluate(KernelScratch& scratch, const BoundExpr& expr, std::span<const C
   if (expr.op == Op::Column) return ColumnVector(expr.type, batch[expr.column], begin);
   const auto slot = scratch.next++;
   if (slot == scratch.slots.size()) scratch.slots.emplace_back(scratch.slots.get_allocator().resource());
+  if (expr.op >= Op::StructPack || expr.type.is_nested() ||
+      ((expr.op == Op::Equal || expr.op == Op::NotEqual) && expr.left->type.is_nested()))
+    return EvaluateNested(scratch, slot, expr, batch, begin, count, selection);
   const auto left = Evaluate(scratch, *expr.left, batch, begin, count, selection, narrow_decimals);
   if (expr.op == Op::Cast && expr.left->type.has_byte_offsets() && expr.type.has_byte_offsets()) {
     if (expr.type.offset_width() == 8) return left;

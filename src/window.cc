@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "window.h"
+#include "nested.h"
 
 #include "kernels_ext.h"
 #include "vendor/arrow/bit_util.h"
@@ -25,11 +26,13 @@ struct Cell {
   Int128 value = 0;
   std::string_view text{};
   bool valid = true;
+  NestedRow nested;
 };
 
 Cell Read(Type type, const Column& col, size_t row) {
   const auto v = ColumnVector(type, col);
   if (v.validity && !bits::GetBit(v.validity, v.offset + row)) return {.valid = false};
+  if (type.is_nested()) return {.nested = {&col, row}};
   if (type.has_byte_offsets()) return {.text = *StringAt(col, row)};
   return {ReadLane(v, row)};
 }
@@ -42,6 +45,9 @@ int Compare(Type type, Cell a, Cell b) {
 }
 
 Column Pack(const std::shared_ptr<QueryBudget>& budget, Type type, std::span<const Cell> cells) {
+  if (type.is_nested()) return PackCells(budget, type, cells.size(), [&](size_t i) {
+    return CellValue{.valid = cells[i].valid, .nested = cells[i].nested};
+  });
   if (type.has_byte_offsets())
     return MakeStrings(budget, cells.size(), type.offset_width(), [&](size_t i) -> StringValue {
       return cells[i].valid ? StringValue(cells[i].text) : std::nullopt;

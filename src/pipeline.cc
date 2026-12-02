@@ -77,7 +77,7 @@ namespace {
 uint64_t ScratchSlots(const BoundExpr& expr, uint64_t cap) {
   if (expr.op == Op::Literal || expr.op == Op::Column || !cap) return 0;
   // Transformed text can fill the budget even for a single row.
-  if (OwnsStringBytes(expr.op)) return cap;
+  if (OwnsStringBytes(expr.op) || expr.type.is_nested() || expr.op >= Op::StructPack) return cap;
   WorkingBound count(cap);
   count.Add(1);
   if (expr.left) count.Add(ScratchSlots(*expr.left, cap - count.bytes()));
@@ -90,7 +90,7 @@ uint64_t ReductionWorkingBytes(const BoundPlan& plan, uint64_t scan_bytes,
                               std::size_t contexts, uint64_t limit) {
   // The winning string and its output buffer can each span the query budget.
   for (const auto& value : plan.values)
-    if (value->type.has_byte_offsets()) return limit;
+    if (value->type.has_byte_offsets() || value->type.is_nested()) return limit;
   WorkingBound total(limit);
   total.Add(scan_bytes);
   if (total.bytes() == limit) return limit;
@@ -478,7 +478,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       moment_bytes_per_group_ = sizeof(Moments) * std::ranges::count_if(plan_->values, [](const auto& e) { return IsVariance(e->op); });
       has_variable_groups_ = std::ranges::any_of(plan_->keys, [](const auto& expr) {
         return InternedGroupKey(expr->type);
-      }) || std::ranges::any_of(plan_->values, [](const auto& expr) { return expr->type.has_byte_offsets(); });
+      }) || std::ranges::any_of(plan_->values, [](const auto& expr) { return expr->type.has_byte_offsets() || expr->type.is_nested(); });
       // Preserve frame order for floating-point partials and leave room
       // for every concurrent frame, partition copy and writer buffer.
       const auto per_context = budget_->state()->limit / contexts;
@@ -1812,7 +1812,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       // Final columns and their published descriptors overlap. Once all
       // partials are merged, their scratch and accumulators can be released.
       locals_.clear();
-      auto batch = Reduce(budget_, resource_.get(), *plan_, merged, decimals, aggregate_storage);
+      auto batch = Reduce(budget_, *plan_, merged, decimals, aggregate_storage);
       output_->CountOutput(batch.num_rows());
       if (collect_) collected_.push_back(std::move(batch));
       else output_->batch.emplace(std::move(batch));

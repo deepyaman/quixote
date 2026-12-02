@@ -64,6 +64,11 @@ class QUIXOTE_EXPORT Expr {
   Expr Day() const;
   Expr DateAddDays(Expr days) const;
   Expr DateDiffDays(Expr start) const;
+  Expr StructField(std::string name) const;
+  Expr ListLength() const;
+  Expr ListElement(int64_t index) const;
+  Expr ListContains(Expr needle) const;
+  Expr ListContains(std::nullopt_t) const;
   Expr Length() const;
   Expr ByteLength() const;
   Expr Lower() const;
@@ -97,6 +102,7 @@ class QUIXOTE_EXPORT Expr {
   explicit Expr(std::shared_ptr<const detail::ExprNode> node);
   std::shared_ptr<const detail::ExprNode> node_;
 };
+QUIXOTE_EXPORT Expr StructPack(std::vector<std::pair<std::string, Expr>> fields);
 QUIXOTE_EXPORT Expr Col(std::string name);
 QUIXOTE_EXPORT Expr Lit(int64_t value);
 QUIXOTE_EXPORT Expr Lit(double value);

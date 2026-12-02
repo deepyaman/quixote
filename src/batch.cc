@@ -8,10 +8,69 @@
 #include <limits>
 #include <optional>
 #include <utility>
+#include <unordered_set>
 
 #include "quixote/error.h"
 
 namespace quixote {
+Type::Type(TypeId id, std::vector<Field> fields) : id_(id), depth_(1) {
+  if (fields.empty()) throw EngineError(ErrorCode::Invalid, "nested type requires fields");
+  std::unordered_set<std::string_view> names;
+  for (const auto& f : fields) {
+    if (f.name.empty() || f.name.find(char(0)) != std::string::npos || !names.insert(f.name).second)
+      throw EngineError(ErrorCode::Invalid, "empty, duplicate or invalid nested field name");
+    if (f.type.depth_ >= 32) throw EngineError(ErrorCode::Invalid, "nested type depth exceeds 32");
+    depth_ = std::max(depth_, static_cast<uint8_t>(1 + f.type.depth_));
+  }
+  fields_ = std::make_shared<const std::vector<Field>>(std::move(fields));
+}
+Type Type::Struct(std::vector<Field> fields) { return Type(TypeId::kStruct, std::move(fields)); }
+Type Type::List(Field item) { return Type(TypeId::kList, {std::move(item)}); }
+Type Type::List(Type item) { return List(Field{"item", std::move(item)}); }
+Type Type::LargeList(Field item) { return Type(TypeId::kLargeList, {std::move(item)}); }
+Type Type::LargeList(Type item) { return LargeList(Field{"item", std::move(item)}); }
+std::span<const Field> Type::fields() const {
+  return fields_ ? std::span<const Field>(**fields_) : std::span<const Field>{};
+}
+const Field& Type::value_field() const {
+  if (!is_list()) throw EngineError(ErrorCode::Type, "value_field requires a list");
+  return (*fields_)->front();
+}
+std::string Type::ToString() const {
+  switch (id()) {
+    case TypeId::kStruct: case TypeId::kList: case TypeId::kLargeList: {
+      std::string name = is_list() ? (id() == TypeId::kList ? "list<" : "large_list<") : "struct<";
+      for (const auto& f : fields()) {
+        if (name.back() != '<') name += ", ";
+        name += f.name + ": " + f.type.ToString();
+      }
+      return name + ">";
+    }
+    case TypeId::Timestamp: return *this == Type::TimestampUtc() ? "timestamp(us, UTC)" : "timestamp(us)";
+    case TypeId::kDate64: return "date64";
+    case TypeId::kLargeUtf8: return "large_utf8";
+    case TypeId::kLargeBinary: return "large_binary";
+    case TypeId::Binary: return "binary";
+    case TypeId::Int8: return "int8";
+    case TypeId::Int16: return "int16";
+    case TypeId::UInt8: return "uint8";
+    case TypeId::UInt16: return "uint16";
+    case TypeId::UInt32: return "uint32";
+    case TypeId::UInt64: return "uint64";
+    case TypeId::Int32: return "int32";
+    case TypeId::Float32: return "float32";
+    case TypeId::Float64: return "float64";
+    case TypeId::Utf8: return "utf8";
+    case TypeId::Int64: return "int64";
+    case TypeId::Boolean: return "boolean";
+    case TypeId::Date32: return "date32";
+    case TypeId::Decimal128:
+      return "decimal128(" + std::to_string(precision()) + ", " +
+             std::to_string(scale()) + ")";
+  }
+  throw EngineError(ErrorCode::Internal, "invalid type descriptor");
+}
+
 Type Type::Decimal128(int precision, int scale) {
   if (precision < 1 || precision > 38 || scale < 0 || scale > precision)
     throw EngineError(ErrorCode::Invalid, "decimal requires 1 <= precision <= 38 and 0 <= scale <= precision");
@@ -52,16 +111,52 @@ uint64_t MetadataBytes(const Metadata& metadata) {
   return size;
 }
 
-uint64_t SchemaBytes(const Schema& schema) {
-  auto size = CheckedSize(schema.fields.size(), sizeof(Field));
-  size = Add(size, MetadataBytes(schema.metadata));
-  for (const auto& field : schema.fields) {
+uint64_t FieldBytes(std::span<const Field> fields) {
+  auto size = CheckedSize(fields.size(), sizeof(Field));
+  for (const auto& field : fields) {
     size = Add(Add(size, field.name.size()), MetadataBytes(field.metadata));
+    if (field.type.is_nested()) size = Add(size, FieldBytes(field.type.fields()));
   }
   return size;
 }
 
-void ValidateColumn(const Field& field, uint64_t rows, const Column& column, bool sink) {
+uint64_t SchemaBytes(const Schema& schema) {
+  return Add(FieldBytes(schema.fields), MetadataBytes(schema.metadata));
+}
+
+bool HasRequiredBitmap(const Field& f, const Column& c) {
+  if (!f.nullable && c.validity.size()) return true;
+  if (c.children)
+    for (size_t i = 0; i < f.type.fields().size(); ++i)
+      if (HasRequiredBitmap(f.type.fields()[i], c.children->columns[i])) return true;
+  return false;
+}
+
+// Validate required fields only on ranges visible through every ancestor.
+void ValidateRequired(const Field& f, const Column& c, uint64_t first, uint64_t count) {
+  if (!count || !HasRequiredBitmap(f, c)) return;
+  const auto start = c.offset + first, end = start + count;
+  auto children = [&](uint64_t begin, uint64_t stop) {
+    if (!c.children || begin == stop) return;
+    if (f.type.is_list()) {
+      const auto lo = StringOffset(c, begin), hi = StringOffset(c, stop);
+      ValidateRequired(f.type.value_field(), c.children->columns.front(), lo, hi-lo);
+    } else {
+      for (size_t i = 0; i < f.type.fields().size(); ++i)
+        ValidateRequired(f.type.fields()[i], c.children->columns[i], begin, stop-begin);
+    }
+  };
+  uint64_t begin = start;
+  if (c.validity.size()) for (auto row = start; row < end; ++row) {
+    if ((uint8_t(c.validity.data()[row/8]) & (1u << (row%8))) != 0) continue;
+    if (!f.nullable) throw EngineError(ErrorCode::Invalid, "non-nullable field contains nulls");
+    children(begin, row);
+    begin = row + 1;
+  }
+  children(begin, end);
+}
+
+void ValidateColumn(const Field& field, uint64_t rows, const Column& column, bool sink, bool check_nulls = true) {
   if (column.value_width && (!sink || field.type.id() != TypeId::Decimal128 ||
       field.type.precision() > 18 || (column.value_width != 4 && column.value_width != 8)))
     throw EngineError(ErrorCode::Internal, "private decimal storage cannot be published");
@@ -72,6 +167,31 @@ void ValidateColumn(const Field& field, uint64_t rows, const Column& column, boo
   auto bitmap_size = end / 8 + (end % 8 != 0);
   std::size_t bytes;
   switch (field.type.id()) {
+    case TypeId::kStruct: case TypeId::kList: case TypeId::kLargeList: {
+      bytes = 0;
+      if (!column.children || column.children->columns.size() != field.type.fields().size())
+        throw EngineError(ErrorCode::Invalid, "nested child count differs from schema");
+      if (!field.type.is_list()) {
+        if (end > column.children->length)
+          throw EngineError(ErrorCode::Invalid, "struct child is shorter than parent");
+      } else if (rows || column.offsets.size()) {
+        if (column.offset_width != field.type.offset_width() ||
+            column.offsets.size() < CheckedSize(Add(end, 1), column.offset_width))
+          throw EngineError(ErrorCode::Invalid, "truncated list offsets");
+        auto previous = StringOffset(column, column.offset);
+        if (previous < 0) throw EngineError(ErrorCode::Invalid, "negative list offset");
+        for (auto i = column.offset; i < end; ++i) {
+          auto next = StringOffset(column, i+1);
+          if (next < previous) throw EngineError(ErrorCode::Invalid, "descending list offsets");
+          previous = next;
+        }
+        if (uint64_t(previous) > column.children->length)
+          throw EngineError(ErrorCode::Invalid, "list offset exceeds child length");
+      }
+      for (size_t i = 0; i < field.type.fields().size(); ++i)
+        ValidateColumn(field.type.fields()[i], column.children->length, column.children->columns[i], sink, false);
+      break;
+    }
     case TypeId::UInt64:
     case TypeId::Float64:
     case TypeId::kDate64:
@@ -111,14 +231,7 @@ void ValidateColumn(const Field& field, uint64_t rows, const Column& column, boo
       (column.validity.size() != 0 && column.validity.size() < bitmap_size)) {
     throw EngineError(ErrorCode::Invalid, "column buffers are shorter than their row range");
   }
-  if (!field.nullable && column.validity.size() != 0) {
-    for (uint64_t row = column.offset; row < end; ++row) {
-      auto byte = std::to_integer<unsigned>(column.validity.data()[row / 8]);
-      if ((byte & (1U << (row % 8))) == 0) {
-        throw EngineError(ErrorCode::Invalid, "non-nullable field contains nulls");
-      }
-    }
-  }
+  if (check_nulls) ValidateRequired(field, column, 0, rows);
 }
 }  // namespace
 
@@ -195,6 +308,17 @@ Batch MakeBatchImpl(const std::shared_ptr<QueryBudget>& budget, const Schema& sc
   return BatchAccess::Make(std::make_shared<BatchData>(budget, schema, rows, columns));
 }
 }
+Batch BuildBatch(const std::shared_ptr<QueryBudget>& budget, const Schema& schema, uint64_t rows,
+                 const std::function<Column(size_t)>& make_column) {
+  auto data = std::make_shared<BatchData>(budget, schema, rows, std::span<const Column>{});
+  data->columns.reserve(schema.fields.size());
+  for (size_t i = 0; i < schema.fields.size(); ++i) {
+    auto column = make_column(i);
+    ValidateColumn(schema.fields[i], rows, column, false);
+    data->columns.push_back(std::move(column));
+  }
+  return BatchAccess::Make(std::move(data));
+}
 Batch MakeBatch(const std::shared_ptr<QueryBudget>& budget, const Schema& schema,
                 uint64_t rows, std::span<const Column> columns) {
   return MakeBatchImpl(budget, schema, rows, columns, false);
@@ -205,6 +329,10 @@ Batch MakeSinkBatch(const std::shared_ptr<QueryBudget>& budget, const Schema& sc
 }
 
 std::span<const Column> Columns(const Batch& batch) { return BatchAccess::Get(batch).columns; }
+bool Column::ChargedTo(const QueryBudget& budget) const {
+  return values.ChargedTo(budget) && validity.ChargedTo(budget) && offsets.ChargedTo(budget) &&
+         (!children || std::ranges::all_of(children->columns, [&](const Column& c) { return c.ChargedTo(budget); }));
+}
 void RequireCanonicalBatch(const Batch& batch) {
   for (const auto& column : Columns(batch))
     if (column.value_width)
@@ -219,12 +347,14 @@ TableInputLease::TableInputLease(std::shared_ptr<MemoryLedger> ledger, Table inp
   owners.reserve(CheckedSize(table_.schema().fields.size(), 2));
   for (const auto& batch : table_.batches()) {
     owners.clear();
-    for (const auto& column : Columns(batch)) {
+    auto visit = [&](auto& self, const Column& column) -> void {
       for (const auto* buffer : {&column.values, &column.validity, &column.offsets}) {
         const auto owner = buffer->ForeignOwner(ledger_.get());
         if (owner.first) owners.push_back(owner);
       }
-    }
+      if (column.children) for (const auto& c : column.children->columns) self(self, c);
+    };
+    for (const auto& col : Columns(batch)) visit(visit, col);
     std::sort(owners.begin(), owners.end(), [](const auto& a, const auto& b) {
       return std::less<const void*>{}(a.first, b.first);
     });
@@ -248,24 +378,34 @@ Batch ImportBatch(const std::shared_ptr<QueryBudget>& budget, BudgetResource* sc
                   const Batch& input) {
   RequireCanonicalBatch(input);
   std::pmr::unordered_map<const void*, Buffer> owners(scratch);
-  std::pmr::vector<Column> columns(scratch);
-  columns.reserve(Columns(input).size());
-  for (const auto& column : Columns(input)) {
-    columns.push_back({column.values.ImportInto(budget->state()->ledger, owners),
+
+  auto import = [&](auto& self, const Column& column) -> Column {
+    Column result{column.values.ImportInto(budget->state()->ledger, owners),
                        column.validity.ImportInto(budget->state()->ledger, owners), column.offset, 0,
-                       column.offsets.ImportInto(budget->state()->ledger, owners), column.offset_width});
-  }
-  return MakeBatch(budget, input.schema(), input.num_rows(), columns);
+                       column.offsets.ImportInto(budget->state()->ledger, owners), column.offset_width};
+    if (column.children) {
+      auto children = NestedColumns::Make(budget, column.children->length);
+      for (const auto& c : column.children->columns) children->columns.push_back(self(self, c));
+      result.children = std::move(children);
+    }
+    return result;
+  };
+  return BuildBatch(budget, input.schema(), input.num_rows(), [&](size_t i) { return import(import, Columns(input)[i]); });
 }
 
 void ExportBatch(const Batch& batch) {
   RequireCanonicalBatch(batch);
   const auto& data = BatchAccess::Get(batch);
-  for (const auto& column : data.columns) {
+  auto visit = [&](auto& self, const Column& column) -> void {
     column.values.Export();
     column.validity.Export();
     column.offsets.Export();
-  }
+    if (column.children) {
+      for (const auto& c : column.children->columns) self(self, c);
+      column.children->resource->Export();
+    }
+  };
+  for (const auto& col : data.columns) visit(visit, col);
   data.resource->Export();
 }
 

@@ -4,6 +4,19 @@ Updated 2026-12-02. Development uses feature branches and PRs against `main`.
 Frozen source/binary manifests identify tested revisions. The
 [development goal](development-goal.md) remains active as `quixote#hmn6`.
 
+## Nested Arrow columns
+
+Queries accept Struct, List and LargeList columns through Arrow C Data and
+C Stream. A parent null masks child values during field access and comparison.
+Sort, joins, grouping and windows preserve nested payloads. Nested Parquet
+columns require a separate implementation of repetition and definition levels.
+
+On Linux, 45 native tests, 1,853 Python tests and seven GCC ASan/UBSan
+targets passed. Tests forced Grace spill for all six keyed join types and
+checked cleanup after cancellation. All 16 relocated SDK consumer checks
+passed. The installed wheel matched all 110 DuckDB 2.0.1 TPC-H results
+at each of SF 0.01 and 0.1.
+
 ## SF 100 supplier waits, customer ranking and join probes
 
 Against the recorded eight-thread DuckDB 2.0.1 medians, Quixote won all 132

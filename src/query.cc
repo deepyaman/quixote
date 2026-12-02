@@ -133,6 +133,8 @@ Query detail::QueryAccess::SetOperation(const Query& left, const Query& other, S
     throw EngineError(ErrorCode::Invalid, "set operation inputs must have the same column count");
   for (size_t i = 0; i < fields.size(); ++i) {
     auto& field = schema.fields[i];
+    if (kind != SetKind::UnionAll && field.type.is_nested())
+      throw EngineError(ErrorCode::Type, "nested set comparison keys are unsupported");
     if (field.type != fields[i].type)
       throw EngineError(ErrorCode::Invalid, "set operation column type mismatch at " + field.name);
     field.nullable |= fields[i].nullable;

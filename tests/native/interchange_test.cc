@@ -532,8 +532,93 @@ void SortReleasesForeignInputOutsidePublication() {
   }
 }
 
+void ReplayEmptyListStream() {
+  // Both the list offsets and the child's values may be absent in an empty batch.
+  const int64_t value = 42;
+  const int64_t ends[] = {0, 1};
+  const void* buffers[] = {nullptr, nullptr};
+  const void* list_data[] = {nullptr, ends};
+  const void* item_data[] = {nullptr, &value};
+  auto release_schema = [](ArrowSchema* s) { s->release = nullptr; };
+  auto release_array = [](ArrowArray* a) { a->release = nullptr; };
+  ArrowSchema item{"l", "item", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, release_schema};
+  ArrowSchema* fields[] = {&item};
+  ArrowSchema list{"+L", "xs", nullptr, 0, 1, fields, nullptr, release_schema};
+  ArrowArray child{0, 0, 0, 2, 0, buffers, nullptr, nullptr, release_array};
+  ArrowArray* children[] = {&child};
+  ArrowArray empty{0, 0, 0, 2, 1, buffers, children, nullptr, release_array};
+  ArrowArray other_child{1, 0, 0, 2, 0, item_data, nullptr, nullptr, release_array};
+  ArrowArray* other_children[] = {&other_child};
+  ArrowArray one{1, 0, 0, 2, 1, list_data, other_children, nullptr, release_array};
+  struct Producer { ArrowSchema schema; ArrowArray batches[2]; size_t pulls; };
+  Producer producer{list, {empty, one}, 0};
+  ArrowArrayStream stream{
+      [](ArrowArrayStream* s, ArrowSchema* out) {
+        *out = static_cast<Producer*>(s->private_data)->schema;
+        return 0;
+      },
+      [](ArrowArrayStream* s, ArrowArray* out) {
+        auto& p = *static_cast<Producer*>(s->private_data);
+        *out = p.pulls < 2 ? p.batches[p.pulls] : ArrowArray{};
+        ++p.pulls;
+        return 0;
+      }, nullptr, [](ArrowArrayStream* s) { s->release = nullptr; }, &producer};
+  auto rt = Runtime::Make({1, 1, 2 << 20});
+  Session session(rt, 1 << 20);
+  auto q = session.FromSource(ImportStream(&stream));
+  auto replay = q.UnionAll(q).Select({Col("xs").ListElement(0)});
+  CHECK(replay.schema().fields[0].type == Type::Int64 && producer.pulls == 0);
+  CHECK(Values(replay.Collect()) == (std::vector<Cell>{42, 42}));
+  CHECK(producer.pulls == 3);
+}
+
+void NestedListSlices() {
+  const int64_t values[] = {99, 10, 20, 30};
+  int32_t offsets[] = {0, 1, 2, 3};
+  const void* items[] = {nullptr, values};
+  const void* lists[] = {nullptr, offsets};
+  auto release_schema = [](ArrowSchema* s) { s->release = nullptr; };
+  auto release_array = [](ArrowArray* a) { a->release = nullptr; };
+  ArrowSchema item{"l", "item", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr, release_schema};
+  ArrowArray child{3, 0, 1, 2, 0, items, nullptr, nullptr, release_array};
+  ArrowSchema* fields[] = {&item};
+  ArrowArray* children[] = {&child};
+  ArrowSchema schema{"+l", "xs", nullptr, 0, 1, fields, nullptr, release_schema};
+  ArrowArray array{2, 0, 1, 2, 1, lists, children, nullptr, release_array};
+  for (int scenario = 0; scenario < 4; ++scenario) {
+    offsets[1] = scenario == 0 ? -1 : 1;
+    offsets[2] = scenario == 1 ? 0 : 2;
+    offsets[3] = scenario == 2 ? 4 : 3;
+    array.n_children = scenario == 3 ? 0 : 1;
+    bool rejected = false;
+    try { (void)ImportArray(&schema, &array); }
+    catch (const EngineError& e) { rejected = e.code() == ErrorCode::Invalid; }
+    CHECK(rejected && array.release && schema.release);
+  }
+  array.n_children = 1;
+  auto batch = ImportArray(&schema, &array);
+  ArrowSchema out_schema{}; ArrowArray out{};
+  ExportArray(batch, &out_schema, &out);
+  const auto& xs = *out.children[0];
+  CHECK(xs.offset == 1 && xs.buffers[1] == offsets);
+  CHECK(xs.children[0]->offset == 1 && xs.children[0]->buffers[1] == values);
+  {
+    auto rt = Runtime::Make({1, 1, 2 << 20});
+    Session session(rt, 1 << 20);
+    auto q = session.FromTable(Table::FromBatches(batch.schema(), {batch}));
+    auto packed = StructPack({{"items", Col("xs")}, {"last", Col("xs").ListElement(-1)}});
+    auto output = q.Select({packed.Alias("s")}).Filter(Col("s").StructField("items").ListContains(Lit(int64_t{30})))
+        .Select({Col("s").StructField("last"), Col("s").StructField("items").ListLength()}).Collect();
+    CHECK(Values(output, 0) == (std::vector<Cell>{30}));
+    CHECK(Values(output, 1) == (std::vector<Cell>{1}));
+    CHECK(rt->stats().working_live_bytes == 0 && rt->stats().active_reserved_bytes == 0);
+  }
+  out_schema.release(&out_schema);
+  out.release(&out);
+}
+
 int main() {
-  try { ImportAndExport(); TimestampArrays(); DateArrays(); StringSlices<int32_t>(false); StringSlices<int32_t>(true); StringSlices<int64_t>(false); StringSlices<int64_t>(true); RejectedOwnership(); Streams(); ReplayEmptyLargeStream(); PrimitiveAndEmpty();
+  try { ReplayEmptyListStream(); NestedListSlices(); ImportAndExport(); TimestampArrays(); DateArrays(); StringSlices<int32_t>(false); StringSlices<int32_t>(true); StringSlices<int64_t>(false); StringSlices<int64_t>(true); RejectedOwnership(); Streams(); ReplayEmptyLargeStream(); PrimitiveAndEmpty();
         AliasesAndChildMove(); MetadataAndNames(); FailedStreamImportAndClose(); AllocationRollback(); ErrorMapping();
         CancelDuringForeignCall(); ThrowingReleaseIsContained(); PrivateSinkStorageDoesNotExport();
         SortReleasesForeignInputOutsidePublication(); }

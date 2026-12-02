@@ -71,3 +71,14 @@ def inspect_query(input: object, output: Path) -> None:
             assert_type(runtime.stats()["spilled_bytes"], int)
             assert_type(runtime.stats()["peak_spilled_bytes"], int)
             assert_type(runtime.stats()["total_spilled_bytes"], int)
+
+
+def nested_schema_and_expr() -> None:
+    xs = qe.Type.list_(qe.Field("item", qe.Type.int64))
+    record = qe.Type.struct([qe.Field("xs", xs)])
+    items: qe.Type = record.fields[0].type.value_type
+    field: qe.Field = qe.Type.large_list(items).value_field
+    value = qe.struct_(values=qe.col(field.name)).struct_field("values")
+    assert_type(value.list_element(-1), qe.Expr)
+    assert_type(value.list_length(), qe.Expr)
+    assert_type(value.list_contains(2), qe.Expr)

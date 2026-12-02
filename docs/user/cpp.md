@@ -113,3 +113,12 @@ to read the preceding Int64 sale, with zero for the first sale in each region.
 ## Disk spilling
 
 Set `RuntimeOptions::spill_directory` to a writable directory to let sorts and grouped aggregates write temporary runs. Set `max_spill_bytes` to limit their combined live size across queries.
+
+## Nested Arrow columns
+
+`Type::Struct({{"id", Type::Int64}, {"items", Type::List(Type::Utf8)}})`
+describes a record containing a list. Use `Type::LargeList` for 64-bit offsets.
+Pass a `Field` to either list constructor to preserve the item name, nullability
+and metadata. Use `StructField`, `ListLength`, `ListElement` and `ListContains`
+on expressions. `StructPack({{"id", Col("id")}, {"items", Col("items")}})`
+constructs a non-null struct in the given order.

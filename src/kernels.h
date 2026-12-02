@@ -42,6 +42,7 @@ struct AggregateStorage {
   std::pmr::vector<Moments> moments;
 };
 
+struct NestedScratch;
 struct KernelScratch {
   explicit KernelScratch(std::pmr::memory_resource* resource) : slots(resource), aggregate_storage(resource) {}
   struct Slot {
@@ -53,6 +54,7 @@ struct KernelScratch {
     std::pmr::vector<std::pmr::string> owned_strings;
     std::pmr::vector<uint8_t> validity;
     std::pmr::vector<uint8_t> errors;
+    std::shared_ptr<NestedScratch> nested;
   };
   std::pmr::vector<Slot> slots;
   AggregateStorage aggregate_storage;
@@ -78,7 +80,7 @@ Batch Project(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resour
 void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input,
     uint64_t begin, uint64_t count, Selection selection,
     std::span<Accumulator> state, std::span<DecimalSum> decimals);
-Batch Reduce(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
+Batch Reduce(const std::shared_ptr<QueryBudget>& budget,
     const BoundPlan& plan, std::span<const Accumulator> state, std::span<const DecimalSum> decimals, const AggregateStorage& aggregate_storage);
 Column MarkDistinctRuns(const std::shared_ptr<QueryBudget>&, const Batch&,
                         const std::optional<Batch>& previous, std::span<const BoundPlan::OrderKey> keys);

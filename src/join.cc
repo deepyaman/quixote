@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "join.h"
+#include "nested.h"
 #include "join_lookup.h"
 #include "runtime_filter.h"
 #include "group_hash.h"
@@ -35,6 +36,7 @@ Column NullColumn(const std::shared_ptr<QueryBudget>& budget, Type type, size_t 
     std::memset(buffer.data(), 0, bytes);
     return std::move(buffer).Freeze();
   };
+  if (type.is_nested()) return PackCells(budget, type, count, [](size_t) { return CellValue{}; });
   if (type.has_byte_offsets()) return {{}, zeros(bitmap), 0, 0, zeros(CheckedSize(count + 1, type.offset_width())), type.offset_width()};
   const auto width = ValueBitWidth(type) / 8;
   return {zeros(width ? width * count : bitmap), zeros(bitmap)};
@@ -972,7 +974,7 @@ class BuildStore {
     auto gather = [&](const Field& field, const Column& col, bool contiguous) {
       // Join output stays private until the consumer projects its public result.
       if (contiguous && !col.validity.size() &&
-          field.type != Type::Boolean && !field.type.has_byte_offsets()) {
+          field.type != Type::Boolean && !field.type.has_byte_offsets() && !field.type.is_nested()) {
         const auto width = col.value_width ? col.value_width : ValueBitWidth(field.type) / 8;
         const auto* data = col.values.data() + (col.offset + offsets.front()) * width;
         return Column{Buffer::Copy(budget, {data, offsets.size() * width}), {}, 0, col.value_width};
@@ -1018,6 +1020,15 @@ class BuildStore {
         get_value(col, row);
         return true;
       };
+      if (field.type.is_nested()) {
+        columns.push_back(PackCells(budget, field.type, pairs.size(), [&](size_t i) {
+          const auto id = pairs[i].right;
+          if (id == missing) return CellValue{};
+          const auto ref = rows_[id];
+          return CellAt(field.type, Columns(batches_[ref.batch])[c], ref.offset);
+        }));
+        continue;
+      }
       if (field.type.has_byte_offsets()) {
         columns.push_back(MakeStrings(budget, pairs.size(), field.type.offset_width(), [&](size_t i) -> StringValue {
           StringValue value;
@@ -1472,7 +1483,8 @@ class GraceJoin {
         if (type.has_byte_offsets()) {
           const auto row = col.offset + first;
           bytes += n * (1 + col.offset_width) + StringOffset(col, row + n) - StringOffset(col, row);
-        } else bytes += n * (1 + ValueBitWidth(type) / 8);
+        } else if (type.is_nested()) bytes += ColumnRangeBytes(type, col, first, n);
+        else bytes += n * (1 + ValueBitWidth(type) / 8);
       }
       if (n <= 1 || bytes <= frame_bytes) break;
       n /= 2;
@@ -1551,6 +1563,10 @@ class GraceJoin {
       nullable |= col.validity.size() != 0;
       if (col.value_width != width) width = 0;
     }
+    if (type.is_nested()) return PackCells(budget_, type, rows.size(), [&](size_t i) {
+      auto [frame, row] = rows[i];
+      return CellAt(type, *inputs[frame], row);
+    });
     if (type.has_byte_offsets()) return MakeStrings(budget_, rows.size(), type.offset_width(), [&](size_t i) {
       auto [f, row] = rows[i];
       return StringAt(*inputs[f], row);
@@ -1644,6 +1660,11 @@ class GraceJoin {
         for (uint64_t i = col.offset; i < col.offset + batch.num_rows(); ++i)
           largest = std::max(largest, StringOffset(col, i + 1) - StringOffset(col, i));
         width += 1 + col.offset_width + uint64_t(largest);
+      } else if (type.is_nested()) {
+        uint64_t largest = 0;
+        for (uint64_t i = 0; i < batch.num_rows(); ++i)
+          largest = std::max(largest, ColumnRangeBytes(type, Columns(batch)[c], i, 1));
+        width += largest;
       } else width += 1 + (ValueBitWidth(type) + 7) / 8;
     }
     return width;
@@ -2168,6 +2189,7 @@ std::shared_ptr<const JoinPlan> BindJoin(JoinChild left, JoinChild right,
   const auto& b = plan->right.plan->schema;
   for (std::size_t i = 0; i < left_keys.size(); ++i) {
     auto x = KeyIndex(a, left_keys[i]), y = KeyIndex(b, right_keys[i]);
+    if (a.fields[x].type.is_nested()) throw EngineError(ErrorCode::Type, "nested join keys are unsupported");
     if (a.fields[x].type != b.fields[y].type)
       throw EngineError(ErrorCode::Invalid, "join key types must match");
     plan->left_keys.push_back(x);

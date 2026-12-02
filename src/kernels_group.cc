@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "kernels_visit.h"
+#include "nested.h"
 #include "kernels_output.h"
 #include "grouping.h"
 
@@ -264,6 +265,13 @@ Batch ReduceGroups(const std::shared_ptr<QueryBudget>& budget, BudgetResource* r
     const bool sum = plan.values[c]->op == Op::Sum;
     const auto* state = groups.accumulators().data() + begin * aggregates + c;
     const auto& expr = *plan.values[c];
+    if (field.type.is_nested()) {
+      columns.push_back(PackCells(budget, field.type, count, [&](size_t r) {
+        const auto& a = state[r*aggregates];
+        return a.count ? DecodeCell(field.type, groups.aggregate_storage.strings[a.sum]) : CellValue{};
+      }));
+      continue;
+    }
     if (field.type.has_byte_offsets()) {
       columns.push_back(MakeStrings(budget, count, field.type.offset_width(), [&](size_t r) -> StringValue {
         auto& a = state[r*aggregates];

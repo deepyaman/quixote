@@ -36,7 +36,8 @@ In C++, pass a path or a `std::vector<std::string>` of paths to `ScanParquet`. W
 
 ## Supported files
 
-Use a flat schema. Select columns by name to omit unsupported fields such as
+Parquet reads and writes require a flat schema. Use Arrow C Data or C Stream
+for Struct, List and LargeList columns. Select columns by name to omit unsupported fields such as
 nanosecond timestamps. A nested or repeated field anywhere in the schema
 prevents the scan.
 

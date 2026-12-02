@@ -50,16 +50,23 @@ void ReleaseExport(ArrowArray* out) noexcept {
 Batch ReadArray(const ArrowSchema* schema, ArrowArray* array) {
   auto native_schema = ReadSchema(schema);
   const bool root = std::strcmp(schema->format, "+s") == 0;
-  auto check_column = [](const ArrowArray* values, Type type) {
+  auto check_column = [](auto& self, const ArrowArray* values, const Type& type) -> void {
+    if (type.is_nested()) {
+      CheckArray(values, type.is_list() ? 2 : 1, type.fields().size(),
+                 type.is_list() ? type.offset_width() * 8 : 1);
+      for (size_t i = 0; i < type.fields().size(); ++i)
+        self(self, values->children[i], type.fields()[i].type);
+      return;
+    }
     const bool offsets = type.has_byte_offsets();
     CheckArray(values, offsets ? 3 : 2, 0, offsets ? type.offset_width() * 8 : ValueBitWidth(type));
   };
   if (root) {
     CheckArray(array, 1, schema->n_children, 1);
     for (int64_t i = 0; i < array->n_children; ++i)
-      check_column(array->children[i], native_schema.fields[i].type);
+      check_column(check_column, array->children[i], native_schema.fields[i].type);
   } else {
-    check_column(array, native_schema.fields[0].type);
+    check_column(check_column, array, native_schema.fields[0].type);
   }
   View view; ArrowError error{};
   Check(ArrowArrayViewInitFromSchema(&view.value, schema, &error), error);
@@ -89,28 +96,40 @@ Batch ReadArray(const ArrowSchema* schema, ArrowArray* array) {
         {static_cast<const std::byte*>(ptr), bytes});
     return it->second;
   };
-  for (std::size_t i = 0; i < native_schema.fields.size(); ++i) {
-    const auto* child = root ? array->children[i] : array;
-    const auto type = native_schema.fields[i].type;
-    if (array->length == 0 && !child->buffers[1]) {
-      columns.emplace_back().offset_width = type.offset_width();
-      continue;
-    }
-    const uint64_t offset = child->offset + (root ? array->offset : 0);
-    const uint64_t end = offset + array->length;
+  auto read = [&](auto& self, const Type& type, const ArrowArray* child,
+                  uint64_t skip, uint64_t rows) -> Column {
+    if (skip > uint64_t(child->length) || rows > uint64_t(child->length) - skip)
+      throw EngineError(ErrorCode::Invalid, "Arrow child is shorter than selected range");
+    Column column;
+    column.offset = rows ? child->offset + skip : 0;
+    column.offset_width = type.offset_width();
+    const uint64_t end = column.offset + rows;
     const auto bitmap_bytes = end / 8 + (end % 8 != 0);
-    if (type.has_byte_offsets()) {
-      const auto width = type.offset_width();
-      const auto last = StringOffset(static_cast<const std::byte*>(child->buffers[1]), end, width);
-      if (last < 0) throw EngineError(ErrorCode::Invalid, "negative UTF-8 end offset");
-      columns.push_back({import(child->buffers[2], last), import(child->buffers[0], bitmap_bytes),
-                         offset, 0, import(child->buffers[1], CheckedSize(end + 1, width)), width});
-      continue;
+    column.validity = import(child->buffers[0], bitmap_bytes);
+    if (type.has_byte_offsets() || type.is_list()) {
+      if (rows && !child->buffers[1]) throw EngineError(ErrorCode::Invalid, "missing Arrow offsets");
+      column.offsets = import(child->buffers[1], CheckedSize(end + 1, column.offset_width));
+      if (type.has_byte_offsets() && rows) {
+        auto last = StringOffset(column, end);
+        if (last < 0) throw EngineError(ErrorCode::Invalid, "negative byte end offset");
+        column.values = import(child->buffers[2], last);
+      }
     }
-    const auto value_bytes = type == Type::Boolean ? bitmap_bytes : CheckedSize(end, ValueBitWidth(type) / 8);
-    columns.push_back({import(child->buffers[1], value_bytes),
-                       import(child->buffers[0], bitmap_bytes), offset});
-  }
+    if (type.is_nested()) {
+      const uint64_t length = type.is_list() ? child->children[0]->length : end;
+      auto children = NestedColumns::Make(budget, length);
+      for (size_t i = 0; i < type.fields().size(); ++i)
+        children->columns.push_back(self(self, type.fields()[i].type, child->children[i], 0, length));
+      column.children = std::move(children);
+    } else if (!type.has_byte_offsets()) {
+      const auto bytes = type == Type::Boolean ? bitmap_bytes : CheckedSize(end, ValueBitWidth(type) / 8);
+      column.values = import(child->buffers[1], bytes);
+    }
+    return column;
+  };
+  for (std::size_t i = 0; i < native_schema.fields.size(); ++i)
+    columns.push_back(read(read, native_schema.fields[i].type, root ? array->children[i] : array,
+                           root ? array->offset : 0, array->length));
   auto batch = MakeBatch(budget, native_schema, array->length, columns);
   // All fallible validation/allocation precedes the ownership move.
   owner->array.value = *array;
@@ -126,30 +145,33 @@ void WriteArray(const Batch& batch, ArrowArray* out) {
   state->buffers.push_back(nullptr);
   state->child_values.resize(columns.size());
   state->children.reserve(columns.size());
-  for (std::size_t i = 0; i < columns.size(); ++i) {
-    const auto& column = columns[i];
-    if (column.offset > INT64_MAX || batch.num_rows() > INT64_MAX - column.offset) {
+  auto write = [&](auto& self, const Type& type, const Column& column, uint64_t rows) -> ArrowArray {
+    if (column.offset > INT64_MAX || rows > INT64_MAX - column.offset)
       throw EngineError(ErrorCode::Invalid, "C Data column offset overflows");
-    }
     auto child = std::make_unique<ExportedArray>(batch);
-    child->buffers = {column.validity.data(), column.values.data()};
-    if (batch.schema().fields[i].type.has_byte_offsets()) {
+    child->buffers.push_back(column.validity.data());
+    if (type.has_byte_offsets() || type.is_list()) {
       static constexpr int64_t empty = 0;
-      child->buffers = {column.validity.data(),
-                        column.offsets.size() ? static_cast<const void*>(column.offsets.data()) : &empty,
-                        column.values.data()};
+      child->buffers.push_back(column.offsets.size() ? static_cast<const void*>(column.offsets.data()) : &empty);
     }
-    state->child_values[i] = {static_cast<int64_t>(batch.num_rows()),
-                              column.validity.size() ? -1 : 0,
-                              static_cast<int64_t>(column.offset),
-                              static_cast<int64_t>(child->buffers.size()),
-                              0,
-                              child->buffers.data(),
-                              nullptr,
-                              nullptr,
-                              ReleaseExport,
-                              child.get()};
+    if (type.is_nested()) {
+      child->child_values.reserve(type.fields().size());
+      child->children.reserve(type.fields().size());
+      for (size_t i = 0; i < type.fields().size(); ++i) {
+        child->child_values.push_back(self(self, type.fields()[i].type, column.children->columns[i],
+                                          column.children->length));
+        child->children.push_back(&child->child_values.back());
+      }
+    } else child->buffers.push_back(column.values.data());
+    ArrowArray array{static_cast<int64_t>(rows), column.validity.size() ? -1 : 0,
+                     static_cast<int64_t>(column.offset), static_cast<int64_t>(child->buffers.size()),
+                     static_cast<int64_t>(child->children.size()), child->buffers.data(),
+                     child->children.data(), nullptr, ReleaseExport, child.get()};
     child.release();
+    return array;
+  };
+  for (size_t i = 0; i < columns.size(); ++i) {
+    state->child_values[i] = write(write, batch.schema().fields[i].type, columns[i], batch.num_rows());
     state->children.push_back(&state->child_values[i]);
   }
   *out = {static_cast<int64_t>(batch.num_rows()), 0, 0, 1,

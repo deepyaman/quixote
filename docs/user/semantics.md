@@ -29,6 +29,17 @@ there is none. The chosen value can vary with execution order.
 | Boolean | Equality, null tests and three-valued logic. |
 | Date32, Date64 | Signed days or milliseconds since 1970-01-01. Date64 comparisons use the stored milliseconds. Both support calendar parts and day arithmetic. |
 | Decimal128 | Precision 1 to 38 and scale 0 to precision. Supports exact addition, subtraction and multiplication. |
+| Struct | Ordered named fields. Extracting a field from a null struct returns null regardless of the child's stored value. |
+| List, LargeList | Ordered elements of one type, including nested values. List uses signed 32-bit offsets and LargeList uses signed 64-bit offsets. |
+
+A null list and an empty list are distinct. List length counts null elements.
+Element indices start at zero. Negative indices count from the end. An absent
+element returns null. Membership ignores null elements, returns false for an
+empty list, and returns null for a null list or a null needle in a nonempty list.
+Equality compares fields or elements in order. Two null children compare equal.
+A null value at the outermost level gives a null comparison result.
+Nested types can contain up to 32 struct or list levels. Sort, join and group
+by a scalar key to carry nested data through a query.
 
 LargeUtf8 and LargeBinary use signed 64-bit byte offsets. Cast between offset
 widths within either type. A cast to Utf8 or Binary fails if the output array

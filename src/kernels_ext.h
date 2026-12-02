@@ -10,6 +10,7 @@
 
 namespace quixote::detail {
 // Views refer to the invocation's columns, literal nodes, or kernel scratch.
+struct NestedRow;
 struct Vector {
   enum Kind { Scalar, Integers, Bitmap, Integers32, DecimalScalar, Decimal32, Decimal64, Decimal128,
               Int8, Int16, UInt8, UInt16, UInt32, UInt64 } kind = Scalar;
@@ -22,8 +23,11 @@ struct Vector {
   const Column* string_column = nullptr;
   std::string_view string_literal;
   const std::string_view* strings = nullptr;
+  const Column* nested_column = nullptr;
+  const NestedRow* nested_rows = nullptr;
+  const Vector* packed_fields = nullptr;
 };
-Vector ColumnVector(Type, const Column&, uint64_t begin = 0);
+Vector ColumnVector(const Type&, const Column&, uint64_t begin = 0);
 inline float Float32Value(Int128 lane) { return std::bit_cast<float>(static_cast<int32_t>(lane)); }
 inline double FloatValue(Int128 lane, Type type) {
   return type == Type::Float32 ? Float32Value(lane) : std::bit_cast<double>(static_cast<int64_t>(lane));

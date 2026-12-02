@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "memory.h"
+#include <functional>
 #include "quixote/batch.h"
 
 namespace quixote::detail {
 std::size_t ValueBitWidth(Type type);
+struct NestedColumns;
 struct Column {
   Column() = default;
   Column(Buffer values, Buffer validity = {}, uint64_t offset = 0, uint8_t value_width = 0,
@@ -18,8 +20,26 @@ struct Column {
   uint8_t value_width = 0;
   uint8_t offset_width = 4;
   Buffer offsets{};
+  std::shared_ptr<const NestedColumns> children;
+  bool ChargedTo(const QueryBudget&) const;
 };
 
+// Children have their own logical origin. A struct row indexes each child at
+// parent.offset + row. List offsets index the child independently of its offset.
+struct NestedColumns {
+  static std::shared_ptr<NestedColumns> Make(const std::shared_ptr<QueryBudget>& budget, uint64_t length) {
+    auto r = std::make_shared<BudgetResource>(budget);
+    return std::allocate_shared<NestedColumns>(ResourceAllocator<NestedColumns>(r), r, length);
+  }
+  NestedColumns(std::shared_ptr<BudgetResource> r, uint64_t length)
+      : resource(std::move(r)), columns(resource.get()), length(length) {}
+  std::shared_ptr<BudgetResource> resource;
+  std::pmr::vector<Column> columns;
+  uint64_t length;
+};
+
+Batch BuildBatch(const std::shared_ptr<QueryBudget>& budget, const Schema& schema, uint64_t rows,
+                 const std::function<Column(size_t)>& make_column);
 Batch MakeBatch(const std::shared_ptr<QueryBudget>& budget, const Schema& schema,
                 uint64_t rows, std::span<const Column> columns);
 // Sink-only batches may retain native 4/8-byte decimal columns in working memory.

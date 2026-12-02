@@ -116,3 +116,14 @@ to count across the whole input.
 ```python
 --8<-- "examples/distinct_suppliers.py"
 ```
+
+## Nested Arrow columns
+
+Use `qe.col("order").struct_field("items")` to select a struct field.
+List expressions support `list_length()`, `list_element(index)` and
+`list_contains(value)`. Build a struct with ordered keyword arguments, such as
+`qe.struct_(id=qe.col("id"), items=qe.col("items"))`.
+
+Inspect child descriptors through `type.fields`, `list_type.value_field` and
+`list_type.value_type`. Construct them with `qe.Type.struct([qe.Field("id", qe.Type.int64)])`,
+`qe.Type.list_(item)` and `qe.Type.large_list(item)`.

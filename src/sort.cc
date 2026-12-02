@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "pipeline.h"
 #include "sort.h"
+#include "nested.h"
 #include "spill.h"
 #include "string_ops_view.h"
 #include "kernels_ext.h"
@@ -458,7 +459,8 @@ class SortState {
         const auto& column = columns[i];
         const auto index = column.offset + row;
         bytes += 1u + column.offset_width + (StringOffset(column, index+1) - StringOffset(column, index));
-      } else bytes += 1 + (ValueBitWidth(type)+7)/8;
+      } else if (type.is_nested()) bytes += ColumnRangeBytes(type, columns[i], row, 1);
+      else bytes += 1 + (ValueBitWidth(type)+7)/8;
     }
     return bytes;
   }
@@ -714,6 +716,13 @@ class SortState {
     std::pmr::vector<Column> columns(resource_.get());
     for (std::size_t c = 0; c < plan_->schema.fields.size(); ++c) {
       const auto& field = plan_->schema.fields[c];
+      if (field.type.is_nested()) {
+        columns.push_back(PackCells(budget_, field.type, count, [&](size_t i) {
+          const auto& row = rows[i];
+          return CellAt(field.type, Columns(batches_[row.batch])[c], row.row);
+        }));
+        continue;
+      }
       if (field.type.has_byte_offsets()) {
         std::pmr::vector<StringColumnView> views(resource_.get());
         if (batches_.size() <= count) {

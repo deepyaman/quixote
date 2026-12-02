@@ -155,7 +155,7 @@ void SpillWriter::Write(SpillFile& file, const Batch& batch, const std::shared_p
   word(rows);
   word(Columns(batch).size());
   auto buffer = [&](std::span<const std::byte> bytes) { word(bytes.size()); put(bytes); };
-  auto bitmap = [&](const Buffer& source, uint64_t offset) {
+  auto bitmap = [&](const Buffer& source, uint64_t offset, uint64_t rows) {
     const auto n = rows / 8 + (rows % 8 != 0);
     if (!source.size() || !n) { word(0); return; }
     auto bytes = std::span(source.data(), source.size()).subspan(offset / 8);
@@ -169,14 +169,15 @@ void SpillWriter::Write(SpillFile& file, const Batch& batch, const std::shared_p
     }
     buffer({packed.data(), n});
   };
-  for (size_t c = 0; c < Columns(batch).size(); ++c) {
-    const auto& column = Columns(batch)[c];
-    const auto type = batch.schema().fields[c].type;
-    const auto offset = column.offset;
+  auto write = [&](auto& self, const Column& column, const Type& type, uint64_t skip, uint64_t rows) -> void {
+    const auto offset = column.offset + skip;
     word(column.value_width);
-    bitmap(column.validity, offset);
+    bitmap(column.validity, offset, rows);
     const auto values = std::span(column.values.data(), column.values.size());
-    if (type.has_byte_offsets()) {
+    if (type.id() == TypeId::kStruct) {
+      for (size_t i = 0; i < type.fields().size(); ++i)
+        self(self, column.children->columns[i], type.fields()[i].type, offset, rows);
+    } else if (type.has_byte_offsets() || type.is_list()) {
       const auto first = rows ? StringOffset(column, offset) : 0;
       const auto last = rows ? StringOffset(column, offset + rows) : 0;
       const auto width = type.offset_width();
@@ -193,14 +194,19 @@ void SpillWriter::Write(SpillFile& file, const Batch& batch, const std::shared_p
         else rebase.template operator()<int32_t>();
         buffer({offsets.data(), bytes});
       }
-      buffer(values.subspan(first, last-first));
+      if (type.is_list()) {
+        word(last-first);
+        self(self, column.children->columns.front(), type.value_field().type, first, last-first);
+      } else buffer(values.subspan(first, last-first));
     } else if (type == Type::Boolean) {
-      bitmap(column.values, offset);
+      bitmap(column.values, offset, rows);
     } else {
       const auto width = column.value_width ? column.value_width : ValueBitWidth(type)/8;
       buffer(values.subspan(offset * width, rows * width));
     }
-  }
+  };
+  for (size_t c = 0; c < Columns(batch).size(); ++c)
+    write(write, Columns(batch)[c], batch.schema().fields[c].type, 0, rows);
   const auto checksum = hash.value;
   put(std::as_bytes(std::span(&checksum, 1)));
   flush();
@@ -254,19 +260,25 @@ std::optional<Batch> SpillReader::Next(const SpillFile& file, const Schema& sche
   BudgetResource resource(budget);
   std::pmr::vector<Column> columns(&resource);
   columns.reserve(schema.fields.size());
-  for (const auto& field : schema.fields) {
-    auto& column = columns.emplace_back();
+  auto read = [&](auto& self, const Field& field, uint64_t length) -> Column {
+    Column column;
     const auto width = word();
     if (width && (field.type.id() != TypeId::Decimal128 || (width != 4 && width != 8)))
       throw EngineError(ErrorCode::IO, "invalid spill value width");
     column.value_width = width;
     column.validity = buffer();
-    if (field.type.has_byte_offsets()) {
+    if (field.type.has_byte_offsets() || field.type.is_list()) {
       column.offset_width = field.type.offset_width();
       column.offsets = buffer();
     }
-    column.values = buffer();
-  }
+    if (field.type.is_nested()) {
+      auto children = NestedColumns::Make(budget, field.type.is_list() ? word() : length);
+      for (const auto& f : field.type.fields()) children->columns.push_back(self(self, f, children->length));
+      column.children = std::move(children);
+    } else column.values = buffer();
+    return column;
+  };
+  for (const auto& field : schema.fields) columns.push_back(read(read, field, rows));
   const auto checksum = hash.value;
   if (word() != checksum) throw EngineError(ErrorCode::IO, "spill checksum mismatch");
   return MakeSinkBatch(budget, schema, rows, columns);

@@ -5,6 +5,9 @@
 
 int main() {
   using namespace quixote;
+  static_assert(Type::Binary() == Type::Binary() && Type::Int64.id() == TypeId::Int64);
+  auto list = Type::LargeList(Type::Int64);
+  CHECK(Type::Struct({{"xs", list}}).fields()[0].type.value_field().type == Type::Int64);
   int schemas = 0, arrays = 0;
   ArrowSchema schema{"l", "x", nullptr, ARROW_FLAG_NULLABLE, 0, nullptr, nullptr,
     [](ArrowSchema* p) { ++*static_cast<int*>(p->private_data); p->release = nullptr; }, &schemas};

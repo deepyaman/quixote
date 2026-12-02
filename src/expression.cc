@@ -11,6 +11,22 @@
 
 namespace quixote {
 Expr::Expr(std::shared_ptr<const detail::ExprNode> node) : node_(std::move(node)) {}
+Expr StructPack(std::vector<std::pair<std::string, Expr>> fields) {
+  detail::ExprNode node{detail::Op::StructPack};
+  node.fields = std::move(fields);
+  return detail::ExprAccess::Make(std::move(node));
+}
+Expr Expr::StructField(std::string name) const {
+  return detail::ExprAccess::Make({detail::Op::StructField, std::move(name), 0, {}, node_});
+}
+Expr Expr::ListLength() const { return detail::ExprAccess::Make({detail::Op::ListLength, {}, 0, {}, node_}); }
+Expr Expr::ListElement(int64_t i) const { return detail::ExprAccess::Make({detail::Op::ListElement, {}, i, {}, node_}); }
+Expr Expr::ListContains(std::nullopt_t) const {
+  return detail::ExprAccess::Make({detail::Op::ListContains, {}, 0, {}, node_});
+}
+Expr Expr::ListContains(Expr value) const {
+  return detail::ExprAccess::Make({detail::Op::ListContains, {}, 0, {}, node_, value.node_});
+}
 Expr Col(std::string name) { return detail::ExprAccess::Make({detail::Op::Column, std::move(name)}); }
 Expr Lit(int64_t value) { return detail::ExprAccess::Make({detail::Op::Literal, {}, value}); }
 Expr Lit(double value) {
@@ -331,10 +347,31 @@ std::string LiteralName(std::string name) {
   return name;
 }
 
+// Conditional branches can disagree about child nullability. Names, metadata,
+// list offset widths and leaf types still describe the same Arrow layout.
+Type NestedCommonType(const Type& a, const Type& b) {
+  if (a == b) return a;
+  if (!a.is_nested() || a.id() != b.id() || a.fields().size() != b.fields().size())
+    throw EngineError(ErrorCode::Type, "incompatible nested types");
+  std::vector<Field> fields;
+  for (size_t i = 0; i < a.fields().size(); ++i) {
+    auto f = a.fields()[i];
+    const auto& g = b.fields()[i];
+    if (f.name != g.name || f.metadata != g.metadata)
+      throw EngineError(ErrorCode::Type, "incompatible nested fields");
+    f.type = NestedCommonType(f.type, g.type);
+    f.nullable |= g.nullable;
+    fields.push_back(std::move(f));
+  }
+  if (!a.is_list()) return Type::Struct(std::move(fields));
+  return a.id() == TypeId::kList ? Type::List(std::move(fields[0])) : Type::LargeList(std::move(fields[0]));
+}
+
 Type ConditionalType(Binding& yes, Binding& no) {
   Promote(yes, no);
   auto a = yes.field.type, b = no.field.type;
   auto type = a;
+  if (a.is_nested()) return NestedCommonType(a,b);
   if (a != b) {
     auto decimal_type = [](const Binding& arm) {
       if (arm.field.type.id() == TypeId::Decimal128) return arm.field.type;
@@ -366,7 +403,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
   if (extract && IsAggregate(node.op)) return (*extract)(node);
   if (node.op == Op::CountDistinct)
     throw EngineError(ErrorCode::Invalid, "count_distinct requires a group_by aggregate");
-  if (node.op >= Op::RowNumber)
+  if (node.op >= Op::RowNumber && node.op <= Op::Lead)
     throw EngineError(ErrorCode::Invalid, "Pass window functions to Window()/window().");
   if (node.op == Op::Column) {
     for (std::size_t i = 0; i < input.schema.fields.size(); ++i) {
@@ -408,6 +445,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     if (node.op == Op::CountRows) binding.field.name = "count_rows()";
     else {
       auto child = Bind(*node.left, input, false);
+      if (child.field.type.is_nested() && node.op != Op::Count && node.op != Op::AnyValue)
+        throw EngineError(ErrorCode::Type, "nested aggregation supports count and any_value");
       if ((IsVariance(node.op) || node.op == Op::Avg || node.op == Op::Sum) && !Numeric(child.field.type)) {
         throw EngineError(ErrorCode::Type, "aggregate requires numeric input");
       }
@@ -437,8 +476,53 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     result->nullable = binding.field.nullable = node.op != Op::Count && node.op != Op::CountRows;
     return binding;
   }
+  if (node.op == Op::StructPack) {
+    std::vector<Field> fields;
+    for (const auto& [name, expr] : node.fields) {
+      auto child = Bind(ExprAccess::Get(expr), input, false, extract);
+      child.field.name = name;
+      fields.push_back(std::move(child.field));
+      result->fields.push_back(std::move(child.expr));
+    }
+    result->type = Type::Struct(std::move(fields));
+    return {result, {"struct", result->type, false}};
+  }
   if (node.op == Op::Coalesce) return BindCoalesce(node, input, extract);
   auto left = Bind(*node.left, input, false, extract);
+  if (node.op == Op::StructField) {
+    auto fields = left.field.type.fields();
+    if (left.field.type.id() != TypeId::kStruct) throw EngineError(ErrorCode::Type, "struct_field requires a struct");
+    auto it = std::ranges::find(fields, node.name, &Field::name);
+    if (it == fields.end()) throw EngineError(ErrorCode::Invalid, "unknown struct field: " + node.name);
+    result->column = it - fields.begin();
+    auto field = *it;
+    result->left = left.expr;
+    result->nullable = field.nullable = field.nullable || left.field.nullable;
+    result->type = field.type;
+    return {result, std::move(field)};
+  }
+  if (node.op == Op::ListLength || node.op == Op::ListElement || node.op == Op::ListContains) {
+    if (!left.field.type.is_list()) throw EngineError(ErrorCode::Type, "list expression requires a list");
+    result->left = left.expr;
+    result->value = node.value;
+    result->nullable = left.field.nullable || node.op != Op::ListLength;
+    const auto& item = left.field.type.value_field().type;
+    const char* name = "list_length";
+    if (node.op == Op::ListElement) { result->type = item; name = "list_element"; }
+    if (node.op == Op::ListContains) {
+      name = "list_contains";
+      result->type = Type::Boolean;
+      if (item.is_nested()) throw EngineError(ErrorCode::Type, "list_contains requires scalar elements");
+      if (node.right) {
+        result->right = Bind(*node.right, input, false, extract).expr;
+        const auto& needle = result->right->type;
+        if (needle != item && !(item.integer_bits() && needle.integer_bits()) &&
+            !(item.is_text() && needle.is_text()) && !(item.is_binary() && needle.is_binary()))
+          throw EngineError(ErrorCode::Type, "list_contains requires a compatible scalar needle");
+      }
+    }
+    return {result, {std::string(name) + "(" + left.field.name + ")", result->type, result->nullable}};
+  }
   if (node.op == Op::NullIf) {
     auto right = Bind(*node.right, input, false, extract);
     result->type = ConditionalType(left, right);
@@ -629,7 +713,12 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
   const bool decimals = left.field.type.id() == TypeId::Decimal128 && right.field.type.id() == TypeId::Decimal128;
   if (node.op == Op::Modulo && (left.field.type.id() == TypeId::Decimal128 || right.field.type.id() == TypeId::Decimal128))
     throw EngineError(ErrorCode::Type, "modulo requires integer or floating-point operands");
-  if (!decimals && (left.field.type != right.field.type ||
+  bool compatible = left.field.type == right.field.type;
+  if (!compatible && left.field.type.is_nested() && (node.op == Op::Equal || node.op == Op::NotEqual)) {
+    NestedCommonType(left.field.type, right.field.type);
+    compatible = true;
+  }
+  if (!decimals && (!compatible ||
       (arithmetic && !Numeric(left.field.type)) ||
       (!arithmetic && node.op != Op::Equal && node.op != Op::NotEqual &&
        !Numeric(left.field.type) && !left.field.type.has_byte_offsets() && left.field.type.id() != TypeId::Timestamp && !left.field.type.is_date()))) {
@@ -671,7 +760,9 @@ Binding BindCoalesce(const ExprNode& root, const BoundPlan& input, const BindRed
   auto type = terms.front().field.type;
   if (!std::ranges::all_of(terms, [type](const Binding& term) { return term.field.type == type; })) {
     const auto all = [&](auto pred) { return std::ranges::all_of(terms, [&](const Binding& b) { return pred(b.field.type); }); };
-    if (all([](Type t) { return t.is_text(); })) type = Type::LargeUtf8();
+    if (type.is_nested()) {
+      for (const auto& term : terms) type = NestedCommonType(type, term.field.type);
+    } else if (all([](Type t) { return t.is_text(); })) type = Type::LargeUtf8();
     else if (all([](Type t) { return t.is_binary(); })) type = Type::LargeBinary();
     else if (all([](Type t) { return t.is_date(); })) type = Type::Date64();
     else if (all([](Type t) { return t.integer_bits(); })) {
@@ -681,7 +772,7 @@ Binding BindCoalesce(const ExprNode& root, const BoundPlan& input, const BindRed
                 all([](Type t) { return t.integer_bits() || t.is_floating(); }))) {
       type = Type::Float64;
     } else throw EngineError(ErrorCode::Type, "coalesce requires compatible argument types");
-    for (auto& term : terms) Widen(term, type);
+    if (!type.is_nested()) for (auto& term : terms) Widen(term, type);
   }
   auto next = terms.begin();
   auto combine = [&](auto& self, const ExprNode& node) -> Binding {
@@ -749,6 +840,8 @@ BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expression
   return plan;
 }
 BoundPlan BindDistinct(const BoundPlan& input) {
+  for (const auto& f : input.schema.fields)
+    if (f.type.is_nested()) throw EngineError(ErrorCode::Type, "nested distinct keys are unsupported");
   if (input.schema.fields.empty()) {
     auto groups = BindGroupBy(input, {Lit(true)}, {});
     groups.distinct = BoundPlan::Distinct::Rows;
@@ -789,6 +882,7 @@ BoundPlan BindDistinctAggregates(const BoundPlan& input, const std::vector<Expr>
   };
   for (const auto& key : keys) {
     auto binding = Bind(ExprAccess::Get(key), input, false);
+    if (binding.field.type.is_nested()) throw EngineError(ErrorCode::Type, "nested grouping keys are unsupported");
     group.keys.push_back(append_operand(binding));
     result.values.push_back(ColumnRef(result.values.size(), binding.field.type, binding.field.nullable));
     result.schema.fields.push_back(binding.field);
@@ -805,6 +899,8 @@ BoundPlan BindDistinctAggregates(const BoundPlan& input, const std::vector<Expr>
     auto reduction = std::make_shared<BoundExpr>(*binding.expr);
     if (reduction->left) {
       auto value = reduction->left;
+      if (node.op == Op::CountDistinct && value->type.is_nested())
+        throw EngineError(ErrorCode::Type, "nested distinct keys are unsupported");
       auto found = std::ranges::find(distinct_inputs, value);
       if (node.op == Op::CountDistinct && found != distinct_inputs.end()) {
         reduction->left = ColumnRef(distinct_columns[found - distinct_inputs.begin()], value->type, value->nullable);
@@ -880,6 +976,7 @@ BoundPlan BindGroupBy(const BoundPlan& input, const std::vector<Expr>& keys,
   plan.upstream = input.upstream;
   for (const auto& key : keys) {
     auto binding = Bind(ExprAccess::Get(key), input, false);
+    if (binding.field.type.is_nested()) throw EngineError(ErrorCode::Type, "nested grouping keys are unsupported");
     if (binding.field.type.id() == TypeId::Decimal128)
       throw EngineError(ErrorCode::NotImplemented, "decimal grouping keys are unsupported");
     plan.keys.push_back(std::move(binding.expr));
@@ -1020,6 +1117,7 @@ BoundPlan BindSort(const BoundPlan& input, const std::vector<SortKey>& keys) {
     const auto it = std::find_if(input.schema.fields.begin(), input.schema.fields.end(),
         [&](const Field& field) { return field.name == key.name; });
     if (it == input.schema.fields.end()) throw EngineError(ErrorCode::Invalid, "unknown field: " + key.name);
+    if (it->type.is_nested()) throw EngineError(ErrorCode::Type, "nested sort keys are unsupported");
     plan.order.push_back({static_cast<std::size_t>(it - input.schema.fields.begin()),
                           key.descending, key.nulls_first});
   }
@@ -1035,6 +1133,7 @@ std::shared_ptr<const BoundExpr> RemapColumns(const std::shared_ptr<const BoundE
   copy->left = RemapColumns(expr->left, map);
   copy->right = RemapColumns(expr->right, map);
   copy->otherwise = RemapColumns(expr->otherwise, map);
+  for (auto& field : copy->fields) field = RemapColumns(field, map);
   return copy;
 }
 }  // namespace
@@ -1063,6 +1162,7 @@ std::vector<size_t> PruneJoinInput(BoundPlan& plan, size_t width) {
     self(self, expr->left);
     self(self, expr->right);
     self(self, expr->otherwise);
+    for (const auto& field : expr->fields) self(self, field);
   };
   for (auto* terms : {&plan.predicates, &plan.keys, &plan.values})
     for (const auto& expr : *terms) visit(visit, expr);

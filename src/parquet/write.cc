@@ -886,6 +886,8 @@ class Writer final : public QuerySink {
 SinkExecution StartWrite(const Query& query, std::shared_ptr<WriteFile> file,
                          ParquetWriteOptions options, ExecutionOptions execution) {
   const auto& schema = QueryAccess::OutputSchema(query);
+  for (const auto& f : schema.fields) if (f.type.is_nested())
+    throw EngineError(ErrorCode::NotImplemented, "nested Parquet columns are unsupported: " + f.name);
   if (!file || schema.fields.empty() || schema.fields.size() >= INT32_MAX || !options.row_group_rows ||
       options.row_group_rows > INT32_MAX || !options.page_rows || options.page_rows > options.row_group_rows ||
       options.page_rows > INT32_MAX / 17 ||

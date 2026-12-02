@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "kernels_visit.h"
+#include "nested.h"
 #include "kernels_output.h"
 #include "decimal_reduce.h"
 
@@ -54,27 +55,28 @@ void Accumulate(KernelScratch& scratch, const BoundPlan& plan, std::span<const C
   }
 }
 
-Batch Reduce(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
+Batch Reduce(const std::shared_ptr<QueryBudget>& budget,
     const BoundPlan& plan, std::span<const Accumulator> state, std::span<const DecimalSum> decimals, const AggregateStorage& aggregate_storage) {
-  std::pmr::vector<Column> columns(resource);
-  columns.reserve(plan.values.size());
-  for (std::size_t c = 0; c < plan.values.size(); ++c) {
+  return BuildBatch(budget, plan.schema, 1, [&](size_t c) {
     const auto sum = plan.values[c]->op == Op::Sum;
     const bool valid = !sum || state[c].count != 0;
     const auto value = std::bit_cast<int64_t>(sum ? state[c].sum : state[c].count);
     const auto& expr = *plan.values[c];
+    if (expr.type.is_nested()) {
+      return PackCells(budget, expr.type, 1, [&](size_t) {
+        return state[c].count ? DecodeCell(expr.type, aggregate_storage.strings[state[c].sum]) : CellValue{};
+      });
+    }
     if (expr.type.has_byte_offsets()) {
-      columns.push_back(MakeStrings(budget, 1, expr.type.offset_width(), [&](size_t) -> StringValue {
+      return MakeStrings(budget, 1, expr.type.offset_width(), [&](size_t) -> StringValue {
         return state[c].count ? StringValue(aggregate_storage.strings[state[c].sum]) : std::nullopt;
-      }));
-      continue;
+      });
     }
     OutputColumn output(budget, plan.schema.fields[c], 1);
     if (ExtendedAggregate(expr)) {
       auto result = FinishExtended(expr,state[c],WideAggregate(expr) ? &decimals[c] : nullptr, aggregate_storage.moments);
       Write(output,expr.type,1,[](auto r){return r;},[&](auto){return result;},[&](auto){return AggregateValid(expr.op, state[c]);});
-      columns.push_back(output.Finish());
-      continue;
+      return output.Finish();
     }
     if (plan.values[c]->type.id() == TypeId::Decimal128) {
       Int128 decimal = 0;
@@ -86,8 +88,7 @@ Batch Reduce(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resourc
       Write(output, plan.schema.fields[c].type, 1, [](uint64_t row) { return row; },
             [=](uint64_t) { return value; }, [=](uint64_t) { return valid; });
     }
-    columns.push_back(output.Finish());
-  }
-  return MakeBatch(budget, plan.schema, 1, columns);
+    return output.Finish();
+  });
 }
 }  // namespace quixote::detail

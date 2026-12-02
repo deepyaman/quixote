@@ -2,6 +2,7 @@
 #include "bindings.h"
 #include "quixote/error.h"
 #include <limits>
+#include <nanobind/stl/vector.h>
 #include <nanobind/stl/string.h>
 
 namespace quixote::python {
@@ -32,36 +33,9 @@ nb::tuple MetadataTuple(const Metadata& metadata) {
   return result;
 }
 
-std::string TypeName(Type type) {
-  switch (type.id()) {
-    case TypeId::Timestamp: return type == Type::TimestampUtc() ? "timestamp(us, UTC)" : "timestamp(us)";
-    case TypeId::kDate64: return "date64";
-    case TypeId::kLargeUtf8: return "large_utf8";
-    case TypeId::kLargeBinary: return "large_binary";
-    case TypeId::Binary: return "binary";
-    case TypeId::Int8: return "int8";
-    case TypeId::Int16: return "int16";
-    case TypeId::UInt8: return "uint8";
-    case TypeId::UInt16: return "uint16";
-    case TypeId::UInt32: return "uint32";
-    case TypeId::UInt64: return "uint64";
-    case TypeId::Int32: return "int32";
-    case TypeId::Float32: return "float32";
-    case TypeId::Float64: return "float64";
-    case TypeId::Utf8: return "utf8";
-    case TypeId::Int64: return "int64";
-    case TypeId::Boolean: return "boolean";
-    case TypeId::Date32: return "date32";
-    case TypeId::Decimal128:
-      return "decimal128(" + std::to_string(type.precision()) + ", " +
-             std::to_string(type.scale()) + ")";
-  }
-  throw EngineError(ErrorCode::Internal, "invalid type descriptor");
-}
-
 std::string FieldName(const Field& field) {
   const auto name = nb::cast<std::string>(nb::repr(nb::cast(field.name)));
-  return "Field(" + name + ", " + TypeName(field.type) + ", nullable=" +
+  return "Field(" + name + ", " + field.type.ToString() + ", nullable=" +
          (field.nullable ? "True)" : "False)");
 }
 }  // namespace
@@ -78,6 +52,9 @@ void BindTypes(nb::module_& module) {
     .value("Float32", TypeId::Float32)
     .value("Float64", TypeId::Float64)
     .value("Timestamp", TypeId::Timestamp)
+    .value("STRUCT", TypeId::kStruct)
+    .value("LIST", TypeId::kList)
+    .value("LARGE_LIST", TypeId::kLargeList)
     .value("DATE64", TypeId::kDate64)
     .value("LARGE_UTF8", TypeId::kLargeUtf8)
     .value("LARGE_BINARY", TypeId::kLargeBinary)
@@ -88,6 +65,16 @@ void BindTypes(nb::module_& module) {
     .value("Date32", TypeId::Date32)
     .value("Decimal128", TypeId::Decimal128);
   nb::class_<Type>(module, "Type", "Read-only type descriptor. Compare by value; descriptors are unhashable.\nUse fixed-width integers, float32, float64, utf8, boolean, date32 or decimal128(precision, scale). Use binary() for bytes and timestamp('us', tz=None) for microseconds.")
+    .def_static("struct", &Type::Struct, "fields"_a)
+    .def_static("list_", nb::overload_cast<Type>(&Type::List), "item"_a)
+    .def_static("list_", nb::overload_cast<Field>(&Type::List), "item"_a)
+    .def_static("large_list", nb::overload_cast<Type>(&Type::LargeList), "item"_a)
+    .def_static("large_list", nb::overload_cast<Field>(&Type::LargeList), "item"_a)
+    .def_prop_ro("fields", [](const Type& t) {
+      return nb::tuple(nb::cast(std::vector<Field>(t.fields().begin(), t.fields().end())));
+    })
+    .def_prop_ro("value_field", [](const Type& t) { return t.value_field(); })
+    .def_prop_ro("value_type", [](const Type& t) { return t.value_field().type; })
     .def_static("date64", &Type::Date64)
     .def_static("large_utf8", &Type::LargeUtf8)
     .def_static("large_binary", &Type::LargeBinary)
@@ -121,8 +108,9 @@ void BindTypes(nb::module_& module) {
     }, "precision"_a, "scale"_a,
                 "Exact decimal type with precision 1..38 and scale 0..precision.")
     .def("__eq__", [](Type self, Type other) { return self == other; }, nb::is_operator())
-    .def("__repr__", TypeName);
+    .def("__repr__", &Type::ToString);
   nb::class_<Field>(module, "Field", "Read-only column name, type, nullability and ordered binary metadata pairs.")
+    .def(nb::init<std::string, Type, bool>(), "name"_a, "type"_a, "nullable"_a = true)
     .def_ro("name", &Field::name)
     .def_prop_ro("type", [](const Field& self) { return self.type; })
     .def_ro("nullable", &Field::nullable)

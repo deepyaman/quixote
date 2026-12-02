@@ -1324,7 +1324,7 @@ std::string_view TakeText(std::string_view& record, uint8_t width) {
 
 const Schema& GroupState::SpillSchema(const BoundPlan& plan) {
   static const Schema wide{{{"partial", Type::LargeBinary(), false, {}}}, {}};
-  const auto large = [](const auto& e) { return e->type.offset_width() == 8; };
+  const auto large = [](const auto& e) { return e->type.offset_width() == 8 || e->type.is_nested(); };
   if (std::ranges::any_of(plan.keys, large) || std::ranges::any_of(plan.values, large)) return wide;
   static const Schema schema{{{"partial", Type::Binary(), false, {}}}, {}};
   return schema;
@@ -1407,7 +1407,7 @@ Batch GroupState::EncodePartials(const std::shared_ptr<QueryBudget>& budget, con
 #endif
       record.Put(acc);
       if (IsVariance(expr.op) && acc.count) record.Put(aggregate_storage.moments[acc.sum]);
-      if (expr.type.has_byte_offsets() && acc.count) record.PutText(aggregate_storage.strings[acc.sum]);
+      if ((expr.type.has_byte_offsets() || expr.type.is_nested()) && acc.count) record.PutText(aggregate_storage.strings[acc.sum]);
       if (WideAggregate(expr)) {
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
         if (compact_sums_) {
@@ -1533,12 +1533,21 @@ void GroupState::MergePartials(const Batch& batch) {
         acc.sum = partial.aggregate_storage.moments.size();
         partial.aggregate_storage.moments.push_back(Take<Moments>(record));
       }
-      if (expr.type.has_byte_offsets() && acc.count) {
+      if ((expr.type.has_byte_offsets() || expr.type.is_nested()) && acc.count) {
         // Compare the frame's bytes directly with the current winner. Only
         // the winning value needs owned storage while the frame is live.
         auto& target = accumulators_[id * aggregate_count_ + c];
-        AccumulateExtended(expr, Vector{.string_literal = TakeText(record, width)}, 0, target, nullptr, aggregate_storage);
-        target.count += acc.count - 1;
+        auto bytes = TakeText(record, width);
+        if (expr.type.is_nested()) {
+          if (!target.count) {
+            target.sum = aggregate_storage.strings.size();
+            aggregate_storage.strings.emplace_back(bytes);
+          }
+          target.count += acc.count;
+        } else {
+          AccumulateExtended(expr, Vector{.string_literal = bytes}, 0, target, nullptr, aggregate_storage);
+          target.count += acc.count - 1;
+        }
         acc.count = 0;  // Already merged, including the other contributing rows.
       }
       if (WideAggregate(expr)) partial.Decimal(0, c) = Take<DecimalSum>(record);

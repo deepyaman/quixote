@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "kernels_visit.h"
+#include "nested.h"
 #include "kernels_output.h"
 #include "profile.h"
 #include "range_selection.h"
@@ -69,6 +70,9 @@ std::span<const uint32_t> SelectRows(KernelScratch& scratch, const BoundPlan& pl
 
 Column GatherColumn(const std::shared_ptr<QueryBudget>& budget, const Field& field,
                     const Column& column, std::span<const uint32_t> selection, bool preserve_storage) {
+  if (field.type.is_nested()) return PackCells(budget, field.type, selection.size(), [&](size_t i) {
+    return CellAt(field.type, column, selection[i]);
+  });
   if (field.type.has_byte_offsets())
     return GatherStrings(budget, column, selection);
   if (selection.empty()) return {};
@@ -107,6 +111,15 @@ Batch Project(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resour
   columns.reserve(plan.values.size());
   for (std::size_t c = 0; c < plan.values.size(); ++c) {
     const auto& expr = *plan.values[c];
+    if (expr.type.is_nested() && expr.op != Op::Column) {
+      scratch.next = 0;
+      auto value = Evaluate(scratch, expr, input, begin, count, selection);
+      if (AnyErrors(value, {}, count, selection, false)) throw EngineError(ErrorCode::Invalid, "nested expression overflow");
+      columns.push_back(PackCells(budget, expr.type, rows, [&](size_t i) {
+        return CellAt(expr.type, value, filtered ? (*selection)[i] : i);
+      }));
+      continue;
+    }
     if (expr.type.has_byte_offsets() && expr.op != Op::Column) {
       scratch.next = 0;
       // MakeStrings checks the cumulative offsets of the selected output.

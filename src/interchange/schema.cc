@@ -44,10 +44,23 @@ Metadata ReadMetadata(const char* data) {
   }
   return result;
 }
-Field ReadField(const ArrowSchema* schema, bool primitive) {
+Field ReadField(const ArrowSchema* schema, bool primitive, unsigned depth = 0) {
+  if (depth > 32) throw EngineError(ErrorCode::Invalid, "nested type depth exceeds 32");
   auto view = View(schema);
   Type type;
   switch (view.type) {
+    case NANOARROW_TYPE_STRUCT: {
+      std::vector<Field> fields;
+      for (int64_t i = 0; i < schema->n_children; ++i)
+        fields.push_back(ReadField(schema->children[i], false, depth + 1));
+      type = Type::Struct(std::move(fields));
+      break;
+    }
+    case NANOARROW_TYPE_LIST: case NANOARROW_TYPE_LARGE_LIST: {
+      auto item = ReadField(schema->children[0], false, depth + 1);
+      type = view.type == NANOARROW_TYPE_LIST ? Type::List(std::move(item)) : Type::LargeList(std::move(item));
+      break;
+    }
     case NANOARROW_TYPE_DATE64: type = Type::Date64(); break;
     case NANOARROW_TYPE_LARGE_BINARY: type = Type::LargeBinary(); break;
     case NANOARROW_TYPE_LARGE_STRING: type = Type::LargeUtf8(); break;
@@ -103,6 +116,50 @@ void WriteMetadata(const Metadata& metadata, ArrowSchema* out) {
   }
   Check(ArrowSchemaSetMetadata(out, reinterpret_cast<const char*>(buffer.data.data)), error);
 }
+void WriteField(const Field& field, ArrowSchema* child) {
+  ArrowError error{};
+  if (field.name.find('\0') != std::string::npos) {
+    throw EngineError(ErrorCode::Invalid, "C Data column names cannot contain NUL");
+  }
+  switch (field.type.id()) {
+    case TypeId::kStruct: case TypeId::kList: case TypeId::kLargeList: {
+      if (field.type.is_list())
+        Check(ArrowSchemaSetType(child, field.type.id() == TypeId::kList ? NANOARROW_TYPE_LIST : NANOARROW_TYPE_LARGE_LIST), error);
+      else Check(ArrowSchemaSetTypeStruct(child, field.type.fields().size()), error);
+      for (size_t i = 0; i < field.type.fields().size(); ++i)
+        WriteField(field.type.fields()[i], child->children[i]);
+      break;
+    }
+    case TypeId::kDate64: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_DATE64), error); break;
+    case TypeId::kLargeBinary: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_LARGE_BINARY), error); break;
+    case TypeId::kLargeUtf8: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_LARGE_STRING), error); break;
+    case TypeId::Int8: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_INT8), error); break;
+    case TypeId::Int16: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_INT16), error); break;
+    case TypeId::UInt8: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_UINT8), error); break;
+    case TypeId::UInt16: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_UINT16), error); break;
+    case TypeId::UInt32: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_UINT32), error); break;
+    case TypeId::UInt64: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_UINT64), error); break;
+    case TypeId::Int32: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_INT32), error); break;
+    case TypeId::Float32: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_FLOAT), error); break;
+    case TypeId::Float64: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_DOUBLE), error); break;
+    case TypeId::Binary: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_BINARY), error); break;
+    case TypeId::Timestamp:
+      Check(ArrowSchemaSetTypeDateTime(child, NANOARROW_TYPE_TIMESTAMP, NANOARROW_TIME_UNIT_MICRO,
+                                       field.type == Type::TimestampUtc() ? "UTC" : ""), error);
+      break;
+    case TypeId::Utf8: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_STRING), error); break;
+    case TypeId::Int64: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_INT64), error); break;
+    case TypeId::Boolean: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_BOOL), error); break;
+    case TypeId::Date32: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_DATE32), error); break;
+    case TypeId::Decimal128:
+      Check(ArrowSchemaSetTypeDecimal(child, NANOARROW_TYPE_DECIMAL128,
+                                     field.type.precision(), field.type.scale()), error); break;
+    default: throw EngineError(ErrorCode::NotImplemented, "unsupported output column type");
+  }
+  Check(ArrowSchemaSetName(child, field.name.c_str()), error);
+  child->flags = field.nullable ? ARROW_FLAG_NULLABLE : 0;
+  WriteMetadata(field.metadata, child);
+}
 }  // namespace
 
 Schema ReadSchema(const ArrowSchema* schema) {
@@ -129,39 +186,7 @@ void WriteSchema(const Schema& schema, ArrowSchema* out) {
   for (std::size_t i = 0; i < schema.fields.size(); ++i) {
     const auto& field = schema.fields[i];
     auto* child = result.value.children[i];
-    if (field.name.find('\0') != std::string::npos) {
-      throw EngineError(ErrorCode::Invalid, "C Data column names cannot contain NUL");
-    }
-    switch (field.type.id()) {
-      case TypeId::kDate64: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_DATE64), error); break;
-      case TypeId::kLargeBinary: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_LARGE_BINARY), error); break;
-      case TypeId::kLargeUtf8: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_LARGE_STRING), error); break;
-      case TypeId::Int8: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_INT8), error); break;
-      case TypeId::Int16: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_INT16), error); break;
-      case TypeId::UInt8: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_UINT8), error); break;
-      case TypeId::UInt16: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_UINT16), error); break;
-      case TypeId::UInt32: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_UINT32), error); break;
-      case TypeId::UInt64: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_UINT64), error); break;
-      case TypeId::Int32: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_INT32), error); break;
-      case TypeId::Float32: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_FLOAT), error); break;
-      case TypeId::Float64: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_DOUBLE), error); break;
-      case TypeId::Binary: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_BINARY), error); break;
-      case TypeId::Timestamp:
-        Check(ArrowSchemaSetTypeDateTime(child, NANOARROW_TYPE_TIMESTAMP, NANOARROW_TIME_UNIT_MICRO,
-                                         field.type == Type::TimestampUtc() ? "UTC" : ""), error);
-        break;
-      case TypeId::Utf8: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_STRING), error); break;
-      case TypeId::Int64: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_INT64), error); break;
-      case TypeId::Boolean: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_BOOL), error); break;
-      case TypeId::Date32: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_DATE32), error); break;
-      case TypeId::Decimal128:
-        Check(ArrowSchemaSetTypeDecimal(child, NANOARROW_TYPE_DECIMAL128,
-                                       field.type.precision(), field.type.scale()), error); break;
-      default: throw EngineError(ErrorCode::NotImplemented, "unsupported output column type");
-    }
-    Check(ArrowSchemaSetName(child, field.name.c_str()), error);
-    child->flags = field.nullable ? ARROW_FLAG_NULLABLE : 0;
-    WriteMetadata(field.metadata, child);
+    WriteField(field, child);
   }
   result.MoveTo(out);
 }

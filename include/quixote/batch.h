@@ -2,6 +2,7 @@
 #pragma once
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
@@ -13,10 +14,13 @@
 namespace quixote {
 using Metadata = std::vector<std::pair<std::string, std::string>>;
 enum class TypeId : uint8_t { Int64, Boolean, Date32, Decimal128, Int32, Float64, Utf8, Timestamp, Binary, Float32,
-                              Int8, Int16, UInt8, UInt16, UInt32, UInt64, kDate64, kLargeUtf8, kLargeBinary };
+                              Int8, Int16, UInt8, UInt16, UInt32, UInt64, kDate64, kLargeUtf8, kLargeBinary, kStruct, kList, kLargeList };
+struct Field;
 class QUIXOTE_EXPORT Type {
  public:
   constexpr Type() = default;
+  constexpr Type(const Type&) = default;
+  constexpr Type& operator=(const Type&) = default;
   static const Type Int64, Boolean, Date32, Int8, Int16, UInt8, UInt16, UInt32, UInt64, Int32, Float32, Float64, Utf8;
   static constexpr Type Date64() { return Type(TypeId::kDate64); }
   static constexpr Type LargeUtf8() { return Type(TypeId::kLargeUtf8); }
@@ -40,19 +44,33 @@ class QUIXOTE_EXPORT Type {
   constexpr bool is_date() const { return id_ == TypeId::Date32 || id_ == TypeId::kDate64; }
   constexpr bool has_byte_offsets() const { return is_text() || is_binary(); }
   constexpr uint8_t offset_width() const {
-    return id_ == TypeId::kLargeUtf8 || id_ == TypeId::kLargeBinary ? 8 : 4;
+    return id_ == TypeId::kLargeUtf8 || id_ == TypeId::kLargeBinary || id_ == TypeId::kLargeList ? 8 : 4;
   }
   static Type Decimal128(int precision, int scale);
   constexpr TypeId id() const noexcept { return id_; }
   constexpr int precision() const noexcept { return precision_; }
   constexpr int scale() const noexcept { return scale_; }
-  constexpr bool operator==(const Type&) const = default;
+  constexpr bool operator==(const Type& other) const;
+  bool is_list() const { return id_ == TypeId::kList || id_ == TypeId::kLargeList; }
+  bool is_nested() const { return id_ == TypeId::kStruct || is_list(); }
+  static Type Struct(std::vector<Field> fields);
+  static Type List(Field item);
+  static Type List(Type item);
+  static Type LargeList(Field item);
+  static Type LargeList(Type item);
+  std::span<const Field> fields() const;
+  const Field& value_field() const;
+  std::string ToString() const;
  private:
   constexpr Type(TypeId id, uint8_t precision = 0, uint8_t scale = 0, bool utc = false)
       : id_(id), precision_(precision), scale_(scale), utc_(utc) {}
   TypeId id_ = TypeId::Int64;
   uint8_t precision_ = 0, scale_ = 0;
   bool utc_ = false;
+  uint8_t depth_ = 0;
+  // Scalar descriptors stay literal types in C++20. Only nested types construct a shared owner.
+  std::optional<std::shared_ptr<const std::vector<Field>>> fields_;
+  Type(TypeId id, std::vector<Field> fields);
 };
 inline constexpr Type Type::Int64{TypeId::Int64};
 inline constexpr Type Type::Boolean{TypeId::Boolean};
@@ -74,6 +92,10 @@ struct Field {
   Metadata metadata;
   bool operator==(const Field&) const = default;
 };
+inline constexpr bool Type::operator==(const Type& o) const {
+  return id_ == o.id_ && utc_ == o.utc_ && precision_ == o.precision_ && scale_ == o.scale_ &&
+         (fields_ == o.fields_ || (fields_ && o.fields_ && **fields_ == **o.fields_));
+}
 struct Schema {
   std::vector<Field> fields;
   Metadata metadata;

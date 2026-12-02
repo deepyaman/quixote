@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "kernels_ext.h"
+#include "nested.h"
 #include "string_ops.h"
 #include "vendor/arrow/bit_util.h"
 #include <cmath>
@@ -177,7 +178,7 @@ void AddDouble(Accumulator& a, double value) {
 bool ExtendedOp(const BoundExpr& e) {
   return e.op == Op::Cast || e.op == Op::Modulo || e.op == Op::Divide || e.op == Op::Negate ||
          (e.right &&
-          (e.left->type.has_byte_offsets() || e.left->type.is_floating() || (e.left->type.integer_bits() && e.left->type != Type::Int64)));
+          (e.left->type.is_nested() || e.left->type.has_byte_offsets() || e.left->type.is_floating() || (e.left->type.integer_bits() && e.left->type != Type::Int64)));
 }
 void EvaluateExtended(const BoundExpr& e, const Vector& left, const Vector& right, uint64_t count,
                       Selection selected, KernelScratch::Slot& out, uint8_t* validity, uint8_t* errors,
@@ -252,7 +253,13 @@ void EvaluateExtended(const BoundExpr& e, const Vector& left, const Vector& righ
 void AccumulateExtended(const BoundExpr& e, const Vector& v, uint64_t row, Accumulator& a,
                         DecimalSum* wide, AggregateStorage& aggregate_storage) {
   if (v.validity && !bits::GetBit(v.validity, v.offset + row)) return;
-  if (e.type.has_byte_offsets()) {
+  if (e.type.is_nested()) {
+    if (!a.count) {
+      a.sum = aggregate_storage.strings.size();
+      auto& saved = aggregate_storage.strings.emplace_back();
+      AppendCell(saved, e.type, CellAt(e.type, v, row));
+    }
+  } else if (e.type.has_byte_offsets()) {
     UpdateStringExtremum(e.op, *ReadString(v, row), a, aggregate_storage);
   } else {
     auto value = ReadLane(v, row);
@@ -282,7 +289,7 @@ void AccumulateExtended(const BoundExpr& e, const Vector& v, uint64_t row, Accum
 void MergeExtended(const BoundExpr& e, Accumulator& a, DecimalSum* wide, AggregateStorage& aggregate_storage,
                    const Accumulator& b, const DecimalSum* other, const AggregateStorage& source) {
   if (!b.count) return;
-  if (e.type.has_byte_offsets()) {
+  if (e.type.has_byte_offsets() || e.type.is_nested()) {
     UpdateStringExtremum(e.op, source.strings[b.sum], a, aggregate_storage);
   } else if (IsVariance(e.op)) {
     const auto& from = source.moments[b.sum];

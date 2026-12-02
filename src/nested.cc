@@ -1,0 +1,287 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "nested.h"
+#include "kernels_visit.h"
+#include <algorithm>
+
+namespace quixote::detail {
+CellValue CellAt(const Type& type, const Vector& v, uint64_t row) {
+  if (!IsValid(v, row)) return {};
+  if (type.is_nested()) {
+    if (v.nested_rows) return {.valid = true, .nested = v.nested_rows[row]};
+    if (v.packed_fields) return {.valid = true, .nested = {nullptr, row, v.packed_fields}};
+    return {.valid = true, .nested = {v.nested_column, v.offset - v.nested_column->offset + row}};
+  }
+  if (type.has_byte_offsets()) return {.valid = true, .text = *ReadString(v, row)};
+  return {.valid = true, .number = ReadLane(v, row)};
+}
+CellValue CellAt(const Type& type, const Column& col, uint64_t row) {
+  return CellAt(type, ColumnVector(type, col), row);
+}
+namespace {
+// A grouped any_value outlives its input batch. Store only the winning value
+// in the aggregate arena. End offsets give constant-time access to its children.
+uint64_t Word(std::string_view bytes, size_t i) {
+  if (i >= bytes.size() / sizeof(uint64_t)) throw EngineError(ErrorCode::IO, "short nested aggregate value");
+  uint64_t n;
+  std::memcpy(&n, bytes.data() + i * sizeof(n), sizeof(n));
+  return n;
+}
+}
+void AppendCell(std::pmr::string& out, const Type& type, const CellValue& value) {
+  if (!value.valid) return;  // An empty extent denotes null, including in a struct slot.
+  out.push_back(1);
+  if (!type.is_nested()) {
+    if (type.has_byte_offsets()) out.append(value.text);
+    else out.append(reinterpret_cast<const char*>(&value.number), sizeof(value.number));
+    return;
+  }
+  const auto base = out.size();
+  const uint64_t n = type.is_list() ? ListSize(value.nested) : type.fields().size();
+  const auto header = CheckedSize(n + 1, sizeof(uint64_t));
+  if (header > out.max_size() - base) throw EngineError(ErrorCode::ResourceLimit, "nested value too large");
+  out.resize(base + header);
+  // The first start offset also identifies the number of elements.
+  for (uint64_t i = 0; i <= n; ++i) {
+    uint64_t offset = out.size() - base;
+    std::memcpy(out.data() + base + i * sizeof(offset), &offset, sizeof(offset));
+    if (i < n) AppendCell(out, type.fields()[type.is_list() ? 0 : i].type, ChildAt(type, value.nested, i));
+  }
+}
+CellValue DecodeCell(const Type& type, std::string_view bytes) {
+  if (bytes.empty()) return {};
+  bytes.remove_prefix(1);
+  if (type.has_byte_offsets()) return {.valid = true, .text = bytes};
+  if (type.is_nested()) {
+    const auto header = Word(bytes, 0);
+    if (header < 8 || header % 8 || header > bytes.size() ||
+        (!type.is_list() && header / 8 - 1 != type.fields().size()))
+      throw EngineError(ErrorCode::IO, "invalid nested aggregate header");
+    return {.valid = true, .nested = {.encoded = bytes}};
+  }
+  if (bytes.size() != sizeof(Int128)) throw EngineError(ErrorCode::IO, "invalid nested scalar size");
+  CellValue v{.valid = true};
+  std::memcpy(&v.number, bytes.data(), sizeof(v.number));
+  return v;
+}
+uint64_t ListSize(NestedRow v) {
+  if (!v.encoded.empty()) return Word(v.encoded, 0) / 8 - 1;
+  const auto i = v.column->offset + v.row;
+  return StringOffset(*v.column, i+1) - StringOffset(*v.column, i);
+}
+CellValue ChildAt(const Type& type, NestedRow v, uint64_t i) {
+  if (!v.encoded.empty()) {
+    auto first = Word(v.encoded, i), last = Word(v.encoded, i+1);
+    if (last < first || last > v.encoded.size()) throw EngineError(ErrorCode::IO, "invalid nested aggregate offset");
+    return DecodeCell(type.fields()[type.is_list() ? 0 : i].type, v.encoded.substr(first, last-first));
+  }
+  if (v.packed_fields) return CellAt(type.fields()[i].type, v.packed_fields[i], v.row);
+  const auto row = v.column->offset + v.row;
+  if (type.is_list())
+    return CellAt(type.value_field().type, v.column->children->columns[0], StringOffset(*v.column, row) + i);
+  return CellAt(type.fields()[i].type, v.column->children->columns[i], row);
+}
+bool CellsEqual(const Type& type, const CellValue& a, const CellValue& b) {
+  if (!a.valid || !b.valid) return a.valid == b.valid;
+  if (type.is_nested()) {
+    const auto n = type.is_list() ? ListSize(a.nested) : type.fields().size();
+    if (type.is_list() && n != ListSize(b.nested)) return false;
+    for (uint64_t i = 0; i < n; ++i) {
+      if (!CellsEqual(type.fields()[type.is_list() ? 0 : i].type,
+                      ChildAt(type, a.nested, i), ChildAt(type, b.nested, i))) return false;
+    }
+    return true;
+  }
+  if (type.has_byte_offsets()) return a.text == b.text;
+  if (type.is_floating()) return !FloatCompare(FloatValue(a.number, type), FloatValue(b.number, type));
+  return a.number == b.number;
+}
+
+Column PackCells(const std::shared_ptr<QueryBudget>& budget, const Type& type, size_t count,
+                 const std::function<CellValue(size_t)>& get) {
+  Column result;
+  result.offset_width = type.offset_width();
+  if (type.has_byte_offsets()) return MakeStrings(budget, count, type.offset_width(), [&](size_t i) -> StringValue {
+    const auto v = get(i);
+    return v.valid ? StringValue(v.text) : std::nullopt;
+  });
+  const size_t bitmap = count / 8 + (count % 8 != 0);
+  MutableBuffer valid;
+  auto set_null = [&](size_t i) {
+    if (!valid.size()) {
+      valid = MutableBuffer::Allocate(budget, bitmap);
+      std::memset(valid.data(), 0xff, bitmap);
+    }
+    bits::SetBitTo(reinterpret_cast<uint8_t*>(valid.data()), i, false);
+  };
+  if (type.is_list()) {
+    auto offsets = MutableBuffer::Allocate(budget, CheckedSize(count+1, type.offset_width()));
+    auto pack = [&]<class Offset>() {
+      auto* ends = reinterpret_cast<Offset*>(offsets.data());
+      ends[0] = 0;
+      for (size_t i = 0; i < count; ++i) {
+        const auto v = get(i);
+        if (!v.valid) set_null(i);
+        const auto n = v.valid ? ListSize(v.nested) : 0;
+        if (n > uint64_t(std::numeric_limits<Offset>::max() - ends[i]))
+          throw EngineError(ErrorCode::ResourceLimit, sizeof(Offset) == 4 ?
+                            "list exceeds 32-bit offsets" : "list exceeds 64-bit offsets");
+        ends[i+1] = ends[i] + n;
+      }
+      auto children = NestedColumns::Make(budget, ends[count]);
+      size_t parent = 0;
+      children->columns.push_back(PackCells(budget, type.value_field().type, ends[count], [&](size_t j) {
+        if (j < uint64_t(ends[parent]) || j >= uint64_t(ends[parent+1]))
+          parent = std::upper_bound(ends, ends+count+1, static_cast<Offset>(j)) - ends - 1;
+        return ChildAt(type, get(parent).nested, j - ends[parent]);
+      }));
+      result.children = std::move(children);
+    };
+    if (result.offset_width == 4) pack.template operator()<int32_t>();
+    else pack.template operator()<int64_t>();
+    result.offsets = std::move(offsets).Freeze();
+  } else if (type.is_nested()) {
+    auto children = NestedColumns::Make(budget, count);
+    for (size_t i = 0; i < count; ++i) if (!get(i).valid) set_null(i);
+    for (size_t c = 0; c < type.fields().size(); ++c) {
+      children->columns.push_back(PackCells(budget, type.fields()[c].type, count, [&](size_t i) {
+        const auto v = get(i);
+        return v.valid ? ChildAt(type, v.nested, c) : CellValue{};
+      }));
+    }
+    result.children = std::move(children);
+  } else {
+    const auto width = ValueBitWidth(type) / 8;
+    auto values = MutableBuffer::Allocate(budget, width ? CheckedSize(count, width) : bitmap);
+    if (!width && count) std::memset(values.data(), 0, bitmap);
+    for (size_t i = 0; i < count; ++i) {
+      const auto v = get(i);
+      if (!v.valid) set_null(i);
+      auto store = [&](auto word) { std::memcpy(values.data() + i * sizeof(word), &word, sizeof(word)); };
+      switch (width) {
+        case 0: bits::SetBitTo(reinterpret_cast<uint8_t*>(values.data()), i, bool(v.number)); break;
+        case 1: store(uint8_t(v.number)); break;
+        case 2: store(uint16_t(v.number)); break;
+        case 4: store(uint32_t(v.number)); break;
+        case 8: store(uint64_t(v.number)); break;
+        case 16: store(v.number); break;
+      }
+    }
+    result.values = std::move(values).Freeze();
+  }
+  result.validity = std::move(valid).Freeze();
+  return result;
+}
+
+uint64_t ColumnRangeBytes(const Type& type, const Column& col, uint64_t start, uint64_t count) {
+  if (!count) return 0;
+  start += col.offset;
+  uint64_t size = count;
+  if (type.is_list() || type.has_byte_offsets()) {
+    auto first = StringOffset(col, start), last = StringOffset(col, start + count);
+    size += CheckedSize(count, type.offset_width());
+    return size + (type.is_list() ? ColumnRangeBytes(type.value_field().type, col.children->columns[0],
+                                                    first, last-first) : uint64_t(last-first));
+  }
+  if (!type.is_nested()) return size + CheckedSize(count, (ValueBitWidth(type)+7)/8);
+  for (size_t c = 0; c < type.fields().size(); ++c)
+    size += ColumnRangeBytes(type.fields()[c].type, col.children->columns[c], start, count);
+  return size;
+}
+
+Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr,
+                      std::span<const Column> batch, uint64_t begin, uint64_t count, Selection selection) {
+  auto operand = [&](const BoundExpr& e) { return Evaluate(scratch, e, batch, begin, count, selection); };
+  auto* resource = scratch.slots.get_allocator().resource();
+  auto& state = scratch.slots[slot].nested;
+  if (!state) state = std::allocate_shared<NestedScratch>(std::pmr::polymorphic_allocator<NestedScratch>(resource), resource);
+  auto& nested = *state;
+  Vector result;
+  if (expr.op == Op::StructPack) {
+    nested.fields.clear();
+    for (const auto& field : expr.fields) nested.fields.push_back(operand(*field));
+    result.packed_fields = nested.fields.data();
+    auto& errors = scratch.slots[slot].errors;
+    errors.assign((count + 7) / 8, 0);
+    for (const auto& v : nested.fields) if (v.errors) {
+      for (size_t i = 0; i < errors.size(); ++i) errors[i] |= v.errors[i];
+      result.errors = errors.data();
+    }
+    return result;
+  }
+  const auto a = operand(*expr.left);
+  const auto b = expr.right ? operand(*expr.right) : Vector{};
+  const auto c = expr.otherwise ? operand(*expr.otherwise) : Vector{};
+  auto& out = scratch.slots[slot];
+  out.validity.assign((count + 7) / 8, 0);
+  out.errors.assign((count + 7) / 8, 0);
+  result.validity = out.validity.data();
+  if (expr.type.is_nested()) {
+    nested.rows.resize(count);
+    result.nested_rows = nested.rows.data();
+  } else if (expr.type.has_byte_offsets()) {
+    out.strings.resize(count);
+    result.strings = out.strings.data();
+  } else if (expr.type.id() == TypeId::Decimal128) {
+    out.decimals.resize(count);
+    result.kind = Vector::Decimal128;
+    result.values = reinterpret_cast<const std::byte*>(out.decimals.data());
+  } else {
+    out.values.resize(count);
+    result.kind = expr.type == Type::UInt64 ? Vector::UInt64 : Vector::Integers;
+    result.values = reinterpret_cast<const std::byte*>(out.values.data());
+  }
+  for (size_t j = 0; j < (selection ? selection->size() : count); ++j) {
+    const auto row = selection ? (*selection)[j] : j;
+    auto error = [&](const Vector& v) { return v.errors && bits::GetBit(v.errors, row); };
+    bool failed = error(a);
+    CellValue value;
+    if (expr.op == Op::IfElse || expr.op == Op::Coalesce) {
+      const auto& arm = expr.op == Op::Coalesce ? (IsValid(a,row) ? a : b) :
+          (IsValid(a,row) && !failed && ReadLane(a,row) ? b : c);
+      failed |= error(arm);
+      if (!failed) value = CellAt(expr.type, arm, row);
+    } else if (IsValid(a,row) && !failed) {
+      const auto& type = expr.left->type;
+      const auto left = CellAt(type,a,row);
+      const auto v = left.nested;
+      if (expr.op == Op::StructField) value = ChildAt(type, v, expr.column);
+      else if (expr.op == Op::ListLength) value = {true, Int128(ListSize(v))};
+      else if (expr.op == Op::ListElement) {
+        const int64_t n = ListSize(v);
+        auto i = expr.value < 0 ? n + expr.value : expr.value;
+        if (i >= 0 && i < n) value = ChildAt(type, v, i);
+      } else if (expr.op == Op::ListContains) {
+        const auto n = ListSize(v);
+        failed = n && error(b);
+        if (!n || (expr.right && IsValid(b,row) && !failed)) {
+          value.valid = true;
+          if (n) {
+            const auto needle = CellAt(expr.right->type,b,row);
+            for (uint64_t i = 0; i < n; ++i) {
+              if (CellsEqual(type.value_field().type, ChildAt(type, v, i), needle)) { value.number = 1; break; }
+            }
+          }
+        }
+      } else {
+        failed = error(b);
+        if (!failed) {
+          const auto right = CellAt(type,b,row);
+          const bool equal = right.valid && CellsEqual(type,left,right);
+          if (expr.op == Op::NullIf) value = equal ? CellValue{} : left;
+          else value = {right.valid, expr.op == Op::Equal ? equal : !equal};
+        }
+      }
+    }
+    if (failed) {
+      bits::SetBitTo(out.errors.data(), row, true);
+      result.errors = out.errors.data();
+    }
+    bits::SetBitTo(out.validity.data(), row, value.valid || failed);
+    if (result.nested_rows) nested.rows[row] = value.nested;
+    else if (result.strings) out.strings[row] = value.text;
+    else if (result.kind == Vector::Decimal128) out.decimals[row] = value.number;
+    else out.values[row] = int64_t(value.number);
+  }
+  return result;
+}
+}  // namespace quixote::detail

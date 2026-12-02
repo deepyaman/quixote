@@ -21,7 +21,7 @@ Batch OwnSharedBuffers(const std::shared_ptr<QueryBudget>& budget, BudgetResourc
   std::pmr::vector<uint32_t> rows(resource);
   for (size_t i = 0; i < columns.size(); ++i) {
     const auto& c = columns[i];
-    if (!copy_all && c.values.ChargedTo(*budget) && c.validity.ChargedTo(*budget) && c.offsets.ChargedTo(*budget)) continue;
+    if (!copy_all && c.ChargedTo(*budget)) continue;
     if (owned.empty()) {
       owned.assign(columns.begin(), columns.end());
       rows.resize(batch.num_rows());
