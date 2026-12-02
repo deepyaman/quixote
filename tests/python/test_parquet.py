@@ -1676,3 +1676,27 @@ def test_sparse_payload_reads_with_offset_index_only(tmp_path):
             if indexed:
                 assert scan["pages_pruned"] == rows // 256 - 2
     assert reads[1] < reads[0]
+
+
+def test_cancel_after_deferred_payload_read(tmp_path):
+    path = tmp_path / "sparse-stream.parquet"
+    group_rows = 4096
+    groups = 32
+    last = group_rows - 1
+    keys = [0] * last + [1]
+    table = pa.table({"k": pa.array(keys * groups, pa.int32()), "v": range(group_rows * groups)})
+    pq.write_table(table, path, row_group_size=group_rows, max_rows_per_page=128,
+                   write_batch_size=128, write_page_index=True, write_statistics=False,
+                   compression="zstd", use_dictionary=["v"])
+    with make_runtime(cpu_threads=1, io_threads=1) as runtime, qe.Session(runtime, query_memory_limit="2 MiB") as session:
+        query = session.scan_parquet(path).filter(qe.col("k") == 1).select("v")
+        with query.stream(max_contexts=1) as stream:
+            first = pa.record_batch(next(stream))
+            session.cancel()
+            with pytest.raises(qe.CancelledError):
+                list(stream)
+        assert first.to_pydict() == {"v": [last]}
+        assert runtime.stats()["working_live_bytes"] == 0
+        assert runtime.stats()["active_reserved_bytes"] == 0
+        expected = table.filter(pc.equal(table["k"], 1)).select(["v"])
+        assert pa.table(query.collect()).equals(expected)
