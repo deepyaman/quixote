@@ -59,9 +59,15 @@ def physical_cores(node: int) -> list[int]:
     return cores
 
 
+def _shown(path: Path) -> str:
+    """A path relative to the checkout when inside it, so records hold no home directory."""
+    path = path.resolve()
+    return str(path.relative_to(REPO_ROOT)) if path.is_relative_to(REPO_ROOT) else str(path)
+
+
 def engine_command(engine: str, args: argparse.Namespace, threads: int, out: Path) -> tuple[list[str], dict]:
-    data = str(args.data_dir)
-    common = ["--data-dir", data, "--threads", str(threads), "--runs", str(args.runs), "--out", str(out)]
+    data = _shown(args.data_dir)
+    common = ["--data-dir", data, "--threads", str(threads), "--runs", str(args.runs), "--out", _shown(out)]
     env: dict[str, str] = {}
     if engine == "quixote":
         cmd = [
@@ -69,7 +75,7 @@ def engine_command(engine: str, args: argparse.Namespace, threads: int, out: Pat
             "--data-dir", data, "--mode", "benchmark", "--require-all",
             "--threads", str(threads), "--io-threads", str(args.io_threads), "--runs", str(args.runs),
             "--memory-limit", args.memory_limit, "--query-memory-limit", args.query_memory_limit,
-            "--build-dir", str(args.build_dir), "--json-out", str(out),
+            "--build-dir", _shown(args.build_dir), "--json-out", _shown(out),
         ]
     elif engine == "duckdb":
         cmd = ["uv", "run", "--no-project", "benchmarks/tpch/bench_duckdb.py", *common]
@@ -103,6 +109,12 @@ def normalize_quixote(out: Path, args: argparse.Namespace, cpus: int | None) -> 
     out.write_text(json.dumps(report, indent=2) + "\n")
 
 
+def default_build_dir() -> Path:
+    """The build tree of `uv pip install .` (build/wheel/<tag>) when there is exactly one."""
+    wheel_builds = sorted(p.parent for p in (REPO_ROOT / "build" / "wheel").glob("*/CMakeCache.txt"))
+    return wheel_builds[0] if len(wheel_builds) == 1 else REPO_ROOT / "build" / "dev"
+
+
 def source_revision() -> dict:
     def git(*cmd: str) -> str:
         return subprocess.run(["git", *cmd], cwd=REPO_ROOT, capture_output=True, text=True, check=True).stdout.strip()
@@ -120,14 +132,17 @@ def main() -> None:
     parser.add_argument("--io-threads", type=int, default=8, help="Quixote I/O threads")
     parser.add_argument("--memory-limit", default="16 GiB", help="Quixote runtime memory limit")
     parser.add_argument("--query-memory-limit", default="8 GiB", help="Quixote per-query budget")
-    parser.add_argument("--build-dir", type=Path, default=REPO_ROOT / "build" / "dev",
-                        help="Quixote build tree for eval.py's SIMD audit of the installed package")
+    parser.add_argument("--build-dir", type=Path, default=None,
+                        help="Quixote build tree for eval.py's SIMD audit (default: the package build "
+                             "under build/wheel, else build/dev)")
     has_numactl = sys.platform == "linux" and shutil.which("numactl") is not None
     parser.add_argument("--pin", choices=("physical", "none"), default="physical" if has_numactl else "none")
     parser.add_argument("--numa-node", type=int, default=0)
     args = parser.parse_args()
 
     args.data_dir = args.data_dir.resolve()
+    if args.build_dir is None:
+        args.build_dir = default_build_dir()
     args.out_dir.mkdir(parents=True, exist_ok=True)
     engines = [e.strip() for e in args.engines.split(",") if e.strip()]
     thread_counts = [int(t) for t in args.threads.split(",") if t.strip()]

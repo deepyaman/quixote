@@ -6,10 +6,12 @@ Usage:
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-DATA_DIR = ROOT / "build" / "tpch-data"
+RESULTS_DIR = ROOT / "benchmarks" / "tpch" / "results"
+SCALING_DIR = RESULTS_DIR / "sf100-scaling"
 ASSETS_DIR = ROOT / "docs" / "user" / "assets"
 
 PALETTES = {
@@ -24,6 +26,7 @@ PALETTES = {
         "quixote": "#0f766e",
         "quixote_text": "#0f766e",
         "duckdb": "#475569",
+        "acero": "#64748b",
         "datafusion": "#94a3b8",
         "pill_bg": "#ccfbf1",
         "pill_text": "#115e59",
@@ -39,6 +42,7 @@ PALETTES = {
         "quixote": "#2dd4bf",
         "quixote_text": "#5eead4",
         "duckdb": "#94a3b8",
+        "acero": "#7b8aa0",
         "datafusion": "#5b6b82",
         "pill_bg": "#134e4a",
         "pill_text": "#99f6e4",
@@ -50,8 +54,8 @@ FONT_MONO = "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Cons
 
 
 def _load_suite(quixote_file: str, datafusion_file: str) -> dict:
-    qj = json.loads((DATA_DIR / quixote_file).read_text())
-    dj = json.loads((DATA_DIR / datafusion_file).read_text())
+    qj = json.loads((RESULTS_DIR / quixote_file).read_text())
+    dj = json.loads((RESULTS_DIR / datafusion_file).read_text())
     qq = {r["query"]: r for r in qj["queries"]}
     dq = {r["query"]: r for r in dj["queries"]}
     queries = []
@@ -233,6 +237,128 @@ def render_queries_svg(linux: dict, m4: dict, mode: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+SCALING_ENGINES = (
+    # key, label, dash pattern, marker
+    ("quixote", "Quixote", "", "circle"),
+    ("duckdb", "DuckDB", "", "square"),
+    ("acero", "Acero", "6,4", "diamond"),
+    ("datafusion", "DataFusion", "2,3", "triangle"),
+)
+
+
+def load_scaling(directory: Path) -> dict:
+    """Total median seconds per engine and thread count from a suite output directory."""
+    suite = json.loads((directory / "suite.json").read_text())
+    totals: dict[str, dict[int, float]] = {}
+    versions: dict[str, str] = {}
+    for path in sorted(directory.glob("*-*t.json")):
+        report = json.loads(path.read_text())
+        if report["summary"]["passed"] != 22:
+            raise ValueError(f"{path.name}: not all 22 queries passed")
+        totals.setdefault(report["engine"], {})[report["threads"]] = report["total_median_ms"] / 1000.0
+        versions[report["engine"]] = report["version"]
+    return {"suite": suite, "totals": totals, "versions": versions}
+
+
+def _marker(shape: str, x: float, y: float, color: str, ring: str) -> str:
+    r = 4.0
+    if shape == "circle":
+        return f'<circle cx="{x:.1f}" cy="{y:.1f}" r="{r}" fill="{color}" stroke="{ring}" stroke-width="2"/>'
+    if shape == "square":
+        return f'<rect x="{x - r:.1f}" y="{y - r:.1f}" width="{2 * r}" height="{2 * r}" rx="1" fill="{color}" stroke="{ring}" stroke-width="2"/>'
+    if shape == "diamond":
+        d = r * 1.3
+        return f'<path d="M{x:.1f} {y - d:.1f}L{x + d:.1f} {y:.1f}L{x:.1f} {y + d:.1f}L{x - d:.1f} {y:.1f}Z" fill="{color}" stroke="{ring}" stroke-width="2"/>'
+    d = r * 1.25
+    return f'<path d="M{x:.1f} {y - d:.1f}L{x + d:.1f} {y + d * 0.8:.1f}L{x - d:.1f} {y + d * 0.8:.1f}Z" fill="{color}" stroke="{ring}" stroke-width="2"/>'
+
+
+def render_scaling_svg(data: dict, mode: str) -> str:
+    p = PALETTES[mode]
+    totals = data["totals"]
+    w, h = 760, 400
+    left, right, top, bottom = 64, 616, 78, 336
+    threads = sorted({n for series in totals.values() for n in series})
+    lo_t, hi_t = math.log2(threads[0]), math.log2(threads[-1])
+    values = [v for series in totals.values() for v in series.values()]
+    ticks = [m * 10**e for e in range(-1, 5) for m in (1, 2, 5)]
+    y_lo = max(t for t in ticks if t <= min(values))
+    y_hi = min(t for t in ticks if t >= max(values))
+    y_ticks = [t for t in ticks if y_lo <= t <= y_hi]
+
+    def px(n: int) -> float:
+        return left + (math.log2(n) - lo_t) / (hi_t - lo_t) * (right - left)
+
+    def py(sec: float) -> float:
+        return bottom - (math.log10(sec) - math.log10(y_lo)) / (math.log10(y_hi) - math.log10(y_lo)) * (bottom - top)
+
+    cpu = data["suite"]["host"]["cpu_model"].replace(" 64-Core Processor", "")
+    out = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" '
+        f'aria-label="TPC-H SF 100 total time from 1 to {threads[-1]} cores for Quixote, DuckDB, Acero and DataFusion">',
+        f'  <rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="12" fill="{p["card_bg"]}" stroke="{p["border"]}"/>',
+        f'  <text x="24" y="34" font-family="{FONT_SANS}" font-size="15" font-weight="650" fill="{p["text"]}">TPC-H SF 100 total time by core count (22 queries)</text>',
+        f'  <text x="24" y="54" font-family="{FONT_SANS}" font-size="12" fill="{p["subtle"]}">{cpu} · one socket · log scales · lower is better</text>',
+    ]
+    for sec in y_ticks:
+        y = py(sec)
+        label = f"{sec:g}s"
+        out.append(f'  <line x1="{left}" y1="{y:.1f}" x2="{right}" y2="{y:.1f}" stroke="{p["grid"]}" stroke-width="1" stroke-dasharray="3,3"/>')
+        out.append(f'  <text x="{left - 8}" y="{y + 3.5:.1f}" text-anchor="end" font-family="{FONT_MONO}" font-size="10.5" fill="{p["subtle"]}">{label}</text>')
+    for n in threads:
+        x = px(n)
+        out.append(f'  <line x1="{x:.1f}" y1="{bottom}" x2="{x:.1f}" y2="{bottom + 4}" stroke="{p["subtle"]}" stroke-width="1"/>')
+        out.append(f'  <text x="{x:.1f}" y="{bottom + 18}" text-anchor="middle" font-family="{FONT_MONO}" font-size="10.5" fill="{p["subtle"]}">{n}</text>')
+    out.append(f'  <line x1="{left}" y1="{bottom}" x2="{right}" y2="{bottom}" stroke="{p["subtle"]}" stroke-width="1"/>')
+    out.append(f'  <text x="{(left + right) / 2:.1f}" y="{bottom + 36}" text-anchor="middle" font-family="{FONT_SANS}" font-size="11.5" fill="{p["muted"]}">Physical cores (threads)</text>')
+
+    # Perfect scaling from Quixote's single-core time, as a reference.
+    q = totals.get("quixote", {})
+    if threads[0] in q:
+        base = q[threads[0]]
+        x1, y1 = px(threads[0]), py(base)
+        x2, y2 = px(threads[-1]), py(base * threads[0] / threads[-1])
+        out.append(f'  <line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" stroke="{p["quixote"]}" stroke-opacity="0.35" stroke-width="1.5" stroke-dasharray="1,4" stroke-linecap="round"/>')
+        out.append(f'  <line x1="{w - 214}" y1="30" x2="{w - 190}" y2="30" stroke="{p["quixote"]}" stroke-opacity="0.5" stroke-width="1.5" stroke-dasharray="1,4" stroke-linecap="round"/>')
+        out.append(f'  <text x="{w - 184}" y="34" font-family="{FONT_SANS}" font-size="11" fill="{p["subtle"]}">Quixote with perfect scaling</text>')
+
+    labels = []
+    for key, name, dash, shape in reversed(SCALING_ENGINES):
+        series = totals.get(key)
+        if not series:
+            continue
+        primary = key == "quixote"
+        color = p[key]
+        pts = [(px(n), py(series[n])) for n in sorted(series)]
+        path = "M" + "L".join(f"{x:.1f} {y:.1f}" for x, y in pts)
+        dash_attr = f' stroke-dasharray="{dash}"' if dash else ""
+        out.append(f'  <path d="{path}" fill="none" stroke="{color}" stroke-width="{2.5 if primary else 2}" stroke-linejoin="round"{dash_attr}/>')
+        for x, y in pts:
+            out.append("  " + _marker(shape, x, y, color, p["card_bg"]))
+        last = sorted(series)[-1]
+        labels.append([pts[-1][1], name, series[last], primary])
+
+    # Direct labels at the right end, nudged apart so they never overlap.
+    labels.sort(key=lambda item: item[0])
+    for i in range(1, len(labels)):
+        labels[i][0] = max(labels[i][0], labels[i - 1][0] + 15)
+    for y, name, sec, primary in labels:
+        weight = "700" if primary else "500"
+        color = p["quixote_text"] if primary else p["muted"]
+        out.append(f'  <text x="{right + 14}" y="{y + 4:.1f}" font-family="{FONT_SANS}" font-size="12" font-weight="{weight}" fill="{color}">{name}</text>')
+        out.append(f'  <text x="{right + 86}" y="{y + 4:.1f}" font-family="{FONT_MONO}" font-size="11" fill="{color}">{sec:.1f}s</text>')
+
+    versions = data["versions"]
+    rev = data["suite"]["source"]["commit"][:7]
+    out.append(
+        f'  <text x="24" y="{h - 12}" font-family="{FONT_SANS}" font-size="10.5" fill="{p["subtle"]}">'
+        f'Quixote {rev} · DuckDB {versions.get("duckdb", "?")} · Arrow Acero {versions.get("acero", "?")} · '
+        f'DataFusion {versions.get("datafusion", "?")} · labels show {threads[-1]}-core totals · 22/22 verified</text>'
+    )
+    out.append("</svg>")
+    return "\n".join(out) + "\n"
+
+
 def render_logo_svg() -> str:
     """Minimal geometric Q + columnar bars mark for navbar and favicon."""
     return """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" fill="none">
@@ -248,12 +374,12 @@ def render_logo_svg() -> str:
 def main() -> None:
     ASSETS_DIR.mkdir(parents=True, exist_ok=True)
     linux = _load_suite(
-        "linux-8c70ca9-o2-sf100-8t-io8-duckdb201.json",
-        "linux-datafusion55-sf100-8t.json",
+        "sf100-8t/linux-quixote-duckdb.json",
+        "sf100-8t/linux-datafusion.json",
     )
     m4 = _load_suite(
-        "m4-8c70ca9-o2-sf100-8t-io8-duckdb201.json",
-        "m4-datafusion55-sf100-8t.json",
+        "sf100-8t/m4-quixote-duckdb.json",
+        "sf100-8t/m4-datafusion.json",
     )
 
     for mode in ("light", "dark"):
@@ -263,6 +389,11 @@ def main() -> None:
         (ASSETS_DIR / f"tpch-sf100-queries-{mode}.svg").write_text(
             render_queries_svg(linux, m4, mode)
         )
+
+    if (SCALING_DIR / "suite.json").exists():
+        scaling = load_scaling(SCALING_DIR)
+        for mode in ("light", "dark"):
+            (ASSETS_DIR / f"tpch-sf100-scaling-{mode}.svg").write_text(render_scaling_svg(scaling, mode))
 
     (ASSETS_DIR / "logo.svg").write_text(render_logo_svg())
     print(f"Wrote SVG assets to {ASSETS_DIR}")
