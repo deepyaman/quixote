@@ -103,11 +103,11 @@ def main() -> None:
     parser.add_argument("--data-dir", type=Path, help="Default: build/tpch-data/sf<scale>")
     parser.add_argument("--out-dir", type=Path, help="Default: build/tpch-results/sf<scale>")
     parser.add_argument("--skip-build", action="store_true", help="Use the Quixote already installed in .venv")
-    parser.add_argument("--pin", choices=("physical", "none"), help="Passed to suite.py (default: physical with numactl)")
+    parser.add_argument("--pin", choices=("physical", "none"), help="Core binding (default: physical with numactl)")
     args = parser.parse_args()
 
-    data_dir = args.data_dir or REPO_ROOT / "build" / "tpch-data" / f"sf{args.scale}"
-    out_dir = args.out_dir or REPO_ROOT / "build" / "tpch-results" / f"sf{args.scale}"
+    data_dir = (args.data_dir or REPO_ROOT / "build" / "tpch-data" / f"sf{args.scale}").resolve()
+    out_dir = (args.out_dir or REPO_ROOT / "build" / "tpch-results" / f"sf{args.scale}").resolve()
     cores = core_count()
     threads = args.threads or ",".join(str(n) for n in default_thread_counts(cores))
 
