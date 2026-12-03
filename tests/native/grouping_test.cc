@@ -524,7 +524,8 @@ void DecimalGroupPartials() {
         std::array<uint32_t, 512> ids;
         std::array<T, 512> values;
         std::array<uint8_t, 64> bits{};
-        for (size_t i = 0; i < ids.size(); ++i) {
+        const auto rows = std::span(ids).first(ids.size() - block % 4);
+        for (size_t i = 0; i < rows.size(); ++i) {
           auto id = ids[i] = (i * 7 + i / 19) % groups;
           if (block == 0) values[i] = std::numeric_limits<T>::min();
           else if (block == 1) values[i] = std::numeric_limits<T>::max();
@@ -540,7 +541,7 @@ void DecimalGroupPartials() {
         }
         constexpr auto kind = sizeof(T) == 8 ? Vector::Decimal64 : Vector::Decimal32;
         state.AddDecimals(0, {kind, reinterpret_cast<const std::byte*>(values.data()),
-                              nullable ? bits.data() : nullptr}, ids);
+                              nullable ? bits.data() : nullptr}, rows);
         for (unsigned id = 0; id < groups; ++id) {
           Int128 actual;
           CHECK(state.Decimal(id, 0).Get(type, actual) && actual == sums[id]);
