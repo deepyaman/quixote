@@ -124,22 +124,30 @@ def test_suite_validate_resume_manifest_rejects_mixed_provenance():
 
     base = {
         "data_scale": "100",
+        "dataset_sha256": suite.dataset_fingerprint({"scale": "100", "tables": {"lineitem": {"sha256": "111"}}}),
         "source": {"commit": "aaaa", "dirty": False},
         "host": {"cpu_model": "Test CPU"},
         "pin": "physical",
         "numa_node": 0,
         "timed_runs": 3,
+        "io_threads": 8,
+        "memory_limit": "16 GiB",
+        "query_memory_limit": "8 GiB",
         "runs": [{"engine": "quixote", "threads": 64}],
     }
     suite.validate_resume_manifest(base, {k: v for k, v in base.items() if k != "runs"})
 
-    changed_commit = {**base, "source": {"commit": "bbbb", "dirty": False}}
-    with pytest.raises(ValueError, match="source"):
-        suite.validate_resume_manifest(base, {k: v for k, v in changed_commit.items() if k != "runs"})
-
-    changed_scale = {**base, "data_scale": "10"}
-    with pytest.raises(ValueError, match="data_scale"):
-        suite.validate_resume_manifest(base, {k: v for k, v in changed_scale.items() if k != "runs"})
+    for field, new_val in [
+        ("source", {"commit": "bbbb", "dirty": False}),
+        ("data_scale", "10"),
+        ("dataset_sha256", suite.dataset_fingerprint({"scale": "100", "tables": {"lineitem": {"sha256": "222"}}})),
+        ("io_threads", 2),
+        ("memory_limit", "32 GiB"),
+        ("query_memory_limit", "4 GiB"),
+    ]:
+        changed = {**base, field: new_val}
+        with pytest.raises(ValueError, match=field):
+            suite.validate_resume_manifest(base, {k: v for k, v in changed.items() if k != "runs"})
 
 
 def test_render_scaling_svg_handles_single_thread_count():

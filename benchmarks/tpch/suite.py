@@ -20,6 +20,7 @@ commands). The other engines run as uv scripts with pinned versions.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -126,17 +127,32 @@ def is_complete_report(path: Path, engine: str, threads: int) -> bool:
     return True
 
 
+def dataset_fingerprint(manifest: dict) -> str:
+    """Stable hash of the dataset's table and golden-answer SHA-256 digests."""
+    payload = {
+        "scale": manifest.get("scale"),
+        "row_group_size": manifest.get("row_group_size"),
+        "tables": {k: v.get("sha256") for k, v in sorted((manifest.get("tables") or {}).items())},
+        "queries": {k: v.get("sha256") for k, v in sorted((manifest.get("queries") or {}).items())},
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
 def validate_resume_manifest(existing: dict, expected: dict) -> None:
     """Reject resuming a non-empty suite directory with incompatible provenance."""
     if not existing.get("runs"):
         return
     checks = [
         ("data_scale", existing.get("data_scale"), expected["data_scale"]),
+        ("dataset_sha256", existing.get("dataset_sha256"), expected["dataset_sha256"]),
         ("source", existing.get("source"), expected["source"]),
         ("host.cpu_model", (existing.get("host") or {}).get("cpu_model"), expected["host"].get("cpu_model")),
         ("pin", existing.get("pin"), expected["pin"]),
         ("numa_node", existing.get("numa_node"), expected["numa_node"]),
         ("timed_runs", existing.get("timed_runs"), expected["timed_runs"]),
+        ("io_threads", existing.get("io_threads"), expected["io_threads"]),
+        ("memory_limit", existing.get("memory_limit"), expected["memory_limit"]),
+        ("query_memory_limit", existing.get("query_memory_limit"), expected["query_memory_limit"]),
     ]
     mismatches = [
         f"{label}: existing={old!r} vs current={new!r}"
@@ -181,15 +197,20 @@ def main() -> None:
     if cores and max(thread_counts) > len(cores):
         parser.error(f"NUMA node {args.numa_node} has {len(cores)} allowed physical cores")
 
+    data_manifest = harness.load_manifest(args.data_dir)
     manifest_path = args.out_dir / "suite.json"
     manifest = json.loads(manifest_path.read_text()) if manifest_path.exists() else {"runs": []}
     expected = {
-        "data_scale": harness.load_manifest(args.data_dir)["scale"],
+        "data_scale": data_manifest["scale"],
+        "dataset_sha256": dataset_fingerprint(data_manifest),
         "source": source_revision(),
         "host": harness.host_info(),
         "pin": args.pin,
         "numa_node": args.numa_node if args.pin == "physical" else None,
         "timed_runs": args.runs,
+        "io_threads": args.io_threads,
+        "memory_limit": args.memory_limit,
+        "query_memory_limit": args.query_memory_limit,
     }
     try:
         validate_resume_manifest(manifest, expected)
