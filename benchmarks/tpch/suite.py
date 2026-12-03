@@ -101,6 +101,56 @@ def source_revision() -> dict:
     return {"commit": git("rev-parse", "HEAD"), "dirty": bool(git("status", "--porcelain", "--untracked-files=no"))}
 
 
+def is_complete_report(path: Path, engine: str, threads: int) -> bool:
+    """True when `path` holds a validated, normalized, 22/22 passing engine report."""
+    try:
+        report = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(report, dict):
+        return False
+    summary = report.get("summary")
+    if not isinstance(summary, dict):
+        return False
+    if (
+        report.get("engine") != engine
+        or report.get("threads") != threads
+        or summary.get("passed") != 22
+        or summary.get("failed") != 0
+        or not isinstance(report.get("total_median_ms"), (int, float))
+        or not report.get("version")
+    ):
+        return False
+    if engine == "quixote" and summary.get("simd_ok") is not True:
+        return False
+    return True
+
+
+def validate_resume_manifest(existing: dict, expected: dict) -> None:
+    """Reject resuming a non-empty suite directory with incompatible provenance."""
+    if not existing.get("runs"):
+        return
+    checks = [
+        ("data_scale", existing.get("data_scale"), expected["data_scale"]),
+        ("source", existing.get("source"), expected["source"]),
+        ("host.cpu_model", (existing.get("host") or {}).get("cpu_model"), expected["host"].get("cpu_model")),
+        ("pin", existing.get("pin"), expected["pin"]),
+        ("numa_node", existing.get("numa_node"), expected["numa_node"]),
+        ("timed_runs", existing.get("timed_runs"), expected["timed_runs"]),
+    ]
+    mismatches = [
+        f"{label}: existing={old!r} vs current={new!r}"
+        for label, old, new in checks
+        if old != new
+    ]
+    if mismatches:
+        raise ValueError(
+            "cannot resume suite directory with different configuration ("
+            + "; ".join(mismatches)
+            + "); choose a new --out-dir"
+        )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--data-dir", type=Path, required=True)
@@ -126,27 +176,40 @@ def main() -> None:
     engines = [e.strip() for e in args.engines.split(",") if e.strip()]
     thread_counts = [int(t) for t in args.threads.split(",") if t.strip()]
     cores = physical_cores(args.numa_node) if args.pin == "physical" else []
+    if args.pin == "physical" and not cores:
+        parser.error(f"NUMA node {args.numa_node} has no allowed physical cores")
     if cores and max(thread_counts) > len(cores):
-        parser.error(f"NUMA node {args.numa_node} has {len(cores)} physical cores")
+        parser.error(f"NUMA node {args.numa_node} has {len(cores)} allowed physical cores")
 
     manifest_path = args.out_dir / "suite.json"
     manifest = json.loads(manifest_path.read_text()) if manifest_path.exists() else {"runs": []}
-    manifest.update(
-        data_scale=harness.load_manifest(args.data_dir)["scale"],
-        source=source_revision(),
-        host=harness.host_info(),
-        pin=args.pin,
-        numa_node=args.numa_node if args.pin == "physical" else None,
-        timed_runs=args.runs,
-    )
+    expected = {
+        "data_scale": harness.load_manifest(args.data_dir)["scale"],
+        "source": source_revision(),
+        "host": harness.host_info(),
+        "pin": args.pin,
+        "numa_node": args.numa_node if args.pin == "physical" else None,
+        "timed_runs": args.runs,
+    }
+    try:
+        validate_resume_manifest(manifest, expected)
+    except ValueError as exc:
+        parser.error(str(exc))
+    manifest.update(expected)
 
     for threads in thread_counts:
         for engine in engines:
             out = args.out_dir / f"{engine}-{threads}t.json"
             if out.exists():
-                print(f"skip {out.name} (exists)", flush=True)
-                continue
-            cmd, extra_env = engine_command(engine, args, threads, out)
+                if is_complete_report(out, engine, threads):
+                    print(f"skip {out.name} (verified)", flush=True)
+                    continue
+                failed_copy = out.with_name(f"{out.stem}.failed{out.suffix}")
+                out.replace(failed_copy)
+                print(f"retry {out.name} (incomplete report saved to {failed_copy.name})", flush=True)
+            tmp_out = out.with_name(f"{out.stem}.tmp{out.suffix}")
+            tmp_out.unlink(missing_ok=True)
+            cmd, extra_env = engine_command(engine, args, threads, tmp_out)
             pinned = cores[:threads] if args.pin == "physical" else []
             if pinned:
                 cpus = ",".join(str(c) for c in pinned)
@@ -154,9 +217,17 @@ def main() -> None:
             print(f"== {engine} {threads}t: {' '.join(cmd)}", flush=True)
             load_before = os.getloadavg()
             started = time.time()
-            subprocess.run(cmd, cwd=REPO_ROOT, env={**os.environ, **extra_env}, check=True)
-            if engine == "quixote":
-                normalize_quixote(out, args, len(pinned) or None)
+            try:
+                subprocess.run(cmd, cwd=REPO_ROOT, env={**os.environ, **extra_env}, check=True)
+                if engine == "quixote":
+                    normalize_quixote(tmp_out, args, len(pinned) or None)
+                if not is_complete_report(tmp_out, engine, threads):
+                    raise RuntimeError(f"{engine} {threads}t produced an incomplete report")
+                tmp_out.replace(out)
+            except Exception:
+                if tmp_out.exists():
+                    tmp_out.replace(out.with_name(f"{out.stem}.failed{out.suffix}"))
+                raise
             manifest["runs"].append(
                 {
                     "engine": engine,

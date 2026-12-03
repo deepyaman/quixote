@@ -20,12 +20,22 @@ def _cpu_list(text: str) -> list[int]:
     return cpus
 
 
+def _allowed_cpus() -> set[int] | None:
+    if hasattr(os, "sched_getaffinity"):
+        return set(os.sched_getaffinity(0))
+    return None
+
+
 def physical_cores(node: int) -> list[int]:
-    """One logical CPU per physical core on a Linux NUMA node, in CPU order."""
+    """One allowed logical CPU per physical core on a Linux NUMA node, in CPU order."""
+    allowed = _allowed_cpus()
     cores = []
     for cpu in _cpu_list((SYSFS / "node" / f"node{node}" / "cpulist").read_text()):
+        if allowed is not None and cpu not in allowed:
+            continue
         siblings = _cpu_list((SYSFS / "cpu" / f"cpu{cpu}" / "topology" / "thread_siblings_list").read_text())
-        if cpu == min(siblings):
+        permitted = [s for s in siblings if allowed is None or s in allowed]
+        if permitted and cpu == min(permitted):
             cores.append(cpu)
     return cores
 
@@ -33,13 +43,16 @@ def physical_cores(node: int) -> list[int]:
 def core_count(node: int = 0) -> int:
     """Physical cores available to one run: one NUMA node on Linux, performance cores on macOS."""
     if sys.platform == "linux" and (SYSFS / "node" / f"node{node}").exists():
-        return len(physical_cores(node))
+        cores = physical_cores(node)
+        if cores:
+            return len(cores)
     if sys.platform == "darwin":
         for key in ("hw.perflevel0.physicalcpu", "hw.physicalcpu"):
             out = subprocess.run(["sysctl", "-n", key], capture_output=True, text=True)
             if out.returncode == 0 and out.stdout.strip().isdigit():
                 return int(out.stdout.strip())
-    return os.cpu_count() or 1
+    allowed = _allowed_cpus()
+    return len(allowed) if allowed else (os.cpu_count() or 1)
 
 
 def default_thread_counts(cores: int) -> list[int]:

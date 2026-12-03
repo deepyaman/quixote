@@ -10,14 +10,10 @@ Usage:
   uv run --no-project benchmarks/tpch/bench_acero.py \\
     --data-dir build/tpch-data/sf1.0 --threads 8 --runs 5 --out acero-sf1.json
 
-Acero has no SQL frontend, so Q01-Q22 are hand-written Acero plans, built with
-`pyarrow.acero` declarations the same way Quixote's plans are hand-written.
-Every node runs inside Arrow C++; Python only assembles the plan. Acero has no
-cross join, so Q11, Q15 and Q22 run one Acero plan to compute a scalar and pass
-it into the next plan as a literal. Q02, Q15, Q17 and Q22 reuse an intermediate
-result; it is materialized as an Arrow table and read back through
-`table_source` rather than recomputed. Acero does not expose a fetch/top-k node
-from Python, so LIMIT slices the sorted result. All of these steps are timed.
+Acero has no SQL frontend; Q01-Q22 use hand-written plans run by Arrow C++.
+Without cross joins, Q11, Q15 and Q22 pass a calculated value between plans.
+Q02, Q15, Q17 and Q22 reuse saved results. Python applies LIMIT after sorting.
+All steps are timed.
 
 `--threads` sets Arrow's CPU thread pool; the I/O pool stays at Arrow's default
 of 8 threads, matching Quixote's `io_threads=8` at SF 100.

@@ -288,9 +288,13 @@ def render_scaling_svg(data: dict, mode: str) -> str:
     y_ticks = [t for t in ticks if y_lo <= t <= y_hi]
 
     def px(n: int) -> float:
+        if hi_t == lo_t:
+            return (left + right) / 2.0
         return left + (math.log2(n) - lo_t) / (hi_t - lo_t) * (right - left)
 
     def py(sec: float) -> float:
+        if y_hi == y_lo:
+            return (top + bottom) / 2.0
         return bottom - (math.log10(sec) - math.log10(y_lo)) / (math.log10(y_hi) - math.log10(y_lo)) * (bottom - top)
 
     cpu = re.sub(r"\s+\d+-Core Processor$", "", data["suite"]["host"]["cpu_model"])
@@ -316,7 +320,7 @@ def render_scaling_svg(data: dict, mode: str) -> str:
 
     # Perfect scaling from Quixote's single-core time, as a reference.
     q = totals.get("quixote", {})
-    if threads[0] in q:
+    if len(threads) >= 2 and threads[0] in q:
         base = q[threads[0]]
         x1, y1 = px(threads[0]), py(base)
         x2, y2 = px(threads[-1]), py(base * threads[0] / threads[-1])

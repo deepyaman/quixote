@@ -77,8 +77,86 @@ def test_physical_cores_takes_one_cpu_per_core_on_the_node(tmp_path: Path, monke
         core = cpu % 4
         (topo / "thread_siblings_list").write_text(f"{core},{core + 4}\n")
     monkeypatch.setattr(cpus, "SYSFS", tmp_path)
+    monkeypatch.setattr(cpus, "_allowed_cpus", lambda: set(range(8)))
     assert cpus.physical_cores(0) == [0, 1]
     assert cpus.physical_cores(1) == [2, 3]
+
+    # When a cpuset excludes CPU 0, core 0 falls back to its allowed sibling 4.
+    monkeypatch.setattr(cpus, "_allowed_cpus", lambda: {1, 4, 5})
+    assert cpus.physical_cores(0) == [1, 4]
+    assert cpus.physical_cores(1) == []
+
+
+def test_suite_is_complete_report_rejects_failed_or_unnormalized(tmp_path: Path):
+    from benchmarks.tpch import suite
+
+    valid = tmp_path / "quixote-8t.json"
+    valid.write_text(json.dumps({
+        "engine": "quixote",
+        "version": "0.1.0a1",
+        "threads": 8,
+        "total_median_ms": 46191.4,
+        "summary": {"passed": 22, "failed": 0, "total": 22, "simd_ok": True},
+    }))
+    assert suite.is_complete_report(valid, "quixote", 8)
+    assert not suite.is_complete_report(valid, "quixote", 16)
+
+    failed_simd = tmp_path / "quixote-simd-fail.json"
+    failed_simd.write_text(json.dumps({
+        "engine": "quixote",
+        "version": "0.1.0a1",
+        "threads": 8,
+        "total_median_ms": 46191.4,
+        "summary": {"passed": 22, "failed": 0, "total": 22, "simd_ok": False},
+    }))
+    assert not suite.is_complete_report(failed_simd, "quixote", 8)
+
+    raw_eval = tmp_path / "quixote-raw.json"
+    raw_eval.write_text(json.dumps({
+        "threads": 8,
+        "summary": {"passed": 21, "failed": 1, "total": 22, "simd_ok": True},
+    }))
+    assert not suite.is_complete_report(raw_eval, "quixote", 8)
+
+
+def test_suite_validate_resume_manifest_rejects_mixed_provenance():
+    from benchmarks.tpch import suite
+
+    base = {
+        "data_scale": "100",
+        "source": {"commit": "aaaa", "dirty": False},
+        "host": {"cpu_model": "Test CPU"},
+        "pin": "physical",
+        "numa_node": 0,
+        "timed_runs": 3,
+        "runs": [{"engine": "quixote", "threads": 64}],
+    }
+    suite.validate_resume_manifest(base, {k: v for k, v in base.items() if k != "runs"})
+
+    changed_commit = {**base, "source": {"commit": "bbbb", "dirty": False}}
+    with pytest.raises(ValueError, match="source"):
+        suite.validate_resume_manifest(base, {k: v for k, v in changed_commit.items() if k != "runs"})
+
+    changed_scale = {**base, "data_scale": "10"}
+    with pytest.raises(ValueError, match="data_scale"):
+        suite.validate_resume_manifest(base, {k: v for k, v in changed_scale.items() if k != "runs"})
+
+
+def test_render_scaling_svg_handles_single_thread_count():
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    import render_benchmark_charts as charts
+
+    data = {
+        "suite": {
+            "source": {"commit": "0123456789abcdef", "dirty": False},
+            "host": {"cpu_model": "Test CPU"},
+            "pin": "none",
+        },
+        "totals": {"quixote": {8: 46.2}, "duckdb": {8: 77.8}},
+        "versions": {"quixote": "0.1.0a1", "duckdb": "2.0.1"},
+    }
+    svg = charts.render_scaling_svg(data, "light")
+    assert svg.startswith("<svg ") and "Quixote" in svg and "46.2s" in svg
 
 
 def test_default_thread_counts_halve_down_from_the_core_count():
