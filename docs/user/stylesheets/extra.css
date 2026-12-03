@@ -84,43 +84,6 @@
   font-weight: 600;
 }
 
-/* Metric strip */
-.qx-metrics {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 0.75rem;
-  margin: 0 0 1.5rem;
-}
-
-.qx-metric {
-  background: var(--qx-surface);
-  border: 1px solid var(--qx-border);
-  border-radius: 10px;
-  padding: 0.8rem 0.95rem;
-}
-
-.qx-metric-value {
-  font-family: var(--md-code-font-family);
-  font-size: 1.2rem;
-  font-weight: 700;
-  line-height: 1.2;
-  color: var(--qx-accent);
-  font-variant-numeric: tabular-nums;
-}
-
-.qx-metric-label {
-  font-size: 0.74rem;
-  line-height: 1.35;
-  color: var(--qx-muted);
-  margin-top: 0.25rem;
-}
-
-@media (max-width: 720px) {
-  .qx-metrics {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
 /* Chart figure frame */
 .qx-chart {
   margin: 1rem 0 1.4rem;
@@ -137,16 +100,4 @@
   font-size: 0.78rem;
   color: var(--qx-muted);
   margin-top: 0.5rem;
-}
-
-/* Capability cards */
-.md-typeset .grid.cards > ul > li {
-  background: var(--qx-surface);
-  border: 1px solid var(--qx-border);
-  border-radius: 10px;
-  padding: 0.95rem 1.05rem;
-}
-
-.md-typeset .grid.cards > ul > li:hover {
-  border-color: var(--qx-accent);
 }

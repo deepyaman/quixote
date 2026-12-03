@@ -1,4 +1,4 @@
-"""Run with an installed Quixote wheel and the optional PyArrow consumer."""
+"""Filter an Arrow column, add 10 to each value, then sum and stream the result."""
 import pyarrow as pa
 import quixote as qe
 

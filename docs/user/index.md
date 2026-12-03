@@ -3,42 +3,28 @@
 <div class="qx-hero" markdown>
 
 <p class="qx-lead">
-An experimental C++20 query engine for Apache Arrow data and local Parquet files, with Python and C++ APIs. Built to explore vectorized execution, standalone Parquet I/O, and explicit memory accounting.
+Quixote is a query engine for Arrow data and Parquet files. It is written in
+C++20, and you can call it from Python or C++. You build a query by chaining
+methods such as <code>filter</code>, <code>join</code> and <code>group_by</code>,
+and Quixote runs it on as many threads as you give it.
 </p>
 
 <div class="qx-actions" markdown>
 [Install](installation.md){ .md-button .md-button--primary }
-[Benchmarks and methodology](benchmarks.md){ .md-button }
+[Benchmarks](benchmarks.md){ .md-button }
 [GitHub](https://github.com/wesm/quixote){ .md-button }
-</div>
-
-<div class="qx-metrics">
-  <div class="qx-metric">
-    <div class="qx-metric-value">46.2 s</div>
-    <div class="qx-metric-label">TPC-H SF 100, Linux x86-64 (8 threads)</div>
-  </div>
-  <div class="qx-metric">
-    <div class="qx-metric-value">42.7 s</div>
-    <div class="qx-metric-label">TPC-H SF 100, Apple M4 (8 threads)</div>
-  </div>
-  <div class="qx-metric">
-    <div class="qx-metric-value">1.26 GiB</div>
-    <div class="qx-metric-label">Max peak working memory at SF 100</div>
-  </div>
-  <div class="qx-metric">
-    <div class="qx-metric-value">0 deps</div>
-    <div class="qx-metric-label">Standalone Parquet and Arrow C wheel</div>
-  </div>
 </div>
 
 </div>
 
 <div class="qx-chart" markdown>
-![TPC-H SF 100 total execution time: Quixote vs DuckDB 2.0.1 vs DataFusion 55.0](assets/tpch-sf100-summary-light.svg#only-light)
-![TPC-H SF 100 total execution time: Quixote vs DuckDB 2.0.1 vs DataFusion 55.0](assets/tpch-sf100-summary-dark.svg#only-dark)
+![TPC-H SF 100 total time at 8 threads: Quixote, DuckDB 2.0.1 and DataFusion 55.0 on Linux x86-64 and Apple M4](assets/tpch-sf100-summary-light.svg#only-light)
+![TPC-H SF 100 total time at 8 threads: Quixote, DuckDB 2.0.1 and DataFusion 55.0 on Linux x86-64 and Apple M4](assets/tpch-sf100-summary-dark.svg#only-dark)
 
 <p class="qx-chart-note">
-Informal reference run on identical Zstd Parquet files. Quixote has no SQL parser and runs hand-written physical plans, while DuckDB and DataFusion run SQL. See <a href="benchmarks/#methodology">methodology, hardware, and all 22 queries</a>.
+All 22 TPC-H queries on 23 GiB of Parquet, using 8 threads. Quixote runs plans
+we wrote by hand. DuckDB and DataFusion plan the SQL themselves.
+<a href="benchmarks/#how-we-measure">How we measure</a>.
 </p>
 </div>
 
@@ -66,30 +52,30 @@ Informal reference run on identical Zstd Parquet files. Quixote has no SQL parse
     --8<-- "examples/cpp/main.cc"
     ```
 
-## What is built
+## What it does
 
-<div class="grid cards" markdown>
+**Takes and returns Arrow data.** Quixote reads Arrow arrays and streams through
+the Arrow C Data Interface and hands results back the same way. PyArrow, Polars
+and other Arrow libraries can pass data in and read results without copying.
+It handles 19 scalar types plus struct, list and map columns.
 
--   **Arrow C Data and C Stream**
+**Reads and writes Parquet on its own.** The Parquet reader and writer are part
+of Quixote and don't need Arrow C++. A scan skips row groups and pages that a
+filter rules out. The writer supports Zstd, Snappy, LZ4 and Gzip.
 
-    19 nullable scalar types (integers, floats, Decimal128, UTF-8/Binary, dates, timestamps) plus Struct, List, LargeList, and Map. Zero `libarrow` runtime dependency.
+**Runs the usual query operations.** Filters, computed columns, every join type,
+grouped aggregates, window functions, set operations, sorting and top-K. The
+inner loops use AVX2 on x86-64 processors that have it and NEON on Arm.
 
--   **Vectorized C++20 operators**
+**Stays inside a memory limit.** You give each query a memory budget. Sorts,
+grouped aggregates, joins and set operations that outgrow it can write
+temporary files to disk. A query profile shows time, rows and memory for each
+operator, and exports a timeline you can open in Perfetto.
 
-    Filters, projections, UTF-8 regex, all 7 join types, grouped aggregates, window functions, set ops, and sort/top-K with runtime AVX2 and NEON dispatch.
+## Status
 
--   **Standalone Parquet reader and writer**
+Quixote is an alpha release, `0.1.0a1`. The Python and C++ APIs will change.
+It has no SQL parser and runs on a single machine.
 
-    Reads V1/V2 and writes V2 flat and nested Parquet (Zstd, Snappy, LZ4, Gzip) with row-group, page-index, dictionary, and join runtime pruning.
-
--   **Memory budgets, spilling, and profiling**
-
-    Query-wide working/reserved/held memory limits, disk spilling for large operators, and `QueryProfile` export to JSON, OTLP, or Perfetto traces.
-
-</div>
-
-## Scope
-
-Both Python and C++ APIs are alpha (`0.1.0a1`) and may change. Quixote executes physical query plans directly and does not include a SQL parser.
-
-Agent exports: [llms.txt](llms.txt) · [llms-full.txt](llms-full.txt)
+For coding agents, the whole site is available as [llms.txt](llms.txt) and
+[llms-full.txt](llms-full.txt).

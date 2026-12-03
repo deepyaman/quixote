@@ -77,7 +77,7 @@ See [Profile a query](profiling.md) for operator timings, memory use and executi
 
 Set `memory_limit` on an execution to override the session's query budget.
 Byte limits accept integers or strings such as `"64 MiB"`. Set `max_contexts=1`
-to run with one execution context. The wheel includes typed Python signatures.
+to run with one execution context.
 
 Read `runtime.stats()` after collection to see how much memory the query used.
 `peak_working_bytes`, `peak_reserved_bytes` and `peak_held_bytes` give the
@@ -98,7 +98,7 @@ same region. Chain another `window()` to change the partition or ordering.
 
 ## Disk spilling
 
-Pass `spill_directory` to `Runtime` to let sorts, grouped aggregates and set operations write temporary runs. For example, `Runtime(spill_directory=path, max_spill_bytes="16 GiB")` caps live runs across queries.
+Pass `spill_directory` to `Runtime` to let sorts, hash joins, grouped aggregates and set operations write temporary files. For example, `Runtime(spill_directory=path, max_spill_bytes="16 GiB")` caps live runs across queries.
 
 ## Compare two query results
 

@@ -3,7 +3,7 @@
 Use `profile = query.collect(profile=True).profile`, then print
 `profile.summary()` to see each operator's input and output rows, worker time,
 I/O and spilling. Operator wall times add time across workers and may exceed
-elapsed query time. An operator’s memory peak records query working bytes
+elapsed query time. An operator's memory peak records query working bytes
 while that operator allocates. `profile.to_dict()` returns the counters and phase spans.
 Save `profile.to_chrome_trace_json()` to open the timeline in Perfetto, or send
 `profile.to_otel_json()` to an OTLP/HTTP trace endpoint as `application/json`.
@@ -17,7 +17,7 @@ partial sum. Its output row count is the number of rows that passed the predicat
 Trace storage grows within the query memory budget. The timeline retains up to
 65,536 phase spans and may retain fewer under memory pressure. `spans_dropped`
 counts the rest. Operator counters continue throughout. A retained profile counts
-toward the runtime’s caller-held memory until you release it.
+toward the runtime's caller-held memory until you release it.
 
 ## Save and compare profiles
 

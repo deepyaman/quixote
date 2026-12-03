@@ -1,4 +1,4 @@
-"""Filter and group dates using the native query path and Arrow interchange."""
+"""Keep the rows dated in 1994 and total their values for each day."""
 import datetime as dt
 
 import pyarrow as pa

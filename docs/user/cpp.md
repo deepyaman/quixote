@@ -112,7 +112,7 @@ to read the preceding Int64 sale, with zero for the first sale in each region.
 
 ## Disk spilling
 
-Set `RuntimeOptions::spill_directory` to a writable directory to let sorts and grouped aggregates write temporary runs. Set `max_spill_bytes` to limit their combined live size across queries.
+Set `RuntimeOptions::spill_directory` to a writable directory to let sorts, hash joins, grouped aggregates and set operations write temporary files. Set `max_spill_bytes` to limit their combined live size across queries.
 
 ## Nested Arrow columns
 

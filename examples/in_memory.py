@@ -1,4 +1,4 @@
-"""Run with the optional PyArrow consumer installed."""
+"""Add two nullable columns and sum the result for rows where x is below 512."""
 import pyarrow as pa
 import quixote as qe
 

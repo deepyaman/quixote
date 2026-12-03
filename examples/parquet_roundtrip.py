@@ -1,4 +1,4 @@
-"""Create, query and write Parquet with an installed Quixote package."""
+"""Write two Parquet files, filter them together, append rows and write the result."""
 from pathlib import Path
 from tempfile import TemporaryDirectory
 

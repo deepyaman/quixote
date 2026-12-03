@@ -1,10 +1,10 @@
 # Installation
 
-Install `quixote-engine` in an isolated virtual environment and import it as `quixote` (the unrelated `quixote` web framework shares the import name).
+Install `quixote-engine` in its own virtual environment and import it as `quixote`. An unrelated web framework uses the same import name.
 
 ## Python wheel
 
-Prebuilt wheels cover CPython 3.11 through 3.14 on Linux x86-64 (`manylinux_2_28`) and Apple Silicon (macOS 15 or later), with zero runtime Python dependencies. Add `pyarrow` to pass PyArrow batches and tables in the examples.
+Prebuilt wheels cover CPython 3.11 through 3.14 on Linux x86-64 (`manylinux_2_28`) and Apple Silicon with macOS 15 or later. The wheel has no Python dependencies. Add `pyarrow` to run the examples, which pass PyArrow batches and tables.
 
 === "uv"
 
@@ -20,7 +20,7 @@ Prebuilt wheels cover CPython 3.11 through 3.14 on Linux x86-64 (`manylinux_2_28
     pip install --pre quixote-engine pyarrow
     ```
 
-    `--pre` is required while releases are alpha pre-releases such as `0.1.0a1`.
+    pip needs `--pre` to install an alpha release such as `0.1.0a1`.
 
 ## Python from source
 
