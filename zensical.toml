@@ -1,26 +1,80 @@
 [project]
 site_name = "Quixote"
-site_description = "Experimental C++20 query engine for Apache Arrow data and Parquet files."
+site_description = "Experimental C++20 query engine for Apache Arrow data and local Parquet files, with Python and C++ APIs."
 site_url = "https://quixote.sh/"
+repo_url = "https://github.com/wesm/quixote"
+repo_name = "wesm/quixote"
 docs_dir = "docs/user"
 site_dir = "build/docs/site"
 watch = ["examples"]
+extra_css = ["stylesheets/extra.css"]
 nav = [
   { "Overview" = "index.md" },
-  { "Installation" = "installation.md" },
+  { "Install" = "installation.md" },
   { "Python" = "python.md" },
   { "C++" = "cpp.md" },
   { "Parquet" = "parquet.md" },
   { "Profiling" = "profiling.md" },
-  { "Benchmarks and status" = "benchmarks.md" },
-  { "Behavior and limits" = "semantics.md" },
+  { "Benchmarks" = "benchmarks.md" },
+  { "Reference" = "semantics.md" },
 ]
 
-[project.markdown_extensions.pymdownx.snippets]
-check_paths = true
-
 [project.theme]
-features = ["content.action.copy"]
+logo = "assets/logo.svg"
+favicon = "assets/logo.svg"
+features = [
+  "content.action.copy",
+  "content.code.copy",
+  "content.tabs.link",
+  "navigation.footer",
+  "navigation.instant",
+  "navigation.instant.prefetch",
+  "navigation.tabs",
+  "navigation.top",
+  "search.highlight",
+]
+
+[project.theme.font]
+text = "Inter"
+code = "JetBrains Mono"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme)"
+toggle.icon = "lucide/sun-moon"
+toggle.name = "Switch to light mode"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: light)"
+scheme = "default"
+primary = "custom"
+accent = "custom"
+toggle.icon = "lucide/sun"
+toggle.name = "Switch to dark mode"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: dark)"
+scheme = "slate"
+primary = "custom"
+accent = "custom"
+toggle.icon = "lucide/moon"
+toggle.name = "Switch to system preference"
+
+[[project.extra.social]]
+icon = "fontawesome/brands/github"
+link = "https://github.com/wesm/quixote"
+
+[project.markdown_extensions]
+admonition = {}
+attr_list = {}
+md_in_html = {}
+toc.permalink = true
+pymdownx.highlight.anchor_linenums = true
+pymdownx.highlight.pygments_lang_class = true
+pymdownx.inlinehilite = {}
+pymdownx.snippets.check_paths = true
+pymdownx.superfences = {}
+pymdownx.tabbed.alternate_style = true
+pymdownx.tabbed.combine_header_slug = true
 
 [project.plugins.llmstxt]
 # Keep the downloaded guide usable at any host or preview path.
