@@ -1,8 +1,7 @@
 [project]
 site_name = "Quixote"
-site_description = "Query Arrow data and Parquet files from Python or C++."
-# Canonical deployment target; building the guide does not publish it.
-site_url = "https://wesm.github.io/quixote/"
+site_description = "Experimental C++20 query engine for Apache Arrow data and Parquet files."
+site_url = "https://quixote.sh/"
 docs_dir = "docs/user"
 site_dir = "build/docs/site"
 watch = ["examples"]
@@ -13,6 +12,7 @@ nav = [
   { "C++" = "cpp.md" },
   { "Parquet" = "parquet.md" },
   { "Profiling" = "profiling.md" },
+  { "Benchmarks and status" = "benchmarks.md" },
   { "Behavior and limits" = "semantics.md" },
 ]
 
@@ -30,5 +30,4 @@ full_output = "llms-full.txt"
 [project.plugins.llmstxt.sections]
 Start = ["index.md", "installation.md"]
 Queries = ["python.md", "cpp.md", "parquet.md", "profiling.md"]
-Behavior = ["semantics.md"]
-
+Reference = ["benchmarks.md", "semantics.md"]

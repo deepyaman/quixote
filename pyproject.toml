@@ -29,9 +29,9 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/wesm/quixote"
-Repository = "https://github.com/wesm/quixote.git"
-Documentation = "https://github.com/wesm/quixote/blob/main/docs/user/index.md"
+Homepage = "https://quixote.sh/"
+Documentation = "https://quixote.sh/"
+Repository = "https://github.com/wesm/quixote"
 Issues = "https://github.com/wesm/quixote/issues"
 
 [dependency-groups]

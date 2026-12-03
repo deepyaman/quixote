@@ -1,21 +1,24 @@
 # Quixote
 
-Quixote is an embeddable C++20 physical query engine. Build a query in Python
-or C++, give it Arrow data or local Parquet files, then collect the result,
-stream batches or write a Parquet file. Both APIs are experimental. Quixote
-has no SQL parser. See the [user guide](#user-guide) for installation and examples.
+Quixote is an experimental C++20 query engine for Apache Arrow data and local
+Parquet files, with Python and C++ APIs. It is a pragmatic project for building
+and learning about vectorized execution, memory accounting, disk spilling, and
+zero-copy Arrow C Data/C Stream interchange.
 
-## Try it in Python
+Both APIs are experimental and there is no SQL parser. Build physical query
+plans in Python or C++, then collect results, stream batches, or write Parquet.
+Full documentation and benchmarks live at [quixote.sh](https://quixote.sh/).
 
-Install a candidate `quixote-engine` wheel in a fresh environment. Import it
-as `quixote`. The unrelated Quixote web framework uses the same import name.
-The wheel needs no compiler or runtime Python dependencies. This example uses
-PyArrow to supply the input and read the result. With one matching wheel in the
-current directory, run:
+## Install and try it in Python
+
+Install `quixote-engine` in a fresh virtual environment and import it as
+`quixote` (the unrelated `quixote` web framework uses the same import name).
+The wheel has no runtime Python dependencies; this example uses PyArrow to pass
+an Arrow batch in and read the result back:
 
 ```sh
 uv venv .venv --python 3.14
-uv pip install --python .venv/bin/python ./quixote_engine-*.whl pyarrow
+uv pip install --python .venv/bin/python quixote-engine pyarrow
 ```
 
 ```python
@@ -29,35 +32,33 @@ with qe.Runtime() as runtime, qe.Session(runtime) as session:
     assert pa.table(result).to_pydict() == {"sold": [11]}
 ```
 
-## What you can query
+Prebuilt wheels target CPython 3.11 through 3.14 on Linux x86-64
+(`manylinux_2_28`) and Apple Silicon (macOS 15 or later). See the
+[installation guide](https://quixote.sh/installation/) to build from source or
+use the C++20 SDK.
 
-Quixote supports 19 nullable scalar types. These are signed and unsigned
-8-, 16-, 32- and 64-bit integers, Float32, Float64, Boolean, Date32, Date64,
-Timestamp (microseconds), Decimal128, Utf8, LargeUtf8, Binary and LargeBinary.
-Struct, List, LargeList and Map can contain scalars or other nested values.
+## What it does
 
-- Filter and project columns. Match, extract or replace UTF-8 text with regular
-  expressions that run in linear time for a fixed pattern.
-- Join on keys with inner, left, right, full, semi or anti joins. Use a cross
-  join for all pairs. Aggregate over the entire input or by group.
-- Combine inputs with union, intersection or difference. Use a stable sort
-  with a limit for top-K results. Window functions include rank, lag, lead and
-  aggregates over frames.
-- Let sorts, grouped aggregates, intersections and differences spill to a
-  directory you choose. Stream the output when it exceeds the collection budget.
-- Inspect operator time, rows, memory and I/O with `QueryProfile`. Export
-  OTLP/HTTP JSON or a trace you can open in Perfetto.
+- **Arrow interchange**: 19 nullable scalar types (signed/unsigned 8- to 64-bit
+  integers, Float32, Float64, Boolean, Date32, Date64, microsecond Timestamp,
+  Decimal128, Utf8, LargeUtf8, Binary, LargeBinary) and nested Struct, List,
+  LargeList, and Map columns via Arrow C Data and C Stream.
+- **Physical operators**: filters, projections, linear-time UTF-8 regular
+  expressions, inner/left/right/full/semi/anti/cross joins, scalar and grouped
+  aggregates, union/intersection/difference, stable sort and top-K, and window
+  functions.
+- **Standalone Parquet I/O**: reads V1/V2 pages and writes V2 pages for flat and
+  nested columns without linking `libarrow` or `libparquet`. Supports
+  uncompressed, Zstd, Snappy, LZ4_RAW, and Gzip pages, plus row-group and
+  page-index pruning.
+- **Memory limits, spilling, and profiling**: query-wide memory accounting,
+  optional disk spilling for large sorts, grouped aggregates, and set
+  operations, and `QueryProfile` export to JSON, OTLP, or Perfetto traces.
 
-The standalone Parquet reader and writer handle flat and nested columns without
-linking libarrow or libparquet. Both support uncompressed pages, Zstd, Snappy,
-LZ4_RAW and Gzip. The reader accepts V1 and V2 data pages, including plain,
-dictionary, delta and BYTE_STREAM_SPLIT encodings for the applicable types.
-It can skip row groups and pages using statistics and indexes. The writer emits
-V2 data pages.
+## Documentation
 
-## User guide
-
-On PyPI, follow **Documentation** under Project links. In the source
-distribution, start at `docs/user/index.md`. The installation, Python and C++
-pages walk through the runnable files in `examples/`. In the candidate
-bundle, the same guide is available offline under `docs/`.
+- Website and guide: [quixote.sh](https://quixote.sh/)
+- Benchmarks and status: [quixote.sh/benchmarks/](https://quixote.sh/benchmarks/)
+- Source docs: `docs/user/index.md` and runnable files in `examples/`
+- Agent-friendly exports: [llms.txt](https://quixote.sh/llms.txt) and
+  [llms-full.txt](https://quixote.sh/llms-full.txt)
