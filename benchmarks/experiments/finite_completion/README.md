@@ -4,7 +4,7 @@ This experiment isolates publication of a collected scalar aggregate in the last
 data invocation. It uses the normal pipeline without masked/context projection
 overlays. Streaming, scans and grouped aggregation retain their completion paths.
 The pre-change engine is `177d109`; the
-[study](../../../../arrow-execution-research/notes/quixote-finite-default-20261101.md)
+study
 records the exact guard-only tree and archived source identities.
 
 1. Export a staged Git tree containing the new query guard and the unmodified

@@ -24,7 +24,7 @@ not a new default, an Acero comparison or acceptance evidence.
    Keep original resources and controls for subsequent acceptance.
 4. Freeze exact images, recipes/configurations, commands and raw captures into
    verified evidence. Prune duplicate transports and launch images. Update the
-   development ledger and Kata; the full goal remains active.
+   development status; the full goal remains active.
 
 No engine rebuild, dependency, public option or reservation change is needed.
 Larger-window, allocator-retention and borrowed-continuation trials already have
@@ -37,4 +37,4 @@ throughput pairs at every alternative split. A separate nine-process M4
 These results motivate a bounded completion-continuation experiment with the
 current kernels and queues. Preserve actual CPU/I/O limits and queued controls;
 no default or original acceptance gate changes. See the
-[study](../../../../arrow-execution-research/notes/quixote-read-balance-20261104.md).
+study.

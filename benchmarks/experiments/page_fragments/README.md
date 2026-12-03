@@ -49,7 +49,7 @@ borrowed batches to contiguous fragments, and handle selected reads that cross
 the boundary. Preserve deferred hydration and all supported encoding/error
 contracts before whole-query comparison. Pointer identity proves removal of the
 payload-prefix copy in this component; it does not establish query performance.
-See the [study](../../../../arrow-execution-research/notes/quixote-page-fragments-20261106.md).
+See the study.
 
 The subsequent [real-read mechanism comparison](mechanism/README.md) rejects
 this allocation policy: Linux throughput roughly halves, and payload allocation

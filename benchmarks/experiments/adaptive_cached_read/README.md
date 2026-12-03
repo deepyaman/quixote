@@ -1,6 +1,6 @@
 # Cached reads with competing-query yield
 
-Staged work under quixote#16jg. The fixed 128 KiB reader trades throughput for
+Staged work. The fixed 128 KiB reader trades throughput for
 latency. This experiment allows 512 KiB per invocation, then yields at a reader
 boundary after 128 KiB when another active query has a runnable CPU context.
 The hint excludes admission, terminal and I/O-dependent work. The existing 32K
@@ -57,7 +57,7 @@ latency. Neither comparison meets the original tail gate; keep all losses.
 This policy remains experimental and does not proceed to Apple qualification.
 The exact original reader is restored for subsequent work.
 
-The [study](../../../../arrow-execution-research/notes/quixote-adaptive-cached-reads-20261102.md)
+The study
 records the decision and evidence under
 `results/quixote-adaptive-cached-reads-20261102`. Production and Apple are
 unchanged; original Acero/page and package gates remain open.

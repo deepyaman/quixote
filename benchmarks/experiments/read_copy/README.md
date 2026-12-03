@@ -37,6 +37,6 @@ before restoring staging with `qualify restore.toml`. The frozen measurement
 image capsule preserves the diagnostic probe. Prune duplicate qualification
 images only after verified capture. No new full build tree or dependency.
 
-The [study](../../../../arrow-execution-research/notes/quixote-read-copy-20261102.md)
+The study
 records the Linux-only result and limitations. Its three-block screen does not
 replace the Acero/page performance gates or qualify a production policy.

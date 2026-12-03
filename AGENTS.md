@@ -2,9 +2,9 @@
 
 Independent Arrow-compatible C++20 query engine with a lean Python API.
 The approved contracts are in [docs/design/engine.md](docs/design/engine.md).
-The active goal is [docs/development-goal.md](docs/development-goal.md), tracked
-as `quixote#hmn6`. [Current status and research index](docs/development-progress.md)
-identify integrated changes, staged experiments and remaining acceptance gates.
+The active goal is [docs/development-goal.md](docs/development-goal.md).
+[Current status](docs/development-progress.md) summarizes integrated changes
+and remaining acceptance gates.
 Read the relevant experiment's notes before repeating it.
 
 The numeric alpha has a retained hosted wheel/SDK/guide candidate. The next
@@ -27,9 +27,8 @@ open; research checkpoints do not replace delivery.
 - Do not amend commits, rewrite history or force-push unless explicitly asked.
   The November 11 single-commit baseline is a one-time authorized reset of the
   repository history, not standing permission for future rewrites.
-- Preserve automatic RoboRev and Git hooks; do not bypass them or start manual
-  reviews without a request. Check CI once when useful, report pending or failed
-  checks plainly, and do not monitor or poll unless asked.
+- Preserve configured Git hooks; do not bypass them. Check CI once when useful,
+  report pending or failed checks plainly, and do not monitor or poll unless asked.
 - Historical qualification remains tied to its recorded source/artifact hashes.
   The old history is retained locally at `refs/archive/pre-baseline-20261111`;
   squashing it does not requalify code or alter frozen research evidence.
@@ -37,8 +36,7 @@ open; research checkpoints do not replace delivery.
 ## Working rules
 
 - Work inline. No delegation or stacked PRs unless requested.
-- Use Kata project `quixote`; run `kata quickstart` for its contract. Record
-  measured results and limitations in Kata and the development status.
+- Record measured results and limitations in the development status.
 - Keep `docs/user` short, task-oriented and written in plain language. Include
   runnable files from `examples/` rather than maintaining duplicate code blocks.
   Zensical generates the agent index and expanded Markdown from those same pages;
@@ -47,8 +45,8 @@ open; research checkpoints do not replace delivery.
 - Commit completed, verified work on its feature branch under the Git policy
   above. Preserve source hashes for earlier qualification and performance
   evidence; commits identify subsequent source changes.
-- Preserve the original Arrow checkout, research controls and existing work.
-  The sibling `arrow-execution-research` workspace owns frozen evidence.
+- Preserve separate research checkouts, controls and existing work outside this
+  repository.
 - Treat the owning checkout and research snapshots as distinct engine versions.
   Research performance does not qualify the owning library. After integrating
   research changes, measure the exact owning source and installed artifacts.
@@ -193,7 +191,7 @@ open; research checkpoints do not replace delivery.
 - Do not integrate staged scheduler, working-grant, input-view, selected-add,
   mask or completion changes merely because a later diagnostic reverses a loss.
   Consult the research index and requalify the complete candidate.
-- Preserve the intermittent Acero-control crash under `quixote#mpp9` as unresolved;
+- Treat any intermittent Acero-control crash as unresolved unless root-caused;
   later passing probes do not establish a fix.
 - Installed-package qualification must verify actual loaded TBB/Arrow libraries.
   Wheel runners must capture actual XML, build flags and failed images outside

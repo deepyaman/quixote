@@ -35,5 +35,5 @@ Next test shared dispatch with separate CPU, I/O-operation and physical callback
 limits. Keep physical ownership through callback return, capture release and
 cleanup. A worker blocked in another read is not available for queued I/O;
 an unborrowed-worker count alone does not prove progress. See the
-[study](../../../../arrow-execution-research/notes/quixote-read-handoff-20261104.md)
+study
 for source/image identities, observer effects and recovery evidence.

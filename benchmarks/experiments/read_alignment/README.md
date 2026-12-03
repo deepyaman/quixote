@@ -10,7 +10,7 @@ look-ahead. Mandatory/tail reads keep their full span. The same image runs with
 The allocation-only scheme restores the original cursor, spans and private
 layout and changes only the allocation alignment argument to 4096.
 
-The [study](../../../../arrow-execution-research/notes/quixote-read-alignment-20261102.md)
+The study
 records Linux controls, all adverse results and the decision to retire both.
 The M4 baseline was inspected but not modified; its OS pages are 16 KiB, so
 the experimental 4 KiB block is not described as its physical page size.

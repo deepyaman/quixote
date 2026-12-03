@@ -87,7 +87,7 @@ fragments before implementing encoding.
 - [x] Measure writer wall/CPU, file size and working memory separately from
   reads against matched Arrow/Parquet settings. Run native, sanitizer and full
   installation qualification; preserve exact source/dependencies/binaries/logs.
-  Update Kata and the development ledger; other goal gates stay open.
+  Update the development status; other goal gates stay open.
 
 Review focus: incomplete row groups at EOF, source/sink backpressure on one
 worker, cancellation during accepted writes, destination races at publication,

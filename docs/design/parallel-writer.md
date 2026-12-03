@@ -70,7 +70,7 @@ attribute migration or TBB idle CPU solely from stripped libc profile symbols.
 - [x] Qualify native/Python, sanitizer, installed static consumers and wheels;
   run the reader/query regression screen. Update public docs for max_contexts,
   measured memory bounds and limitations. Freeze exact source/binaries/logs,
-  update Kata and the development ledger. Native Apple remains a separate gate.
+  update the development status. Native Apple remains a separate gate.
 
 Review focus: a later ready column cannot overtake an earlier slow one; a writer
 handoff cannot free inputs still read by an encoder; a slot cannot be reused by

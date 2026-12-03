@@ -1,6 +1,6 @@
 # Parallel resumable contexts
 
-Implementation scope for `quixote#ryf8`, 2026-10-18. Continue the approved
+Implementation scope 2026-10-18. Continue the approved
 execution design inline on the existing feature branch. The previous source and
 qualification are frozen in research `results/quixote-tbb-20261018`.
 
@@ -60,6 +60,6 @@ qualification are frozen in research `results/quixote-tbb-20261018`.
    Python, Arrow adapter and installed-consumer gates; run native ASan/UBSan with
    both executors. Qualify installed plain/TBB wheels and host TBB coexistence.
 5. Review inline; preserve source, failed attempts, commands and hashes. Update
-   the shared ledger and Kata. No commit, manual RoboRev review or performance
+   the development status. No commit, manual review or performance
    claim follows from correctness tests. Profile only after this contract is
    stable, using the unchanged Acero controls as performance targets.

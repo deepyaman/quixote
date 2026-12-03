@@ -35,6 +35,6 @@ and 19% for memory; inactive controls and original-image comparisons also vary.
 The 72 processes validate all outputs, held bytes and 9,216 short queries.
 No full acceptance, profiling or package matrix follows this result.
 
-The [study](../../../../arrow-execution-research/notes/quixote-pool-notify-unlock-20261106.md)
+The study
 records paired original/parent comparisons and recovery information. Engine
 sources, original probes and imported archives remain unchanged.

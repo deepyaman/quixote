@@ -20,31 +20,10 @@ pytest. Produce PIC static archives and a local CPython wheel.
 **Spec:** [Engine design](engine.md).
 Approved baseline: `cccf90e81af5afbf3d5153cb351e2480984594ecb3ba4de99851f402cebb28ab`.
 The accompanying small amendment distinguishes Python budget errors from physical
-allocation failure. The [planning record](../../../arrow-execution-research/notes/lean-engine-slice1-plan.md)
+allocation failure. The planning record
 preserves both hashes and dependency evidence. Prepared 2026-10-16; tasks 1–4 are implemented and qualified on Linux.
-Tasks 5–8 remain open; see the implementation ledger and Kata for evidence.
+Tasks 5–8 remain open; see the development status for evidence.
 
-## Kata tracking
-
-Project `quixote` tracks this work. The research workspace is bound through
-`.kata.toml`; the implementation repository will use the same project.
-Slice 1 parent: `quixote#f6kn`. Task bodies include acceptance checks; blockers
-preserve the initial execution order. Keep completion evidence in Kata and raw
-logs in the relevant workspace. Tasks 1–4 are complete; tasks 5–8 remain open.
-
-| Task | Kata issue | Work |
-| --- | --- | --- |
-| 1 | `quixote#qdvh` | Installable foundation and exported errors |
-| 2 | `quixote#d48m` | Budgeted allocations and exported ownership |
-| 3 | `quixote#hhmk` | Admission, pool execution and cancellation |
-| 4 | `quixote#p583` | One complete native query path |
-| 5 | `quixote#b7jn` | C Data and C Stream interoperability |
-| 6 | `quixote#qmfd` | Python plans, capsules and interruptible waits |
-| 7 | `quixote#4v8c` | Retention, cancellation and concurrent lifecycle qualification |
-| 8 | `quixote#bg0g` | Official Arrow adapter and installed consumer qualification |
-
-Run `kata ready --project quixote --label implementation --agent` for the next
-unblocked task, or `kata show quixote#f6kn --agent` for the parent.
 
 ## Pinned decisions
 
@@ -83,7 +62,7 @@ The nanoarrow release archive SHA-256 is
 nanobind sdist is `6661e3dc1434d78781ccf7913442d90361dab395c3424efadb63bbb6ddea7ea3`;
 scikit-build-core sdist is `e347a59193c878ac56a363e57506938652a6dd8c965790cb1cbc6bc7e8d5abad`.
 All three downloaded archives match those hashes. Sources and wheel hashes are
-in [dependencies.json](../../../arrow-execution-research/results/lean-engine-slice1-plan-20261016/dependencies.json).
+in dependencies.json.
 These are selected versions, not a completed compatibility qualification.
 
 Use scikit-build-core instead of a custom Hatch build hook: this project already
@@ -266,7 +245,7 @@ and an importable local Python wheel. No dummy query or success-returning stubs.
 - [x] Verify the destination still does not exist; create the local repository on
   `feature/slice1`. Copy the approved design/plan into `docs/` with provenance,
   omitting private host information from any future public copy. Carry no-commit/
-  publication rules into its AGENTS.md. Bind it with `kata init --project quixote`
+  publication rules into its AGENTS.md.
   and retain the task references. Do not install hooks or create a remote.
 - [x] Write `error_test` and the typed-catch consumer before implementing errors:
   a hidden-visibility shared library linked to quixote_core throws ResourceLimit;

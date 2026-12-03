@@ -51,7 +51,7 @@ real read failure, retained arrays, budgets and cancellation. Additional request
 and range storage is charged; this experiment claims no memory reduction.
 
 Evidence and measured results belong in the
-[research note](../../../../arrow-execution-research/notes/quixote-completion-io-20261102.md).
+research note.
 
 ## Cost isolation
 
@@ -90,5 +90,5 @@ Before final unwind, `modes-replay.toml` can check a reconstructed image against
 `report-check.toml` checks the shared report owner. `report-red.toml` belongs to
 its preserved pre-change runner only; likewise for `placement-red.toml`.
 See the
-[cost study](../../../../arrow-execution-research/notes/quixote-completion-cost-20261102.md)
+cost study
 for images, profiles, measurements and limitations.

@@ -63,7 +63,7 @@ seven-block confirmation series remain outstanding.
 Sources, exact images, failed controls, raw records and reports are frozen under
 `quixote-normal-lookahead-20261105` in the research evidence root. Completed
 qualification executables are pruned only after archive verification. The
-[research note](../../../../arrow-execution-research/notes/quixote-normal-lookahead-20261105.md)
+research note
 records the comparisons and recovery references.
 
 The normal source is in `quixote-read-handoff-20261104` and the qualified reader

@@ -76,7 +76,7 @@ Freeze and verify profiles, tool images, sources, package, runtime/symbol files,
 commands and failures. Remove temporary extraction and duplicate bootstrap
 files afterward; keep the small active profiler adapter and symbol lookup.
 
-The [study](../../../../arrow-execution-research/notes/quixote-allocation-cost-20261102.md)
+The study
 records calibration, corrected attribution and limitations. Profile-mode changes
 are not speedups. Keep original unprofiled performance evidence and acceptance
 gates. The corrected file profile redirects investigation toward read/system

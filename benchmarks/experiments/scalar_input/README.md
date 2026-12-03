@@ -51,5 +51,5 @@ M4 scalar throughput medians improve 3.6% against the base, while Linux's
 4.4–5.5% medians win only four of seven pairs in each series. Retained capacities
 match; logical counters and a smaller working budget do not establish the
 original Acero/page memory or throughput targets. See the
-[study](../../../../arrow-execution-research/notes/quixote-scalar-input-20261101.md)
+study
 for qualification, exact images and preserved adverse results.

@@ -17,7 +17,7 @@ stays fixed. Unsupported types/encodings are explicit errors.
   and released reservations. Do not count schema rejection as decoder coverage.
 - [x] Reproduce any reader defect before changing production code. Run native,
   sanitizer and installed Python/consumer checks; preserve evidence and update
-  Kata. Timing is required if a change affects the decoder's hot path.
+  development status. Timing is required if a change affects the decoder's hot path.
 
 Keep the corpus small and offline for normal tests. Generator dependencies are
 test tooling only; no new engine dependency or public storage API is needed.

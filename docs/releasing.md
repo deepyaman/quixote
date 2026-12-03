@@ -65,8 +65,8 @@ artifact metadata; do not hand-edit wheel filenames or deployment tags.
    remain there. After the complete host run passes, verified duplicate images
    retire against the canonical repaired wheels; reports and recovery references
    remain. Metadata updates use atomic replacement because container-created
-   receipts can be owned by root. C72 qualifies this path with successful cells
-   and real runtime/repair failures, resolving `quixote#94ca`.
+   receipts can be owned by root. That path is qualified with both successful
+   cells and real runtime/repair failures.
 5. Download all artifacts from one completed wheel run and assemble a new
    candidate directory:
 

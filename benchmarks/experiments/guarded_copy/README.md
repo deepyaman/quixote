@@ -49,4 +49,4 @@ Do not integrate this primitive or run a full query matrix for it. The existing
 engine and controls are unchanged. Source, exact images, receipts and both
 screens are indexed under the research workspace's
 `results/quixote-guarded-copy-20261105`; see
-[the evidence note](../../../../arrow-execution-research/notes/quixote-guarded-copy-20261105.md).
+the evidence note.

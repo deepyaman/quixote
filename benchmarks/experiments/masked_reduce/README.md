@@ -62,4 +62,4 @@ file reduction. All 144 screen processes validate. File CPU falls, but M4
 throughput stays near parity and saturated tails regress on several shapes.
 Keep the implementation staged; the screen does not justify adoption or the
 larger acceptance/package matrix. See the
-[study](../../../../arrow-execution-research/notes/quixote-masked-reduce-20261104.md).
+study.

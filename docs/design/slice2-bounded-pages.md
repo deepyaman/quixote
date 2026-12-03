@@ -56,4 +56,4 @@ scheduling policy changed. Smaller lookahead, aggregate wake suppression,
 next-page prefetch and a minimum 256 KiB window were not retained. Evidence and
 limits are in [the development ledger](../development-progress.md) and research
 `notes/quixote-bounded-pages-20261022.md`. This plan's comparison task does not
-close quixote#n7jr or the overall goal.
+close the overall goal.

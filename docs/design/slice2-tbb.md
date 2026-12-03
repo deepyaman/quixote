@@ -1,6 +1,6 @@
 # Optional TBB executor
 
-Implementation scope for `quixote#pjgz`, 2026-10-18. This executes the approved
+Implementation scope 2026-10-18. This executes the approved
 slice 2 design; parallel contexts and Parquet scheduling remain subsequent tasks.
 
 ## Decisions
@@ -81,5 +81,5 @@ cost. The detailed earlier study remains in the research workspace's
    test a separately built compatible library preloaded by the host, and test
    Arrow/PyArrow coexistence in both load orders. Keep artifacts under ignored
    `build/`; preserve commands, results and source hashes in the research ledger.
-6. Review the diff inline, update Kata and the progress ledger. No speedup claim,
-   commit, push or manual RoboRev review is authorized by this plan.
+6. Review the diff inline, update the development status. No speedup claim,
+   commit, push or manual review is authorized by this plan.

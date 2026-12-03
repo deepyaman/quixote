@@ -33,4 +33,4 @@ this prototype keeps immutable while allocating each new tail.
 Retain the component as an experiment. Any further segmented reader must first
 show bounded backing-buffer reuse without mutating retained pages or increasing
 unaccounted storage. No engine source, default, package or acceptance gate changes.
-See the [study](../../../../../arrow-execution-research/notes/quixote-page-fragment-costs-20261106.md).
+See the study.

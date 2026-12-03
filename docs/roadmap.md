@@ -4,7 +4,7 @@ Updated 2026-11-13. Status: PR #2's reviewed 0.1.0a1 source passes hosted
 eight-wheel, both SDK, source-bound guide and automatic candidate assembly checks.
 The candidate is retained and verified. Release approval remains open; functional
 work proceeds toward Q1.
-Implements the [active goal](development-goal.md), tracked as `quixote#hmn6`.
+Implements the [active goal](development-goal.md).
 Work inline, milestone by milestone, under the repository's existing restrictions.
 
 **Goal:** deliver a useful, documented Python package and embeddable C++ SDK from
@@ -101,7 +101,7 @@ Review real installed behavior for editable-import contamination, retained strea
 beyond Q/R, one-worker stage-transition deadlocks, codec binding to a host library,
 and cancellation during partial writes. Milestones below own these checks.
 
-## 1. Self-contained installed vertical slice — `quixote#mr16`
+## 1. Self-contained installed vertical slice
 
 **Files:** `CMakeLists.txt`, `cmake/QuixoteConfig.cmake.in`, `pyproject.toml`,
 `third_party/zstd/` (new), `third_party/provenance.json`, applicable notices,
@@ -133,9 +133,9 @@ ordinary installations without research helpers or manual dependency prefixes.
 
 **Delivered:** C49 qualifies host-specific CPython 3.14 wheels and relocated SDKs
 on Linux and native Apple Silicon. The portable matrix and API additions remain
-open. See the [delivery record](../../arrow-execution-research/notes/quixote-self-contained-package-20261110.md).
+open. See the delivery record.
 
-## 2. Inspectable, typed APIs — `quixote#bw23`
+## 2. Inspectable, typed APIs
 
 **Files:** public `query.h`, `expression.h`, `batch.h`; private query/expression/
 kernel implementation; `python/bindings/`, `python/quixote/__init__.py`;
@@ -177,9 +177,9 @@ Apple passes plus one platform skip. All nine typing checks pass against install
 packages, and the runnable in-memory/date/Q6 examples type-check. The Linux
 developer suite has 362 passes. Host CPython 3.14 artifacts do not qualify the
 portable matrix. Next implement ordered execution stages in milestone 3. See the
-[boolean/validity checkpoint](../../arrow-execution-research/notes/quixote-boolean-validity-20261110.md).
+boolean/validity checkpoint.
 
-## 3. Compose beyond aggregation — `quixote#23xk`
+## 3. Compose beyond aggregation
 
 **Files:** `include/quixote/query.h`, private query/expression/pipeline/grouping
 sources; runtime only where stage coordination needs it; native query/grouping/
@@ -218,9 +218,9 @@ relocated SDKs and host CPython 3.14 wheels on Linux and native Apple: each pass
 Python passes / 368 Apple passes plus one platform skip. Ten installed typing
 checks and runnable example type checks pass on both; Apple renews all five
 focused sanitizer suites. These host wheels do not qualify the portable matrix.
-See the [installed limit record](../../arrow-execution-research/notes/quixote-installed-limits-20261110.md).
+See the installed limit record.
 
-## 4. Portable wheel matrix — `quixote#aa8d`
+## 4. Portable wheel matrix
 
 **Files:** `pyproject.toml`, `uv.lock`, CMake Python discovery;
 new `.github/workflows/wheels.yml`; installed-package harness/tests and runbook.
@@ -269,9 +269,9 @@ and collection checker pass local lint/tool checks and replay C59/C60 artifacts;
 GitHub execution remains unrun. These source snapshots are intermediate inputs,
 not a newly qualified final eight-cell alpha source. Hosted CI, user docs and
 final qualification remain open. See the
-[source-build/CI record](../../arrow-execution-research/notes/quixote-source-floor-20261110.md).
+source-build/CI record.
 
-## 5. Minimal user documentation — `quixote#03sa`
+## 5. Minimal user documentation
 
 **Files:** new `zensical.toml`, docs dependency group/lock;
 `docs/user/{index,installation,python,cpp,parquet,semantics}.md` (new);
@@ -304,9 +304,9 @@ rows 3, and retained values 11/12/13. Additional documented grouping, Parquet
 round trips and exact Q6 revenue 19.0000 pass on Linux. Chromium checks desktop
 search, mobile drawer navigation and all page widths; four captures are inspected.
 The docs workflow passes local actionlint but has not run on GitHub. No deployment
-occurred. See the [docs record](../../arrow-execution-research/notes/quixote-user-docs-20261110.md).
+occurred. See the docs record.
 
-## 6. Alpha candidate — `quixote#k8g6`
+## 6. Alpha candidate
 
 The operational checklist is [alpha release preparation](releasing.md).
 
@@ -362,7 +362,7 @@ delivery issues and performance findings rather than creating another alpha back
 | Minimal Zensical guide | Six strict-built pages and installed quickstarts | Actual hosted site artifact |
 | Reviewable alpha kit | `build/release/alpha`, notices, checksums and known limits | Final review and complete delivery receipt |
 
-### A. Review the prepared candidate — `quixote#k8g6`
+### A. Review the prepared candidate
 
 **Owners:** `docs/releasing.md`, `docs/releases/0.1.0a1.md`, public headers,
 Python exports/stubs, `docs/user/` and the current kit's qualification receipt.
@@ -387,7 +387,7 @@ The known C69 Apple actual short-query p99 loss (**8.3% / 5.9%**) stays visible.
 C75/C76 arrival diagnostics neither explain nor clear it. Disclosure permits
 review; it does not satisfy a required performance gate or approve a release.
 
-### B. Execute hosted delivery — `quixote#aa8d`, `quixote#03sa`
+### B. Execute hosted delivery
 
 **Owners:** `.github/workflows/{wheels,docs}.yml`, `scripts/build_wheels.py`,
 `scripts/macos_wheels.py`, `scripts/wheel_manifest.py`,
@@ -415,7 +415,7 @@ review; it does not satisfy a required performance gate or approve a release.
 with recoverable artifacts. Local runs and workflow lint are not substitutes.
 If a required run is pending, report it plainly and keep the issue open.
 
-### C. Finish the usable alpha handoff — `quixote#k8g6`
+### C. Finish the usable alpha handoff
 
 **Owners:** `docs/releasing.md`, `docs/user/{installation,python,cpp,parquet,semantics}.md`,
 release notes and the source-bound handoff manifest.

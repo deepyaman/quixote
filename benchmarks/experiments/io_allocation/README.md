@@ -50,6 +50,6 @@ medians establish no gain or cause for the differences. The original source
 hashes and probe reproduce exactly after restoration, with fresh native/public
 checks. Only the experiment and evidence remain.
 
-The [study](../../../../arrow-execution-research/notes/quixote-io-allocation-20261102.md)
+The study
 records hashes, limitations and verified capsules under
 `results/quixote-io-allocation-20261102`. No production dependency is added.

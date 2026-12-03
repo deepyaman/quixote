@@ -22,7 +22,7 @@ staging/native/sanitizer trees. Preserve all four existing root edits.
 - [x] Qualify native/public, malformed/corpus, cancellation, one-worker streaming,
   retained output and fatal sanitizers. Test native Apple before adoption.
   Compare exact controls with original work/resources and keep adverse results.
-  Freeze sources/images/commands, update Kata/ledger and remove duplicates.
+  Freeze sources/images/commands, update the development status and remove duplicates.
 
 Private scan, page and column interfaces may change. No public query API,
 runtime admission, executor, dependency, allocator or default policy changes.

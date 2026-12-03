@@ -1,6 +1,6 @@
 # Cached-read scheduling and CPU yield
 
-Staged Linux work under quixote#16jg. Task recordings locate longer CPU service
+Staged Linux work. Task recordings locate longer CPU service
 and short-query ready delay. A private CPU-yield result plus a 128 KiB read
 allowance roughly halves short-query p99 versus the 512 KiB cached reader, but
 sacrifices throughput and still misses the original latency gate. Neither
@@ -73,6 +73,6 @@ and all original Acero/page gates remain required. The yield candidate is frozen
 the subsequent adaptive_cached_read experiment restores the original reader.
 Production and Apple remain unchanged.
 
-The [study](../../../../arrow-execution-research/notes/quixote-cached-read-latency-20261102.md)
+The study
 records observer effects, caught failures, limitations and verified evidence
 under `results/quixote-cached-read-latency-20261102`.

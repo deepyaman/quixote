@@ -4,7 +4,7 @@ Staged Linux prototype. The first three-block screen improves mixed-file
 throughput 39% plain / 38% TBB over the exact original Quixote image, with lower
 CPU. Short-query p99 worsens in every file pair, so this is not adopted. It has
 no Apple, installed-package or original Acero/page performance acceptance.
-Follow-up latency work is tracked as quixote#16jg.
+Follow-up latency work is tracked.
 
 The private File interface adds a nonblocking prefix read. Linux uses
 preadv2(RWF_NOWAIT); a miss, interruption or unsupported operation leaves the
@@ -65,7 +65,7 @@ do not establish a cause for the latency loss. Next inspect invocation duration
 and short-query ready/dispatch delay before changing the work/yield policy.
 The complete target and both seven-block series remain required.
 
-The [study](../../../../arrow-execution-research/notes/quixote-nonblocking-reads-20261102.md)
+The study
 records capability probes, failures, source/image identities and verified evidence
 under `results/quixote-cached-read-20261102`. The original control remains active
 beside the candidate; production and Apple are unchanged.

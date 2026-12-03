@@ -36,7 +36,7 @@ extremes, inclusive boundaries, null grouping keys, invalid arithmetic, metadata
 annotations and external-reader file round trips. An installed wheel and a
 relocated C++ consumer execute date predicates. One caller/worker retains a
 required-date stream larger than both its working budget and runtime admission
-limit. See the [qualification note](../../../arrow-execution-research/notes/quixote-date32-20261028.md).
+limit. See the qualification note.
 
 This slice does not implement decimal arithmetic, wide-schema pruning or Q6.
 It makes no SIMD or throughput claim. Existing Acero/page, actual-memory,

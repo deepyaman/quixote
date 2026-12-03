@@ -122,7 +122,7 @@ allocator to `system`, so these timings are not the historical mimalloc scores.
 ```sh
 uv run --no-sync python benchmarks/compare.py \
   --probe build/performance/benchmarks/query_probe \
-  --research-root /path/to/arrow-execution-research --output /new/results/directory
+  --research-root /path/to/research-workspace --output /new/results/directory
 ```
 
 Use `--check-only` to validate all eight cases once. Output directories must be

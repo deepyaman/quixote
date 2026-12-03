@@ -1,6 +1,6 @@
 # Local CPU successors
 
-The [shared-dispatch screen](../../../../arrow-execution-research/notes/quixote-shared-workers-screen-20261104.md)
+The shared-dispatch screen
 finds extra synchronization work and M4 CPU-only cost from unused I/O capacity.
 Test local CPU dispatch after complete callback cleanup, preserving the runtime's
 query/context selection and CPU/I/O/physical grants. Main engine source and
@@ -92,5 +92,5 @@ guards without changing the original recipe inputs.
    plain/TBB predecessor using `report --baseline`. These three-block screens
    do not replace the original isolated controls or independent confirmations.
 
-The [diagnostic corrections and paired screen](../../../../arrow-execution-research/notes/quixote-cpu-successor-diagnostics-20261104.md)
+The diagnostic corrections and paired screen
 record qualifications, adverse results and remaining acceptance work.

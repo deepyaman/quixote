@@ -1,6 +1,6 @@
 # Slice 2: page scheduler policy control
 
-Use `superpowers:executing-plans` inline. Keep the shared ledger and Kata;
+Use `superpowers:executing-plans` inline. Keep the development status;
 repository instructions prohibit commits and delegation.
 
 **Goal:** establish how much of checkpoint 20's excess TBB CPU survives the
@@ -56,7 +56,7 @@ All paths below are in the research workspace unless noted otherwise.
   existing process-timer worker-selection limitation.
 - [x] Write `notes/checkpoint21-results.md`, including reversals and the concrete
   implication for the optional Quixote executor. Freeze raw outputs, scripts,
-  profiles, input hashes and an integrity manifest. Update Kata and both ledgers.
+  profiles, input hashes and an integrity manifest. Update the development status.
 
 ## Remaining slice 2 implementation
 
@@ -75,6 +75,6 @@ Finish the slice against tuned Acero and checkpoint 20 plus the materialized
 in-memory control specified in the benchmark protocol. Missing a target directs
 further Quixote work. This control alone does not close slice 2.
 
-Completed 2026-10-18 as quixote#vngc. Evidence and interpretation:
-[checkpoint 21](../../../arrow-execution-research/notes/checkpoint21-results.md).
-The optional executor task quixote#pjgz is next; slice 2 remains open.
+Completed 2026-10-18. Evidence and interpretation:
+checkpoint 21.
+The optional executor task is next; slice 2 remains open.

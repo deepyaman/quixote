@@ -13,7 +13,7 @@ is a proposed architecture; the examples below are not implemented APIs.
 
 ## Why a separate library now
 
-[Checkpoint 20](../../../arrow-execution-research/notes/checkpoint20-results.md) improved a restricted
+Checkpoint 20 improved a restricted
 required-int64, uncompressed, warm-file scalar query **inside Acero**. Its custom
 source performs page reduction; its final aggregate is still an Acero operator.
 The relevant gain is **9–12% over tuned stock** in paired medians, with reversals
@@ -99,7 +99,7 @@ the old behavior and tests as a reference but implements a new component.
 The inventory below counts physical source lines, including comments, at the
 clean Arrow pin; tests and benchmarks are excluded. It measures source to inspect,
 not predicted output size or engineering effort. Exact files and hashes are in
-the [source inventory](../../../arrow-execution-research/results/lean-engine-design-review-20261016/source-inventory.json).
+the source inventory.
 
 | Component | Source surface | Treatment |
 | --- | ---: | --- |
@@ -554,7 +554,7 @@ slice 1. Add TBB integration and its deployment checks in slice 2.
 
 ## TBB integration in slice 2
 
-[Checkpoint 6](../../../arrow-execution-research/notes/checkpoint6-results.md) already found 36–42% lower
+Checkpoint 6 already found 36–42% lower
 eight-worker warm-file process CPU with fast leave, with small throughput changes
 and a memory-scalar regression. This does not qualify the shorter page path.
 Checkpoint 20 still measures 64–66% extra TBB CPU and 36–37% sampled yield leaves;
@@ -773,7 +773,7 @@ include checkpoint20's page source **inside Acero** as a control. A miss calls
 for profiling and changes to the independent engine, with the gap reported
 plainly; it is not a project go/no-go or a reason to stop the algorithm forks.
 Correctness and ownership remain gates for each slice. The
-[benchmark protocol](../../../arrow-execution-research/docs/superpowers/plans/2026-10-12-arrow-execution.md#independent-engine-performance-targets)
+benchmark protocol
 defines controls, budgets, repetitions and regression limits. TBB becomes the
 default only if it earns that change in comparison with the plain pool.
 
@@ -787,7 +787,7 @@ Single-worker progress, delayed I/O, slow consumers and retained results are
 correctness gates. RSS, allocator retention and external-buffer ownership remain
 separate from engine accounting. A gain in a restricted int64 benchmark is not
 enough to claim general reader or query-engine superiority.
-The [slice 1 acceptance requirements](../../../arrow-execution-research/docs/superpowers/plans/2026-10-12-arrow-execution.md#slice-1-streaming-and-failure-contracts)
+The slice 1 acceptance requirements
 include retaining `read_all()` output larger than the stream budget and testing
 real exception propagation across task, C and shared-library boundaries.
 The [slice 1 implementation plan](slice1.md)
@@ -795,9 +795,9 @@ pins the repository, dependencies, target layout, interfaces and test sequence.
 
 ## Design references
 
-The local [Acero study](../../../arrow-execution-research/notes/acero-throughput.md),
-[DuckDB study](../../../arrow-execution-research/notes/duckdb-architecture.md) and
-[morsel paper review](../../../arrow-execution-research/notes/morsel-driven-execution.md) supply the
+The local Acero study,
+DuckDB study and
+morsel paper review supply the
 source-backed execution analysis and its limits.
 
 Extracted Arrow code comes from the **clean pinned commit**, accessed by commit
@@ -813,7 +813,7 @@ The implementation baselines remain Arrow
 `3046c8b0c29df995980003ea24f4d78c80ec0c8d` and DuckDB
 `87ef6e10b6f7b1325e9c66154feb54b06c2445ba`. Official interface documentation linked
 above was consulted on 2026-10-16; it does not change those source pins.
-The [third revision record](../../../arrow-execution-research/notes/lean-engine-design-review3.md) preserves
+The third revision record preserves
 the reviewed `131bfffb…a8aa5` baseline, the new diff and source checks. The
-[second](../../../arrow-execution-research/notes/lean-engine-design-review2.md) and
-[first](../../../arrow-execution-research/notes/lean-engine-design-review.md) records retain earlier history.
+second and
+first records retain earlier history.

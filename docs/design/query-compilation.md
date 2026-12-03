@@ -56,8 +56,8 @@ yet a general packaged AOT query compiler.
 Compound AOT screens show substantial gains over the original evaluator, but
 often lose to handwritten fusion. Later simple-workload compiler screens still
 lose to reused interpreted SIMD execution. The
-[compiler research index](../../../arrow-execution-research/notes/quixote-query-compilation-20261024.md)
-and [execution-cost study](../../../arrow-execution-research/notes/quixote-compiled-scan-cost-20261025.md)
+compiler research index
+and execution-cost study
 preserve those distinctions. These results support evaluating pipeline fusion;
 they do not establish that AOT is universally faster.
 

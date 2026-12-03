@@ -46,7 +46,7 @@ candidates remain under `build/scheduling-trace`.
   A functional completion improvement is not evidence that all latency is fixed.
 - [x] Review the terminal-state transition, accepted-task drain, cancellation
   race and grouped/empty output paths. Preserve exact sources, binaries, commands
-  and adverse results; update the ledger and Kata. Keep the full goal active.
+  and adverse results; update the development status. Keep the full goal active.
 
 The selected implementation adds nine net source lines across five private files.
 The new runtime test covers success, late accepted-I/O failure, cancellation and

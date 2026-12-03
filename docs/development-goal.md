@@ -52,8 +52,8 @@ PR #1's `5dfa8ec` cohort passed hosted Linux/Apple SDK, eight-wheel
 and source-bound guide qualification in run 43081524918. The next delivery step
 was a single verified `quixote-alpha-candidate` artifact. The later PR #2 run
 supplies it through `scripts/release_bundle.py`; the ledger records the cohort.
-C72 resolves the Linux artifact-retention gap
-(`quixote#94ca`), including real runtime/repair failures and container-owned
+C72 resolves the Linux artifact-retention gap, including real runtime/repair
+failures and container-owned
 metadata cleanup; it does not retroactively supply C71's missing files. C68 already
 adds native SDK/relocated-consumer gates to that workflow. C66's optional Arrow/TBB
 and C64's sanitizer receipts keep their separate source scopes. This is local
@@ -65,7 +65,7 @@ actual short-query p99 loses 8.3%/5.9% in the two main series. Follow-up control
 do not establish a cause or clear that finding. Linux runs are shared-host
 diagnostics, not clean performance qualification. Keep this regression visible
 in final review without starting an unbounded optimization campaign; the
-[C69 record](../../arrow-execution-research/notes/quixote-alpha-regression-20261110.md)
+C69 record
 owns the measurements and limits.
 
 C75's bounded offline replay preserves every C69 comparison and adds joint
@@ -86,14 +86,14 @@ separate, open commitments.
 
 ## Delivery milestones
 
-| Order | Observable result | Current position | Tracking |
-| --- | --- | --- | --- |
-| 1 | Self-contained sdist, wheel and relocated C++ SDK execute a Parquet read/query/write round trip | Locally delivered | quixote#mr16 |
-| 2 | Inspectable schemas/types, typed Python bindings and ordinary nullable expressions through both APIs | Locally delivered | quixote#bw23 |
-| 3 | Filter/project/limit after aggregation within one bounded execution | Locally delivered | quixote#23xk |
-| 4 | Qualified CPython 3.11–3.14 wheel candidates for Linux x86-64 and native Apple Silicon | Eight hosted cells pass; Linux/Apple SDKs pass | quixote#aa8d |
-| 5 | Minimal Zensical user site with executable Python and C++ quickstarts | Source-bound hosted guide passes | quixote#03sa |
-| 6 | One immutable alpha candidate with artifact qualification and an explicit release checklist | Hosted automatic bundle retained and verified; release approval pending | quixote#k8g6 |
+| Order | Observable result | Current position |
+| --- | --- | --- |
+| 1 | Self-contained sdist, wheel and relocated C++ SDK execute a Parquet read/query/write round trip | Locally delivered |
+| 2 | Inspectable schemas/types, typed Python bindings and ordinary nullable expressions through both APIs | Locally delivered |
+| 3 | Filter/project/limit after aggregation within one bounded execution | Locally delivered |
+| 4 | Qualified CPython 3.11–3.14 wheel candidates for Linux x86-64 and native Apple Silicon | Eight hosted cells pass; Linux/Apple SDKs pass |
+| 5 | Minimal Zensical user site with executable Python and C++ quickstarts | Source-bound hosted guide passes |
+| 6 | One immutable alpha candidate with artifact qualification and an explicit release checklist | Hosted automatic bundle retained and verified; release approval pending |
 
 The work plan records which milestones are locally delivered and which checks
 remain open; this table is not a claim of hosted execution or publication.
@@ -146,15 +146,15 @@ numeric reader and slice 4's numeric grouping/writer are delivered in their
 recorded qualification scope. Slice 2 performance and broader slice 5 portability
 are not complete merely because the alpha becomes usable.
 
-| Scope | Tracking |
-| --- | --- |
-| Overall goal | quixote#hmn6 |
-| This planning revision | quixote#4bq9 |
-| Scheduling and original Acero/page performance gates | quixote#532v; quixote#n7jr |
-| Standalone numeric reader (delivered Linux scope) | quixote#ynrq |
-| Grouping/writer (delivered Linux scope) | quixote#fax2 |
-| Compressed writer and mixed-query latency | quixote#c2vs |
-| Apple and embedding qualification | quixote#qmk1 |
+| Scope |
+| --- |
+| Overall goal |
+| This planning revision |
+| Scheduling and original Acero/page performance gates |
+| Standalone numeric reader (delivered Linux scope) |
+| Grouping/writer (delivered Linux scope) |
+| Compressed writer and mixed-query latency |
+| Apple and embedding qualification |
 
 Restricted reader results meet the C42 targets in their recorded scope; wider
 coverage, writer short-query tails and TBB excess CPU remain open. Two ordered
@@ -170,7 +170,7 @@ the APIs, and do not accept a new regression by declaring this a packaging phase
 
 ## Performance acceptance
 
-Follow the existing [benchmark protocol](../../arrow-execution-research/docs/superpowers/plans/2026-10-12-arrow-execution.md#independent-engine-performance-targets).
+Follow the existing benchmark protocol.
 
 - Demonstrate **at least 20% higher throughput**, or **at least 2x lower peak
   retained bytes with throughput within 5%**, on both agreed workload shapes:
@@ -205,7 +205,7 @@ Run focused real C++, C Data/C Stream and Python checks for changed behavior,
 plus relevant native/sanitizer, relocated-consumer and installed-package gates.
 Preserve exact sources, artifacts, dependency identities, raw measurements,
 failures and manifests; distinguish current qualification from historical
-research. Keep Kata and the shared ledger current. Do not build, profile or
+research. Keep the development status current. Do not build, profile or
 transfer during unprofiled timings. Retire ordinary passing-test executables
 under the approved storage exception, preserving their source, flags, results,
 hashes and manifests. Retain measured/control images, failures, SDKs and wheels;
@@ -222,7 +222,7 @@ Apple linking. Keep the build/headroom budgets and original Arrow/frozen control
 Follow [AGENTS.md](../AGENTS.md) for Git and review: authorized implementation
 includes feature-branch commits, pushes and draft PRs against `main`. Do not
 push directly to `main`, merge, publish, install global tools, start manual
-RoboRev reviews or delegate without an explicit request. The work plan prepares
+manual reviews or delegation without an explicit request. The work plan prepares
 reviewable artifacts; it does not authorize account changes or deployment.
 SQL/catalogs, distributed execution, broad nested
 types, spilling, Vortex and LLVM/MLIR/AOT are outside this alpha. Joins remain a

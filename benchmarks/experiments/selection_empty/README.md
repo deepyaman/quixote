@@ -33,6 +33,6 @@ native/sanitizer configurations and an ignored host paths file:
    experimental: `build restore.toml` reverses only this patch.
 6. Freeze/verify before pruning completed test images and duplicate transports.
 
-The [study](../../../../arrow-execution-research/notes/quixote-selection-empty-20261102.md)
+The study
 owns exact images, results and disposition. Fewer stores and generated branches
 alone establish no performance or memory saving.

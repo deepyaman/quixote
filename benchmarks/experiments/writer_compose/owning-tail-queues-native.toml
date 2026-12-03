@@ -1,8 +1,8 @@
 # Original Q512/R1024 case; both executors; task recorder compiled out.
 [inputs]
-"/home/wesm/code/quixote/build/read-coalescing-20261027/full-group-20261031/io-cancel/owning-filtered-controls/candidate-query-probe" = "e57be293aed8a10f63d22b9c842fadb311e0a069b6fcc0555ec414fead75b68d"
-"/home/wesm/code/quixote/build/read-coalescing-20261027/full-group-20261031/io-cancel/installed/probe/owning_query_probe" = "6e1e00fc3f1c71f36423178b8627517daa97ea022960513584ae1f01ae58fd6b"
-"/home/wesm/code/quixote/build/read-coalescing-20261027/full-group-20261031/io-cancel/owning-tail-bound-native-control/installed/probe/owning_query_probe" = "d34d85a162840a621024a7e66da0daf7b102c8d277c9cc6af6bc6cf585b2829b"
+"$build/read-coalescing-20261027/full-group-20261031/io-cancel/owning-filtered-controls/candidate-query-probe" = "e57be293aed8a10f63d22b9c842fadb311e0a069b6fcc0555ec414fead75b68d"
+"$build/read-coalescing-20261027/full-group-20261031/io-cancel/installed/probe/owning_query_probe" = "6e1e00fc3f1c71f36423178b8627517daa97ea022960513584ae1f01ae58fd6b"
+"$build/read-coalescing-20261027/full-group-20261031/io-cancel/owning-tail-bound-native-control/installed/probe/owning_query_probe" = "d34d85a162840a621024a7e66da0daf7b102c8d277c9cc6af6bc6cf585b2829b"
 [measure]
 blocks = 7
 seed = 202611069701
@@ -11,25 +11,25 @@ launch = "$work/owning-tail-queues-native-launch"
 baseline = "prior_tbb"
 candidate = "bounded_tbb"
 [measure.variants.prior_plain]
-image = "/home/wesm/code/quixote/build/read-coalescing-20261027/full-group-20261031/io-cancel/owning-filtered-controls/candidate-query-probe"
+image = "$build/read-coalescing-20261027/full-group-20261031/io-cancel/owning-filtered-controls/candidate-query-probe"
 expect = { engine = "quixote", cpu_threads = 5, io_threads = 3 }
 replace = { "--engine=tbb" = "--engine=quixote" }
 [measure.variants.prior_tbb]
-image = "/home/wesm/code/quixote/build/read-coalescing-20261027/full-group-20261031/io-cancel/owning-filtered-controls/candidate-query-probe"
+image = "$build/read-coalescing-20261027/full-group-20261031/io-cancel/owning-filtered-controls/candidate-query-probe"
 expect = { engine = "tbb", cpu_threads = 5, io_threads = 3 }
 [measure.variants.bounded_plain]
-image = "/home/wesm/code/quixote/build/read-coalescing-20261027/full-group-20261031/io-cancel/installed/probe/owning_query_probe"
+image = "$build/read-coalescing-20261027/full-group-20261031/io-cancel/installed/probe/owning_query_probe"
 expect = { engine = "quixote", cpu_threads = 5, io_threads = 3 }
 replace = { "--engine=tbb" = "--engine=quixote" }
 [measure.variants.bounded_tbb]
-image = "/home/wesm/code/quixote/build/read-coalescing-20261027/full-group-20261031/io-cancel/installed/probe/owning_query_probe"
+image = "$build/read-coalescing-20261027/full-group-20261031/io-cancel/installed/probe/owning_query_probe"
 expect = { engine = "tbb", cpu_threads = 5, io_threads = 3 }
 [measure.variants.reservation_plain]
-image = "/home/wesm/code/quixote/build/read-coalescing-20261027/full-group-20261031/io-cancel/owning-tail-bound-native-control/installed/probe/owning_query_probe"
+image = "$build/read-coalescing-20261027/full-group-20261031/io-cancel/owning-tail-bound-native-control/installed/probe/owning_query_probe"
 expect = { engine = "quixote", cpu_threads = 5, io_threads = 3 }
 replace = { "--engine=tbb" = "--engine=quixote" }
 [measure.variants.reservation_tbb]
-image = "/home/wesm/code/quixote/build/read-coalescing-20261027/full-group-20261031/io-cancel/owning-tail-bound-native-control/installed/probe/owning_query_probe"
+image = "$build/read-coalescing-20261027/full-group-20261031/io-cancel/owning-tail-bound-native-control/installed/probe/owning_query_probe"
 expect = { engine = "tbb", cpu_threads = 5, io_threads = 3 }
 [[measure.cases]]
 name = "memory_saturated"

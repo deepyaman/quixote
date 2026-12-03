@@ -18,5 +18,5 @@ Reuse `installed/frame-contracts`, Ninja, ccache and the existing qualified
 host toolchains. Capture exact failure/measurement images, flags, source and raw
 records; clean task-owned duplicate output after verified recovery. Do not
 archive build trees or environments. The
-[study](../../../../arrow-execution-research/notes/quixote-framing-crossover-20261106.md)
+study
 records the decision and remaining gates.

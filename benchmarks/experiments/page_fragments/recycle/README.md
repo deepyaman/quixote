@@ -30,4 +30,4 @@ The 112-process screen retains exact prior controls. Linux gains 20–25% over
 naive fragments, but still loses 35–39% throughput against the original reader;
 M4 is near parity. Correct bounded recycling does not justify the extra storage
 or the larger reader port. See the
-[study](../../../../../arrow-execution-research/notes/quixote-page-recycle-20261106.md).
+study.

@@ -42,7 +42,7 @@ and actual/scheduled p99 pass the existing gates. A successful screen still
 requires independent confirmations, original Acero/page controls and installed
 C++/Python/consumer qualification before acceptance.
 
-The [study](../../../../arrow-execution-research/notes/quixote-first-dispatch-20261101.md)
+The study
 records implementation status, exact images and adverse evidence. The proposed
 NEON nibble-count trial was dropped before editing because the agreed workload
 bypasses that compaction path.

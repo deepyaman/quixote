@@ -89,7 +89,7 @@ Materialized throughput improves substantially over the current default, but
 both M4 series repeat mixed-query actual-p99 losses and both Linux series repeat
 a saturated-TBB scheduled-p99 loss. Keep the operator experimental while those
 costs are addressed; these results do not clear the original Acero/page gate.
-The [rebase study](../../../../arrow-execution-research/notes/quixote-context-rebase-20261101.md)
+The rebase study
 records the exact controls, all adverse results and the next scheduling test.
 
 The subsequent selection/materialization phase split is rejected. Its new
@@ -107,7 +107,7 @@ replays saved mixed-work commands with CPU profiling. On macOS,
 `cpu-profile.toml` uses the shared analyzer and an explicit image in the host
 configuration; its samples include process setup. Profiles are separate from
 the timing screen and do not establish a short-query blocking cause.
-The [phase study](../../../../arrow-execution-research/notes/quixote-context-phase-20261101.md)
+The phase study
 retains the failure guards, exact images, complete adverse tables and samples.
 
 `trace.toml` first measures production, instrumented-disabled and recorded runs,

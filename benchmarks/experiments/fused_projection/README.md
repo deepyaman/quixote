@@ -26,7 +26,7 @@ fewer intermediates nor SIMD code generation establishes a speedup.
 ## Reproduce
 
 Restore the historical source and recipes from the
-[count/fuse study](../../../../arrow-execution-research/notes/quixote-count-projection-20261101.md)
+count/fuse study
 with the qualified SDK wrapper. Do not copy unaccepted runtime/scan edits.
 That snapshot applies `masked_projection/integration.toml`, then
 `context_projection/integration.toml`, then this directory's `integration.toml`

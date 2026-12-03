@@ -49,7 +49,7 @@ an ignored paths file. Reuse the current build trees and check storage first.
 CPU profiler. That diagnostic reversed the unprofiled loss; it is not acceptance
 or evidence of a scheduling cause.
 
-The [study](../../../../arrow-execution-research/notes/quixote-page-header-20261101.md)
+The study
 records exact images, faults, qualifications, all adverse measurements and the
 25 verified evidence capsules. No seven-block or original Acero/page acceptance
 is claimed. The parser follows the

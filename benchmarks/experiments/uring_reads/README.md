@@ -67,7 +67,7 @@ The measured probe is
 `10f9b11b909705f9790deb33587783af5d04a7f9ed36a33617e020bba4ab0af5`;
 the native static dependency is
 `1e3896947dbcaa6fc43093de28860fd109a5327e0a1a990aa1379bdcaf7b49b1`.
-The [study](../../../../arrow-execution-research/notes/quixote-uring-reads-20261102.md)
+The study
 and `results/quixote-uring-reads-20261102` retain sources, exact images, dependency
 configuration, raw samples, read requests, failed export test and qualification.
 No asynchronous engine API or default is introduced.

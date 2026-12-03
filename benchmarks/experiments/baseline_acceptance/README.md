@@ -40,7 +40,7 @@ Use the existing source/native/sanitizer configurations, Ninja, bounded shared
 ccache, Linux mold and native Apple linker. Run workspace preflight before
 builds. No build, profile or transfer overlaps unprofiled timing. Keep commands,
 source/images, dependencies, loader observations, reports and recovery proofs in
-the research workspace; update the shared development ledger and Kata.
+the research workspace; update the development status.
 
 ## Verified result
 
@@ -68,5 +68,5 @@ writer and the overall goal remain open; the plain executor stays default.
 Source recovery, exact image identities, full commands, raw data, reports and
 package evidence are indexed in the research workspace's
 `results/quixote-baseline-qualification-20261105/manifest.json`. The
-[research note](../../../../arrow-execution-research/notes/quixote-baseline-qualification-20261105.md)
+research note
 records the scope and remaining work. Root production sources are unchanged.

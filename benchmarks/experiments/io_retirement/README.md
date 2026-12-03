@@ -47,6 +47,6 @@ The 342-process three-block screen still does not justify adopting continuation:
 small gains over the previous prototype do not carry consistently to the fused
 control, and CPU/short-query regressions remain. The memory controls also show no
 consistent gain. No defaults change. Read the
-[results and recovery index](../../../../arrow-execution-research/notes/quixote-io-retirement-20261104.md)
+results and recovery index
 before repeating qualification or timing. Next record why continuation is rejected
 and whether the actual read completes before its CPU context suspends.
