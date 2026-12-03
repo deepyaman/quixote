@@ -1165,6 +1165,31 @@ void GroupState::Merge(const GroupState& other, std::size_t begin, std::size_t c
 #endif
   const bool remap = std::any_of(plan.keys.begin(), plan.keys.end(),
                                  [](const auto& key) { return InternedGroupKey(key->type); });
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+  // Probe several incoming numeric groups together. A payload ID remains
+  // valid if an insertion grows the slot array before the tile is consumed.
+  if (key_count_ == 1 && !remap && count >= 64 && other.hashes_.size() == other.size()) {
+    std::array<uint32_t, 64> candidates;
+    for (size_t first = 0; first < count; first += candidates.size()) {
+      const auto n = std::min(count - first, candidates.size());
+      auto source = [&](size_t j) { return selected.empty() ? begin + first + j : size_t(selected[first + j]); };
+      if (slots_.empty()) {
+        std::fill_n(candidates.data(), n, 0);
+      } else {
+        for (size_t j = 0; j < n; ++j) candidates[j] = static_cast<uint32_t>(other.hashes_[source(j)]);
+        ProbeGroupSlots(slots_.data(), static_cast<uint32_t>(slots_.size() - 1), candidates.data(), n);
+      }
+      for (size_t j = 0; j < n; ++j) {
+        const auto i = source(j);
+        const auto id = candidates[j] - 1;
+        const auto group = candidates[j] && keys_[id] == other.keys_[i] && valid_[id] == other.valid_[i]
+            ? id : FindOrInsert(other.Key(i), other.Valid(i), other.hashes_[i]);
+        MergeRow(group, other, i);
+      }
+    }
+    return;
+  }
+#endif
   // Low-cardinality UTF-8 keys repeatedly visit the same source intern IDs.
   // Cache the translation only for this source and destination.
   std::array<int64_t, 256> translated;

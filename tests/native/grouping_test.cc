@@ -107,18 +107,17 @@ void LargeIntegerGroupsWithNulls() {
   const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, false, {}}}, {}};
   constexpr int groups = 65536;
   std::vector<Cell> keys, values;
-  Rows expected{{{}, 7}, {std::numeric_limits<int64_t>::min(), 9}};
+  Rows expected{{{}, 21}, {std::numeric_limits<int64_t>::min(), 9}};
   for (int round = 0; round < 3; ++round) {
     for (int i = 0; i < groups; ++i) {
       keys.push_back((i * 1031) % groups - groups / 2);
       values.push_back(round + 1);
     }
-    if (round == 1) {
-      keys.insert(keys.end(), {{}, std::numeric_limits<int64_t>::min()});
-      values.insert(values.end(), {7, 9});
-    }
+    // Null and zero have the same hash and different group IDs.
+    keys.insert(keys.end(), {{}, 0, std::numeric_limits<int64_t>::min()});
+    values.insert(values.end(), {7, 1, 3});
   }
-  for (int key = -groups / 2; key < groups / 2; ++key) expected.push_back({key, 6});
+  for (int key = -groups / 2; key < groups / 2; ++key) expected.push_back({key, key == 0 ? 9 : 6});
   auto runtime = MakeTestRuntime({2, 1, 96 << 20});
   Session session(runtime, 64 << 20);
   auto input = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {keys, values})}));
