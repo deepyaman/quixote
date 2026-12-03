@@ -25,13 +25,13 @@ struct alignas(64) TaskQueue {
     return true;
   }
 
-  bool Pop(Task& task, bool local, bool parking) {
+  bool Pop(Task& task, bool prefer_newest, bool parking) {
     if (!parking && !count.load(std::memory_order_acquire)) return false;
     std::lock_guard lock(mutex);
     const auto size = count.load(std::memory_order_relaxed);
     if (!size) return false;
     // After the owner passes older work, the next pop must serve the oldest.
-    const bool newest = local && !oldest_due;
+    const bool newest = prefer_newest && !oldest_due;
     const auto index = newest ? (first + size - 1) % slots.size() : first;
     task.swap(slots[index]);
     if (!newest) first = (first + 1) % slots.size();
@@ -104,10 +104,15 @@ class ThreadPool final : public Executor {
     });
   }
  private:
-  bool Take(std::size_t index, Task& task, bool parking = false) {
+  bool Take(std::size_t index, Task& task, bool& local_first, bool parking = false) {
     if (!(queued_.load() & ~closed_bit)) return false;
-    // External callers get first service when competing with a local chain.
-    if (!injection_.Pop(task, false, parking) && !locals_[index].Pop(task, true, parking)) {
+    auto& local = locals_[index];
+    auto& first = local_first ? local : injection_;
+    auto& second = local_first ? injection_ : local;
+    // Alternate when both queues have work. A reserved local turn serves its oldest task.
+    if (first.Pop(task, false, parking)) {
+      local_first = !local_first;
+    } else if (!second.Pop(task, !local_first, parking)) {
       for (std::size_t i = 1; i < locals_.size(); ++i) {
         if (locals_[(index + i) % locals_.size()].Pop(task, false, parking)) break;
       }
@@ -121,18 +126,19 @@ class ThreadPool final : public Executor {
     current_ = this;
     worker_index_ = index;
     bool just_ran = false;
+    bool local_first = false;
     for (;;) {
       Task task;
-      if (!Take(index, task) && just_ran) {
+      if (!Take(index, task, local_first) && just_ran) {
         std::this_thread::yield();
-        Take(index, task);
+        Take(index, task, local_first);
       }
       if (!task) {
         std::unique_lock lock(park_mutex_);
         ++parked_;
         // Recheck every queue under its lock before parking so an enqueue
         // that observed no sleepers cannot be missed.
-        ready_.wait(lock, [&] { return Take(index, task, true) || (queued_.load() & closed_bit); });
+        ready_.wait(lock, [&] { return Take(index, task, local_first, true) || (queued_.load() & closed_bit); });
         --parked_;
         if (!task) {
           if (queued_.load() == closed_bit) break;

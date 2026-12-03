@@ -78,6 +78,15 @@ four fresh head-to-head runs gave 0.5% less wall time at SF 1 and 1.4% more
 at SF 100. In six runs per build, eight worker submission chains took a
 median of 252.2 ms at `6ab79fa`, 54.8 ms at `b7bf967` and 51.6 ms with the fix.
 
+At `cb8740d`, a caller could keep the injection queue nonempty and prevent a
+worker from reaching its own deque. Each worker now alternates between the
+two queues when both have work. The local turn serves the oldest task.
+A two-worker runtime test keeps one worker in a cancellation hook while the
+other runs eight ready turns of a sibling query and eight external queries.
+Four alternating Linux pairs against `cb8740d` took 0.6% less summed wall time
+at SF 1 (all 22 queries) and 1.6% less at SF 100 (Q04, Q12 and Q21),
+using the median within-pair change. Each build won two pairs at each scale.
+
 ## Maps and nested Parquet
 
 Arrow C Data and Stream preserve map buffers and the sorted-key flag.

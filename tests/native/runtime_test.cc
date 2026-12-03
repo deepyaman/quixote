@@ -325,6 +325,50 @@ void YieldingQueryCannotStarveAnOlderLocalQuery() {
   CHECK(turns_before_older >= 0 && turns_before_older <= 1);
 }
 
+void ExternalSubmissionsAndLocalReadyWorkShareAWorker() {
+  auto runtime = Runtime::Make({2, 1, 8 * MiB});
+  Session session(runtime, MiB);
+  ControlledCall hook;
+  std::latch cancel(1);
+  auto blocked = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+    cancel.wait();
+    return InvokeResult::Cancelled;
+  }, {}, [&] { hook(); });
+  cancel.count_down();
+  hook.entered.wait();
+
+  constexpr int turns = 8;
+  std::array<ControlledCall, turns + 1> refill;
+  std::latch start(1);
+  int local_turns = 0;
+  std::vector<char> order;
+  std::shared_ptr<QueryState> sibling, external;
+  for (int i = 0; i <= turns; ++i) {
+    external = RuntimeAccess::Start(session, [&, i](QueryState&, std::size_t) {
+      if (i == 0) {
+        start.wait();
+        sibling = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+          order.push_back('L');
+          return ++local_turns == turns ? InvokeResult::Finished : InvokeResult::Ready;
+        });
+      } else {
+        order.push_back('E');
+      }
+      return InvokeResult::Cancelled;
+    }, {}, [&, i] { refill[i](); });
+    // The previous hook holds the worker until its next external task is queued.
+    if (i == 0) start.count_down();
+    else refill[i - 1].release.count_down();
+    refill[i].entered.wait();
+  }
+  refill.back().release.count_down();
+  sibling->Wait();
+  hook.release.count_down();
+  CHECK(Failed(external, ErrorCode::Cancelled) && Failed(blocked, ErrorCode::Cancelled));
+  CHECK(order.size() == 2 * turns);
+  for (std::size_t i = 1; i < order.size(); ++i) CHECK(order[i] != order[i - 1]);
+}
+
 void UncontendedReadyTurnsShareOneDispatch() {
   static std::atomic<int> submissions;
   class CountingExecutor final : public Executor {
@@ -953,6 +997,7 @@ int main() {
     HeldReleaseWakesAdmission();
     IdleWorkerStealsOldestLocalTask();
     YieldingQueryCannotStarveAnOlderLocalQuery();
+    ExternalSubmissionsAndLocalReadyWorkShareAWorker();
     UncontendedReadyTurnsShareOneDispatch();
     WakeBeforeSuspensionAndRotation();
     OutstandingIOAcrossWordBoundary();
