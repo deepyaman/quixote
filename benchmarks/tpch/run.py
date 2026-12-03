@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -39,9 +40,12 @@ def step(text: str) -> None:
     print(f"\n==> {text}", flush=True)
 
 
-def run(cmd: list[str], **kwargs) -> None:
+def run(cmd: list[str]) -> None:
+    """Run a step in the checkout. `uv run` points VIRTUAL_ENV at this script's own
+    environment, so drop it and let each command find the project's .venv."""
     print("$ " + " ".join(cmd), flush=True)
-    subprocess.run(cmd, cwd=REPO_ROOT, check=True, **kwargs)
+    env = {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"}
+    subprocess.run(cmd, cwd=REPO_ROOT, check=True, env=env)
 
 
 def _version(tool: str) -> tuple[int, ...] | None:
@@ -117,7 +121,8 @@ def main() -> None:
         step("Creating the Python environment")
         run(["uv", "sync", "--managed-python", "--locked", "--no-install-project", "--group", "dev", "--group", "interop"])
         step(f"Building Quixote with {OPT_FLAGS}")
-        run(["uv", "pip", "install", "--no-build-isolation", "--no-deps", "--reinstall-package", "quixote-engine", ".",
+        run(["uv", "pip", "install", "--python", ".venv", "--no-build-isolation", "--no-deps",
+             "--reinstall-package", "quixote-engine", ".",
              "-C", "cmake.build-type=Release",
              "-C", f"cmake.define.CMAKE_CXX_FLAGS_RELEASE={OPT_FLAGS}",
              "-C", f"cmake.define.CMAKE_C_FLAGS_RELEASE={OPT_FLAGS}"])
