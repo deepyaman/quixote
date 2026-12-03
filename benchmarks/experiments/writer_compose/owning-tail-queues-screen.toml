@@ -2,8 +2,8 @@
 [inputs]
 "$owning_parent_probe" = "$owning_parent_sha256"
 "$fixture" = "abd7f8a68a2bbd3bbc00ab62ece973f2c9d67db0236f5ef413dd6fb0fe3fa2e6"
-"$build/read-coalescing-20261027/full-group-20261031/io-cancel/installed/probe/owning_query_probe" = "6e1e00fc3f1c71f36423178b8627517daa97ea022960513584ae1f01ae58fd6b"
-"$build/read-coalescing-20261027/full-group-20261031/io-cancel/owning-filtered-controls/candidate-query-probe" = "e57be293aed8a10f63d22b9c842fadb311e0a069b6fcc0555ec414fead75b68d"
+"$build_directory/read-coalescing-20261027/full-group-20261031/io-cancel/installed/probe/owning_query_probe" = "6e1e00fc3f1c71f36423178b8627517daa97ea022960513584ae1f01ae58fd6b"
+"$build_directory/read-coalescing-20261027/full-group-20261031/io-cancel/owning-filtered-controls/candidate-query-probe" = "e57be293aed8a10f63d22b9c842fadb311e0a069b6fcc0555ec414fead75b68d"
 [measure]
 blocks = 1
 seed = 202611069809
@@ -37,10 +37,10 @@ expect = { engine = "tbb", cpu_threads = 5, io_threads = 3 }
 replace = { "--engine=quixote" = "--engine=tbb" }
 
 [measure.variants.prior_plain]
-image = "$build/read-coalescing-20261027/full-group-20261031/io-cancel/owning-filtered-controls/candidate-query-probe"
+image = "$build_directory/read-coalescing-20261027/full-group-20261031/io-cancel/owning-filtered-controls/candidate-query-probe"
 expect = { engine = "quixote", cpu_threads = 5, io_threads = 3 }
 [measure.variants.prior_tbb]
-image = "$build/read-coalescing-20261027/full-group-20261031/io-cancel/owning-filtered-controls/candidate-query-probe"
+image = "$build_directory/read-coalescing-20261027/full-group-20261031/io-cancel/owning-filtered-controls/candidate-query-probe"
 expect = { engine = "tbb", cpu_threads = 5, io_threads = 3 }
 replace = { "--engine=quixote" = "--engine=tbb" }
 [[measure.cases]]

@@ -1,6 +1,9 @@
+/*.local.toml
 /.venv/
 /build/
 /prefix/
 /dist/
 __pycache__/
 .pytest_cache/
+# Review snapshots
+/.roborev/

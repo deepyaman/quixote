@@ -1,8 +1,8 @@
 # Cost confirmation with the same six work/resource/ownership cases.
 [inputs]
-"$build/read-coalescing-20261027/full-group-20261031/io-cancel/installed/probe/owning_query_probe" = "a020b82974b6c5badf4700fba1c5081019d903a758a66f036c55b900d6e0916c"
-"$build/read-coalescing-20261027/full-group-20261031/io-cancel/owning-local-parent/installed/probe/owning_query_probe" = "6e1e00fc3f1c71f36423178b8627517daa97ea022960513584ae1f01ae58fd6b"
-"$build/read-coalescing-20261027/full-group-20261031/io-cancel/owning-filtered-controls/candidate-query-probe" = "e57be293aed8a10f63d22b9c842fadb311e0a069b6fcc0555ec414fead75b68d"
+"$build_directory/read-coalescing-20261027/full-group-20261031/io-cancel/installed/probe/owning_query_probe" = "a020b82974b6c5badf4700fba1c5081019d903a758a66f036c55b900d6e0916c"
+"$build_directory/read-coalescing-20261027/full-group-20261031/io-cancel/owning-local-parent/installed/probe/owning_query_probe" = "6e1e00fc3f1c71f36423178b8627517daa97ea022960513584ae1f01ae58fd6b"
+"$build_directory/read-coalescing-20261027/full-group-20261031/io-cancel/owning-filtered-controls/candidate-query-probe" = "e57be293aed8a10f63d22b9c842fadb311e0a069b6fcc0555ec414fead75b68d"
 [measure]
 blocks = 7
 seed = 202611070601
@@ -11,25 +11,25 @@ launch = "$work/owning-parquet-repeat-launch"
 baseline = "prior_plain"
 candidate = "owning_plain"
 [measure.variants.prior_plain]
-image = "$build/read-coalescing-20261027/full-group-20261031/io-cancel/owning-local-parent/installed/probe/owning_query_probe"
+image = "$build_directory/read-coalescing-20261027/full-group-20261031/io-cancel/owning-local-parent/installed/probe/owning_query_probe"
 expect = { engine = "quixote", cpu_threads = 5, io_threads = 3 }
 [measure.variants.prior_tbb]
-image = "$build/read-coalescing-20261027/full-group-20261031/io-cancel/owning-local-parent/installed/probe/owning_query_probe"
+image = "$build_directory/read-coalescing-20261027/full-group-20261031/io-cancel/owning-local-parent/installed/probe/owning_query_probe"
 expect = { engine = "tbb", cpu_threads = 5, io_threads = 3 }
 replace = { "--engine=quixote" = "--engine=tbb" }
 [measure.variants.owning_plain]
-image = "$build/read-coalescing-20261027/full-group-20261031/io-cancel/installed/probe/owning_query_probe"
+image = "$build_directory/read-coalescing-20261027/full-group-20261031/io-cancel/installed/probe/owning_query_probe"
 expect = { engine = "quixote", cpu_threads = 5, io_threads = 3 }
 [measure.variants.owning_tbb]
-image = "$build/read-coalescing-20261027/full-group-20261031/io-cancel/installed/probe/owning_query_probe"
+image = "$build_directory/read-coalescing-20261027/full-group-20261031/io-cancel/installed/probe/owning_query_probe"
 expect = { engine = "tbb", cpu_threads = 5, io_threads = 3 }
 replace = { "--engine=quixote" = "--engine=tbb" }
 
 [measure.variants.original_plain]
-image = "$build/read-coalescing-20261027/full-group-20261031/io-cancel/owning-filtered-controls/candidate-query-probe"
+image = "$build_directory/read-coalescing-20261027/full-group-20261031/io-cancel/owning-filtered-controls/candidate-query-probe"
 expect = { engine = "quixote", cpu_threads = 5, io_threads = 3 }
 [measure.variants.original_tbb]
-image = "$build/read-coalescing-20261027/full-group-20261031/io-cancel/owning-filtered-controls/candidate-query-probe"
+image = "$build_directory/read-coalescing-20261027/full-group-20261031/io-cancel/owning-filtered-controls/candidate-query-probe"
 expect = { engine = "tbb", cpu_threads = 5, io_threads = 3 }
 replace = { "--engine=quixote" = "--engine=tbb" }
 
