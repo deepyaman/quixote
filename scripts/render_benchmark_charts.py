@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -292,13 +293,14 @@ def render_scaling_svg(data: dict, mode: str) -> str:
     def py(sec: float) -> float:
         return bottom - (math.log10(sec) - math.log10(y_lo)) / (math.log10(y_hi) - math.log10(y_lo)) * (bottom - top)
 
-    cpu = data["suite"]["host"]["cpu_model"].replace(" 64-Core Processor", "")
+    cpu = re.sub(r"\s+\d+-Core Processor$", "", data["suite"]["host"]["cpu_model"])
+    placement = " · one socket" if data["suite"].get("pin") == "physical" else ""
     out = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" '
         f'aria-label="TPC-H SF 100 total time from 1 to {threads[-1]} cores for Quixote, DuckDB, Acero and DataFusion">',
         f'  <rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="12" fill="{p["card_bg"]}" stroke="{p["border"]}"/>',
         f'  <text x="24" y="34" font-family="{FONT_SANS}" font-size="15" font-weight="650" fill="{p["text"]}">TPC-H SF 100 total time by core count (22 queries)</text>',
-        f'  <text x="24" y="54" font-family="{FONT_SANS}" font-size="12" fill="{p["subtle"]}">{cpu} · one socket · log scales · lower is better</text>',
+        f'  <text x="24" y="54" font-family="{FONT_SANS}" font-size="12" fill="{p["subtle"]}">{cpu}{placement} · log scales · lower is better</text>',
     ]
     for sec in y_ticks:
         y = py(sec)

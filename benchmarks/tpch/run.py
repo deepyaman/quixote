@@ -1,0 +1,154 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+"""Reproduce the TPC-H comparison on this machine with one command.
+
+Usage, from a clone of the repository:
+  uv run benchmarks/tpch/run.py --scale 10
+
+The command:
+  1. checks for CMake, Ninja and a C++ compiler,
+  2. creates the locked Python environment and builds Quixote with -O2,
+  3. generates the TPC-H Parquet files and reference answers if missing,
+  4. runs Quixote, DuckDB, Acero and DataFusion at each thread count,
+  5. writes summary.md and a scaling chart next to the JSON results.
+
+Rerun the same command to resume: finished data and runs are kept.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT))
+
+from benchmarks.tpch.cpus import core_count, default_thread_counts  # noqa: E402
+
+ENGINES = ("quixote", "duckdb", "acero", "datafusion")
+OPT_FLAGS = "-O2 -g0 -DNDEBUG"
+
+
+def step(text: str) -> None:
+    print(f"\n==> {text}", flush=True)
+
+
+def run(cmd: list[str], **kwargs) -> None:
+    print("$ " + " ".join(cmd), flush=True)
+    subprocess.run(cmd, cwd=REPO_ROOT, check=True, **kwargs)
+
+
+def _version(tool: str) -> tuple[int, ...] | None:
+    out = subprocess.run([tool, "--version"], capture_output=True, text=True)
+    match = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", out.stdout)
+    return tuple(int(g) for g in match.groups() if g) if match else None
+
+
+def check_tools() -> list[str]:
+    """Return a list of problems, each with the fix."""
+    problems = []
+    if shutil.which("cmake") is None:
+        problems.append("CMake 3.28 or later is missing. Install it with your package manager or `uv tool install cmake`.")
+    elif (_version("cmake") or (0,)) < (3, 28):
+        problems.append("CMake is older than 3.28. Install a newer one, for example with `uv tool install cmake`.")
+    if shutil.which("ninja") is None:
+        problems.append("Ninja is missing. Install it with your package manager or `uv tool install ninja`.")
+    if not any(shutil.which(c) for c in ("c++", "clang++", "g++")):
+        problems.append("No C++ compiler found. Install GCC 13+ or Clang 17+ (Xcode command line tools on macOS).")
+    return problems
+
+
+def summarize(out_dir: Path) -> str:
+    reports = [json.loads(p.read_text()) for p in sorted(out_dir.glob("*-*t.json"))]
+    totals: dict[str, dict[int, float]] = {}
+    for r in reports:
+        totals.setdefault(r["engine"], {})[r["threads"]] = r["total_median_ms"] / 1000.0
+    engines = [e for e in ENGINES if e in totals]
+    threads = sorted({n for series in totals.values() for n in series}, reverse=True)
+    suite = json.loads((out_dir / "suite.json").read_text())
+    lines = [
+        f"# TPC-H SF {suite['data_scale']} on {suite['host']['cpu_model']}",
+        "",
+        f"Total median seconds for 22 queries, {suite['timed_runs']} timed runs each. "
+        f"Source {suite['source']['commit'][:10]}{' (uncommitted changes)' if suite['source']['dirty'] else ''}, "
+        f"core pinning: {suite['pin']}.",
+        "",
+        "| Threads | " + " | ".join(engines) + " |",
+        "| ---: | " + " | ".join("---:" for _ in engines) + " |",
+    ]
+    for n in threads:
+        cells = [f"{totals[e][n]:.2f}" if n in totals[e] else "" for e in engines]
+        lines.append(f"| {n} | " + " | ".join(cells) + " |")
+    return "\n".join(lines) + "\n"
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--scale", default="1", help="TPC-H scale factor: 1 is about 0.25 GB, 100 about 23 GB")
+    parser.add_argument("--threads", help="Comma-separated thread counts (default: halving from the core count)")
+    parser.add_argument("--engines", default=",".join(ENGINES))
+    parser.add_argument("--runs", type=int, default=3, help="Timed runs per query after one checked warmup")
+    parser.add_argument("--data-dir", type=Path, help="Default: build/tpch-data/sf<scale>")
+    parser.add_argument("--out-dir", type=Path, help="Default: build/tpch-results/sf<scale>")
+    parser.add_argument("--skip-build", action="store_true", help="Use the Quixote already installed in .venv")
+    parser.add_argument("--pin", choices=("physical", "none"), help="Passed to suite.py (default: physical with numactl)")
+    args = parser.parse_args()
+
+    data_dir = args.data_dir or REPO_ROOT / "build" / "tpch-data" / f"sf{args.scale}"
+    out_dir = args.out_dir or REPO_ROOT / "build" / "tpch-results" / f"sf{args.scale}"
+    cores = core_count()
+    threads = args.threads or ",".join(str(n) for n in default_thread_counts(cores))
+
+    step("Checking tools")
+    problems = [] if args.skip_build else check_tools()
+    if problems:
+        sys.exit("Cannot build Quixote:\n  - " + "\n  - ".join(problems))
+    if sys.platform == "linux" and shutil.which("numactl") is None:
+        print("numactl not found: runs will not be pinned to physical cores. Install numactl to pin them.")
+    print(f"{cores} physical cores available per run; thread counts {threads}")
+
+    if not args.skip_build:
+        step("Creating the Python environment")
+        run(["uv", "sync", "--managed-python", "--locked", "--no-install-project", "--group", "dev", "--group", "interop"])
+        step(f"Building Quixote with {OPT_FLAGS}")
+        run(["uv", "pip", "install", "--no-build-isolation", "--no-deps", "--reinstall-package", "quixote-engine", ".",
+             "-C", "cmake.build-type=Release",
+             "-C", f"cmake.define.CMAKE_CXX_FLAGS_RELEASE={OPT_FLAGS}",
+             "-C", f"cmake.define.CMAKE_C_FLAGS_RELEASE={OPT_FLAGS}"])
+
+    if (data_dir / "manifest.json").exists():
+        step(f"Using existing data in {data_dir}")
+    else:
+        step(f"Generating TPC-H SF {args.scale} in {data_dir}")
+        run(["uv", "run", "--no-project", "benchmarks/tpch/generate.py", str(data_dir),
+             "--scale", args.scale, "--threads", str(cores), "--timing-runs", "1"])
+
+    step("Running the engines")
+    cmd = ["uv", "run", "--no-sync", "python", "benchmarks/tpch/suite.py", "--data-dir", str(data_dir),
+           "--out-dir", str(out_dir), "--engines", args.engines, "--threads", threads, "--runs", str(args.runs)]
+    if args.pin:
+        cmd += ["--pin", args.pin]
+    run(cmd)
+
+    step("Summary")
+    summary = summarize(out_dir)
+    (out_dir / "summary.md").write_text(summary)
+    print(summary)
+    if len(threads.split(",")) > 1:
+        sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        import render_benchmark_charts as charts
+
+        data = charts.load_scaling(out_dir)
+        for mode in ("light", "dark"):
+            (out_dir / f"scaling-{mode}.svg").write_text(charts.render_scaling_svg(data, mode))
+    print(f"Results, summary.md and charts are in {out_dir}")
+
+
+if __name__ == "__main__":
+    main()

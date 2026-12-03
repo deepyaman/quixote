@@ -13,7 +13,7 @@ if str(REPO_ROOT) not in sys.path:
 pa = pytest.importorskip("pyarrow")
 pq = pytest.importorskip("pyarrow.parquet")
 
-from benchmarks.tpch import harness, suite  # noqa: E402
+from benchmarks.tpch import cpus, harness  # noqa: E402
 
 
 def _dataset(tmp_path: Path, golden: "pa.Table") -> Path:
@@ -67,15 +67,21 @@ def test_normalize_sql_result_matches_golden_float_counts():
 def test_physical_cores_takes_one_cpu_per_core_on_the_node(tmp_path: Path, monkeypatch):
     # Node 0 holds cores 0-1 with SMT siblings 4-5; node 1 holds cores 2-3 with 6-7.
     nodes = {0: "0-1,4-5", 1: "2-3,6-7"}
-    for node, cpus in nodes.items():
+    for node, cpu_list in nodes.items():
         path = tmp_path / "node" / f"node{node}"
         path.mkdir(parents=True)
-        (path / "cpulist").write_text(cpus + "\n")
+        (path / "cpulist").write_text(cpu_list + "\n")
     for cpu in range(8):
         topo = tmp_path / "cpu" / f"cpu{cpu}" / "topology"
         topo.mkdir(parents=True)
         core = cpu % 4
         (topo / "thread_siblings_list").write_text(f"{core},{core + 4}\n")
-    monkeypatch.setattr(suite, "SYSFS", tmp_path)
-    assert suite.physical_cores(0) == [0, 1]
-    assert suite.physical_cores(1) == [2, 3]
+    monkeypatch.setattr(cpus, "SYSFS", tmp_path)
+    assert cpus.physical_cores(0) == [0, 1]
+    assert cpus.physical_cores(1) == [2, 3]
+
+
+def test_default_thread_counts_halve_down_from_the_core_count():
+    assert cpus.default_thread_counts(64) == [64, 32, 16, 8, 4, 2, 1]
+    assert cpus.default_thread_counts(10) == [10, 8, 4, 2, 1]
+    assert cpus.default_thread_counts(1) == [1]

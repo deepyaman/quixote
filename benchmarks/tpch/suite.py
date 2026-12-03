@@ -14,8 +14,8 @@ average around every run. Rerunning with the same output directory skips
 completed runs.
 
 Quixote runs through `eval.py` in the project environment, so build and install
-the package first (see docs/development.md). The other engines run as uv
-scripts with pinned versions.
+the package first ("Run it yourself" in docs/user/benchmarks.md lists the
+commands). The other engines run as uv scripts with pinned versions.
 """
 from __future__ import annotations
 
@@ -33,30 +33,9 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from benchmarks.tpch import harness
+from benchmarks.tpch.cpus import physical_cores
 
 ENGINES = ("quixote", "duckdb", "acero", "datafusion")
-SYSFS = Path("/sys/devices/system")
-
-
-def _cpu_list(text: str) -> list[int]:
-    cpus: list[int] = []
-    for part in text.strip().split(","):
-        if "-" in part:
-            lo, hi = part.split("-")
-            cpus.extend(range(int(lo), int(hi) + 1))
-        elif part:
-            cpus.append(int(part))
-    return cpus
-
-
-def physical_cores(node: int) -> list[int]:
-    """One logical CPU per physical core on a NUMA node, in CPU order."""
-    cores = []
-    for cpu in _cpu_list((SYSFS / "node" / f"node{node}" / "cpulist").read_text()):
-        siblings = _cpu_list((SYSFS / "cpu" / f"cpu{cpu}" / "topology" / "thread_siblings_list").read_text())
-        if cpu == min(siblings):
-            cores.append(cpu)
-    return cores
 
 
 def _shown(path: Path) -> str:
