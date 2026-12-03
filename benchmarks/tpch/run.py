@@ -102,12 +102,14 @@ def main() -> None:
     parser.add_argument("--runs", type=int, default=3, help="Timed runs per query after one checked warmup")
     parser.add_argument("--data-dir", type=Path, help="Default: build/tpch-data/sf<scale>")
     parser.add_argument("--out-dir", type=Path, help="Default: build/tpch-results/sf<scale>")
+    parser.add_argument("--build-dir", type=Path, help="CMake build directory for the Quixote wheel")
     parser.add_argument("--skip-build", action="store_true", help="Use the Quixote already installed in .venv")
     parser.add_argument("--pin", choices=("physical", "none"), help="Core binding (default: physical with numactl)")
     args = parser.parse_args()
 
     data_dir = (args.data_dir or REPO_ROOT / "build" / "tpch-data" / f"sf{args.scale}").resolve()
     out_dir = (args.out_dir or REPO_ROOT / "build" / "tpch-results" / f"sf{args.scale}").resolve()
+    build_dir = args.build_dir.resolve() if args.build_dir else (None if args.skip_build else (REPO_ROOT / "build" / "wheel" / "tpch-bench").resolve())
     cores = core_count()
     threads = args.threads or ",".join(str(n) for n in default_thread_counts(cores))
 
@@ -125,6 +127,7 @@ def main() -> None:
         step(f"Building Quixote with {OPT_FLAGS}")
         run(["uv", "pip", "install", "--python", ".venv", "--no-build-isolation", "--no-deps",
              "--reinstall-package", "quixote-engine", ".",
+             "-C", f"build-dir={build_dir}",
              "-C", "cmake.build-type=Release",
              "-C", f"cmake.define.CMAKE_CXX_FLAGS_RELEASE={OPT_FLAGS}",
              "-C", f"cmake.define.CMAKE_C_FLAGS_RELEASE={OPT_FLAGS}"])
@@ -139,6 +142,8 @@ def main() -> None:
     step("Running the engines")
     cmd = ["uv", "run", "--no-sync", "python", "benchmarks/tpch/suite.py", "--data-dir", str(data_dir),
            "--out-dir", str(out_dir), "--engines", args.engines, "--threads", threads, "--runs", str(args.runs)]
+    if build_dir is not None:
+        cmd += ["--build-dir", str(build_dir)]
     if args.pin:
         cmd += ["--pin", args.pin]
     run(cmd)

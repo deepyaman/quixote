@@ -230,3 +230,43 @@ def test_run_resolves_relative_paths_from_caller_cwd(tmp_path: Path, monkeypatch
     assert commands[1][commands[1].index("--data-dir") + 1] == str(expected_data)
     assert commands[1][commands[1].index("--out-dir") + 1] == str(expected_out)
     assert (expected_out / "summary.md").exists()
+
+
+def test_run_passes_explicit_build_dir_to_pip_and_suite(tmp_path: Path, monkeypatch):
+    from benchmarks.tpch import run
+
+    monkeypatch.chdir(tmp_path)
+    commands: list[list[str]] = []
+
+    def fake_run(cmd: list[str]) -> None:
+        commands.append(cmd)
+        if any("suite.py" in arg for arg in cmd):
+            out_dir = Path(cmd[cmd.index("--out-dir") + 1])
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "suite.json").write_text(json.dumps({
+                "data_scale": "1",
+                "timed_runs": 1,
+                "pin": "none",
+                "source": {"commit": "0123456789abcdef", "dirty": False},
+                "host": {"cpu_model": "Test CPU"},
+            }))
+            (out_dir / "quixote-1t.json").write_text(json.dumps({
+                "engine": "quixote",
+                "threads": 1,
+                "total_median_ms": 100.0,
+            }))
+
+    monkeypatch.setattr(run, "run", fake_run)
+    monkeypatch.setattr(run, "check_tools", lambda: [])
+    monkeypatch.setattr(run, "core_count", lambda: 1)
+    monkeypatch.setattr(sys, "argv", [
+        "run.py", "--scale", "1", "--threads", "1", "--engines", "quixote",
+        "--runs", "1", "--data-dir", "data", "--out-dir", "out",
+    ])
+    run.main()
+
+    expected_build = (run.REPO_ROOT / "build" / "wheel" / "tpch-bench").resolve()
+    pip_cmd = next(c for c in commands if c[:2] == ["uv", "pip"])
+    suite_cmd = next(c for c in commands if any("suite.py" in arg for arg in c))
+    assert f"build-dir={expected_build}" in pip_cmd
+    assert suite_cmd[suite_cmd.index("--build-dir") + 1] == str(expected_build)

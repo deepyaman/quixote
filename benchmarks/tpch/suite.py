@@ -90,9 +90,19 @@ def normalize_quixote(out: Path, args: argparse.Namespace, cpus: int | None) -> 
 
 
 def default_build_dir() -> Path:
-    """The build tree of `uv pip install .` (build/wheel/<tag>) when there is exactly one."""
-    wheel_builds = sorted(p.parent for p in (REPO_ROOT / "build" / "wheel").glob("*/CMakeCache.txt"))
-    return wheel_builds[0] if len(wheel_builds) == 1 else REPO_ROOT / "build" / "dev"
+    """Locate the wheel build tree matching this interpreter, or fall back to build/dev."""
+    wheel_root = REPO_ROOT / "build" / "wheel"
+    bench_build = wheel_root / "tpch-bench"
+    if (bench_build / "CMakeCache.txt").exists():
+        return bench_build
+    wheel_builds = sorted(p.parent for p in wheel_root.glob("*/CMakeCache.txt"))
+    if len(wheel_builds) == 1:
+        return wheel_builds[0]
+    py_tag = f"cp{sys.version_info.major}{sys.version_info.minor}"
+    matching = [p for p in wheel_builds if py_tag in p.name]
+    if len(matching) == 1:
+        return matching[0]
+    return REPO_ROOT / "build" / "dev"
 
 
 def source_revision() -> dict:
