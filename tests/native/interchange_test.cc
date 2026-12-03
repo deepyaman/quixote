@@ -696,8 +696,61 @@ void MapSlice() {
   }
 }
 
+void TypeValueSemantics() {
+  static_assert([]() constexpr {
+    Type a = Type::Binary();
+    Type b = a;
+    Type c;
+    c = b;
+    Type d = std::move(c);
+    b = std::move(d);
+    return b == Type::Binary() && Type::Int64 != Type::Utf8 &&
+           Type::Date64() == Type::Date64() && Type::TimestampUtc() != Type::TimestampUs();
+  }());
+  auto make_nested = [](bool sorted) {
+    return Type::Struct({
+        {"xs", Type::List(Type::Int64)},
+        {"m", Type::Map(Type::Utf8, Type::LargeList(Type::Float64), sorted)},
+    });
+  };
+  Type nested = make_nested(true);
+  Type copy = nested;
+  CHECK(copy == nested && copy == make_nested(true) && copy != make_nested(false));
+  // Self-assignment and same-payload assignment keep ref-counted fields valid.
+  const Type& self_ref = copy;
+  copy = self_ref;
+  CHECK(copy == make_nested(true));
+  copy = nested;
+  CHECK(copy == make_nested(true));
+  // Replacing a nested Type with one of its own child fields must not use freed storage.
+  Type parent = make_nested(true);
+  parent = parent.fields()[1].type;
+  CHECK(parent == Type::Map(Type::Utf8, Type::LargeList(Type::Float64), true));
+  // Overwriting nested with scalar and scalar with nested releases/retains cleanly.
+  copy = Type::Int64;
+  CHECK(copy == Type::Int64 && copy.fields().empty());
+  copy = parent;
+  CHECK(copy == parent);
+  // Moving leaves the moved-from Type in a valid scalar state.
+  Type moved_ctor = std::move(nested);
+  CHECK(moved_ctor == make_nested(true));
+  CHECK(nested == Type::Int64 && nested.fields().empty() && nested.ToString() == "int64");
+  bool rejected = false;
+  try { (void)nested.value_field(); } catch (const EngineError& ex) { rejected = ex.code() == ErrorCode::Type; }
+  CHECK(rejected);
+  // Move-assigning over an existing nested Type releases the previous target payload.
+  Type target = make_nested(false);
+  target = std::move(moved_ctor);
+  CHECK(target == make_nested(true));
+  CHECK(moved_ctor == Type::Int64 && moved_ctor.fields().empty());
+  // Indirect self move-assignment leaves the nested Type intact.
+  Type* alias = &target;
+  target = std::move(*alias);
+  CHECK(target == make_nested(true));
+}
+
 int main() {
-  try { MapSlice(); ReplayEmptyListStream(); NestedListSlices(); ImportAndExport(); TimestampArrays(); DateArrays(); StringSlices<int32_t>(false); StringSlices<int32_t>(true); StringSlices<int64_t>(false); StringSlices<int64_t>(true); RejectedOwnership(); Streams(); ReplayEmptyLargeStream(); PrimitiveAndEmpty();
+  try { TypeValueSemantics(); MapSlice(); ReplayEmptyListStream(); NestedListSlices(); ImportAndExport(); TimestampArrays(); DateArrays(); StringSlices<int32_t>(false); StringSlices<int32_t>(true); StringSlices<int64_t>(false); StringSlices<int64_t>(true); RejectedOwnership(); Streams(); ReplayEmptyLargeStream(); PrimitiveAndEmpty();
         AliasesAndChildMove(); MetadataAndNames(); FailedStreamImportAndClose(); AllocationRollback(); ErrorMapping();
         CancelDuringForeignCall(); ThrowingReleaseIsContained(); PrivateSinkStorageDoesNotExport();
         SortReleasesForeignInputOutsidePublication(); }

@@ -5,7 +5,18 @@
 
 int main() {
   using namespace quixote;
-  static_assert(Type::Binary() == Type::Binary() && Type::Int64.id() == TypeId::Int64);
+  static_assert([]() constexpr {
+    Type a = Type::Binary();
+    Type b = a;
+    Type c;
+    c = b;
+    Type d = std::move(c);
+    a = Type::TimestampUtc();
+    return b == Type::Binary() && d == Type::Binary() && a == Type::TimestampUtc() &&
+           a != Type::TimestampUs() && Type::Int64.id() == TypeId::Int64 &&
+           Type::Date64().id() == TypeId::kDate64 && Type::LargeUtf8().is_text() &&
+           Type::LargeBinary().is_binary();
+  }());
   auto list = Type::LargeList(Type::Int64);
   CHECK(Type::Struct({{"xs", list}}).fields()[0].type.value_field().type == Type::Int64);
   int schemas = 0, arrays = 0;

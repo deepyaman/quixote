@@ -4,6 +4,7 @@
 #include "utf8.h"
 
 #include <algorithm>
+#include <atomic>
 #include <functional>
 #include <limits>
 #include <optional>
@@ -13,6 +14,24 @@
 #include "quixote/error.h"
 
 namespace quixote {
+namespace detail {
+struct TypeFields {
+  explicit TypeFields(std::vector<Field> fields) : fields(std::move(fields)) {}
+  mutable std::atomic<size_t> refs{1};
+  std::vector<Field> fields;
+};
+}  // namespace detail
+
+void Type::RetainFields(const detail::TypeFields* fields) noexcept {
+  fields->refs.fetch_add(1, std::memory_order_relaxed);
+}
+void Type::ReleaseFields(const detail::TypeFields* fields) noexcept {
+  if (fields->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete fields;
+}
+bool Type::FieldsEqual(const detail::TypeFields* a, const detail::TypeFields* b) {
+  return a->fields == b->fields;
+}
+
 Type::Type(TypeId id, std::vector<Field> fields) : id_(id), depth_(1) {
   if (fields.empty()) throw EngineError(ErrorCode::Invalid, "nested type requires fields");
   std::unordered_set<std::string_view> names;
@@ -22,7 +41,7 @@ Type::Type(TypeId id, std::vector<Field> fields) : id_(id), depth_(1) {
     if (f.type.depth_ >= 32) throw EngineError(ErrorCode::Invalid, "nested type depth exceeds 32");
     depth_ = std::max(depth_, static_cast<uint8_t>(1 + f.type.depth_));
   }
-  fields_ = std::make_shared<const std::vector<Field>>(std::move(fields));
+  fields_ = new detail::TypeFields(std::move(fields));
 }
 Type Type::Struct(std::vector<Field> fields) { return Type(TypeId::kStruct, std::move(fields)); }
 Type Type::List(Field item) { return Type(TypeId::kList, {std::move(item)}); }
@@ -47,11 +66,11 @@ const Field& Type::item_field() const {
   return fields().front().type.fields()[1];
 }
 std::span<const Field> Type::fields() const {
-  return fields_ ? std::span<const Field>(**fields_) : std::span<const Field>{};
+  return fields_ ? std::span<const Field>(fields_->fields) : std::span<const Field>{};
 }
 const Field& Type::value_field() const {
   if (!is_list()) throw EngineError(ErrorCode::Type, "value_field requires a list");
-  return (*fields_)->front();
+  return fields_->fields.front();
 }
 std::string Type::ToString() const {
   switch (id()) {

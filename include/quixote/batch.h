@@ -16,11 +16,70 @@ using Metadata = std::vector<std::pair<std::string, std::string>>;
 enum class TypeId : uint8_t { Int64, Boolean, Date32, Decimal128, Int32, Float64, Utf8, Timestamp, Binary, Float32,
                               Int8, Int16, UInt8, UInt16, UInt32, UInt64, kDate64, kLargeUtf8, kLargeBinary, kStruct, kList, kLargeList, kMap };
 struct Field;
+namespace detail {
+struct TypeFields;
+}
 class QUIXOTE_EXPORT Type {
  public:
-  constexpr Type() = default;
-  constexpr Type(const Type&) = default;
-  constexpr Type& operator=(const Type&) = default;
+  constexpr Type() noexcept = default;
+  constexpr ~Type() {
+    if (fields_) ReleaseFields(fields_);
+  }
+  constexpr Type(const Type& o) noexcept
+      : id_(o.id_), precision_(o.precision_), scale_(o.scale_), utc_(o.utc_),
+        keys_sorted_(o.keys_sorted_), depth_(o.depth_), fields_(o.fields_) {
+    if (fields_) RetainFields(fields_);
+  }
+  constexpr Type(Type&& o) noexcept
+      : id_(o.id_), precision_(o.precision_), scale_(o.scale_), utc_(o.utc_),
+        keys_sorted_(o.keys_sorted_), depth_(o.depth_), fields_(o.fields_) {
+    if (fields_) {
+      o.id_ = TypeId::Int64;
+      o.precision_ = 0;
+      o.scale_ = 0;
+      o.utc_ = false;
+      o.keys_sorted_ = false;
+      o.depth_ = 0;
+      o.fields_ = nullptr;
+    }
+  }
+  constexpr Type& operator=(const Type& o) noexcept {
+    if (this == &o) return *this;
+    const detail::TypeFields* old_fields = fields_;
+    const detail::TypeFields* new_fields = o.fields_;
+    if (old_fields != new_fields && new_fields) RetainFields(new_fields);
+    id_ = o.id_;
+    precision_ = o.precision_;
+    scale_ = o.scale_;
+    utc_ = o.utc_;
+    keys_sorted_ = o.keys_sorted_;
+    depth_ = o.depth_;
+    fields_ = new_fields;
+    if (old_fields != new_fields && old_fields) ReleaseFields(old_fields);
+    return *this;
+  }
+  constexpr Type& operator=(Type&& o) noexcept {
+    if (this == &o) return *this;
+    const detail::TypeFields* old_fields = fields_;
+    id_ = o.id_;
+    precision_ = o.precision_;
+    scale_ = o.scale_;
+    utc_ = o.utc_;
+    keys_sorted_ = o.keys_sorted_;
+    depth_ = o.depth_;
+    fields_ = o.fields_;
+    if (fields_) {
+      o.id_ = TypeId::Int64;
+      o.precision_ = 0;
+      o.scale_ = 0;
+      o.utc_ = false;
+      o.keys_sorted_ = false;
+      o.depth_ = 0;
+      o.fields_ = nullptr;
+    }
+    if (old_fields) ReleaseFields(old_fields);
+    return *this;
+  }
   static const Type Int64, Boolean, Date32, Int8, Int16, UInt8, UInt16, UInt32, UInt64, Int32, Float32, Float64, Utf8;
   static constexpr Type Date64() { return Type(TypeId::kDate64); }
   static constexpr Type LargeUtf8() { return Type(TypeId::kLargeUtf8); }
@@ -75,8 +134,11 @@ class QUIXOTE_EXPORT Type {
   bool utc_ = false;
   bool keys_sorted_ = false;
   uint8_t depth_ = 0;
-  // Scalar descriptors stay literal types in C++20. Only nested types construct a shared owner.
-  std::optional<std::shared_ptr<const std::vector<Field>>> fields_;
+  static void RetainFields(const detail::TypeFields* fields) noexcept;
+  static void ReleaseFields(const detail::TypeFields* fields) noexcept;
+  static bool FieldsEqual(const detail::TypeFields* a, const detail::TypeFields* b);
+  // Scalar descriptors stay literal types in C++20. Only nested types allocate ref-counted fields.
+  const detail::TypeFields* fields_ = nullptr;
   Type(TypeId id, std::vector<Field> fields);
 };
 inline constexpr Type Type::Int64{TypeId::Int64};
@@ -101,7 +163,7 @@ struct Field {
 };
 inline constexpr bool Type::operator==(const Type& o) const {
   return id_ == o.id_ && utc_ == o.utc_ && keys_sorted_ == o.keys_sorted_ && precision_ == o.precision_ && scale_ == o.scale_ &&
-         (fields_ == o.fields_ || (fields_ && o.fields_ && **fields_ == **o.fields_));
+         (fields_ == o.fields_ || (fields_ && o.fields_ && FieldsEqual(fields_, o.fields_)));
 }
 struct Schema {
   std::vector<Field> fields;
