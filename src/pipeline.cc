@@ -2299,8 +2299,8 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     auto left = Channel(output->profiler), right = Channel(output->profiler), joined = forward ? output : Channel(output->profiler);
     joined->ordered_output = ordered;
     left->ordered_output = ordered;
-    // Drain the build in order. A second build slot competes with the
-    // filtered scan's own lookahead before the probe can start.
+    // A second in-memory build slot competes with the filtered scan's
+    // own lookahead before the probe can start.
     left->buffered = contexts > 1 && limit / contexts >= (64U << 20);
     auto built = std::make_shared<std::atomic<bool>>(false);
     auto probe_filters = BindRuntimeFilters(*join);

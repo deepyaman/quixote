@@ -2297,6 +2297,12 @@ Invocation MakeJoinPipeline(std::shared_ptr<const JoinPlan> plan, std::shared_pt
     std::call_once(lazy->init, [&] {
       auto r = std::make_shared<BudgetResource>(query.budget());
       if (r->ledger()->spill && !plan->right_keys.empty()) {
+        // Grace can submit a partition write while its input scan fills the
+        // next slot. Use the same grant threshold as the probe channel.
+        {
+          std::lock_guard lock(right->mutex);
+          right->buffered = left->buffered;
+        }
         lazy->spill = std::allocate_shared<SpillableJoinState>(ResourceAllocator<SpillableJoinState>(r),
             r, query.budget(), *plan, contexts);
         return;
