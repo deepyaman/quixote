@@ -282,7 +282,7 @@ def render_scaling_svg(data: dict, mode: str) -> str:
     threads = sorted({n for series in totals.values() for n in series})
     lo_t, hi_t = math.log2(threads[0]), math.log2(threads[-1])
     values = [v for series in totals.values() for v in series.values()]
-    ticks = [m * 10**e for e in range(-1, 5) for m in (1, 2, 5)]
+    ticks = [round(m * 10.0**e, 6) for e in range(-3, 6) for m in (1, 2, 5)]
     y_lo = max(t for t in ticks if t <= min(values))
     y_hi = min(t for t in ticks if t >= max(values))
     y_ticks = [t for t in ticks if y_lo <= t <= y_hi]

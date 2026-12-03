@@ -85,3 +85,20 @@ def test_default_thread_counts_halve_down_from_the_core_count():
     assert cpus.default_thread_counts(64) == [64, 32, 16, 8, 4, 2, 1]
     assert cpus.default_thread_counts(10) == [10, 8, 4, 2, 1]
     assert cpus.default_thread_counts(1) == [1]
+
+
+def test_summary_lists_each_engine_total_by_thread_count(tmp_path: Path):
+    from benchmarks.tpch import run
+
+    suite_info = {"data_scale": "1", "timed_runs": 1, "pin": "none",
+                  "source": {"commit": "0123456789abcdef", "dirty": False},
+                  "host": {"cpu_model": "Test CPU"}}
+    (tmp_path / "suite.json").write_text(json.dumps(suite_info))
+    for engine, threads, ms in [("quixote", 2, 500.0), ("quixote", 1, 900.0), ("duckdb", 2, 800.0)]:
+        report = {"engine": engine, "threads": threads, "total_median_ms": ms}
+        (tmp_path / f"{engine}-{threads}t.json").write_text(json.dumps(report))
+    lines = run.summarize(tmp_path).splitlines()
+    assert "| Threads | Quixote | DuckDB |" in lines
+    assert "| 2 | 0.50 | 0.80 |" in lines
+    assert "| 1 | 0.90 |  |" in lines
+    assert "1 timed run per query" in lines[2]

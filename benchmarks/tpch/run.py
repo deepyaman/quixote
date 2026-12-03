@@ -33,6 +33,7 @@ sys.path.insert(0, str(REPO_ROOT))
 from benchmarks.tpch.cpus import core_count, default_thread_counts  # noqa: E402
 
 ENGINES = ("quixote", "duckdb", "acero", "datafusion")
+NAMES = {"quixote": "Quixote", "duckdb": "DuckDB", "acero": "Acero", "datafusion": "DataFusion"}
 OPT_FLAGS = "-O2 -g0 -DNDEBUG"
 
 
@@ -79,11 +80,12 @@ def summarize(out_dir: Path) -> str:
     lines = [
         f"# TPC-H SF {suite['data_scale']} on {suite['host']['cpu_model']}",
         "",
-        f"Total median seconds for 22 queries, {suite['timed_runs']} timed runs each. "
+        f"Total of the median seconds for 22 queries ({suite['timed_runs']} timed "
+        f"run{'s' if suite['timed_runs'] != 1 else ''} per query). "
         f"Source {suite['source']['commit'][:10]}{' (uncommitted changes)' if suite['source']['dirty'] else ''}, "
         f"core pinning: {suite['pin']}.",
         "",
-        "| Threads | " + " | ".join(engines) + " |",
+        "| Threads | " + " | ".join(NAMES[e] for e in engines) + " |",
         "| ---: | " + " | ".join("---:" for _ in engines) + " |",
     ]
     for n in threads:
