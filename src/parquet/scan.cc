@@ -844,6 +844,16 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
 #endif
     context.columns.clear();
     context.columns.reserve(selected_.size());
+    // Read small eager chunks in one pass when the grant has ample room.
+    // Deferred payloads and indexed pages retain their exact skip boundaries.
+    size_t chunk_limit = 0;
+    if (!nested_selected_ && !replay_ && group.indexes.empty() && eager_columns_) {
+      const auto& state = *budget_->state();
+      std::lock_guard lock(state.ledger->mutex);
+      const auto share = (state.reservation - state.used) / contexts_.size();
+      if (share >= (8U << 20))
+        chunk_limit = std::min<uint64_t>(512U << 10, share / 8 / eager_columns_);
+    }
     for (auto c : selected_) {
       const auto& column = group.columns[c];
       const auto& field = layout.schema.fields[c];
@@ -856,7 +866,9 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
       }
       column.Validate(group.rows, layout.footer_start);
       auto* cache = plan_.save_pages && !plan_.cached_columns[c] ? nullptr : pages_;
-      context.columns.push_back({PageInput(budget_, column.offset, column.length),
+      const auto probe = context.columns.size() < eager_columns_ && uint64_t(column.length) <= chunk_limit
+          ? static_cast<uint32_t>(column.length) : PageInput::kLookahead;
+      context.columns.push_back({PageInput(budget_, column.offset, column.length, probe),
           ColumnReader(budget_, context.decoder, layout.schema.fields[c].type,
               layout.schema.fields[c].nullable,
               group.rows, column.codec, layout.encodings[c], cache, cache && plan_.save_pages)});

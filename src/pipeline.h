@@ -48,10 +48,28 @@ struct OutputState {
   ProfileSlot* filter_op = nullptr;
   void CountOutput(uint64_t rows) { if (op) op->Output(rows); }
   void Fail() noexcept;
-  void Notify() noexcept { sink_wake = true; changed.notify_all(); }
+  void Notify() noexcept {
+    if (internal_sink) has_batch.store(batch.has_value(), std::memory_order_release);
+    sink_wake = true;
+    changed.notify_all();
+  }
+  // The channel mutex protects both slots. Only consumers using TakeBatch
+  // enable the second slot, and both batches retain their working charge.
+  bool Full() const { return second || (!buffered && batch); }
+  void PushBatch(Batch value) { (batch ? second : batch).emplace(std::move(value)); }
+  std::optional<Batch> TakeBatch() {
+    std::optional<Batch> first;
+    first.swap(batch);
+    batch.swap(second);
+    has_batch.store(batch.has_value(), std::memory_order_release);
+    return first;
+  }
   std::mutex mutex;
   std::condition_variable changed;
-  std::optional<Batch> batch;
+  std::optional<Batch> batch, second;
+  std::atomic<bool> has_batch{false};
+  bool buffered = false, ordered_output = true;
+  size_t consumer = SIZE_MAX;
   std::optional<Table> table;
   // Fixed before execution; private sink storage is never handed to a caller.
   bool internal_sink = false;
@@ -60,7 +78,7 @@ struct OutputState {
   // Set during planning, before any task can release a private output slot.
   uint64_t retained_rows = 0;
   std::optional<SinkProducerBound> producer_bound;
-  bool finished = false, failed = false;
+  std::atomic<bool> finished{false}, failed{false};
   std::atomic<bool> source_claimed{false};
   std::atomic<bool> sink_wake{false};
   std::atomic<bool> stopped{false}, limit_reached{false};
@@ -84,8 +102,8 @@ struct SharedProducer {
 // producing the next ordinal. The pipeline mutex protects all operations.
 class OrderedBatches {
  public:
-  OrderedBatches(std::size_t capacity, std::pmr::memory_resource* resource)
-      : slots_(capacity, resource) {}
+  OrderedBatches(std::size_t capacity, std::pmr::memory_resource* resource, bool ordered = true)
+      : slots_(capacity, resource), ordered_(ordered) {}
   static uint64_t StorageBytes(std::size_t capacity, uint64_t cap) {
     WorkingBound total(cap);
     total.Add(capacity, sizeof(Slot));
@@ -103,14 +121,14 @@ class OrderedBatches {
     slots_[slot].ready = true;
   }
   bool front_ready() const {
-    for (const auto& slot : slots_) if (slot.ready && slot.ordinal == next_) return true;
+    for (const auto& slot : slots_) if (slot.ready && (!ordered_ || slot.ordinal == next_)) return true;
     return false;
   }
   bool empty() const { return count_ == 0; }
   bool full(std::size_t additional = 0) const { return count_ + additional >= slots_.size(); }
   std::optional<Batch> Take() {
     for (auto& slot : slots_) {
-      if (slot.ready && slot.ordinal == next_) {
+      if (slot.ready && (!ordered_ || slot.ordinal == next_)) {
         auto batch = std::move(slot.batch);
         next_ += slot.extent;
         slot = {};
@@ -127,6 +145,7 @@ class OrderedBatches {
     bool reserved = false, ready = false;
   };
   std::pmr::vector<Slot> slots_;
+  bool ordered_;
   std::size_t count_ = 0;
   uint64_t next_ = 0;
 };

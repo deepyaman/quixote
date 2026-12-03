@@ -2,6 +2,7 @@
 #include "page.h"
 #include <algorithm>
 #include <cstring>
+#include <utility>
 #include "vendor/thrift/protocol/TCompactProtocol.h"
 #include "vendor/thrift/transport/TBufferTransports.h"
 #include "vendor/parquet/parquet_types.h"
@@ -40,8 +41,9 @@ class HeaderProtocol : public Compact {
 };
 }
 
-PageInput::PageInput(std::shared_ptr<QueryBudget> budget, int64_t offset, int64_t length)
-    : budget_(std::move(budget)), offset_(offset), remaining_(length) {}
+PageInput::PageInput(std::shared_ptr<QueryBudget> budget, int64_t offset, int64_t length,
+                     uint32_t initial_probe)
+    : budget_(std::move(budget)), offset_(offset), remaining_(length), initial_probe_(initial_probe) {}
 
 void PageInput::Request(std::size_t bytes) {
   bytes = std::min<uint64_t>(remaining_, bytes);
@@ -122,7 +124,10 @@ bool PageInput::FinishChunk() {
 bool PageInput::PreparePage(uint64_t skip_rows, bool trailing) {
   if (pending()) throw EngineError(ErrorCode::Internal, "page input resumed before read completion");
   if (!header_bytes_) {
-    if (!window_.size()) { Request(kLookahead); return false; }
+    if (!window_.size()) {
+      Request(std::exchange(initial_probe_, kLookahead));
+      return false;
+    }
     const auto bytes = std::min(window_.size(), kMaxHeader);
     auto input = std::make_shared<Transport>(
         reinterpret_cast<uint8_t*>(const_cast<std::byte*>(window_.data())), bytes, Transport::OBSERVE);

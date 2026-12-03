@@ -44,7 +44,7 @@ struct Page {
 class PageInput {
  public:
   static constexpr std::size_t kLookahead = 16 << 10;
-  PageInput(std::shared_ptr<QueryBudget> budget, int64_t offset, int64_t length);
+  PageInput(std::shared_ptr<QueryBudget> budget, int64_t offset, int64_t length, uint32_t initial_probe = kLookahead);
 #if defined(__APPLE__)
   PageInput(std::shared_ptr<QueryBudget> budget, int64_t offset, Buffer column)
       : PageInput(std::move(budget), offset, column.size()) { window_ = std::move(column); }
@@ -87,6 +87,7 @@ class PageInput {
   Page page_;
   // A signed 32-bit Parquet page body plus the bounded header and lookahead
   // fits in a 32-bit window. File offsets and remaining chunk lengths are 64-bit.
+  uint32_t initial_probe_ = kLookahead;
   uint32_t header_bytes_ = 0, page_bytes_ = 0;
   uint32_t prefix_bytes_ = 0, read_bytes_ = 0;
 #if defined(__APPLE__)

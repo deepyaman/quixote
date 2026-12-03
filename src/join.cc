@@ -210,6 +210,22 @@ void LoadKey(const Column& col, Type type, uint32_t start, uint32_t n, int64_t* 
   }
 }
 
+// Validate the interior as well as the endpoints. The immutable batch can
+// be checked by its caller while another context appends the next batch.
+bool ConsecutiveKeys(const Batch& batch, size_t key, int64_t low, QueryState& query) {
+  const auto type = batch.schema().fields[key].type;
+  std::array<int64_t, kLookup> keys;
+  for (uint32_t start = 0; start < batch.num_rows();) {
+    if (query.IsTerminal()) return false;
+    const auto n = static_cast<uint32_t>(std::min<uint64_t>(kLookup, batch.num_rows() - start));
+    LoadKey(Columns(batch)[key], type, start, n, keys.data());
+    for (uint32_t i = 0; i < n; ++i)
+      if (uint64_t(keys[i]) - uint64_t(low) != start + i) return false;
+    start += n;
+  }
+  return true;
+}
+
 class IntegerIndex {
   struct Chunk { uint32_t start, count; KeyRange range; };
   struct Partition {
@@ -250,22 +266,15 @@ class IntegerIndex {
     const auto high = Int128(low) + rows - 1;
     if (high > INT64_MAX || KeyValue(type, Columns(batches.back())[key],
                                     batches.back().num_rows() - 1) != high) return false;
-    std::array<int64_t, kLookup> keys;
     uint64_t position = 0;
     for (const auto& batch : batches) {
-      for (uint32_t start = 0; start < batch.num_rows();) {
-        if (query.IsTerminal()) return false;
-        const auto n = static_cast<uint32_t>(std::min<uint64_t>(kLookup, batch.num_rows() - start));
-        LoadKey(Columns(batch)[key], type, start, n, keys.data());
-        for (uint32_t i = 0; i < n; ++i)
-          if (uint64_t(keys[i]) - uint64_t(low) != position++) return false;
-        start += n;
-      }
+      if (!ConsecutiveKeys(batch, key, static_cast<int64_t>(Int128(low) + position), query)) return false;
+      position += batch.num_rows();
     }
-    range_ = {low, static_cast<int64_t>(high)};
-    consecutive_ = true;
+    SetSequence({low, static_cast<int64_t>(high)});
     return true;
   }
+  void SetSequence(KeyRange range) { range_ = range; consecutive_ = true; }
   size_t KeyCount() const {
     return consecutive_ ? uint64_t(range_.high) - uint64_t(range_.low) + 1 : first_.size();
   }
@@ -741,7 +750,17 @@ class BuildStore {
     }
   }
 
-  void Append(Batch batch, Lookup& scratch, QueryState& query) {
+  void SetSequence(KeyRange range) { integer_.SetSequence(range); }
+
+  bool ReplayKeys(size_t& batch_index, uint32_t& base, Lookup& scratch, QueryState& query) {
+    if (batch_index == batches_.size()) return false;
+    const auto& batch = batches_[batch_index++];
+    integer_.Append(batch, plan_.right_keys, base, scratch, query);
+    base += batch.num_rows();
+    return true;
+  }
+
+  void Append(Batch batch, Lookup& scratch, QueryState& query, bool defer_keys = false) {
     if (!batch.num_rows()) return;
     const bool keys_only = !integer_.enabled && integer_.membership();
     const auto batch_count = keys_only ? key_columns_.size() / plan_.right_keys.size() : batches_.size();
@@ -749,7 +768,7 @@ class BuildStore {
       throw EngineError(ErrorCode::ResourceLimit, "right join input has too many rows or batches");
     const auto base = static_cast<uint32_t>(rows_.size());
     if (integer_.enabled) {
-      integer_.Append(batch, plan_.right_keys, base, scratch, query);
+      if (!defer_keys) integer_.Append(batch, plan_.right_keys, base, scratch, query);
       if (integer_.membership()) return;
     }
     // Imported buffers normally remain caller-owned. Retain variable-width build
@@ -1237,7 +1256,7 @@ class GraceJoin {
     std::optional<Batch> batch;
     {
       std::lock_guard lock(right.mutex);
-      batch.swap(right.batch);
+      batch = right.TakeBatch();
       if (auto* op = ProfileScope::Current(); op && batch) op->BuildInput(batch->num_rows());
       if (!batch && !right.finished) return InvokeResult::Waiting;
     }
@@ -1305,7 +1324,7 @@ class GraceJoin {
       std::optional<Batch> batch;
       {
         std::lock_guard lock(left.mutex);
-        batch.swap(left.batch);
+        batch = left.TakeBatch();
         if (auto* op = ProfileScope::Current(); op && batch) op->ProbeInput(batch->num_rows());
         if (!batch && !left.finished) return InvokeResult::Waiting;
       }
@@ -1823,7 +1842,12 @@ class JoinState {
   JoinState(std::shared_ptr<BudgetResource> resource, std::shared_ptr<QueryBudget> budget,
             const JoinPlan& plan, std::size_t contexts)
       : resource_(std::move(resource)), budget_(std::move(budget)), plan_(plan),
-        store_(std::in_place, plan, resource_.get()), matched_build_(resource_.get()), locals_(contexts, resource_.get()) {}
+        store_(std::in_place, plan, resource_.get()), matched_build_(resource_.get()), locals_(contexts, resource_.get()) {
+    if (!resource_->ledger()->spill && !LeftOnly(plan.type) && plan.right_keys.size() == 1 &&
+        IntegerKey(plan.right.plan->schema.fields[plan.right_keys.front()].type) &&
+        (plan.output_columns.empty() || plan.output_columns.back() >= plan.left.plan->schema.fields.size()))
+      sequence_.emplace();
+  }
 
   InvokeResult Invoke(QueryState& query, std::size_t index, OutputState& left, OutputState& right,
                       OutputState& output, std::atomic<bool>& built, JoinFilters* filters) {
@@ -1847,10 +1871,17 @@ class JoinState {
         // A context decoding the next scan batch need not drain this one first.
         std::unique_lock append(mutex_, std::try_to_lock);
         if (!append || built || partitions_.load()) return InvokeResult::Waiting;
+        if (sequence_ && !sequence_->matches) {
+          if (sequence_->active) return InvokeResult::Waiting;
+          ProfileScope phase(output.op, "HashJoin.Build", ProfilePhase::Build);
+          if (store_->ReplayKeys(sequence_->cursor, sequence_->base, Local(index).lookup, query))
+            return InvokeResult::Ready;
+          sequence_.reset();
+        }
         std::optional<Batch> batch;
         {
           std::lock_guard lock(right.mutex);
-          batch.swap(right.batch);
+          batch = right.TakeBatch();
           if (!batch && !right.finished) return InvokeResult::Waiting;
         }
         ProfileScope phase(output.op, "HashJoin.Build", ProfilePhase::Build);
@@ -1859,9 +1890,42 @@ class JoinState {
             phase.rows = batch->num_rows();
             output.op->BuildInput(phase.rows);
           }
-          store_->Append(std::move(*batch), Local(0).lookup, query);
           received_build_batch_.store(true, std::memory_order_relaxed);
+          if (sequence_ && batch->num_rows()) {
+            const auto key = plan_.right_keys.front();
+            const auto& col = Columns(*batch)[key];
+            const auto type = batch->schema().fields[key].type;
+            const auto base = store_->row_count();
+            const auto rows = batch->num_rows();
+            if (!col.validity.size()) {
+              const auto low = static_cast<int64_t>(KeyValue(type, col, 0));
+              const auto high = Int128(low) + rows - 1;
+              if (high <= INT64_MAX && (!base || Int128(sequence_->range.high) + 1 == low) &&
+                  KeyValue(type, col, rows - 1) == high) {
+                if (!base) sequence_->range.low = low;
+                sequence_->range.high = static_cast<int64_t>(high);
+                store_->Append(*batch, Local(0).lookup, query, true);
+                ++sequence_->active;
+                append.unlock();
+                const bool matches = ConsecutiveKeys(*batch, key, low, query);
+                append.lock();
+                sequence_->matches &= matches;
+                --sequence_->active;
+                append.unlock();
+                query.Wake();
+                return InvokeResult::Ready;
+              }
+            }
+            if (!base) sequence_.reset();
+            else sequence_->matches = false;
+          }
+          store_->Append(std::move(*batch), Local(0).lookup, query, sequence_.has_value());
         } else {
+          if (sequence_) {
+            if (sequence_->active) return InvokeResult::Waiting;
+            if (store_->row_count()) store_->SetSequence(sequence_->range);
+            sequence_.reset();
+          }
           if (KeepUnmatchedRight(plan_.type)) matched_build_.resize(store_->row_count());
           filter_only_ = store_->TryScanMembership(filters, resource_, query);
           if (query.IsTerminal()) return InvokeResult::Cancelled;
@@ -1892,14 +1956,14 @@ class JoinState {
       if (left.batch) {
         ProfileScope phase(output.op, "HashJoin.Probe", ProfilePhase::Probe);
         if (plan_.output_columns.empty()) {
-          output.batch.swap(left.batch);
+          output.batch = left.TakeBatch();
         } else {
           const auto probe = Columns(*left.batch);
           std::pmr::vector<Column> projected(resource_.get());
           projected.reserve(plan_.output_columns.size());
           for (auto col : plan_.output_columns) projected.push_back(probe[col]);
           output.batch = MakeSinkBatch(budget_, plan_.schema, left.batch->num_rows(), projected);
-          left.batch.reset();
+          left.TakeBatch();
         }
         output.CountOutput(output.batch->num_rows());
         if (output.op) {
@@ -1923,18 +1987,19 @@ class JoinState {
       if (local.left && (local.pending || local.lane == local.count)) {
         // This context owns the range until its turn to publish. Advancing
         // publish_ wakes it, provided it hasn't started an unrelated read.
-        if (local.ordinal != publish_) return InvokeResult::OutputBlocked;
+        if (output.ordered_output && local.ordinal != publish_) return InvokeResult::OutputBlocked;
         if (local.pending) {
           std::lock_guard out(output.mutex);
-          if (output.batch) return InvokeResult::OutputBlocked;
+          if (output.Full()) return InvokeResult::OutputBlocked;
           ProfileScope phase(output.op, "HashJoin.Probe", ProfilePhase::Probe);
           // Publication is serialized, and the residual has already selected the pairs.
           if (!matched_build_.empty()) {
             for (const auto pair : local.result)
               if (pair.right != missing) matched_build_[pair.right] = true;
           }
-          output.batch.swap(local.pending);
-          output.CountOutput(output.batch->num_rows());
+          output.CountOutput(local.pending->num_rows());
+          output.PushBatch(std::move(*local.pending));
+          local.pending.reset();
           output.Notify();
         }
         if (local.lane == local.count) { local.left.reset(); ++publish_; }
@@ -1946,7 +2011,7 @@ class JoinState {
         if (!current_) {
           {
             std::lock_guard in(left.mutex);
-            current_.swap(left.batch);
+            current_ = left.TakeBatch();
             if (output.op && current_) output.op->ProbeInput(current_->num_rows());
             if (!current_ && (!left.finished || publish_ != assigned_)) return InvokeResult::Waiting;
           }
@@ -2117,6 +2182,13 @@ class JoinState {
   std::shared_ptr<BudgetResource> resource_;
   std::shared_ptr<QueryBudget> budget_;
   const JoinPlan& plan_;
+  struct Sequence {
+    KeyRange range;
+    size_t active = 0, cursor = 0;
+    uint32_t base = 0;
+    bool matches = true;
+  };
+  std::optional<Sequence> sequence_;
   std::optional<BuildStore> store_;
   std::pmr::vector<bool> matched_build_;
   size_t tail_position_ = 0;

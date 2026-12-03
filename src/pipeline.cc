@@ -63,12 +63,13 @@ size_t SetCountBatchRows(const GroupState& groups, size_t begin, size_t count, u
 }
 
 void OutputState::Fail() noexcept {
-  std::optional<Batch> discard_batch;
+  std::optional<Batch> discard_batch, discard_second;
   std::optional<Table> discard_table;
   {
     std::lock_guard lock(mutex);
     failed = true;
     discard_batch.swap(batch);
+    discard_second.swap(second);
     discard_table.swap(table);
     Notify();
   }
@@ -473,7 +474,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         runtime_filters_(resource_.get()), payload_filters_(resource_.get()),
         scan_ahead_(contexts > 1 && input_->scan && (projection.filtering || filters) && output_->internal_sink &&
                     !plan_->aggregate && !plan_->row_limit),
-        ordered_(scan_ahead_ ? CheckedSize(contexts, 2) : contexts, resource_.get()),
+        ordered_(scan_ahead_ ? CheckedSize(contexts, 2) : contexts, resource_.get(), output_->ordered_output || plan_->row_limit.has_value()),
         collected_resource_(std::make_shared<BudgetResource>(budget_)),
         collected_(collected_resource_.get()), replay_(std::move(replay)) {
     locals_.reserve(contexts);
@@ -612,10 +613,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     {
       std::unique_lock lock(mutex_);
       if (output_->stopped) return InvokeResult::Finished;
-      {
-        std::lock_guard output_lock(output_->mutex);
-        if (output_->failed) return InvokeResult::Cancelled;
-      }
+      if (output_->failed) return InvokeResult::Cancelled;
       if (spillable && spill_->coordinating) return InvokeResult::Waiting;
       DrainOrdered();
       if (spillable && !finished_) {
@@ -680,7 +678,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         // A later row group may finish its first page before the preceding
         // group. Allow one more filtered batch per context in a staged scan.
         if (scan_ahead_ && !ordered_.available(slot)) slot += locals_.size();
-        if (!ordered_.available(slot) || ordered_.full(output_->batch ? 1 : 0))
+        if (!ordered_.available(slot) || ordered_.full(size_t(output_->batch.has_value()) + output_->second.has_value()))
           return output_->batch ? InvokeResult::OutputBlocked : InvokeResult::Waiting;
       }
       if (scan_) {
@@ -1057,12 +1055,12 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         eof_ = !current_;
       } else if (input_->channel) {
         auto& channel = *input_->channel;
+        if (!channel.has_batch.load(std::memory_order_acquire) && !channel.finished) return {};
         bool consumed = false;
         {
           std::lock_guard channel_lock(channel.mutex);
           if (channel.batch) {
-            current_ = std::move(channel.batch);
-            channel.batch.reset();
+            current_ = channel.TakeBatch();
             consumed = true;
           } else if (channel.finished) eof_ = true;
         }
@@ -1114,7 +1112,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     while (ordered_.front_ready()) {
       std::lock_guard output_lock(output_->mutex);
       const bool quota_met = plan_->row_limit && emitted_rows_ == *plan_->row_limit;
-      if (output_->failed || (output_->batch && !quota_met)) return;
+      if (output_->failed || (output_->Full() && !quota_met)) return;
       ProfileScope publish(output_->op);
       auto batch = ordered_.Take();
       if (!batch || quota_met) continue;
@@ -1145,7 +1143,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       output_->CountOutput(batch->num_rows());
       if (collect_) collected_.push_back(std::move(*batch));
       else {
-        output_->batch.emplace(std::move(*batch));
+        output_->PushBatch(std::move(*batch));
         output_->Notify();
       }
     }
@@ -2224,6 +2222,15 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     bool collect, std::size_t contexts, uint64_t limit, std::shared_ptr<JoinFilters> filters = {}) {
   std::vector<std::shared_ptr<const BoundPlan>> plans;
   for (auto stage = plan; stage; stage = stage->upstream) plans.push_back(stage);
+  // Work from the consumer toward its source. Sort is stable for tied keys,
+  // and limit and window operations can observe input order.
+  bool ordered = output->ordered_output;
+  std::vector<bool> stage_order;
+  for (const auto& stage : plans) {
+    stage_order.push_back(ordered);
+    if (stage->row_limit || stage->window || !stage->order.empty()) ordered = true;
+    else if (stage->aggregate) ordered = false;
+  }
   const auto begin = stages.size();
   if (input->set_op && input->set_op->kind != SetKind::UnionAll) {
     auto counts = CountSetInputs(*input->set_op, input->schema);
@@ -2290,6 +2297,11 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     // Internal identity projections can forward the join's own private batch.
     const bool forward = output->internal_sink && !collect && IsIdentityProjection(*plan, join->schema);
     auto left = Channel(output->profiler), right = Channel(output->profiler), joined = forward ? output : Channel(output->profiler);
+    joined->ordered_output = ordered;
+    left->ordered_output = ordered;
+    // Drain the build in order. A second build slot competes with the
+    // filtered scan's own lookahead before the probe can start.
+    left->buffered = contexts > 1 && limit / contexts >= (64U << 20);
     auto built = std::make_shared<std::atomic<bool>>(false);
     auto probe_filters = BindRuntimeFilters(*join);
     if (probe_filters) probe_filters->downstream = filters;
@@ -2342,6 +2354,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
       Connect(left->op, joined->op);
       Connect(right->op, joined->op);
     }
+    left->consumer = right->consumer = stages.size();
     stages.push_back({MakeJoinPipeline(join, left, right, joined, built, contexts, std::move(probe_filters)), joined, begin});
     if (forward) return;
     input = std::make_shared<Input>(join->schema, joined);
@@ -2367,6 +2380,12 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     }
     const bool last = *it == plan;
     auto destination = last ? output : Channel(output->profiler);
+    if (!last) destination->ordered_output = stage_order[std::distance(it, plans.rend()) - 1];
+    if (input->channel) {
+      input->channel->consumer = stages.size();
+      if (!stage->window && stage->order.empty() && stage->distinct != BoundPlan::Distinct::Mark)
+        input->channel->buffered = contexts > 1 && limit / contexts >= (64U << 20);
+    }
     if ((*it)->row_limit == 0)
       for (auto j = begin; j < stages.size(); ++j) stages[j].output->stopped = true;
     if (input->shared) ++input->shared->readers;
@@ -2429,19 +2448,17 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
     };
     release();
     if (query.IsTerminal()) return InvokeResult::Cancelled;
+    size_t hops = 0;
     for (auto i = stages->size(); i-- > 0;) {
       const auto& stage = (*stages)[i];
       const bool last = i + 1 == stages->size();
       if (stage.producer && !stage.producer->requested) { i = stage.begin; continue; }
       if (std::ranges::any_of(stage.build_gates, [](const auto& gate) { return !*gate; })) continue;
       if (stage.output->stopped) continue;
-      {
-        std::lock_guard lock(stage.output->mutex);
-        if (stage.output->finished) {
-          if (last) return InvokeResult::Finished;
-          i = stage.begin;
-          continue;
-        }
+      if (stage.output->finished.load(std::memory_order_acquire)) {
+        if (last) return InvokeResult::Finished;
+        i = stage.begin;
+        continue;
       }
       for (const auto& branch : std::views::reverse(stage.branches)) {
         if (auto owner = branch.lock()) active.push_back(std::move(owner));
@@ -2464,12 +2481,13 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
         for (auto j = stage.begin; j < i; ++j) {
           auto& previous = (*stages)[j];
           previous.output->stopped = true;
-          std::optional<Batch> discard;
+          std::optional<Batch> discard, second;
           bool finished;
           {
             std::lock_guard lock(previous.output->mutex);
             finished = previous.output->finished;
-            discard.swap(previous.output->batch);
+            discard = previous.output->TakeBatch();
+            second = previous.output->TakeBatch();
           }
           if (auto source = previous.source_input) {
             const auto replay = source->source_replay;
@@ -2482,7 +2500,8 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
         }
         query.Wake();
       }
-      if (!last && stage.output->sink_wake.exchange(false)) query.Wake();
+      const bool published = !last && stage.output->sink_wake.exchange(false);
+      if (published) query.Wake();
       if (!active.empty() && query.HasOutstandingIO(index)) {
         // Replay reads belong to all readers and own their state independently.
         // The next branch can consume cached rows while that read is pending.
@@ -2491,6 +2510,13 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
         return InvokeResult::Waiting;
       }
       release();
+      if (result == InvokeResult::Ready && published && stage.output->consumer != SIZE_MAX &&
+          hops < 3 && stage.output->has_batch.load(std::memory_order_acquire) &&
+          !query.IsTerminal() && !query.ShouldYield() && !query.HasOutstandingIO(index)) {
+        ++hops;
+        i = stage.output->consumer + 1;
+        continue;
+      }
       if (result == InvokeResult::Ready || result == InvokeResult::Cancelled) return result;
       if (last && result == InvokeResult::Finished) return result;
       if (query.IsTerminal()) return InvokeResult::Cancelled;

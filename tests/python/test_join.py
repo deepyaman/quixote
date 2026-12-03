@@ -1023,7 +1023,8 @@ def test_late_duplicate_across_uneven_build_batches(dtype, how):
 
 @pytest.mark.parametrize("dtype", [pa.int32(), pa.int64()])
 @pytest.mark.parametrize("last", ["consecutive", "duplicate", "gap", "wrap"])
-def test_staged_integer_sequence_endpoints(dtype, last, tmp_path):
+@pytest.mark.parametrize("spill", [True, False])
+def test_staged_integer_sequence_endpoints(dtype, last, spill, tmp_path):
     high = (1 << (dtype.bit_width - 1)) - 1
     low = -high - 1
     tail = {"consecutive": high, "duplicate": high - 1, "gap": high, "wrap": low}[last]
@@ -1033,7 +1034,7 @@ def test_staged_integer_sequence_endpoints(dtype, last, tmp_path):
     table = pa.table({"k": pa.array(build_keys, dtype), "v": range(4)})
     build = pa.Table.from_batches(table.to_batches(max_chunksize=3))
     probe = pa.table({"k": pa.array([low, high, high - 1], dtype)})
-    with make_runtime(cpu_threads=1, spill_directory=tmp_path) as rt, qe.Session(rt) as s:
+    with make_runtime(cpu_threads=1 if spill else 4, spill_directory=tmp_path if spill else None) as rt, qe.Session(rt) as s:
         result = pa.table(s.from_arrow(probe).join(s.from_arrow(build), "k", how="left").collect())
     expected = {"consecutive": [None, 3, 2], "duplicate": [None, None, 2, 3], "gap": [None, 3, None], "wrap": [3, None, 2]}
     assert result["v"].to_pylist() == expected[last]
@@ -1103,3 +1104,24 @@ def test_sparse_integer_join_preserves_duplicate_payloads(tmp_path, limit):
         result = pa.table(query.select("v").collect())
         assert rt.stats()["working_live_bytes"] == 0
     assert result["v"].to_pylist() == [1, -2, 0, 1, -2]
+
+
+def test_stable_sort_after_join_keeps_probe_and_duplicate_order():
+    rows = 70000
+    probe = pa.table({"k": pa.array([1] * rows), "seq": range(rows)})
+    build = pa.table({"k": [1, 1], "tag": [2, 1]})
+    with make_runtime(cpu_threads=4) as runtime, qe.Session(runtime) as session:
+        rows_in_order = session.from_arrow(probe).join(session.from_arrow(build), "k").sort("k")
+        result = pa.table(rows_in_order.limit(12, offset=65533).stream())
+    assert result["seq"].to_pylist() == [i // 2 for i in range(65533, 65545)]
+    assert result["tag"].to_pylist() == [[2, 1][i % 2] for i in range(65533, 65545)]
+
+
+def test_dense_integer_build_keeps_payload_under_budget():
+    rows = 1 << 20
+    table = pa.table({"k": pa.array(range(rows), pa.int32()), "v": range(rows)})
+    build = pa.Table.from_batches(table.to_batches(max_chunksize=16384))
+    with make_runtime(cpu_threads=4) as rt, qe.Session(rt) as session:
+        probe = session.from_arrow(pa.table({"k": pa.array([rows - 1, 0, rows], pa.int32())}))
+        result = pa.table(probe.join(session.from_arrow(build), "k").collect(memory_limit="8 MiB"))
+    assert result["v"].to_pylist() == [rows - 1, 0]

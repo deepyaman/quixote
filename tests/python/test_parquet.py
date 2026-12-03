@@ -1699,3 +1699,18 @@ def test_cancel_after_deferred_payload_read(tmp_path):
         assert runtime.stats()["active_reserved_bytes"] == 0
         expected = table.filter(pc.equal(table["k"], 1)).select(["v"])
         assert pa.table(query.collect()).equals(expected)
+
+
+def test_filtered_chunk_reads_leave_rejected_payload_unread(tmp_path):
+    rows = 8192
+    path = tmp_path / "filtered-chunks.parquet"
+    data = pa.table({"a": range(rows), "b": range(rows), "payload": range(rows)})
+    pq.write_table(data, path, use_dictionary=False, compression="NONE", write_statistics=False)
+    meta = pq.read_metadata(path).row_group(0)
+    expected_bytes = sum(meta.column(i).total_compressed_size for i in (0, 1))
+    with make_runtime(cpu_threads=1) as runtime, qe.Session(runtime) as session:
+        scan = session.scan_parquet(path)
+        result = scan.filter(qe.col("a") < qe.col("b")).select("payload").collect(profile=True)
+        assert result.num_rows == 0
+        op, = (op for op in result.profile.operators if op["name"] == "ParquetScan")
+        assert op["io_bytes"] == expected_bytes
