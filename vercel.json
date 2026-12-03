@@ -1,8 +1,8 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": null,
-  "installCommand": "export PATH=\"$HOME/.local/bin:$PATH\" && (command -v uv >/dev/null 2>&1 || curl -LsSf https://astral.sh/uv/install.sh | sh) && uv python install --no-bin 3.14.4 && uv sync --frozen --only-group docs --no-install-project",
-  "buildCommand": "export PATH=\"$HOME/.local/bin:$PATH\" && uv run --no-sync zensical build --strict",
+  "installCommand": "UV_PYTHON_DOWNLOADS=manual uv python install --no-bin 3.14.4 && uv sync --frozen --only-group docs --no-install-project",
+  "buildCommand": "uv run --no-sync zensical build --strict",
   "outputDirectory": "build/docs/site",
   "headers": [
     {
