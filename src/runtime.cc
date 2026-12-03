@@ -251,13 +251,17 @@ struct RuntimeState : MemoryObserver {
           QUIXOTE_TRACE(task_trace::InvokeScope trace_invoke;)
           if (cpu_task) {
             auto& context = (*query->contexts_)[index];
-            const bool dedicated = query->runtime_->cpu->OwnsWorkers();
-            for (;;) {
+            auto& executor = *query->runtime_->cpu;
+            constexpr unsigned executor_check_interval = 8;
+            for (unsigned turn = 0;; ++turn) {
               completion.result = context.invoke(*query, index);
-              if (completion.result != InvokeResult::Ready || !dedicated || query->IsTerminal() ||
+              if (completion.result != InvokeResult::Ready || query->IsTerminal() ||
                   query->runtime_->runnable.load(std::memory_order_acquire) ||
                   query->HasOutstandingIO(index) ||
                   std::atomic_ref(context.io_wake).load(std::memory_order_acquire)) break;
+              // Query work is visible on every turn. Also check the executor
+              // on entry and periodically for work submitted outside the runtime.
+              if (turn % executor_check_interval == 0 && !executor.CanContinueInPlace()) break;
               completion.wake_generation = query->wake_state_.load() >> 1;
             }
           } else {

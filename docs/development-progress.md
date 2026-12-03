@@ -87,6 +87,23 @@ Four alternating Linux pairs against `cb8740d` took 0.6% less summed wall time
 at SF 1 (all 22 queries) and 1.6% less at SF 100 (Q04, Q12 and Q21),
 using the median within-pair change. Each build won two pairs at each scale.
 
+At `b537cd8`, a blocked worker could leave an accepted query in its deque
+while another worker stayed busy with local or external submissions. After
+sixteen local or external selections, a busy worker now checks one peer's
+deque for its oldest task. Even with both queues busy, a worker visits every
+peer within `16 × (worker count − 1)` local or external selections.
+An idle worker checks every peer before parking. Both searches advance the
+same rotating cursor. Local and external work keep their alternating turns.
+A ready callback checks for runnable query work on every turn. It also checks
+the whole executor on its first ready turn and every eighth turn thereafter
+for callbacks submitted outside the query scheduler.
+
+Four alternating Linux blocks compared this policy with both earlier builds.
+Against `b537cd8`, the median paired change in summed wall time was +1.5% at
+SF 1 (all 22 queries) and −0.1% at SF 100 (Q04, Q12 and Q21). Each build
+won two blocks at each scale. Against the pre-wave `6ab79fa`, wall time fell
+3.7% and 6.0%, respectively.
+
 ## Maps and nested Parquet
 
 Arrow C Data and Stream preserve map buffers and the sorted-key flag.

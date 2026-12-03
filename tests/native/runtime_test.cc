@@ -325,8 +325,49 @@ void YieldingQueryCannotStarveAnOlderLocalQuery() {
   CHECK(turns_before_older >= 0 && turns_before_older <= 1);
 }
 
-void ExternalSubmissionsAndLocalReadyWorkShareAWorker() {
-  auto runtime = Runtime::Make({2, 1, 8 * MiB});
+void ThiefRotatesAcrossBackloggedPeers(bool keep_busy) {
+  auto pool = MakeThreadPool(5);
+  std::latch occupied(5), produce(1), filled(2), steal(1), release(1), done(4);
+  std::vector<int> order;
+  int local_turns = 0, before_last_steal = -1;
+  std::function<void()> chain = [&] {
+    if (++local_turns < 160) CHECK(pool->Submit(chain));
+  };
+  for (int owner : {0, 1}) {
+    CHECK(pool->Submit([&, owner] {
+      occupied.count_down();
+      produce.wait();
+      for (int task : {owner, owner + 2}) {
+        CHECK(pool->Submit([&, task] {
+          order.push_back(task);
+          before_last_steal = local_turns;
+          done.count_down();
+        }));
+      }
+      filled.count_down();
+      release.wait();
+    }));
+  }
+  CHECK(pool->Submit([&] { occupied.count_down(); release.wait(); }));
+  CHECK(pool->Submit([&] { occupied.count_down(); release.wait(); }));
+  CHECK(pool->Submit([&] {
+    occupied.count_down();
+    steal.wait();
+    if (keep_busy) CHECK(pool->Submit(chain));
+  }));
+  occupied.wait();
+  produce.count_down();
+  filled.wait();
+  steal.count_down();
+  done.wait();
+  release.count_down();
+  pool->Drain();
+  CHECK(order == (std::vector<int>{0, 1, 2, 3}) || order == (std::vector<int>{1, 0, 3, 2}));
+  CHECK(before_last_steal <= 128);
+}
+
+void BlockedPeerGetsService(int local_turns, int external_turns) {
+  auto runtime = Runtime::Make({3, 1, 8 * MiB});
   Session session(runtime, MiB);
   ControlledCall hook;
   std::latch cancel(1);
@@ -337,36 +378,94 @@ void ExternalSubmissionsAndLocalReadyWorkShareAWorker() {
   cancel.count_down();
   hook.entered.wait();
 
-  constexpr int turns = 8;
-  std::array<ControlledCall, turns + 1> refill;
-  std::latch start(1);
-  int local_turns = 0;
+  // Occupy the remaining two workers before queueing work on the owner's deque.
+  ControlledCall owner_hook, seed;
+  std::latch queue_peer(1);
   std::vector<char> order;
-  std::shared_ptr<QueryState> sibling, external;
-  for (int i = 0; i <= turns; ++i) {
+  int before_peer = -1, local = 0;
+  std::shared_ptr<QueryState> peer, sibling, external;
+  auto owner = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+    queue_peer.wait();
+    peer = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+      before_peer = static_cast<int>(order.size());
+      return InvokeResult::Finished;
+    });
+    return InvokeResult::Cancelled;
+  }, {}, [&] { owner_hook(); });
+
+  std::vector<ControlledCall> refill(external_turns + 1);
+  for (int i = 0; i <= external_turns; ++i) {
     external = RuntimeAccess::Start(session, [&, i](QueryState&, std::size_t) {
       if (i == 0) {
-        start.wait();
-        sibling = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
-          order.push_back('L');
-          return ++local_turns == turns ? InvokeResult::Finished : InvokeResult::Ready;
-        });
+        seed();
+        if (local_turns) {
+          sibling = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+            order.push_back('L');
+            return ++local == local_turns ? InvokeResult::Finished : InvokeResult::Ready;
+          });
+        }
       } else {
         order.push_back('E');
       }
       return InvokeResult::Cancelled;
     }, {}, [&, i] { refill[i](); });
     // The previous hook holds the worker until its next external task is queued.
-    if (i == 0) start.count_down();
-    else refill[i - 1].release.count_down();
+    if (i == 0) {
+      seed.entered.wait();
+      queue_peer.count_down();
+      owner_hook.entered.wait();
+      seed.release.count_down();
+    } else {
+      refill[i - 1].release.count_down();
+    }
     refill[i].entered.wait();
   }
   refill.back().release.count_down();
-  sibling->Wait();
+  if (sibling) sibling->Wait();
+  peer->Wait();
+  owner_hook.release.count_down();
   hook.release.count_down();
-  CHECK(Failed(external, ErrorCode::Cancelled) && Failed(blocked, ErrorCode::Cancelled));
-  CHECK(order.size() == 2 * turns);
-  for (std::size_t i = 1; i < order.size(); ++i) CHECK(order[i] != order[i - 1]);
+  CHECK(Failed(external, ErrorCode::Cancelled) && Failed(owner, ErrorCode::Cancelled) &&
+        Failed(blocked, ErrorCode::Cancelled));
+  CHECK(static_cast<int>(order.size()) == local_turns + external_turns);
+  CHECK(before_peer >= 0 && before_peer <= 32);
+  if (local_turns && external_turns) {
+    for (std::size_t i = 1; i < order.size(); ++i) CHECK(order[i] != order[i - 1]);
+  }
+}
+
+void ReadyContinuationYieldsToExecutorWork(bool on_peer) {
+  static Executor* cpu;
+  auto runtime = RuntimeAccess::Make({2, 1, MiB}, [](std::size_t count) {
+    auto pool = MakeThreadPool(count);
+    cpu = pool.get();
+    return pool;
+  });
+  Session session(runtime, MiB);
+  int turns = 0, before_task = -1;
+  auto task = [&] { before_task = turns; };
+  ControlledCall owner, second_turn;
+  std::latch queued(1), release_owner(1);
+  CHECK(cpu->Submit([&] {
+    owner();
+    if (on_peer) CHECK(cpu->Submit(task));
+    queued.count_down();
+    release_owner.wait();
+  }));
+  owner.entered.wait();
+  auto query = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+    if (++turns == 2) second_turn();
+    return turns == 64 ? InvokeResult::Finished : InvokeResult::Ready;
+  });
+  second_turn.entered.wait();
+  if (!on_peer) CHECK(cpu->Submit(task));
+  owner.release.count_down();
+  queued.wait();
+  second_turn.release.count_down();
+  query->Wait();
+  release_owner.count_down();
+  cpu->Drain();
+  CHECK(before_task >= 2 && before_task <= 25);
 }
 
 void UncontendedReadyTurnsShareOneDispatch() {
@@ -379,7 +478,7 @@ void UncontendedReadyTurnsShareOneDispatch() {
     }
     std::size_t capacity() const noexcept override { return pool_->capacity(); }
     std::size_t metadata_bytes() const noexcept override { return sizeof(*this) + pool_->metadata_bytes(); }
-    bool OwnsWorkers() const noexcept override { return pool_->OwnsWorkers(); }
+    bool CanContinueInPlace() const noexcept override { return pool_->CanContinueInPlace(); }
     bool IsWorker() const noexcept override { return pool_->IsWorker(); }
     void Drain() override { pool_->Drain(); }
     void Close() override { pool_->Close(); }
@@ -997,7 +1096,13 @@ int main() {
     HeldReleaseWakesAdmission();
     IdleWorkerStealsOldestLocalTask();
     YieldingQueryCannotStarveAnOlderLocalQuery();
-    ExternalSubmissionsAndLocalReadyWorkShareAWorker();
+    BlockedPeerGetsService(64, 0);
+    BlockedPeerGetsService(0, 64);
+    BlockedPeerGetsService(64, 64);
+    ThiefRotatesAcrossBackloggedPeers(false);
+    ThiefRotatesAcrossBackloggedPeers(true);
+    ReadyContinuationYieldsToExecutorWork(false);
+    ReadyContinuationYieldsToExecutorWork(true);
     UncontendedReadyTurnsShareOneDispatch();
     WakeBeforeSuspensionAndRotation();
     OutstandingIOAcrossWordBoundary();

@@ -16,11 +16,17 @@ namespace {
 using Task = std::function<void()>;
 
 struct alignas(64) TaskQueue {
+  // The ring offset is at most one capacity past first.
+  std::size_t Slot(std::size_t offset) const noexcept {
+    const auto index = first + offset;
+    return index < slots.size() ? index : index - slots.size();
+  }
+
   bool Push(Task& task) {
     std::lock_guard lock(mutex);
     const auto size = count.load(std::memory_order_relaxed);
     if (size == slots.size()) return false;
-    slots[(first + size) % slots.size()].swap(task);
+    slots[Slot(size)].swap(task);
     count.store(size + 1, std::memory_order_release);
     return true;
   }
@@ -32,9 +38,9 @@ struct alignas(64) TaskQueue {
     if (!size) return false;
     // After the owner passes older work, the next pop must serve the oldest.
     const bool newest = prefer_newest && !oldest_due;
-    const auto index = newest ? (first + size - 1) % slots.size() : first;
+    const auto index = newest ? Slot(size - 1) : first;
     task.swap(slots[index]);
-    if (!newest) first = (first + 1) % slots.size();
+    if (!newest) first = Slot(1);
     oldest_due = newest && size > 1;
     count.store(size - 1, std::memory_order_relaxed);
     return true;
@@ -86,7 +92,9 @@ class ThreadPool final : public Executor {
            locals_.size() * locals_.front().slots.capacity() * sizeof(Task) +
            workers_.capacity() * sizeof(workers_[0]);
   }
-  bool OwnsWorkers() const noexcept override { return true; }
+  bool CanContinueInPlace() const noexcept override {
+    return queued_.load(std::memory_order_acquire) == 0;
+  }
   bool IsWorker() const noexcept override { return current_ == this; }
   void Drain() override {
     if (IsWorker()) throw std::logic_error("a pool worker cannot drain itself");
@@ -104,19 +112,54 @@ class ThreadPool final : public Executor {
     });
   }
  private:
-  bool Take(std::size_t index, Task& task, bool& local_first, bool parking = false) {
-    if (!(queued_.load() & ~closed_bit)) return false;
-    auto& local = locals_[index];
-    auto& first = local_first ? local : injection_;
-    auto& second = local_first ? injection_ : local;
+  struct WorkerSchedule {
+    std::size_t index;
+    std::size_t last_peer;
+    unsigned nonsteal_pops = 0;
+    bool local_first = false;
+  };
+
+  bool TakeLocalOrExternal(WorkerSchedule& worker, Task& task, bool parking) {
+    auto& local = locals_[worker.index];
+    auto& first = worker.local_first ? local : injection_;
+    auto& second = worker.local_first ? injection_ : local;
     // Alternate when both queues have work. A reserved local turn serves its oldest task.
     if (first.Pop(task, false, parking)) {
-      local_first = !local_first;
-    } else if (!second.Pop(task, !local_first, parking)) {
-      for (std::size_t i = 1; i < locals_.size(); ++i) {
-        if (locals_[(index + i) % locals_.size()].Pop(task, false, parking)) break;
+      worker.local_first = !worker.local_first;
+      return true;
+    }
+    return second.Pop(task, !worker.local_first, parking);
+  }
+
+  bool Steal(WorkerSchedule& worker, Task& task, std::size_t attempts, bool parking) {
+    const auto next = [size = locals_.size()](std::size_t index) {
+      return index + 1 == size ? std::size_t{0} : index + 1;
+    };
+    for (std::size_t i = 0; i < attempts; ++i) {
+      worker.last_peer = next(worker.last_peer);
+      if (worker.last_peer == worker.index) worker.last_peer = next(worker.index);
+      if (locals_[worker.last_peer].Pop(task, false, parking)) return true;
+    }
+    return false;
+  }
+
+  bool Take(WorkerSchedule& worker, Task& task, bool parking = false) {
+    if (!(queued_.load() & ~closed_bit)) return false;
+    const auto peers = locals_.size() - 1;
+    // Busy workers probe one peer per interval. Idle workers try every peer
+    // before parking. Both advance the same cursor on hits and misses.
+    constexpr unsigned peer_interval = 16;
+    if (worker.nonsteal_pops == peer_interval) {
+      worker.nonsteal_pops = 0;
+      if (peers) Steal(worker, task, 1, parking);
+    }
+    if (!task) {
+      if (TakeLocalOrExternal(worker, task, parking)) {
+        ++worker.nonsteal_pops;
+      } else {
+        if (!Steal(worker, task, peers, parking)) return false;
+        worker.nonsteal_pops = 0;
       }
-      if (!task) return false;
     }
     queued_.fetch_sub(1);
     return true;
@@ -126,19 +169,19 @@ class ThreadPool final : public Executor {
     current_ = this;
     worker_index_ = index;
     bool just_ran = false;
-    bool local_first = false;
+    WorkerSchedule schedule{index, index};
     for (;;) {
       Task task;
-      if (!Take(index, task, local_first) && just_ran) {
+      if (!Take(schedule, task) && just_ran) {
         std::this_thread::yield();
-        Take(index, task, local_first);
+        Take(schedule, task);
       }
       if (!task) {
         std::unique_lock lock(park_mutex_);
         ++parked_;
         // Recheck every queue under its lock before parking so an enqueue
         // that observed no sleepers cannot be missed.
-        ready_.wait(lock, [&] { return Take(index, task, local_first, true) || (queued_.load() & closed_bit); });
+        ready_.wait(lock, [&] { return Take(schedule, task, true) || (queued_.load() & closed_bit); });
         --parked_;
         if (!task) {
           if (queued_.load() == closed_bit) break;
