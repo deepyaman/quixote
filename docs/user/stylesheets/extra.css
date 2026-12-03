@@ -63,10 +63,18 @@
 }
 
 .qx-actions {
+  margin-bottom: 1.4rem;
+}
+
+.md-typeset .qx-actions > p {
   display: flex;
   flex-wrap: wrap;
   gap: 0.65rem;
-  margin-bottom: 1.4rem;
+  margin: 0;
+}
+
+.md-typeset .qx-actions .md-button {
+  margin: 0;
 }
 
 .md-typeset .qx-actions .md-button {

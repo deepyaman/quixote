@@ -29,7 +29,6 @@ features = [
   "navigation.footer",
   "navigation.instant",
   "navigation.instant.prefetch",
-  "navigation.tabs",
   "navigation.top",
   "search.highlight",
 ]
