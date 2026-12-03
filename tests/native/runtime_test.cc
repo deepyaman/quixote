@@ -288,6 +288,43 @@ void IdleWorkerStealsOldestLocalTask() {
   CHECK(stolen && result.get() == 1 && sequence == 2);
 }
 
+void YieldingQueryCannotStarveAnOlderLocalQuery() {
+  auto runtime = Runtime::Make({2, 1, 4 * MiB});
+  Session session(runtime, 4 * MiB);
+  std::latch cancel(1);
+  ControlledCall hook, hold_grant;
+  auto cancelled = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+    cancel.wait();
+    return InvokeResult::Cancelled;
+  }, MiB, [&] { hook(); });
+  cancel.count_down();
+  hook.entered.wait();
+
+  // Only the worker releasing this grant can admit and run the two queued queries.
+  auto holder = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+    hold_grant();
+    return InvokeResult::Finished;
+  }, 3 * MiB);
+  hold_grant.entered.wait();
+  constexpr int last_turn = 64;
+  int turns = 0, turns_before_older = -1;
+  auto older = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+    turns_before_older = turns;
+    return InvokeResult::Finished;
+  }, MiB);
+  auto yielding = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+    return ++turns == last_turn ? InvokeResult::Finished : InvokeResult::Ready;
+  }, MiB);
+  hold_grant.release.count_down();
+  older->Wait();
+  yielding->Wait();
+  hook.release.count_down();
+  holder->Wait();
+  CHECK(Failed(cancelled, ErrorCode::Cancelled));
+  CHECK(turns == last_turn);
+  CHECK(turns_before_older >= 0 && turns_before_older <= 1);
+}
+
 void UncontendedReadyTurnsShareOneDispatch() {
   static std::atomic<int> submissions;
   class CountingExecutor final : public Executor {
@@ -915,6 +952,7 @@ int main() {
     HandoffRechecksQueuedAdmission();
     HeldReleaseWakesAdmission();
     IdleWorkerStealsOldestLocalTask();
+    YieldingQueryCannotStarveAnOlderLocalQuery();
     UncontendedReadyTurnsShareOneDispatch();
     WakeBeforeSuspensionAndRotation();
     OutstandingIOAcrossWordBoundary();

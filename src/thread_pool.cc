@@ -25,14 +25,17 @@ struct alignas(64) TaskQueue {
     return true;
   }
 
-  bool Pop(Task& task, bool newest, bool parking) {
+  bool Pop(Task& task, bool local, bool parking) {
     if (!parking && !count.load(std::memory_order_acquire)) return false;
     std::lock_guard lock(mutex);
     const auto size = count.load(std::memory_order_relaxed);
     if (!size) return false;
+    // After the owner passes older work, the next pop must serve the oldest.
+    const bool newest = local && !oldest_due;
     const auto index = newest ? (first + size - 1) % slots.size() : first;
     task.swap(slots[index]);
     if (!newest) first = (first + 1) % slots.size();
+    oldest_due = newest && size > 1;
     count.store(size - 1, std::memory_order_relaxed);
     return true;
   }
@@ -40,6 +43,7 @@ struct alignas(64) TaskQueue {
   std::mutex mutex;
   std::atomic<std::size_t> count{0};
   std::size_t first = 0;
+  bool oldest_due = false;
   std::vector<Task> slots;
 };
 

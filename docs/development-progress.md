@@ -30,7 +30,7 @@ Q21, and 6.05% to 5.19% on Q09. These are CPU sample shares. Wall-time
 comparisons use separate unprofiled runs.
 
 The table gives the median sum of query wall times in seconds and the median
-within-pair change. The control was `6ab79fa`. Linux ran four alternating
+within-pair change from `6ab79fa` to `b7bf967`. Linux ran four alternating
 pairs and M4 ran two, all at `-O2` with eight CPU workers. SF 1 and 10 used
 two I/O workers. SF 100 used eight, with 16 GiB per runtime and 8 GiB per query.
 
@@ -64,6 +64,19 @@ Linux and M4 each passed all 45 native tests. Linux passed 1,961 staged
 Python tests with PyArrow 26.0.0 and DuckDB 2.0.1, seven GCC ASan/UBSan
 targets, the optional TBB and task-trace tests, the type check and the SIMD
 audit. All 110 fresh DuckDB comparisons passed at each of SF 0.01 and 0.1.
+
+At `b7bf967`, a yielding query ran all 64 turns of a regression test before
+an older query got one turn. A cancellation hook occupied the other worker.
+When a worker takes the newest task ahead of older work, its deque now serves
+the oldest task on the next pop. The test keeps the hook occupied and checks
+that the older query runs after at most one turn of the newer query.
+
+In four alternating Linux comparisons, the fix reduced summed wall time
+against `6ab79fa` by 0.9% at SF 1 (all 22 queries) and 7.4% at SF 100
+(Q04, Q12 and Q21). Against `b7bf967`, eight paired comparisons including
+four fresh head-to-head runs gave 0.5% less wall time at SF 1 and 1.4% more
+at SF 100. In six runs per build, eight worker submission chains took a
+median of 252.2 ms at `6ab79fa`, 54.8 ms at `b7bf967` and 51.6 ms with the fix.
 
 ## Maps and nested Parquet
 
