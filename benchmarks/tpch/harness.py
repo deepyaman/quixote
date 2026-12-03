@@ -1,0 +1,168 @@
+"""Shared timing, verification and report format for the TPC-H engine runners.
+
+Each runner supplies one callable per query that executes it and returns a
+`pyarrow.Table`. The harness checks the first (warmup) result against the
+dataset's golden output, then times `runs` further executions. Reports use one
+JSON shape so `suite.py` and the chart renderer can read every engine alike.
+"""
+from __future__ import annotations
+
+from collections.abc import Callable
+import json
+import os
+from pathlib import Path
+import platform
+import statistics
+import time
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from benchmarks.tpch.compare import compare_tables
+from benchmarks.tpch.spec import TPCH_SPECS
+
+Normalizer = Callable[[pa.Table, pa.Table], pa.Table]
+
+
+def normalize_sql_result(actual: pa.Table, expected: pa.Table) -> pa.Table:
+    """Align SQL engine output types and generated aggregate names with the golden file.
+
+    DuckDB returns HUGEINT sums as decimal(38, 0) where the golden Parquet stores
+    DOUBLE, DataFusion returns Utf8View strings, and DataFusion names unaliased
+    aggregates with table qualifiers. Applied after timing, before comparison.
+    """
+    cols = []
+    names = []
+    for i in range(actual.num_columns):
+        col = actual.column(i)
+        exp_field = expected.schema.field(i)
+        if pa.types.is_string_view(col.type):
+            col = col.cast(pa.string())
+        elif (pa.types.is_decimal(col.type) or pa.types.is_integer(col.type)) and pa.types.is_floating(
+            exp_field.type
+        ):
+            col = col.cast(exp_field.type)
+        cols.append(col)
+        name = actual.schema.field(i).name
+        if name != exp_field.name and "(" in name and "(" in exp_field.name:
+            name = exp_field.name
+        names.append(name)
+    return pa.table(cols, names=names)
+
+
+def load_manifest(data_dir: Path) -> dict:
+    return json.loads((data_dir / "manifest.json").read_text())
+
+
+def cpu_model() -> str:
+    try:
+        for line in Path("/proc/cpuinfo").read_text().splitlines():
+            if line.startswith("model name"):
+                return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return platform.processor() or platform.machine()
+
+
+def visible_cpus() -> int:
+    if hasattr(os, "sched_getaffinity"):
+        return len(os.sched_getaffinity(0))
+    return os.cpu_count() or 0
+
+
+def host_info() -> dict:
+    return {
+        "platform": platform.platform(),
+        "machine": platform.machine(),
+        "cpu_model": cpu_model(),
+        "visible_cpus": visible_cpus(),
+        "python": platform.python_version(),
+    }
+
+
+def time_queries(
+    data_dir: Path,
+    execute: Callable[[int], pa.Table],
+    *,
+    runs: int,
+    queries: list[int] | None = None,
+    normalize: Normalizer | None = None,
+    rel_tol: float = 1e-5,
+    abs_tol: float = 1e-5,
+) -> list[dict]:
+    """Verify then time each query; raise on the first wrong answer."""
+    if runs < 1:
+        raise ValueError("runs must be at least 1")
+    records: list[dict] = []
+    for qid in queries or sorted(TPCH_SPECS):
+        qname = f"Q{qid:02d}"
+        warm = execute(qid)
+        golden = pq.read_table(data_dir / "golden" / f"q{qid:02d}.parquet")
+        actual = normalize(warm, golden) if normalize else warm
+        cmp = compare_tables(actual, golden, TPCH_SPECS[qid], rel_tol=rel_tol, abs_tol=abs_tol)
+        if not cmp.ok:
+            raise RuntimeError(f"{qname} mismatch against golden output: {cmp.error}")
+
+        samples_ms: list[float] = []
+        for _ in range(runs):
+            t0 = time.perf_counter()
+            execute(qid)
+            samples_ms.append((time.perf_counter() - t0) * 1000.0)
+        med = round(statistics.median(samples_ms), 3)
+        records.append(
+            {
+                "query": qname,
+                "status": "pass",
+                "rows": warm.num_rows,
+                "median_ms": med,
+                "min_ms": round(min(samples_ms), 3),
+                "samples_ms": [round(s, 3) for s in samples_ms],
+            }
+        )
+        print(f"{qname}: median={med:9.1f} ms  rows={warm.num_rows}", flush=True)
+    return records
+
+
+def build_report(
+    *,
+    engine: str,
+    version: str,
+    data_dir: Path,
+    threads: int,
+    runs: int,
+    records: list[dict],
+    settings: dict | None = None,
+) -> dict:
+    manifest = load_manifest(data_dir)
+    return {
+        "engine": engine,
+        "version": version,
+        "scale": manifest["scale"],
+        "threads": threads,
+        "runs": runs,
+        "settings": settings or {},
+        "host": host_info(),
+        "total_median_ms": round(sum(r["median_ms"] for r in records), 3),
+        "summary": {"passed": len(records), "failed": 0, "total": len(records)},
+        "queries": records,
+    }
+
+
+def write_report(report: dict, out: Path | None) -> None:
+    print(
+        f"{report['engine']} {report['version']} SF={report['scale']} "
+        f"{report['threads']}t: {report['summary']['passed']}/{report['summary']['total']} "
+        f"passed, total={report['total_median_ms'] / 1000:.2f} s",
+        flush=True,
+    )
+    if out:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out.with_suffix(out.suffix + ".tmp")
+        tmp.write_text(json.dumps(report, indent=2) + "\n")
+        tmp.replace(out)
+
+
+def parse_queries(text: str | None) -> list[int] | None:
+    if not text:
+        return None
+    return [int(q) for q in text.split(",") if q.strip()]
