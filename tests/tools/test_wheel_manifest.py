@@ -132,12 +132,14 @@ def test_wheel_checks_reject_unexpected_skips(manifest_tool, tmp_path, macos, or
 
 
 @pytest.fixture
-def candidates(tmp_path):
+def candidates(tmp_path, request):
     source = tmp_path / "quixote_engine-0.1.0a1.tar.gz"
     project = b'[project]\nname="quixote-engine"\nversion="0.1.0a1"\nrequires-python=">=3.11"\n'
     with tarfile.open(source, "w:gz") as archive:
         files = {"pyproject.toml": project, "LICENSE": b"fixture license",
                  "NOTICE": b"fixture notice",
+                 "docs/release-bundle.md": b"Install instructions from this source archive",
+                 "docs/releases/0.1.0a1.md": b"Release notes from this source archive",
                  "examples/getting_started.py": b"print('quickstart')\n",
                  "examples/parquet_roundtrip.py": b"print('roundtrip')\n",
                  "examples/cpp/main.cc": b"int main() {}\n",
@@ -159,7 +161,10 @@ def candidates(tmp_path):
                 archive.writestr("quixote/__init__.pyi", "class Query: ...")
                 archive.writestr("quixote/py.typed", "")
                 for name in ["arrow-NOTICE.txt", "nanoarrow-LICENSE.txt", "nanoarrow-NOTICE.txt",
-                             "nanobind.txt", "thrift-LICENSE.txt", "thrift-NOTICE.txt", "zstd-LICENSE.txt"]:
+                             "nanobind.txt", "thrift-LICENSE.txt", "thrift-NOTICE.txt", "zstd-LICENSE.txt",
+                             "unicode-LICENSE.txt"]:
+                    if name == getattr(request, "param", None) and minor == 11 and platform.startswith("macosx"):
+                        continue
                     archive.writestr("quixote/licenses/" + name, "fixture license")
                 prefix = "quixote_engine-0.1.0a1.dist-info/"
                 archive.writestr(prefix + "METADATA", "Name: quixote-engine\nVersion: 0.1.0a1\nRequires-Python: >=3.11\n")
@@ -204,6 +209,13 @@ def test_manifest_connects_all_cells_to_source_and_tested_bytes(candidates, tmp_
     result = json.loads(output.read_text())
     assert len(result["cells"]) == 8
     assert result["source"]["sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize("candidates", ["unicode-LICENSE.txt"], indirect=True)
+def test_manifest_rejects_wheel_missing_unicode_license(candidates, manifest_tool, tmp_path):
+    source, wheels = candidates
+    with pytest.raises(ValueError, match="wheel is missing stubs/notices"):
+        manifest_tool.write_manifest(source, wheels, tmp_path / "manifest.json")
 
 
 @pytest.mark.parametrize("fault", ["missing", "extra", "hash", "source", "failure", "metadata", "tag",

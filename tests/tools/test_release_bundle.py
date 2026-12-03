@@ -88,6 +88,8 @@ def test_bundle_preserves_installed_payloads_and_records_all_bytes(artifacts, bu
     assert (output / "sdk/linux/lib/libquixote_core.a").read_bytes() == b"linux"
     assert (output / "sdk/macos/lib/libquixote_core.a").read_bytes() == b"macos"
     assert (output / "docs/index.html").read_bytes() == b"<h1>Quixote</h1>"
+    assert (output / "README.md").read_bytes() == b"Install instructions from this source archive"
+    assert (output / "RELEASE-NOTES.md").read_bytes() == b"Release notes from this source archive"
     assert (output / "examples/getting_started.py").read_bytes() == b"print('quickstart')\n"
     assert (output / "data/tpch_q6.parquet").read_bytes() == b"fixture parquet"
     receipt = json.loads((output / "qualification.json").read_text())

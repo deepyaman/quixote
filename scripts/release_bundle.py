@@ -63,6 +63,10 @@ def build_bundle(artifacts, output, *, revision, run_url):
         require((guide / "index.html").is_file(), "missing user guide")
         shutil.copytree(guide, staged / "docs")
         shutil.copy2(source, staged / source.name)
+        documents = {
+            Path("docs/release-bundle.md"): "README.md",
+            Path("docs/releases") / f"{manifest['version']}.md": "RELEASE-NOTES.md",
+        }
         with tarfile.open(source) as tar:
             for member in tar:
                 parts = Path(member.name).parts[1:]
@@ -73,6 +77,8 @@ def build_bundle(artifacts, output, *, revision, run_url):
                     target = staged / relative
                 elif relative == Path("tests/fixtures/tpch_q6.parquet"):
                     target = staged / "data/tpch_q6.parquet"
+                elif relative in documents:
+                    target = staged / documents[relative]
                 else:
                     continue
                 require(".." not in relative.parts, "invalid source archive path")
@@ -80,8 +86,8 @@ def build_bundle(artifacts, output, *, revision, run_url):
                 target.write_bytes(tar.extractfile(member).read())
         require((staged / "data/tpch_q6.parquet").is_file() and
                 (staged / "examples/getting_started.py").is_file(), "missing runnable examples")
-        shutil.copy2(ROOT / "docs/release-bundle.md", staged / "README.md")
-        shutil.copy2(ROOT / "docs/releases/0.1.0a1.md", staged / "RELEASE-NOTES.md")
+        require(all((staged / name).is_file() for name in documents.values()),
+                "missing release documents in source archive")
         receipt = dict(version=manifest["version"], source=manifest["source"],
                        revision=revision, run_url=run_url,
                        packager_sha256=digest(__file__))

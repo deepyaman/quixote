@@ -1,7 +1,7 @@
 # Installation
 
-Install `quixote-engine` and import it as `quixote`. The engine has no PyPI
-release yet. Use an isolated environment because the unrelated `quixote`
+Install `quixote-engine` and import it as `quixote`. For this alpha, use a candidate wheel or build the source archive.
+Use an isolated environment because the unrelated `quixote`
 distribution uses the same import name.
 
 ## Python wheel
@@ -12,12 +12,12 @@ Apple Silicon (macOS 15 or later). Each candidate bundle identifies the source
 revision it contains. To use features added since that revision, build from
 the current source.
 
-Replace the wheel path below with the actual filename. The engine wheel needs
+Put the one matching wheel in the current directory. The engine wheel needs
 no compiler. PyArrow supplies the Arrow data for the Python examples.
 
 ```sh
 uv venv .venv --python 3.14
-uv pip install --python .venv/bin/python /path/to/quixote-candidate.whl pyarrow==26.0.0
+uv pip install --python .venv/bin/python ./quixote_engine-*.whl pyarrow==26.0.0
 uv run --no-project --python .venv/bin/python python -I -c 'import quixote; print(quixote.__version__)'
 ```
 
@@ -52,8 +52,7 @@ cmake --install build/sdk --prefix "$PWD/prefix" --component Development
 ```
 
 Pass the installed prefix to CMake as `CMAKE_PREFIX_PATH` when building the C++ quickstart. The core and Arrow C
-interchange targets work without libarrow or Python. The Parquet target includes
-its private Zstd and Thrift dependencies.
+interchange targets work without libarrow or Python. The Parquet target includes its codec and metadata libraries.
 
 ## Optional native components
 

@@ -11,7 +11,10 @@ Python or C++, then collect the result, stream its batches or write a Parquet fi
 
 ## Current scope
 
-The query engine supports nullable signed and unsigned 8-, 16-, 32- and 64-bit integers, Float32, Float64, Boolean, Date32, Date64, Timestamp, Decimal128, Utf8, LargeUtf8, Binary and LargeBinary columns.
+The engine accepts 19 nullable scalar types, including integers, floats,
+decimals, strings, bytes, dates and timestamps. Struct, List, LargeList and Map
+can hold scalars or other nested types. See the [type table](semantics.md#values-and-reductions)
+for the full list.
 
 - Filter rows, select columns and compute expressions.
 - Compute sum, count, average, minimum and maximum across all rows or by group.
@@ -20,13 +23,15 @@ The query engine supports nullable signed and unsigned 8-, 16-, 32- and 64-bit i
   filter on fields from both sides determines which candidate pairs match.
 - Sort rows by one or more keys and limit the result. Sorting preserves the
   input order of rows with equal keys.
+- Apply window functions or combine results with union, intersection and difference.
+- Use a spill directory for large sorts, grouped aggregates, intersections and differences.
+- Inspect time and memory by operator and export traces. See [profiling](profiling.md).
 
 The standalone [Parquet reader and writer](parquet.md#supported-files) support
-plain, dictionary and delta encodings. Scans can skip row groups, filter
+flat and nested columns. Scans can skip row groups and indexed pages, filter
 dictionary IDs and use runtime filters from joins.
 
-Use the expression API to write queries over flat columns. The Python distribution, `quixote-engine`,
-has no PyPI release yet. See [behavior and limits](semantics.md) for type,
+Use the Python or C++ expression API to build a query. Quixote has no SQL parser. See [behavior and limits](semantics.md) for type,
 ordering and memory rules. The source checkout includes Python query plans for
 TPC-H Q1 through Q22 in `benchmarks/tpch/`.
 

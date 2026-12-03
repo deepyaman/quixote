@@ -5,12 +5,34 @@ build-backend = "scikit_build_core.build"
 [project]
 name = "quixote-engine"
 version = "0.1.0a1"
-description = "An embeddable Arrow-compatible query engine"
+description = "Query Arrow data and Parquet files from Python or C++"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 dependencies = []
+authors = [{name = "Quixote contributors"}]
+keywords = ["arrow", "parquet", "query engine", "columnar", "analytics"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: C++",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Topic :: Database",
+  "Topic :: Scientific/Engineering :: Information Analysis",
+]
+
+[project.urls]
+Homepage = "https://github.com/wesm/quixote"
+Repository = "https://github.com/wesm/quixote.git"
+Documentation = "https://github.com/wesm/quixote/blob/main/docs/user/index.md"
+Issues = "https://github.com/wesm/quixote/issues"
 
 [dependency-groups]
 dev = [
