@@ -1,8 +1,3 @@
----
-hide:
-  - toc
----
-
 # Quixote
 
 <div class="qx-hero" markdown>
