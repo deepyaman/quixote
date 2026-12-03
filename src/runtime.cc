@@ -73,7 +73,21 @@ struct RuntimeState : MemoryObserver {
     query.cpu_queue_ = QueryState::CpuQueue::None;
   }
 
+  // Publish a single snapshot for readers. XOR recovers the sole query when
+  // the number of runnable queries drops from two to one.
+  void PublishRunnable(QueryState& query) noexcept {
+    const bool has_work = (query.phase_ == QueryState::Phase::Active && query.cpu_ready_) ||
+                          query.cpu_queued_;
+    if (has_work == query.has_runnable_cpu_) return;
+    query.has_runnable_cpu_ = has_work;
+    if (has_work) ++runnable_count;
+    else --runnable_count;
+    runnable_xor ^= reinterpret_cast<uintptr_t>(&query);
+    runnable.store(runnable_count > 1 ? 1 : runnable_xor, std::memory_order_release);
+  }
+
   void RefreshCpu(QueryState& query) noexcept {
+    PublishRunnable(query);
     auto desired = QueryState::CpuQueue::None;
     if (query.phase_ == QueryState::Phase::Active && query.cpu_ready_)
       desired = query.cpu_running_ ? QueryState::CpuQueue::Assigned : QueryState::CpuQueue::Unassigned;
@@ -114,6 +128,7 @@ struct RuntimeState : MemoryObserver {
     query.terminal_.store(true, std::memory_order_relaxed);
     RemoveCpu(query);
     RemoveIo(query);
+    PublishRunnable(query);
   }
 
   void FailLocked(QueryState& query, std::exception_ptr error) noexcept {
@@ -159,6 +174,14 @@ struct RuntimeState : MemoryObserver {
           auto& context = query->contexts_->emplace_back(query->prepared_);
           if (query->serial_start_ && i) context.phase = ExecutionContext::Phase::Waiting;
         }
+        if (query->context_count_ > 64) {
+          const auto words = (query->context_count_ - 1) / 64;
+          query->extra_io_words_ = std::make_unique<std::atomic<uint64_t>[]>(words);
+          query->metadata_.Resize(sizeof(QueryState) + words * sizeof(query->first_io_word_));
+          query->extra_io_ready_.store(true, std::memory_order_release);
+        }
+        if (query->serial_start_ && query->context_count_ > 1)
+          query->wake_state_.fetch_or(1);
         query->phase_ = QueryState::Phase::Active;
         query->cpu_ready_ = query->serial_start_ ? 1 : query->context_count_;
         RefreshCpu(*query);
@@ -175,6 +198,7 @@ struct RuntimeState : MemoryObserver {
     std::shared_ptr<QueryState> query;
     std::size_t context;
     bool cpu_task;
+    uint64_t wake_generation;
     InvokeResult result = InvokeResult::Cancelled;
     std::exception_ptr error;
     uint64_t cpu_start = query->profiler ? QueryProfiler::ThreadCpu() : 0;
@@ -182,7 +206,7 @@ struct RuntimeState : MemoryObserver {
       if (query->profiler) {
         query->profiler->task_cpu.fetch_add(QueryProfiler::ThreadCpu() - cpu_start, std::memory_order_relaxed);
       }
-      query->runtime_->Complete(query, context, cpu_task, result, error);
+      query->runtime_->Complete(query, context, cpu_task, wake_generation, result, error);
     }
   };
 
@@ -197,9 +221,8 @@ struct RuntimeState : MemoryObserver {
       --query->cpu_ready_;
       ++query->cpu_running_;
       ++query->cpu_queued_;
-      ++cpu_queued;
       context.phase = ExecutionContext::Phase::Running;
-      context.wake_pending = false;
+      context.io_wake = false;
       RefreshCpu(*query);
     } else {
       --query->io_ready_;
@@ -209,9 +232,10 @@ struct RuntimeState : MemoryObserver {
     try {
       QUIXOTE_TRACE(const auto trace_task = task_trace::NextID();
         task_trace::Record(task_trace::Kind::task_submit, query.get(), trace_task, (index << 1) | cpu_task);)
-      std::function<void()> task = [query, index, cpu_task QUIXOTE_TRACE_CAPTURE(trace_task)] {
+      const auto generation = query->wake_state_.load(std::memory_order_relaxed) >> 1;
+      std::function<void()> task = [query, index, cpu_task, generation QUIXOTE_TRACE_CAPTURE(trace_task)] {
         QUIXOTE_TRACE(task_trace::RuntimeScope trace_scope(query.get(), trace_task, (index << 1) | cpu_task);)
-        Completion completion{query, index, cpu_task};
+        Completion completion{query, index, cpu_task, generation};
         try {
           std::function<void()> io_body;
           {
@@ -219,14 +243,24 @@ struct RuntimeState : MemoryObserver {
             QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::entry_locked);)
             if (cpu_task) {
               --query->cpu_queued_;
-              --query->runtime_->cpu_queued;
+              query->runtime_->PublishRunnable(*query);
             }
             if (query->phase_ != QueryState::Phase::Active) return;
             if (!cpu_task) io_body = std::move((*query->contexts_)[index].io);
           }
           QUIXOTE_TRACE(task_trace::InvokeScope trace_invoke;)
-          if (cpu_task) completion.result = (*query->contexts_)[index].invoke(*query, index);
-          else {
+          if (cpu_task) {
+            auto& context = (*query->contexts_)[index];
+            const bool dedicated = query->runtime_->cpu->OwnsWorkers();
+            for (;;) {
+              completion.result = context.invoke(*query, index);
+              if (completion.result != InvokeResult::Ready || !dedicated || query->IsTerminal() ||
+                  query->runtime_->runnable.load(std::memory_order_acquire) ||
+                  query->HasOutstandingIO(index) ||
+                  std::atomic_ref(context.io_wake).load(std::memory_order_acquire)) break;
+              completion.wake_generation = query->wake_state_.load() >> 1;
+            }
+          } else {
             ProfileScope io((*query->contexts_)[index].io_profile);
             io_body();
           }
@@ -256,7 +290,6 @@ struct RuntimeState : MemoryObserver {
           --cpu_inflight;
           --query->cpu_running_;
           --query->cpu_queued_;
-          --cpu_queued;
           FailLocked(*query, error);
           // Even a discarded later exception can release foreign state.
           lock.unlock();
@@ -278,37 +311,32 @@ struct RuntimeState : MemoryObserver {
       if (cpu_task) {
         --query->cpu_running_;
         --query->cpu_queued_;
-        --cpu_queued;
       }
       else {
         const bool before = CpuReady(context);
         context.io_running = false;
+        query->IoWord(index).fetch_and(~(uint64_t{1} << (index % 64)), std::memory_order_release);
         UpdateReadyCount(*query, before, CpuReady(context));
       }
       FailLocked(*query, std::current_exception());
     }
   }
 
-  static void WakeContext(ExecutionContext& context) noexcept {
-    if (context.phase == ExecutionContext::Phase::Running) context.wake_pending = true;
-    else if (context.phase == ExecutionContext::Phase::Waiting) context.phase = ExecutionContext::Phase::Ready;
-  }
-
   void WakeLocked(QueryState& query) noexcept {
     if (query.phase_ != QueryState::Phase::Active || !query.contexts_) return;
     for (auto& context : *query.contexts_) {
-      const bool before = CpuReady(context);
-      QUIXOTE_TRACE(const bool was_waiting = context.phase == ExecutionContext::Phase::Waiting;)
-      WakeContext(context);
-      UpdateReadyCount(query, before, CpuReady(context));
-      QUIXOTE_TRACE(if (was_waiting && context.phase == ExecutionContext::Phase::Ready && !context.io_pending && !context.io_running)
+      if (context.phase != ExecutionContext::Phase::Waiting) continue;
+      context.phase = ExecutionContext::Phase::Ready;
+      UpdateReadyCount(query, false, CpuReady(context));
+      QUIXOTE_TRACE(if (CpuReady(context))
         task_trace::Record(task_trace::Kind::context_ready, &query, 0, ((&context - query.contexts_->data()) << 1) | 1);)
     }
+    query.wake_state_.fetch_and(~uint64_t{1});
     RefreshCpu(query);
   }
 
   void Complete(const std::shared_ptr<QueryState>& query, std::size_t index, bool cpu_task,
-                InvokeResult result, std::exception_ptr error) noexcept {
+                uint64_t wake_generation, InvokeResult result, std::exception_ptr error) noexcept {
     QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::complete_begin);)
     {
       std::lock_guard lock(mutex);
@@ -325,7 +353,11 @@ struct RuntimeState : MemoryObserver {
             case InvokeResult::Ready: context.phase = ExecutionContext::Phase::Ready; break;
             case InvokeResult::Waiting:
             case InvokeResult::OutputBlocked:
-              context.phase = context.wake_pending ? ExecutionContext::Phase::Ready : ExecutionContext::Phase::Waiting;
+              // Register before comparing generations. A racing broadcast either
+              // observes the parked bit or is already visible in this snapshot.
+              if (context.io_wake || (query->wake_state_.fetch_or(1) >> 1) != wake_generation)
+                context.phase = ExecutionContext::Phase::Ready;
+              else context.phase = ExecutionContext::Phase::Waiting;
               break;
             case InvokeResult::Finished:
               context.phase = ExecutionContext::Phase::Finished;
@@ -335,7 +367,15 @@ struct RuntimeState : MemoryObserver {
             case InvokeResult::Cancelled: CancelLocked(*query); break;
           }
         }
-      } else if (query->phase_ == QueryState::Phase::Active) WakeContext(context);
+      } else {
+        if (query->phase_ == QueryState::Phase::Active) {
+          if (context.phase == ExecutionContext::Phase::Running)
+            std::atomic_ref(context.io_wake).store(true, std::memory_order_release);
+          else if (context.phase == ExecutionContext::Phase::Waiting)
+            context.phase = ExecutionContext::Phase::Ready;
+        }
+        query->IoWord(index).fetch_and(~(uint64_t{1} << (index % 64)), std::memory_order_release);
+      }
       UpdateReadyCount(*query, before, CpuReady(context));
       RefreshCpu(*query);
       RefreshIo(*query);
@@ -495,11 +535,14 @@ struct RuntimeState : MemoryObserver {
   std::shared_ptr<MemoryLedger> ledger;
   std::unique_ptr<Executor> cpu, io;
   MetadataCharge metadata;
-  mutable std::mutex mutex;
+  alignas(64) std::atomic<uintptr_t> runnable{0};
+  alignas(64) mutable std::mutex mutex;
+  std::size_t runnable_count = 0;
+  uintptr_t runnable_xor = 0;
   std::condition_variable changed;
   std::list<std::shared_ptr<QueryState>> queries;
   ReadyQueue cpu_unassigned, cpu_assigned, io_ready;
-  std::size_t cpu_inflight = 0, cpu_queued = 0, io_inflight = 0;
+  std::size_t cpu_inflight = 0, io_inflight = 0;
   std::size_t stopping_queries = 0;
   bool closed = false, external_cpu_submitting = false;
 };
@@ -536,17 +579,21 @@ void QueryState::RestrictWorkingMemory(uint64_t additional_bytes) {
 }
 
 bool QueryState::ShouldYield() const {
-  std::lock_guard lock(runtime_->mutex);
-  const auto other = [this](const RuntimeState::ReadyQueue& queue) {
-    return queue.first && (queue.first != this || queue.first->cpu_link_.next);
-  };
-  return other(runtime_->cpu_unassigned) || other(runtime_->cpu_assigned) ||
-         runtime_->cpu_queued > cpu_queued_;
+  const auto owner = runtime_->runnable.load(std::memory_order_acquire);
+  return owner && owner != reinterpret_cast<uintptr_t>(this);
 }
 
 void QueryState::Wake() noexcept {
+  auto state = wake_state_.load();
+  while (!(state & 1)) {
+    if (!wake_state_.compare_exchange_weak(state, state + 2)) continue;
+    // A wake can also expose executor capacity for an already-ready context.
+    if (runtime_->runnable.load(std::memory_order_acquire)) runtime_->Pump();
+    return;
+  }
   {
     std::lock_guard lock(runtime_->mutex);
+    wake_state_.fetch_add(2);
     runtime_->WakeLocked(*this);
   }
   runtime_->Pump();
@@ -564,6 +611,7 @@ void QueryState::StartIO(std::size_t index, std::function<void()> body) {
     if (profiler) context.io_profile = ProfileScope::Current();
     context.io = std::move(body);
     context.io_pending = true;
+    IoWord(index).fetch_or(uint64_t{1} << (index % 64), std::memory_order_release);
     ++io_ready_;
     runtime_->RefreshIo(*this);
     QUIXOTE_TRACE(task_trace::Record(task_trace::Kind::context_ready, this, 0, index << 1);)
@@ -571,10 +619,14 @@ void QueryState::StartIO(std::size_t index, std::function<void()> body) {
   runtime_->Pump();
 }
 
+std::atomic<uint64_t>& QueryState::IoWord(std::size_t index) noexcept {
+  return index < 64 ? first_io_word_ : extra_io_words_[index / 64 - 1];
+}
+
 bool QueryState::HasOutstandingIO(std::size_t index) const {
-  std::lock_guard lock(runtime_->mutex);
-  const auto& context = (*contexts_)[index];
-  return context.io_pending || context.io_running;
+  if (index >= context_count_ || (index >= 64 && !extra_io_ready_.load(std::memory_order_acquire))) return false;
+  const auto& word = index < 64 ? first_io_word_ : extra_io_words_[index / 64 - 1];
+  return word.load(std::memory_order_acquire) & (uint64_t{1} << (index % 64));
 }
 
 void QueryState::Cancel() noexcept {

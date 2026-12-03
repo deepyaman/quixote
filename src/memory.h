@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include <atomic>
 #include <cstddef>
 #include <memory>
 #include <memory_resource>
@@ -32,6 +33,8 @@ struct MemoryLedger {
   void NotifyRelease() noexcept;
   mutable std::mutex mutex;
   MemoryStats counters;
+  alignas(64) std::atomic<uint64_t> working_live{0}, peak_working{0};
+  alignas(64) std::atomic<uint64_t> metadata_logical{0};
   std::weak_ptr<MemoryObserver> observer;
 };
 
@@ -50,13 +53,16 @@ class MetadataCharge {
 class QueryProfiler;
 struct BudgetState {
   virtual ~BudgetState() = default;
-  virtual void ReserveLocked(uint64_t bytes);
+  virtual bool Reserve(uint64_t bytes, bool optional = false);
+  bool Claim(uint64_t bytes, bool optional, uint64_t& usage);
+  void ReleaseWorking(uint64_t bytes) noexcept;
   BudgetState(std::shared_ptr<MemoryLedger> ledger, uint64_t limit, uint64_t reservation);
   std::shared_ptr<MemoryLedger> ledger;
   const uint64_t limit;
-  uint64_t used = 0;
+  // Grant changes and allocations compete for the same remaining bytes.
+  alignas(64) std::atomic<uint64_t> remaining, used{0};
   uint64_t reservation;
-  bool active = true;
+  std::atomic<bool> active{true};
   MetadataCharge metadata;
 };
 
@@ -105,6 +111,7 @@ class BudgetResource : public std::pmr::memory_resource {
   std::shared_ptr<BudgetState> state_;
   std::shared_ptr<std::pmr::memory_resource> upstream_;
   MetadataCharge metadata_;
+  std::mutex mutex_;
   uint64_t live_bytes_ = 0;
   std::size_t allocating_ = 0;
   bool exported_ = false;

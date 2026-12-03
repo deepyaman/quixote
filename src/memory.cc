@@ -19,6 +19,20 @@ uint64_t Add(uint64_t a, uint64_t b) {
   return a + b;
 }
 
+uint64_t Add(std::atomic<uint64_t>& counter, uint64_t bytes) {
+  auto old = counter.load(std::memory_order_relaxed);
+  uint64_t next;
+  do { next = Add(old, bytes); }
+  while (!counter.compare_exchange_weak(old, next, std::memory_order_relaxed));
+  return next;
+}
+
+template <class Atomic>
+void RecordPeak(Atomic& counter, uint64_t value) {
+  auto peak = counter.load(std::memory_order_relaxed);
+  while (peak < value && !counter.compare_exchange_weak(peak, value, std::memory_order_relaxed)) {}
+}
+
 void CheckAlignment(std::size_t alignment) {
   if (alignment == 0 || (alignment & (alignment - 1)) != 0) {
     throw EngineError(ErrorCode::Invalid, "alignment must be a positive power of two");
@@ -34,16 +48,14 @@ void ReleaseLocked(BudgetState& state, uint64_t bytes, bool exported) noexcept {
   if (exported) {
     state.ledger->counters.held_bytes -= bytes;
   } else {
-    state.used -= bytes;
-    state.ledger->counters.working_live_bytes -= bytes;
+    state.ReleaseWorking(bytes);
   }
 }
 
 void ExportLocked(BudgetState& state, uint64_t bytes) {
   auto& counters = state.ledger->counters;
   auto held = Add(counters.held_bytes, bytes);
-  state.used -= bytes;
-  counters.working_live_bytes -= bytes;
+  state.ReleaseWorking(bytes);
   counters.held_bytes = held;
   counters.peak_held_bytes = std::max(counters.peak_held_bytes, held);
 }
@@ -52,7 +64,11 @@ void ExportLocked(BudgetState& state, uint64_t bytes) {
 
 MemoryStats MemoryLedger::stats() const {
   std::lock_guard lock(mutex);
-  return counters;
+  auto result = counters;
+  result.working_live_bytes = working_live.load(std::memory_order_relaxed);
+  result.peak_working_bytes = std::max(result.working_live_bytes, peak_working.load(std::memory_order_relaxed));
+  result.metadata_logical_bytes = metadata_logical.load(std::memory_order_relaxed);
+  return result;
 }
 
 void MemoryLedger::ReserveSpill(uint64_t bytes) {
@@ -90,19 +106,17 @@ void MemoryLedger::NotifyRelease() noexcept {
 MetadataCharge::MetadataCharge(std::shared_ptr<MemoryLedger> ledger, uint64_t bytes)
     : ledger_(std::move(ledger)), bytes_(bytes) {
   if (!ledger_) throw EngineError(ErrorCode::Invalid, "missing memory ledger");
-  std::lock_guard lock(ledger_->mutex);
-  ledger_->counters.metadata_logical_bytes = Add(ledger_->counters.metadata_logical_bytes, bytes_);
+  Add(ledger_->metadata_logical, bytes_);
 }
 
 MetadataCharge::~MetadataCharge() {
-  std::lock_guard lock(ledger_->mutex);
-  ledger_->counters.metadata_logical_bytes -= bytes_;
+  ledger_->metadata_logical.fetch_sub(bytes_, std::memory_order_relaxed);
 }
 
 void MetadataCharge::Resize(uint64_t bytes) {
   std::lock_guard lock(ledger_->mutex);
-  auto& total = ledger_->counters.metadata_logical_bytes;
-  total = Add(total - bytes_, bytes);
+  if (bytes > bytes_) Add(ledger_->metadata_logical, bytes - bytes_);
+  else ledger_->metadata_logical.fetch_sub(bytes_ - bytes, std::memory_order_relaxed);
   bytes_ = bytes;
 }
 
@@ -134,9 +148,7 @@ ProfileLease& ProfileLease::operator=(ProfileLease&& other) noexcept {
 }
 
 bool ProfileLease::Reserve(uint64_t bytes) {
-  std::lock_guard lock(ledger_->mutex);
-  if (bytes > working_->reservation - working_->used) return false;
-  working_->ReserveLocked(bytes);
+  if (!working_->Reserve(bytes, true)) return false;
   bytes_ += bytes;
   return true;
 }
@@ -149,7 +161,7 @@ void ProfileLease::ReleaseWorking(uint64_t bytes) {
 
 uint64_t ProfileLease::Available() const {
   std::lock_guard lock(ledger_->mutex);
-  return working_->reservation - working_->used;
+  return working_->remaining.load(std::memory_order_relaxed);
 }
 
 void ProfileLease::Export(uint64_t retained) {
@@ -170,41 +182,71 @@ void ProfileLease::Export(uint64_t retained) {
   working_.reset();
 }
 
-// All accounting helpers run under the ledger lock. Foreign allocators never do.
-void BudgetState::ReserveLocked(uint64_t bytes) {
-  if (!active) throw EngineError(ErrorCode::Invalid, "query budget is closed");
-  if (bytes > limit - used) {
-    throw EngineError(ErrorCode::ResourceLimit, "query working memory limit exceeded");
+void BudgetState::ReleaseWorking(uint64_t bytes) noexcept {
+  ledger->working_live.fetch_sub(bytes, std::memory_order_relaxed);
+  used.fetch_sub(bytes, std::memory_order_relaxed);
+  remaining.fetch_add(bytes, std::memory_order_release);
+}
+
+bool BudgetState::Claim(uint64_t bytes, bool optional, uint64_t& usage) {
+  auto free = remaining.load(std::memory_order_relaxed);
+  for (;;) {
+    if (!active.load(std::memory_order_acquire))
+      throw EngineError(ErrorCode::Invalid, "query budget is closed");
+    if (bytes > free) {
+      if (optional) return false;
+      // Synchronize with grant changes before distinguishing the public limit
+      // from an underestimated prepared bound. Another release may allow a retry.
+      std::lock_guard lock(ledger->mutex);
+      free = remaining.load(std::memory_order_relaxed);
+      if (bytes <= free) continue;
+      if (bytes - free > limit - reservation)
+        throw EngineError(ErrorCode::ResourceLimit, "query working memory limit exceeded");
+      throw EngineError(ErrorCode::Internal, "prepared plan exceeded its working memory bound");
+    }
+    if (remaining.compare_exchange_weak(free, free - bytes, std::memory_order_acq_rel)) break;
   }
-  if (bytes > reservation - used) {
-    throw EngineError(ErrorCode::Internal, "prepared plan exceeded its working memory bound");
+  try {
+    if (!active.load(std::memory_order_acquire))
+      throw EngineError(ErrorCode::Invalid, "query budget is closed");
+    const auto live = Add(ledger->working_live, bytes);
+    RecordPeak(ledger->peak_working, live);
+  } catch (...) {
+    remaining.fetch_add(bytes, std::memory_order_release);
+    throw;
   }
-  auto& counters = ledger->counters;
-  auto total = Add(counters.working_live_bytes, bytes);
-  used += bytes;
-  counters.working_live_bytes = total;
-  counters.peak_working_bytes = std::max(counters.peak_working_bytes, total);
+  usage = used.fetch_add(bytes, std::memory_order_relaxed) + bytes;
+  return true;
+}
+
+bool BudgetState::Reserve(uint64_t bytes, bool optional) {
+  uint64_t usage;
+  return Claim(bytes, optional, usage);
 }
 
 namespace {
-// Select the accounting implementation once, at admission. The ordinary
-// allocation path contains no profiler lookup, clock read or atomic update.
 struct ProfiledBudgetState final : BudgetState {
   ProfiledBudgetState(std::shared_ptr<MemoryLedger> ledger, uint64_t limit, uint64_t grant, QueryProfiler& profile)
-      : BudgetState(std::move(ledger), limit, grant), profile(profile) {}
-  void ReserveLocked(uint64_t bytes) override {
-    BudgetState::ReserveLocked(bytes);
-    if (used > profile.peak_working) profile.peak_working = used;
-    if (auto* op = ProfileScope::Current(); op && &op->owner == &profile &&
-        used > op->op.peak_working_bytes)
-      op->op.peak_working_bytes = used;
+      : BudgetState(std::move(ledger), limit, grant), profile(profile) {
+    metadata.Resize(sizeof(ProfiledBudgetState));
+  }
+  bool Reserve(uint64_t bytes, bool optional) override {
+    uint64_t usage;
+    if (!Claim(bytes, optional, usage)) return false;
+    auto peak = std::atomic_ref(profile.peak_working);
+    RecordPeak(peak, usage);
+    if (auto* op = ProfileScope::Current(); op && &op->owner == &profile) {
+      auto op_peak = std::atomic_ref(op->op.peak_working_bytes);
+      RecordPeak(op_peak, usage);
+    }
+    return true;
   }
   QueryProfiler& profile;
 };
 }  // namespace
 
 BudgetState::BudgetState(std::shared_ptr<MemoryLedger> ledger, uint64_t limit, uint64_t reservation)
-    : ledger(std::move(ledger)), limit(limit), reservation(reservation),
+    : ledger(std::move(ledger)), limit(limit), remaining(reservation), reservation(reservation),
       metadata(this->ledger, sizeof(BudgetState)) {}
 
 QueryBudget::QueryBudget(std::shared_ptr<MemoryLedger> ledger, uint64_t limit,
@@ -228,10 +270,12 @@ QueryBudget::~QueryBudget() { Close(); }
 bool QueryBudget::RestrictRemaining(uint64_t additional_bytes) {
   std::lock_guard lock(state_->ledger->mutex);
   if (!state_->active) return false;
-  const auto unused = state_->reservation - state_->used;
-  if (additional_bytes >= unused) return false;
+  auto unused = state_->remaining.load(std::memory_order_relaxed);
+  do {
+    if (additional_bytes >= unused) return false;
+  } while (!state_->remaining.compare_exchange_weak(unused, additional_bytes, std::memory_order_acq_rel));
   state_->ledger->counters.active_reserved_bytes -= unused - additional_bytes;
-  state_->reservation = state_->used + additional_bytes;
+  state_->reservation -= unused - additional_bytes;
   return true;
 }
 
@@ -266,20 +310,20 @@ BudgetResource::BudgetResource(const std::shared_ptr<QueryBudget>& budget,
 void* BudgetResource::do_allocate(std::size_t bytes, std::size_t alignment) {
   CheckAlignment(alignment);
   {
-    std::lock_guard lock(state_->ledger->mutex);
+    std::lock_guard lock(mutex_);
     if (exported_) throw EngineError(ErrorCode::Invalid, "cannot allocate through an exported resource");
-    state_->ReserveLocked(bytes);
+    state_->Reserve(bytes);
     live_bytes_ += bytes;
     ++allocating_;
   }
   try {
     void* ptr = upstream_->allocate(bytes, alignment);
-    std::lock_guard lock(state_->ledger->mutex);
+    std::lock_guard lock(mutex_);
     --allocating_;
     return ptr;
   } catch (...) {
-    std::lock_guard lock(state_->ledger->mutex);
-    ReleaseLocked(*state_, bytes, false);
+    std::lock_guard lock(mutex_);
+    state_->ReleaseWorking(bytes);
     live_bytes_ -= bytes;
     --allocating_;
     throw;
@@ -290,8 +334,11 @@ void BudgetResource::do_deallocate(void* ptr, std::size_t bytes, std::size_t ali
   upstream_->deallocate(ptr, bytes, alignment);
   bool notify;
   {
-    std::lock_guard lock(state_->ledger->mutex);
-    ReleaseLocked(*state_, bytes, exported_);
+    std::lock_guard lock(mutex_);
+    if (exported_) {
+      std::lock_guard ledger_lock(state_->ledger->mutex);
+      state_->ledger->counters.held_bytes -= bytes;
+    } else state_->ReleaseWorking(bytes);
     live_bytes_ -= bytes;
     notify = exported_;
   }
@@ -303,9 +350,10 @@ bool BudgetResource::do_is_equal(const std::pmr::memory_resource& other) const n
 }
 
 void BudgetResource::Export() {
-  std::lock_guard lock(state_->ledger->mutex);
+  std::lock_guard lock(mutex_);
   if (exported_) return;
   if (allocating_ != 0) throw EngineError(ErrorCode::Invalid, "resource allocation is in progress");
+  std::lock_guard ledger_lock(state_->ledger->mutex);
   ExportLocked(*state_, live_bytes_);
   exported_ = true;
 }
@@ -318,15 +366,11 @@ class Allocation {
         size(bytes), alignment_(alignment), metadata_(ledger_, sizeof(Allocation)) {
     CheckAlignment(alignment);
     if (!upstream_) throw EngineError(ErrorCode::Invalid, "missing upstream allocator");
-    {
-      std::lock_guard lock(ledger_->mutex);
-      state_->ReserveLocked(size);
-    }
+    state_->Reserve(size);
     try {
       if (size != 0) data = static_cast<std::byte*>(upstream_->allocate(size, alignment));
     } catch (...) {
-      std::lock_guard lock(ledger_->mutex);
-      ReleaseLocked(*state_, size, false);
+      state_->ReleaseWorking(size);
       throw;
     }
   }
@@ -344,9 +388,10 @@ class Allocation {
   }
   ~Allocation() {
     if (upstream_ && data) upstream_->deallocate(data, size, alignment_);
-    {
+    if (state_ && !exported_) state_->ReleaseWorking(size);
+    else {
       std::lock_guard lock(ledger_->mutex);
-      if (state_) ReleaseLocked(*state_, size, exported_);
+      if (exported_) ledger_->counters.held_bytes -= size;
       else ledger_->counters.imported_logical_bytes -= size;
     }
     if (exported_) ledger_->NotifyRelease();

@@ -15,6 +15,7 @@
 #include "quixote/error.h"
 #ifdef QUIXOTE_TEST_TBB
 #include <oneapi/tbb/global_control.h>
+#include <oneapi/tbb/task_arena.h>
 #endif
 
 using namespace quixote;
@@ -258,6 +259,65 @@ void HeldReleaseWakesAdmission() {
   CHECK(Failed(active, ErrorCode::Cancelled));
 }
 
+void IdleWorkerStealsOldestLocalTask() {
+  auto pool = MakeThreadPool(3);
+  std::latch occupied(3), produce(1), steal(1), submitted(1), release(1);
+  std::promise<int> first;
+  std::atomic<int> sequence{0};
+  auto child = [&](int id) {
+    if (sequence.fetch_add(1) == 0) first.set_value(id);
+  };
+  CHECK(pool->Submit([&] {
+    occupied.count_down();
+    produce.wait();
+    CHECK(pool->Submit([&] { child(1); }));
+    CHECK(pool->Submit([&] { child(2); }));
+    submitted.count_down();
+    release.wait();
+  }));
+  CHECK(pool->Submit([&] { occupied.count_down(); steal.wait(); }));
+  CHECK(pool->Submit([&] { occupied.count_down(); release.wait(); }));
+  occupied.wait();
+  produce.count_down();
+  submitted.wait();
+  steal.count_down();
+  auto result = first.get_future();
+  const bool stolen = result.wait_for(2s) == std::future_status::ready;
+  release.count_down();
+  pool->Drain();
+  CHECK(stolen && result.get() == 1 && sequence == 2);
+}
+
+void UncontendedReadyTurnsShareOneDispatch() {
+  static std::atomic<int> submissions;
+  class CountingExecutor final : public Executor {
+   public:
+    bool Submit(std::function<void()> task) override {
+      ++submissions;
+      return pool_->Submit(std::move(task));
+    }
+    std::size_t capacity() const noexcept override { return pool_->capacity(); }
+    std::size_t metadata_bytes() const noexcept override { return sizeof(*this) + pool_->metadata_bytes(); }
+    bool OwnsWorkers() const noexcept override { return pool_->OwnsWorkers(); }
+    bool IsWorker() const noexcept override { return pool_->IsWorker(); }
+    void Drain() override { pool_->Drain(); }
+    void Close() override { pool_->Close(); }
+   private:
+    std::unique_ptr<Executor> pool_ = MakeThreadPool(1);
+  };
+  auto runtime = RuntimeAccess::Make({1, 1, MiB}, [](std::size_t) -> std::unique_ptr<Executor> {
+    return std::make_unique<CountingExecutor>();
+  });
+  Session session(runtime, 4096);
+  int turns = 0;
+  auto query = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+    return ++turns == 100 ? InvokeResult::Finished : InvokeResult::Ready;
+  });
+  query->Wait();
+  CHECK(turns == 100);
+  CHECK(submissions == 1);
+}
+
 void WakeBeforeSuspensionAndRotation() {
   auto runtime = MakeTestRuntime({1, 1, MiB});
   Session session(runtime, 4096);
@@ -294,6 +354,27 @@ void WakeBeforeSuspensionAndRotation() {
   left->Wait();
   right->Wait();
   CHECK(order == (std::vector<int>{1, 2, 1, 2, 1, 2}));
+}
+
+void OutstandingIOAcrossWordBoundary() {
+  auto runtime = MakeTestRuntime({1, 1, MiB});
+  Session session(runtime, MiB);
+  ControlledCall io;
+  bool started = false;
+  auto query = RuntimeAccess::Start(session, [&](QueryState& state, std::size_t index) {
+    if (index == 64 && !started) {
+      started = true;
+      state.StartIO(index, [&] { io(); });
+      return InvokeResult::Waiting;
+    }
+    return InvokeResult::Finished;
+  }, {}, {}, 65);
+  io.entered.wait();
+  const bool pending = query->HasOutstandingIO(64);
+  const bool aliased = query->HasOutstandingIO(0);
+  io.release.count_down();
+  query->Wait();
+  CHECK(pending && !aliased && !query->HasOutstandingIO(64));
 }
 
 void BlockedIOAndFirstFailure() {
@@ -667,6 +748,27 @@ void AssignedQueryWithReadyContextCompetes() {
 }
 
 #ifdef QUIXOTE_TEST_TBB
+void ReadyQueryReturnsTheSharedTbbWorker() {
+  auto runtime = MakeTestRuntime({1, 1, MiB});
+  Session session(runtime, 4096);
+  std::atomic<bool> finish{false};
+  std::promise<void> ran;
+  auto foreign = ran.get_future();
+  bool first = true;
+  auto query = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+    if (first) {
+      first = false;
+      oneapi::tbb::this_task_arena::enqueue([&] { ran.set_value(); });
+    }
+    return finish.load() ? InvokeResult::Finished : InvokeResult::Ready;
+  });
+  const bool progressed = foreign.wait_for(2s) == std::future_status::ready;
+  finish = true;
+  query->Wait();
+  foreign.wait();
+  CHECK(progressed);
+}
+
 void ExternalWorkerLimitPreservesQueryFairness() {
   for (std::size_t parallelism : {1U, 2U}) {
     ControlledCall first_turn;
@@ -798,6 +900,7 @@ int main() {
   try {
     InitialGrantSafety();
 #ifdef QUIXOTE_TEST_TBB
+    ReadyQueryReturnsTheSharedTbbWorker();
     ExternalWorkerLimitPreservesQueryFairness();
     ReleasedWorkerLimitAllowsIndependentProgress();
     SubmittedOwnContextsAndCancellationDoNotStarve();
@@ -811,7 +914,10 @@ int main() {
     CancellationHookAllowsUnrelatedCompletion();
     HandoffRechecksQueuedAdmission();
     HeldReleaseWakesAdmission();
+    IdleWorkerStealsOldestLocalTask();
+    UncontendedReadyTurnsShareOneDispatch();
     WakeBeforeSuspensionAndRotation();
+    OutstandingIOAcrossWordBoundary();
     BlockedIOAndFirstFailure();
     PendingIOCancellationAndSessionClose();
     ContextFailureAndRuntimeDestruction();

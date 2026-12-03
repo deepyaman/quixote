@@ -31,7 +31,9 @@ struct ExecutionContext {
   std::function<void()> io;
   ProfileSlot* io_profile = nullptr;
   Phase phase = Phase::Ready;
-  bool wake_pending = false, io_pending = false, io_running = false;
+  bool io_pending = false, io_running = false;
+  // Set by I/O completion while its CPU callback is still running.
+  bool io_wake = false;
 };
 
 class QueryState {
@@ -79,7 +81,14 @@ class QueryState {
   enum class CpuQueue { None, Unassigned, Assigned };
   Phase phase_ = Phase::Admission;
   CpuQueue cpu_queue_ = CpuQueue::None;
-  bool io_queued_ = false;
+  bool io_queued_ = false, has_runnable_cpu_ = false;
+  // Low bit records parked contexts. Each broadcast advances the generation by two.
+  std::atomic<uint64_t> wake_state_{0};
+  // Keep frequently updated context I/O bits off the scheduler bookkeeping line.
+  alignas(64) std::atomic<uint64_t> first_io_word_{0};
+  std::unique_ptr<std::atomic<uint64_t>[]> extra_io_words_;
+  std::atomic<bool> extra_io_ready_{false};
+  std::atomic<uint64_t>& IoWord(std::size_t index) noexcept;
   std::atomic<bool> terminal_{false};
   bool hook_needed_ = false, hook_running_ = false, hook_called_ = false;
   bool serial_start_;

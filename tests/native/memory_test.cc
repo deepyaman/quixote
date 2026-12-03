@@ -2,6 +2,7 @@
 #include <barrier>
 #include <array>
 #include <cstring>
+#include <future>
 #include <iostream>
 #include <limits>
 #include <optional>
@@ -19,6 +20,33 @@
 
 using namespace quixote;
 using namespace quixote::detail;
+
+void IndependentAllocationsWhileLedgerIsBusy() {
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 256);
+  BudgetResource resource(budget);
+  std::promise<void> done;
+  auto completed = done.get_future();
+  std::latch started(1);
+  std::unique_lock lock(ledger->mutex);
+  std::jthread worker([&] {
+    started.count_down();
+    {
+      auto buffer = MutableBuffer::Allocate(budget, 32);
+      std::pmr::vector<int64_t> values(&resource);
+      values.resize(4, 97);
+      buffer.data()[0] = std::byte{17};
+      CHECK(values.back() == 97 && buffer.data()[0] == std::byte{17});
+    }
+    done.set_value();
+  });
+  started.wait();
+  const auto progress = completed.wait_for(std::chrono::seconds(2));
+  lock.unlock();
+  worker.join();
+  CHECK(progress == std::future_status::ready);
+  CHECK(ledger->stats().working_live_bytes == 0 && ledger->stats().peak_working_bytes == 64);
+}
 
 void ConcurrentWorkingCeilings() {
   for (int round = 0; round < 16; ++round) {
@@ -576,6 +604,7 @@ int main() {
     BatchValidation();
     BatchOwnership();
     TableInputLeaseOwnsOriginalBuffers();
+    IndependentAllocationsWhileLedgerIsBusy();
     ConcurrentWorkingCeilings();
     CloseDuringAllocation();
     return 0;
