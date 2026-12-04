@@ -22,6 +22,29 @@ Pass settings with `connect(db_kwargs={...})`: `quixote.cpu_threads`,
 `quixote.io_threads`, `quixote.memory_limit` and `quixote.query_memory_limit`
 (byte counts and thread counts as strings).
 
+## Other ADBC tools
+
+Tools such as [databow](https://github.com/columnar-tech/databow) find drivers by
+name through a driver manifest. Write one for this installation, then refer to
+the driver as `quixote` or with a `quixote://` URI:
+
+```sh
+python -m quixote.adbc install
+databow --driver quixote --query "SELECT count(*) FROM read_parquet('data.parquet')"
+databow --uri quixote://
+```
+
+`install` writes `quixote.toml` to your user ADBC driver directory
+(`~/.config/adbc/drivers` on Linux, `~/Library/Application Support/ADBC/Drivers`
+on macOS); pass `--dir` to choose another directory listed in `ADBC_DRIVER_PATH`.
+The manifest points at this Python environment, so run it again after moving or
+recreating the environment. `python -m quixote.adbc path` prints the driver
+library, which any tool can also load directly.
+
+Each connection starts with an empty in-memory database. Query files with
+`read_parquet(...)`, or create tables with `CREATE TABLE ... AS`. A statement
+that returns no rows reports a `Count` column with its affected row count.
+
 ## Behavior
 
 - Connections to one database share its tables and views. Temporary objects

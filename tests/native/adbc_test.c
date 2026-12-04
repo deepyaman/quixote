@@ -178,6 +178,8 @@ static void QueriesDdlAndParameters(struct AdbcConnection* conn) {
   int64_t affected = -7;
   CHECK(Update(conn, "CREATE TABLE base AS SELECT x FROM (VALUES (1), (2), (3)) t(x)", &affected) == ADBC_STATUS_OK);
   CHECK(affected == 3);
+  /* With a result stream, a statement without rows returns its Count, as DuckDB does. */
+  CHECK(QueryInt64Sum(conn, "CREATE TABLE counted AS SELECT x FROM base WHERE x > 1", &sum) == 1 && sum == 2);
   CHECK(Update(conn, "SELECT (", &affected) == ADBC_STATUS_INVALID_ARGUMENT);
   CHECK(Update(conn, "SELECT * FROM missing", &affected) == ADBC_STATUS_INVALID_ARGUMENT);
 
@@ -330,6 +332,22 @@ static void SharedDatabaseCatalog(struct AdbcDatabase* db) {
 
 int main(void) {
   VersionNegotiation();
+  /* Driver managers pass the whole URI when the scheme selects the driver. */
+  {
+    const char* accepted[] = {"quixote://", "quixote:", "quixote://:memory:", ":memory:", ""};
+    for (size_t i = 0; i < sizeof(accepted) / sizeof(accepted[0]); ++i) {
+      struct AdbcDatabase probe = {0};
+      OK(driver.DatabaseNew(&probe, &ok_error));
+      OK(driver.DatabaseSetOption(&probe, "uri", accepted[i], &ok_error));
+      OK(driver.DatabaseRelease(&probe, &ok_error));
+    }
+    struct AdbcDatabase probe = {0};
+    struct AdbcError uri_error = ADBC_ERROR_INIT;
+    OK(driver.DatabaseNew(&probe, &ok_error));
+    CHECK(driver.DatabaseSetOption(&probe, "uri", "quixote://somewhere", &uri_error) == ADBC_STATUS_INVALID_ARGUMENT);
+    uri_error.release(&uri_error);
+    OK(driver.DatabaseRelease(&probe, &ok_error));
+  }
   struct AdbcDatabase db = {0};
   OK(driver.DatabaseNew(&db, &ok_error));
   OK(driver.DatabaseSetOption(&db, "quixote.cpu_threads", "2", &ok_error));

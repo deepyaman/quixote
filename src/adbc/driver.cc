@@ -493,19 +493,18 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
         any_count = true;
       }
       if (last && out) {
-        auto execution = std::make_shared<Execution>();
-        if (result.table) {
-          execution->schema = result.table->schema();
-          auto restream = session.FromTable(std::move(*result.table)).Stream();
-          execution->cancel = detail::QueryAccess::CancelHandle(restream);
-          execution->stream.emplace(std::move(restream));
-        }
-        st.active.store(std::move(execution));
+        // As DuckDB does, a statement without result rows returns a Count column: one
+        // row with the affected row count when known (CREATE TABLE AS), else none.
+        Query output = result.table ? session.FromTable(std::move(*result.table))
+                       : result.rows_affected >= 0
+                           ? session.Sql("SELECT CAST(" + std::to_string(result.rows_affected) + " AS BIGINT) AS \"Count\"")
+                           : session.Sql("SELECT CAST(0 AS BIGINT) AS \"Count\" WHERE FALSE");
+        st.active.store(StartStream(output));
       }
     }
   }
   if (out) ExportExecution(st.active.load(), out);
-  if (rows_affected && any_count && !out) *rows_affected = affected;
+  if (rows_affected && any_count) *rows_affected = affected;
 }
 
 Schema ExecuteSchema(StatementState& st) {
@@ -563,8 +562,15 @@ AdbcStatusCode QxDatabaseSetOption(AdbcDatabase* database, const char* key, cons
     if (db->runtime) Fail(ADBC_STATUS_INVALID_STATE, "database options must be set before AdbcDatabaseInit");
     const std::string_view v = value ? value : "";
     if (k == "uri") {
-      if (!v.empty() && v != ":memory:")
-        Fail(ADBC_STATUS_INVALID_ARGUMENT, "Quixote databases are in memory; uri must be empty or :memory:");
+      // Driver managers pass the whole URI when they pick the driver from its scheme
+      // (quixote://), so accept the scheme forms of an in-memory database.
+      std::string_view rest = v;
+      if (rest.substr(0, 8) == "quixote:") rest.remove_prefix(8);
+      if (rest.substr(0, 2) == "//") rest.remove_prefix(2);
+      if (!rest.empty() && rest != ":memory:")
+        Fail(ADBC_STATUS_INVALID_ARGUMENT,
+             "Quixote databases are in memory; use quixote://, quixote://:memory: or :memory:, got: " +
+                 std::string(v));
     } else if (k == kCpuThreads) {
       db->runtime_options.cpu_threads = *ParseCount(k, v);
     } else if (k == kIoThreads) {
