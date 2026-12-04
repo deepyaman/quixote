@@ -357,6 +357,41 @@ def test_parallel_integer_partitions_preserve_duplicate_order():
     assert pa.table(result)["v"].to_pylist() == [1, 80001, 40000, 2, 80002, 40003]
 
 
+@pytest.mark.parametrize("how", ["inner", "left", "semi"])
+def test_parallel_probe_keeps_order_when_later_ranges_finish_first(how):
+    # Contexts probe 4,096-row ranges. Even ranges match 40 build rows per probe
+    # row and emit many batches; odd ranges match at most one and finish first,
+    # so their output has to wait for the ranges before them.
+    n = 50_000
+    copies = lambda key: 40 if key < 500 else key % 2
+    build_keys = [key for key in range(1000) for _ in range(copies(key))]
+    build = pa.table({"k": build_keys, "j": range(len(build_keys))})
+    first = {}
+    for position, key in enumerate(build_keys):
+        first.setdefault(key, position)
+    keys = [i % 500 if (i // 4096) % 2 == 0 else 500 + i % 500 for i in range(n)]
+    probe = pa.table({"k": keys, "i": range(n)})
+    expected_i, expected_j = [], []
+    for i, key in enumerate(keys):
+        matches = range(first[key], first[key] + copies(key)) if copies(key) else []
+        if how == "semi":
+            if matches:
+                expected_i.append(i)
+        elif matches:
+            expected_i.extend([i] * len(matches))
+            expected_j.extend(matches)
+        elif how == "left":
+            expected_i.append(i)
+            expected_j.append(None)
+    with make_runtime(cpu_threads=8) as runtime, qe.Session(runtime) as session:
+        joined = session.from_arrow(probe).join(session.from_arrow(build), "k", how=how)
+        result = pa.table(joined.collect(max_contexts=8))
+        assert result["i"].to_pylist() == expected_i
+        if how != "semi":
+            assert result["j"].to_pylist() == expected_j
+        assert runtime.stats()["working_live_bytes"] == 0
+
+
 def test_mixed_batch_gather_keeps_payloads_and_nulls():
     from decimal import Decimal
 

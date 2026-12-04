@@ -2012,43 +2012,95 @@ class JoinState {
     std::unique_lock lock(mutex_);
     if (!store_) return InvokeResult::Finished;
     auto& local = Local(index);
+    const bool ordered = output.ordered_output;
     bool consumed = false;
+    // Wake the contexts that wait for room in the window once there is some.
+    bool wake = ordered && PublishParked(output);
+    auto leave = [&](InvokeResult result) {
+      lock.unlock();
+      if (wake) query.Wake();
+      return result;
+    };
     if (!local.left || local.pending || local.lane == local.count) {
       if (local.left && (local.pending || local.lane == local.count)) {
-        // This context owns the range until its turn to publish. Advancing
-        // publish_ wakes it, provided it hasn't started an unrelated read.
-        if (output.ordered_output && local.ordinal != publish_) return InvokeResult::OutputBlocked;
         if (local.pending) {
-          std::lock_guard out(output.mutex);
-          if (output.Full()) return output.BlockProducer();
-          ProfileScope phase(output.op, "HashJoin.Probe", ProfilePhase::Probe);
+          auto* parked = ordered ? &Window(local.ordinal) : nullptr;
           // Publication is serialized, and the residual has already selected the pairs.
-          if (!matched_build_.empty()) {
+          auto mark = [&] {
+            if (matched_build_.empty()) return;
             for (const auto pair : local.result)
               if (pair.right != missing) matched_build_[pair.right] = true;
+          };
+          if (!ordered || (local.ordinal == publish_ && parked->next == parked->batches.size())) {
+            bool full;
+            {
+              std::lock_guard out(output.mutex);
+              full = output.Full();
+              if (full) {
+                output.BlockProducer();
+              } else {
+                ProfileScope phase(output.op, "HashJoin.Probe", ProfilePhase::Probe);
+                mark();
+                output.CountOutput(local.pending->num_rows());
+                output.PushBatch(std::move(*local.pending));
+                output.Notify();
+              }
+            }
+            if (full) return leave(InvokeResult::OutputBlocked);
+          } else if (parked_rows_ < locals_.size() * uint64_t{kPairs}) {
+            // An earlier range has yet to publish. Keep this batch for its
+            // turn so the context can go on probing.
+            mark();
+            parked_rows_ += local.pending->num_rows();
+            parked->batches.push_back(std::move(*local.pending));
+          } else {
+            window_waiting_ = true;
+            return leave(InvokeResult::OutputBlocked);
           }
-          output.CountOutput(local.pending->num_rows());
-          output.PushBatch(std::move(*local.pending));
           local.pending.reset();
-          output.Notify();
         }
-        const bool wake_peer = output.ordered_output && local.lane == local.count;
-        if (local.lane == local.count) { local.left.reset(); ++publish_; }
-        const bool wake_finish = !current_ && left.finished && publish_ == assigned_;
-        lock.unlock();
-        if (wake_peer || wake_finish) query.Wake();
-        return InvokeResult::Ready;
+        if (local.lane == local.count) {
+          local.left.reset();
+          if (ordered) {
+            Window(local.ordinal).finished = true;
+            wake |= PublishParked(output);
+          } else {
+            ++publish_;
+          }
+        }
+        wake |= !current_ && left.finished && publish_ == assigned_;
+        return leave(InvokeResult::Ready);
       }
       if (!local.left) {
+        // The window holds every range that is assigned and not yet published.
+        if (ordered && assigned_ - publish_ == WindowCapacity()) {
+          window_waiting_ = true;
+          return leave(InvokeResult::OutputBlocked);
+        }
         if (!current_) {
+          bool more;
           {
             std::lock_guard in(left.mutex);
             current_ = left.TakeBatch(&consumed);
             if (output.op && current_) output.op->ProbeInput(current_->num_rows());
-            if (!current_ && (!left.finished || publish_ != assigned_)) return InvokeResult::Waiting;
+            more = !left.finished || publish_ != assigned_;
           }
-          if (!current_) return FinishProbe(query, local, output);
+          if (!current_ && more) return leave(InvokeResult::Waiting);
+          if (!current_) {
+            const auto result = FinishProbe(query, local, output);
+            return leave(result);
+          }
           position_ = 0;
+        }
+        if (ordered) {
+          if (window_.empty()) {
+            window_.reserve(WindowCapacity());
+            while (window_.size() < WindowCapacity()) window_.emplace_back(resource_.get());
+          }
+          auto& parked = Window(assigned_);
+          parked.batches.clear();
+          parked.next = 0;
+          parked.finished = false;
         }
         local.ordinal = assigned_++;
         local.left = current_;
@@ -2062,9 +2114,9 @@ class JoinState {
         local.next = missing;
       }
     }
-    // An assigned range keeps its context alive until its output is published.
+    // An assigned range keeps its context alive until its output is published or parked.
     lock.unlock();
-    if (consumed) query.Wake();
+    if (consumed || wake) query.Wake();
     ProfileScope phase(output.op, "HashJoin.Probe", ProfilePhase::Probe);
     if (output.op) phase.rows = local.count - local.lane;
     if (!plan_.filter) {
@@ -2102,6 +2154,46 @@ class JoinState {
     }
     query.Wake();
     return InvokeResult::Ready;
+  }
+
+  // The output of one probe range that waits for the ranges before it.
+  struct Parked {
+    explicit Parked(std::pmr::memory_resource* resource) : batches(resource) {}
+    std::pmr::vector<Batch> batches;
+    size_t next = 0;  // batches[next] is the first one not yet published.
+    bool finished = false;
+  };
+  size_t WindowCapacity() const { return locals_.size() * 4; }
+  Parked& Window(uint64_t ordinal) { return window_[ordinal % window_.size()]; }
+
+  // Called with mutex_ held. Publishes, in range order, every parked batch
+  // that the output has room for. Returns true when contexts that wait for
+  // room in the window should be woken.
+  bool PublishParked(OutputState& output) {
+    bool progress = false;
+    while (publish_ != assigned_) {
+      auto& front = Window(publish_);
+      if (front.next < front.batches.size()) {
+        std::lock_guard out(output.mutex);
+        while (front.next < front.batches.size()) {
+          if (output.Full()) {
+            output.BlockProducer();
+            return progress && std::exchange(window_waiting_, false);
+          }
+          auto& batch = front.batches[front.next++];
+          parked_rows_ -= batch.num_rows();
+          output.CountOutput(batch.num_rows());
+          output.PushBatch(std::move(batch));
+          output.Notify();
+          progress = true;
+        }
+      }
+      if (!front.finished) break;
+      front.batches.clear();
+      ++publish_;
+      progress = true;
+    }
+    return progress && std::exchange(window_waiting_, false);
   }
 
   ProbeContext& Local(std::size_t i) {
@@ -2234,6 +2326,11 @@ class JoinState {
   std::optional<Batch> current_;
   uint32_t position_ = 0;
   uint64_t assigned_ = 0, publish_ = 0;
+  // Ordered output only: a ring with one entry for each range from publish_
+  // up to assigned_, so a context need not wait for its turn to publish.
+  std::pmr::vector<Parked> window_{resource_.get()};
+  uint64_t parked_rows_ = 0;
+  bool window_waiting_ = false;
 };
 
 class SpillableJoinState final : public JoinState {
