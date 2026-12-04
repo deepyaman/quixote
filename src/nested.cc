@@ -64,9 +64,9 @@ bool BoundEncodedWinner(WorkingBound& bytes, const BoundExpr& expr, std::span<co
     }
   } else if (!expr.type.is_nested() && !expr.type.has_byte_offsets()) {
     bytes.Add(rows, 1 + sizeof(Int128));
-  } else if (expr.op == Op::Literal) {
+  } else if (expr.op == Op::Literal || expr.op == Op::TypedNull) {
     bytes.Add(rows);
-    bytes.Add(rows, expr.text.size());
+    if (expr.op == Op::Literal) bytes.Add(rows, expr.text.size());
   } else if (expr.op == Op::StructField || expr.op == Op::ListElement || expr.op == Op::MapKeys ||
              expr.op == Op::MapValues || expr.op == Op::MapGet || expr.op == Op::NullIf) {
     return BoundEncodedWinner(bytes, *expr.left, columns, begin, rows);

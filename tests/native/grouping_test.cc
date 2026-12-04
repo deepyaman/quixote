@@ -728,6 +728,47 @@ void SpilledCountsAndCancellation() {
   CHECK(std::filesystem::remove(path));
 }
 
+void Decimal128GroupingKeysAndAggregates() {
+  using namespace quixote::detail;
+  auto runtime = MakeTestRuntime({4, 1, 32 << 20});
+  Session session(runtime, 16 << 20);
+  const Schema schema{{{"id", Type::Int64, true, {}},
+                       {"label", Type::Utf8, true, {}},
+                       {"v", Type::Int64, true, {}}}, {}};
+  // Project Decimal128(38, 2) keys including negative, zero, NULL, and >64-bit values,
+  // mixed with a UTF-8 key, and group with SUM, COUNT, COUNT(DISTINCT).
+  std::vector<Cell> ids, labels, vals;
+  for (int i = 0; i < 60; ++i) {
+    ids.push_back(i % 4 == 0 ? Cell{} : Cell{(i % 4) - 2});  // NULL, -1, 0, 1
+    labels.push_back(i % 2 == 0 ? Cell{0} : Cell{1});
+    vals.push_back(i % 5);
+  }
+  // Build table via Int64 + Utf8 helper from array_fixture? Check label type: use Int64 then Cast to Utf8!
+  const Schema base_schema{{{"k", Type::Int64, true, {}}, {"lbl", Type::Int64, true, {}}, {"v", Type::Int64, true, {}}}, {}};
+  auto base = session.FromTable(Table::FromBatches(base_schema, {FixtureBatch(base_schema, {ids, labels, vals})}));
+  auto dec_key = Col("k").Cast(Type::Decimal128(38, 2))
+      .Multiply(LitDecimal("10000000000000000000.00"))
+      .Cast(Type::Decimal128(38, 2)).Alias("dk");
+  auto q = base.Select({dec_key, Col("lbl").Cast(Type::Utf8).Alias("tag"), Col("v")});
+  for (size_t ctx : {1u, 4u}) {
+    auto grouped = q.GroupBy({Col("dk"), Col("tag")},
+        {Col("v").Sum().Alias("s"), CountRows().Alias("c"), Col("v").CountDistinct().Alias("cd")})
+        .Collect({.max_contexts = ctx});
+    CHECK(grouped.schema().fields[0].type == Type::Decimal128(38, 2));
+    CHECK(grouped.schema().fields[1].type == Type::Utf8);
+    // 4 distinct dk values (NULL, -1e19, 0, +1e19) x parity-correlated tags:
+    // i%4==0 (NULL) -> i%2==0 ("0") -> 15 rows
+    // i%4==1 (-1)   -> i%2==1 ("1") -> 15 rows
+    // i%4==2 (0)    -> i%2==0 ("0") -> 15 rows
+    // i%4==3 (+1)   -> i%2==1 ("1") -> 15 rows
+    CHECK(grouped.num_rows() == 4);
+    auto counts = Values(grouped, 3);
+    CHECK(counts == (std::vector<Cell>{15, 15, 15, 15}));
+    auto distincts = Values(grouped, 4);
+    CHECK(distincts == (std::vector<Cell>{5, 5, 5, 5}));
+  }
+}
+
 int main() {
   try {
     SpilledCountsAndCancellation();
@@ -745,5 +786,6 @@ int main() {
     MergeYieldsAndCancels(false); MergeYieldsAndCancels(true);
     IdleMergeContextSleeps();
     FinalGroupWakeCanRunCancellationHook();
+    Decimal128GroupingKeysAndAggregates();
   } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

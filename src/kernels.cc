@@ -61,6 +61,97 @@ Vector Evaluate(KernelScratch& scratch, const BoundExpr& expr, std::span<const C
   if (expr.op == Op::Column) return ColumnVector(expr.type, batch[expr.column], begin);
   const auto slot = scratch.next++;
   if (slot == scratch.slots.size()) scratch.slots.emplace_back(scratch.slots.get_allocator().resource());
+  if (expr.op == Op::TypedNull) {
+    auto& out = scratch.slots[slot];
+    out.validity.assign((count + 7) / 8, 0);
+    Vector result;
+    result.validity = out.validity.data();
+    if (expr.type.is_nested()) {
+      if (!out.nested)
+        out.nested = std::allocate_shared<NestedScratch>(
+            std::pmr::polymorphic_allocator<NestedScratch>(scratch.slots.get_allocator().resource()),
+            scratch.slots.get_allocator().resource());
+      out.nested->rows.assign(count, {});
+      result.nested_rows = out.nested->rows.data();
+    } else if (expr.type.has_byte_offsets()) {
+      out.strings.assign(count, {});
+      result.strings = out.strings.data();
+    } else if (expr.type.id() == TypeId::Decimal128) {
+      result.kind = Vector::DecimalScalar;
+    } else if (expr.type == Type::UInt64) {
+      result.kind = Vector::DecimalScalar;
+    }
+    return result;
+  }
+  if (expr.op == Op::InExprs) {
+    const auto left = Evaluate(scratch, *expr.left, batch, begin, count, selection, narrow_decimals);
+    std::pmr::vector<Vector> candidates(scratch.slots.get_allocator().resource());
+    candidates.reserve(expr.fields.size());
+    for (const auto& field : expr.fields)
+      candidates.push_back(Evaluate(scratch, *field, batch, begin, count, selection, narrow_decimals));
+    auto& out = scratch.slots[slot];
+    out.values.assign(count, 0);
+    out.validity.assign((count + 7) / 8, 0);
+    out.errors.assign((count + 7) / 8, 0);
+    Vector result{Vector::Integers, reinterpret_cast<const std::byte*>(out.values.data()), out.validity.data()};
+    const auto lhs_type = expr.left->type;
+    const bool nested = lhs_type.is_nested();
+    const bool text = lhs_type.has_byte_offsets();
+    const bool floating = lhs_type.is_floating();
+    const bool decimal = lhs_type.id() == TypeId::Decimal128;
+    const auto rows = selection ? selection->size() : count;
+    for (size_t j = 0; j < rows; ++j) {
+      const auto row = selection ? (*selection)[j] : j;
+      bool failed = HasError(left, row);
+      const bool p_valid = IsValid(left, row);
+      bool matched = false, has_null = false;
+      for (size_t k = 0; k < candidates.size(); ++k) {
+        const auto& c = candidates[k];
+        if (HasError(c, row)) { failed = true; break; }
+        if (!p_valid || !IsValid(c, row)) { has_null = true; continue; }
+        bool eq = false;
+        if (nested) eq = CellsEqual(lhs_type, CellAt(lhs_type, left, row), CellAt(expr.fields[k]->type, c, row));
+        else if (text) eq = *ReadString(left, row) == *ReadString(c, row);
+        else if (floating) eq = FloatCompare(FloatValue(ReadLane(left, row), lhs_type), FloatValue(ReadLane(c, row), expr.fields[k]->type)) == 0;
+        else if (decimal) eq = CompareDecimal(ReadLane(left, row), lhs_type.scale(), ReadLane(c, row), expr.fields[k]->type.scale()) == 0;
+        else eq = ReadLane(left, row) == ReadLane(c, row);
+        if (eq) { matched = true; break; }
+      }
+      if (failed) {
+        bits::SetBitTo(out.errors.data(), row, true);
+        result.errors = out.errors.data();
+        bits::SetBitTo(out.validity.data(), row, true);
+      } else if (!p_valid) {
+        bits::SetBitTo(out.validity.data(), row, false);
+      } else if (matched) {
+        out.values[row] = 1;
+        bits::SetBitTo(out.validity.data(), row, true);
+      } else {
+        out.values[row] = 0;
+        bits::SetBitTo(out.validity.data(), row, !has_null);
+      }
+    }
+    scratch.next = slot + 1;
+    return result;
+  }
+  if (expr.op == Op::Assert) {
+    const auto left = Evaluate(scratch, *expr.left, batch, begin, count, selection, narrow_decimals);
+    auto& out = scratch.slots[slot];
+    out.values.assign(count, 1);
+    out.errors.assign((count + 7) / 8, 0);
+    Vector result{Vector::Integers, reinterpret_cast<const std::byte*>(out.values.data())};
+    const auto rows = selection ? selection->size() : count;
+    for (size_t j = 0; j < rows; ++j) {
+      const auto row = selection ? (*selection)[j] : j;
+      if (HasError(left, row) || !IsValid(left, row) || !ReadLane(left, row)) {
+        bits::SetBitTo(out.errors.data(), row, true);
+        result.errors = out.errors.data();
+        if (!HasError(left, row) && scratch.error_message.empty()) scratch.error_message = expr.text;
+      }
+    }
+    scratch.next = slot + 1;
+    return result;
+  }
   if (expr.op >= Op::StructPack || expr.type.is_nested() ||
       ((expr.op == Op::Equal || expr.op == Op::NotEqual) && expr.left->type.is_nested()))
     return EvaluateNested(scratch, slot, expr, batch, begin, count, selection);

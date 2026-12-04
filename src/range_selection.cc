@@ -109,7 +109,7 @@ bool StringPredicate::Matches(std::string_view text) const {
 // evaluates later arms on survivors only, so keep checked expressions intact.
 bool IsNonThrowingScanExpr(const BoundExpr& e) {
   switch (e.op) {
-    case Op::Column: case Op::Literal: return true;
+    case Op::Column: case Op::Literal: case Op::TypedNull: return true;
     case Op::Cast:
       if (e.type == Type::Int64 && e.left->type == Type::Int32 && e.left->op == Op::Column) return true;
       return e.type == Type::Int32 && e.left->op == Op::Literal && e.left->type == Type::Int64 &&
@@ -118,6 +118,11 @@ bool IsNonThrowingScanExpr(const BoundExpr& e) {
     case Op::And: case Op::Or: case Op::Not: case Op::IsNull: case Op::IsNotNull:
     case Op::StartsWith: case Op::EndsWith: case Op::Contains: case Op::Like: case Op::IsIn:
       return IsNonThrowingScanExpr(*e.left) && (!e.right || IsNonThrowingScanExpr(*e.right));
+    case Op::Between:
+      return IsNonThrowingScanExpr(*e.left) && IsNonThrowingScanExpr(*e.right) && IsNonThrowingScanExpr(*e.otherwise);
+    case Op::InExprs:
+      return IsNonThrowingScanExpr(*e.left) &&
+             std::ranges::all_of(e.fields, [](const auto& f) { return IsNonThrowingScanExpr(*f); });
     default: return false;
   }
 }

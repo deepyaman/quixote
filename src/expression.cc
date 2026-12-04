@@ -81,6 +81,23 @@ Expr LitDecimal(std::string_view text) {
   node.decimal = literal.value;
   return detail::ExprAccess::Make(std::move(node));
 }
+Expr LitNull(Type type) {
+  return detail::ExprAccess::Make({detail::Op::TypedNull, {}, 0, std::move(type)});
+}
+Expr detail::ExprAccess::Between(Expr probe, Expr low, Expr high, bool symmetric) {
+  ExprNode node{Op::Between, {}, symmetric ? 1 : 0, Type::Boolean, probe.node_, low.node_};
+  node.otherwise = high.node_;
+  return Make(std::move(node));
+}
+Expr detail::ExprAccess::InExprs(Expr probe, std::vector<Expr> values) {
+  ExprNode node{Op::InExprs, {}, 0, Type::Boolean, probe.node_};
+  node.fields.reserve(values.size());
+  for (auto& v : values) node.fields.emplace_back("", std::move(v));
+  return Make(std::move(node));
+}
+Expr detail::ExprAccess::Assert(Expr condition, std::string message) {
+  return Make({Op::Assert, std::move(message), 0, Type::Boolean, condition.node_});
+}
 Expr Expr::Add(Expr other) const {
   return detail::ExprAccess::Make({detail::Op::Add, {}, 0, Type::Int64, node_, other.node_});
 }
@@ -447,6 +464,11 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     if (node.type.id() == TypeId::Decimal128) binding.field.name = DecimalString(node.decimal, node.type.scale());
     return binding;
   }
+  if (node.op == Op::TypedNull) {
+    result->type = node.type;
+    result->nullable = true;
+    return {result, {"null", node.type, true, {}}};
+  }
   if (IsAggregate(node.op)) {
     if (!reduction) throw EngineError(ErrorCode::Invalid, "reductions must be top-level select expressions");
     binding.aggregate = true;
@@ -569,6 +591,114 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     result->type = type;
     result->nullable = yes.field.nullable || no.field.nullable;
     return {result, {"if_else(" + left.field.name + ", " + yes.field.name + ", " + no.field.name + ")", type, result->nullable}};
+  }
+  if (node.op == Op::Between) {
+    auto low = Bind(*node.right, input, false, extract);
+    auto high = Bind(*node.otherwise, input, false, extract);
+    if (left.field.type.is_nested() || low.field.type.is_nested() || high.field.type.is_nested())
+      throw EngineError(ErrorCode::Type, "between requires scalar operands");
+    auto unify = [&](Binding& a, Binding& b) {
+      Promote(a, b, true);
+      if (a.field.type != b.field.type &&
+          (a.field.type.id() == TypeId::Decimal128 || b.field.type.id() == TypeId::Decimal128)) {
+        auto to_decimal = [](Binding& x) {
+          if (x.field.type.id() == TypeId::Decimal128) return true;
+          if (!x.field.type.integer_bits()) return false;
+          if (x.expr->op == Op::Literal) {
+            auto lit = ParseDecimal(DecimalString(LiteralNumber(*x.expr), 0));
+            auto bound = std::make_shared<BoundExpr>(BoundExpr{Op::Literal, lit.type, false});
+            bound->decimal = lit.value;
+            x.expr = std::move(bound);
+            x.field.type = lit.type;
+            return true;
+          }
+          const int digits = x.field.type.is_unsigned_integer() && x.field.type.integer_bits() == 64 ? 20
+              : x.field.type.integer_bits() == 64 ? 19 : x.field.type.integer_bits() == 32 ? 10 : 5;
+          Widen(x, Type::Decimal128(digits, 0));
+          return true;
+        };
+        if (to_decimal(a) && to_decimal(b)) return;
+      }
+    };
+    unify(left, low);
+    unify(left, high);
+    unify(low, high);
+    unify(left, low);
+    const bool decimals = left.field.type.id() == TypeId::Decimal128 &&
+                          low.field.type.id() == TypeId::Decimal128 &&
+                          high.field.type.id() == TypeId::Decimal128;
+    const bool same = left.field.type == low.field.type && left.field.type == high.field.type;
+    if (!decimals && (!same || (!Numeric(left.field.type) && !left.field.type.has_byte_offsets() &&
+        left.field.type.id() != TypeId::Timestamp && !left.field.type.is_date() && left.field.type != Type::Boolean)))
+      throw EngineError(ErrorCode::Type, "between requires compatible comparable operand types");
+    result->left = left.expr;
+    result->right = low.expr;
+    result->otherwise = high.expr;
+    result->value = node.value;
+    result->type = Type::Boolean;
+    result->nullable = left.field.nullable || low.field.nullable || high.field.nullable;
+    return {result, {"between(" + left.field.name + ", " + low.field.name + ", " + high.field.name + ")",
+                     Type::Boolean, result->nullable}};
+  }
+  if (node.op == Op::InExprs) {
+    if (node.fields.empty()) {
+      result->op = Op::Literal;
+      result->type = Type::Boolean;
+      result->value = 0;
+      result->nullable = false;
+      return {result, {"false", Type::Boolean, false, {}}};
+    }
+    std::vector<Binding> items;
+    items.reserve(node.fields.size());
+    for (const auto& f : node.fields) items.push_back(Bind(ExprAccess::Get(f.second), input, false, extract));
+    auto unify = [&](Binding& a, Binding& b) {
+      Promote(a, b, true);
+      if (a.field.type != b.field.type &&
+          (a.field.type.id() == TypeId::Decimal128 || b.field.type.id() == TypeId::Decimal128)) {
+        auto to_decimal = [](Binding& x) {
+          if (x.field.type.id() == TypeId::Decimal128) return true;
+          if (!x.field.type.integer_bits()) return false;
+          if (x.expr->op == Op::Literal) {
+            auto lit = ParseDecimal(DecimalString(LiteralNumber(*x.expr), 0));
+            auto bound = std::make_shared<BoundExpr>(BoundExpr{Op::Literal, lit.type, false});
+            bound->decimal = lit.value;
+            x.expr = std::move(bound);
+            x.field.type = lit.type;
+            return true;
+          }
+          const int digits = x.field.type.is_unsigned_integer() && x.field.type.integer_bits() == 64 ? 20
+              : x.field.type.integer_bits() == 64 ? 19 : x.field.type.integer_bits() == 32 ? 10 : 5;
+          Widen(x, Type::Decimal128(digits, 0));
+          return true;
+        };
+        to_decimal(a);
+        to_decimal(b);
+      }
+    };
+    for (auto& item : items) unify(left, item);
+    for (auto& item : items) unify(left, item);
+    bool nullable = left.field.nullable;
+    for (const auto& item : items) {
+      nullable |= item.field.nullable;
+      const bool decimals = left.field.type.id() == TypeId::Decimal128 && item.field.type.id() == TypeId::Decimal128;
+      bool ok = decimals || left.field.type == item.field.type;
+      if (!ok && left.field.type.is_nested()) { NestedCommonType(left.field.type, item.field.type); ok = true; }
+      if (!ok) throw EngineError(ErrorCode::Type, "in expression operand types do not match");
+      result->fields.push_back(item.expr);
+    }
+    result->left = left.expr;
+    result->type = Type::Boolean;
+    result->nullable = nullable;
+    return {result, {"in(" + left.field.name + ")", Type::Boolean, nullable}};
+  }
+  if (node.op == Op::Assert) {
+    if (left.field.type != Type::Boolean)
+      throw EngineError(ErrorCode::Type, "assert requires a boolean operand");
+    result->left = left.expr;
+    result->text = node.name;
+    result->type = Type::Boolean;
+    result->nullable = false;
+    return {result, {"assert(" + left.field.name + ")", Type::Boolean, false}};
   }
   if (node.op >= Op::Year) {
     result->left = left.expr;
@@ -704,6 +834,13 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     const bool offset_cast = (from.is_text() && to.is_text()) || (from.is_binary() && to.is_binary());
     if (!scalar_cast && !timestamp_cast && !(node.op == Op::Cast && (date_cast || offset_cast)) && (!Numeric(left.field.type) || (node.op == Op::Cast && !Numeric(node.type))))
       throw EngineError(ErrorCode::Type, "numeric operand required");
+    if (node.op == Op::Cast && left.expr->op == Op::TypedNull) {
+      result->op = Op::TypedNull;
+      result->type = binding.field.type = node.type;
+      result->nullable = binding.field.nullable = true;
+      binding.field.name = "cast(" + left.field.name + ")";
+      return binding;
+    }
     result->left = left.expr;
     result->type = binding.field.type = node.op == Op::Cast ? node.type : left.field.type;
     result->nullable = binding.field.nullable = left.field.nullable;
@@ -840,7 +977,7 @@ BoundPlan BindInput(const Schema& schema) {
 }
 
 BoundPlan BindFilter(const BoundPlan& input, const Expr& predicate) {
-  if (input.aggregate || input.row_limit || !input.order.empty()) return BindFilter(StageInput(input), predicate);
+  if (input.aggregate || input.row_limit || !input.order.empty() || input.single_row) return BindFilter(StageInput(input), predicate);
   auto binding = Bind(ExprAccess::Get(predicate), input, false);
   if (binding.field.type != Type::Boolean) throw EngineError(ErrorCode::Type, "filter requires a boolean expression");
   auto plan = input;
@@ -849,7 +986,7 @@ BoundPlan BindFilter(const BoundPlan& input, const Expr& predicate) {
 }
 
 BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expressions) {
-  if (input.aggregate || input.row_limit || !input.order.empty()) return BindSelect(StageInput(input), expressions);
+  if (input.aggregate || input.row_limit || !input.order.empty() || input.single_row) return BindSelect(StageInput(input), expressions);
   BoundPlan plan{{{}, input.schema.metadata}, {}, input.predicates};
   plan.upstream = input.upstream;
   bool first = true;
@@ -874,7 +1011,7 @@ BoundPlan BindDistinct(const BoundPlan& input) {
     groups.distinct = BoundPlan::Distinct::Rows;
     return BindSelect(groups, {});
   }
-  if (input.aggregate || input.row_limit || !input.order.empty())
+  if (input.aggregate || input.row_limit || !input.order.empty() || input.single_row)
     return BindDistinct(StageInput(input));
   auto plan = input;
   plan.aggregate = true;
@@ -996,7 +1133,7 @@ BoundPlan BindDistinctAggregates(const BoundPlan& input, const std::vector<Expr>
 
 BoundPlan BindGroupBy(const BoundPlan& input, const std::vector<Expr>& keys,
                       const std::vector<Expr>& aggregates) {
-  if (input.aggregate || input.row_limit || !input.order.empty()) return BindGroupBy(StageInput(input), keys, aggregates);
+  if (input.aggregate || input.row_limit || !input.order.empty() || input.single_row) return BindGroupBy(StageInput(input), keys, aggregates);
   if (std::ranges::any_of(aggregates, [](const Expr& expr) { return ContainsDistinct(ExprAccess::Get(expr)); }))
     return BindDistinctAggregates(input, keys, aggregates);
   if (keys.empty()) throw EngineError(ErrorCode::Invalid, "group_by requires at least one key");
@@ -1005,8 +1142,6 @@ BoundPlan BindGroupBy(const BoundPlan& input, const std::vector<Expr>& keys,
   for (const auto& key : keys) {
     auto binding = Bind(ExprAccess::Get(key), input, false);
     if (binding.field.type.is_nested()) throw EngineError(ErrorCode::Type, "nested grouping keys are unsupported");
-    if (binding.field.type.id() == TypeId::Decimal128)
-      throw EngineError(ErrorCode::NotImplemented, "decimal grouping keys are unsupported");
     plan.keys.push_back(std::move(binding.expr));
     plan.schema.fields.push_back(std::move(binding.field));
   }
@@ -1024,6 +1159,18 @@ BoundPlan BindLimit(const BoundPlan& input, uint64_t rows, uint64_t offset) {
   auto plan = StageInput(input);
   plan.row_limit = rows;
   plan.row_offset = offset;
+  return plan;
+}
+
+BoundPlan BindSingleRow(const BoundPlan& input) {
+  auto plan = StageInput(input);
+  plan.single_row = true;
+  for (auto& field : plan.schema.fields) field.nullable = true;
+  for (auto& value : plan.values) {
+    auto copy = std::make_shared<BoundExpr>(*value);
+    copy->nullable = true;
+    value = std::move(copy);
+  }
   return plan;
 }
 

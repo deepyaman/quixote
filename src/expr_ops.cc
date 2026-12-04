@@ -300,7 +300,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
     const auto row = selection ? (*selection)[j] : j;
     bool valid = Valid(left, row);
     bool failed = Failed(left, row);
-    if (expr.right && expr.op != Op::IfElse && expr.op != Op::Coalesce && expr.op != Op::NullIf) {
+    if (expr.right && expr.op != Op::IfElse && expr.op != Op::Coalesce && expr.op != Op::NullIf && expr.op != Op::Between) {
       valid = valid && Valid(right, row);
       failed = valid && (failed || Failed(right, row));
     }
@@ -322,6 +322,39 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
         if (string) out.strings[row] = text_at(row);
         else if (decimal) failed = !ConvertNumeric(ReadLane(left, row), expr.left->type, expr.type, out.decimals[row]);
         else out.values[row] = static_cast<int64_t>(ReadLane(left, row));
+      }
+    } else if (expr.op == Op::Between) {
+      const auto p_type = expr.left->type;
+      const auto lo_type = expr.right->type;
+      const auto hi_type = expr.otherwise->type;
+      failed = Failed(left, row) || Failed(right, row) || Failed(other, row);
+      if (!failed) {
+        const bool pv = Valid(left, row), lov = Valid(right, row), hiv = Valid(other, row);
+        auto cmp = [&](const Vector& a, Type at, const Vector& b, Type bt) -> int {
+          if (at.has_byte_offsets()) {
+            const int c = ReadString(a, row)->compare(*ReadString(b, row));
+            return (c > 0) - (c < 0);
+          }
+          if (at.is_floating()) return FloatCompare(FloatValue(ReadLane(a, row), at), FloatValue(ReadLane(b, row), bt));
+          if (at.id() == TypeId::Decimal128) return CompareDecimal(ReadLane(a, row), at.scale(), ReadLane(b, row), bt.scale());
+          const auto av = ReadLane(a, row), bv = ReadLane(b, row);
+          return (av > bv) - (av < bv);
+        };
+        struct Tri { bool valid, value; };
+        auto range = [&](const Vector& lo, Type lt, bool lv, const Vector& hi, Type ht, bool hv) -> Tri {
+          const Tri ge = (pv && lv) ? Tri{true, cmp(left, p_type, lo, lt) >= 0} : Tri{false, false};
+          const Tri le = (pv && hv) ? Tri{true, cmp(left, p_type, hi, ht) <= 0} : Tri{false, false};
+          const bool v = (ge.valid && le.valid) || (ge.valid && !ge.value) || (le.valid && !le.value);
+          return {v, ge.value && le.value};
+        };
+        Tri r = range(right, lo_type, lov, other, hi_type, hiv);
+        if (expr.value) {
+          const Tri r2 = range(other, hi_type, hiv, right, lo_type, lov);
+          const bool v = (r.valid && r2.valid) || (r.valid && r.value) || (r2.valid && r2.value);
+          r = {v, r.value || r2.value};
+        }
+        valid = r.valid;
+        out.values[row] = r.value ? 1 : 0;
       }
     } else if (expr.op == Op::IfElse || expr.op == Op::Coalesce) {
       const bool coalesce = expr.op == Op::Coalesce;

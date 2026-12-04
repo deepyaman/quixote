@@ -24,4 +24,9 @@ QUIXOTE_EXPORT void WriteParquet(const Query&, const std::string& path,
     ParquetWriteOptions = {}, ExecutionOptions = {});
 QUIXOTE_EXPORT QueryProfile WriteParquetWithProfile(const Query&, const std::string& path,
     ParquetWriteOptions = {}, ExecutionOptions = {});
+// Enables read_parquet(...) and COPY ... TO ... (FORMAT PARQUET) on this session.
+QUIXOTE_EXPORT void EnableParquetSql(Session& session);
+// Registers a Parquet file or directory of .parquet files as a catalog table.
+QUIXOTE_EXPORT void RegisterParquet(Session& session, std::string name, const std::string& path);
+QUIXOTE_EXPORT void RegisterParquet(Session& session, std::string name, const std::vector<std::string>& paths);
 }  // namespace quixote

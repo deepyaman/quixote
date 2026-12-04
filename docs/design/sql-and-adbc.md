@@ -1,0 +1,449 @@
+# SQL frontend and ADBC 1.1 API design
+
+Decision target: add a self-contained C++20 analytical SQL frontend and an
+Arrow Database Connectivity (ADBC) 1.1 C/Python driver to Quixote while
+preserving the core library boundaries in [engine.md](engine.md).
+
+Revised after Astra xhigh design review (incorporating all 6 blocking findings,
+core engine prerequisite refinements, TPC-H verification gates, and ADBC 1.1
+ABI/lifetime contracts).
+
+## Scope and boundaries
+
+Quixote keeps its static PIC library split. Core execution stays free of
+`libarrow`, `libparquet`, Python, Thrift, Zstd, and oneTBB link dependencies.
+
+| Component | Target | Depends on | Responsibility |
+| --- | --- | --- | --- |
+| Core + SQL | `Quixote::core` | `Quixote::thread_pool`, `Threads::Threads` | Typed plans, catalog, SQL lexer/parser/binder/planner, decorrelation, `Session::Sql`, `Session::Execute` |
+| Parquet SQL hook | `Quixote::parquet` | `Quixote::core`, private static Zstd | `RegisterParquet`, `EnableParquetSql` (`read_parquet`, `COPY ... TO ... (FORMAT PARQUET)`) |
+| Arrow interchange | `Quixote::interchange` | `Quixote::core`, private nanoarrow 0.9.0 | Arrow C Data and C Stream import/export |
+| ADBC 1.1 static | `Quixote::adbc` | `Quixote::interchange`, optional `Quixote::parquet` | ADBC 1.1 C driver implementation (`QuixoteAdbcDriverInit`) |
+| ADBC 1.1 shared | `quixote_adbc_shared` (`libquixote_adbc.{so,dylib}`) | `Quixote::adbc`, optional `Quixote::parquet` | Dynamically loadable ADBC driver exporting only `AdbcDriverInit` and `QuixoteAdbcDriverInit`, with zero `libarrow` or `libpython` dependency |
+| Python package | `quixote._native`, `quixote.adbc` | `Quixote::interchange`, `Quixote::parquet`, bundled `libquixote_adbc` | `session.sql`, `session.execute`, `session.register`, `quixote.adbc.driver_path()`, `quixote.adbc.connect()` |
+
+Core SQL does not link `Quixote::parquet`. Instead, `Session` holds an optional
+`ParquetSqlHooks` callback struct (scan single/multiple paths and write Parquet).
+`quixote::EnableParquetSql(Session&)` in `Quixote::parquet` installs those hooks
+explicitly in every artifact that links Parquet (Python `_native`, ADBC driver
+when built with Parquet, and C++ callers). Core-only builds reject `read_parquet`
+and Parquet `COPY` with `ErrorCode::NotImplemented`.
+
+## Part 1: Minimal core engine additions
+
+### 1.1 Typed NULL literal (`LitNull` / `Op::TypedNull`)
+
+Add `QUIXOTE_EXPORT Expr LitNull(Type type)` in `include/quixote/expression.h`
+(and `quixote.lit_null(type)` in Python, preserving rejection of untyped
+`lit(None)`).
+
+- `Op::TypedNull` produces a nullable constant vector of `type` with all validity
+  bits cleared across all 23 scalar and nested types.
+- Implement childless paths in both `Evaluate` (`src/kernels.cc`) and fused
+  visitors (`src/kernels_visit.h`), plus valid zero-filled/correctly sized nested
+  materialization (`src/nested.cc`) for null structs, lists, maps, and byte-offset
+  strings/binaries.
+- `Cast(TypedNull(A), B)` folds to `TypedNull(B)` when `A -> B` is a valid cast.
+- SQL keeps unresolved `NULL` distinct from explicitly typed `NULL`, binding the
+  expected operand type before grouping replacement, function matching, and
+  `CASE` or set-operation unification. Bare `SELECT NULL` uses nullable `Int32`.
+
+### 1.2 Native Decimal128 grouping and distinct keys
+
+`GroupState` (`src/grouping.h:49`, `src/kernels_group.cc`) already classifies
+`TypeId::Decimal128` as `InternedGroupKey`, interns full `Int128` bytes, remaps
+IDs on merge, serializes key bytes on spill, and materializes them back on
+output.
+
+- Remove the `Decimal128` rejection in `BindGroupBy` (`src/expression.cc:1008`).
+- Add focused tests covering mixed text/decimal keys, 4/8/16-byte input lanes,
+  negative values, high 64-bit values, NULLs, ordinary aggregates (`SUM`/`AVG`/
+  `MIN`/`MAX`/`COUNT`), `COUNT(DISTINCT)`, and forced spill.
+
+### 1.3 Single-evaluation `BETWEEN` and expression `IN`
+
+- Add `Op::Between` (`left` = probe, `right` = low, `otherwise` = high,
+  `value` = symmetric flag) and `Op::InExprs` (`left` = probe, `fields` =
+  candidate expressions) in `src/expression.h` / `src/expression.cc` /
+  `src/kernels.cc` / `src/expr_ops.cc`.
+- Evaluate `probe` once per active row under the current selection and carry
+  per-row errors in the output error bitmap (matching `IfElse` arm-selection
+  error handling so failing expressions on unselected `CASE` arms never abort
+  the batch).
+- Preserve exact SQL three-valued logic (`1 BETWEEN NULL AND 0` -> `false`,
+  `2 IN (NULL, 2)` -> `true`, `2 IN (NULL, 3)` -> `NULL`, reversed `SYMMETRIC`
+  bounds).
+- Keep `Expr::IsIn` for constant scalar membership lists so Parquet pruning and
+  short-string/sorted fast paths remain intact.
+
+### 1.4 Scalar subquery cardinality guard (`SingleRow` stage and `Op::Assert`)
+
+- Add an internal `BoundPlan::single_row` cardinality-changing stage (handled
+  explicitly in `pipeline.cc`, `expression.cc` stage boundaries, `shared_subplan.cc`,
+  and `query.cc` Explain):
+  - Must observe upstream EOF before publishing a row.
+  - Buffers at most 1 row in budgeted storage; detects a 2nd row across batches
+    or contexts and throws `EngineError(ErrorCode::Invalid, "scalar subquery returned more than one row")`,
+    cancelling and draining upstream stages cleanly.
+  - On EOF with 0 rows, emits 1 row with all fields NULL (all output fields
+    marked nullable).
+  - Acts as a stage boundary like `Limit` / `Sort` so projection rebuilding,
+    identity elision, and limit pushdown never bypass it.
+- Add internal `Op::Assert` (`left` = boolean condition, `text` = error message)
+  that records per-row failures (throwing at batch boundary when selected/materialized,
+  respecting `CASE` arm guards) for correlated non-aggregate scalar cardinality
+  checks (`count(*) <= 1`) restricted to demanded keys.
+
+## Part 2: Catalog ownership and lifecycle
+
+### 2.1 Session-independent database catalog vs session-local registry
+
+`QueryData` holds a strong `SessionBinding` (`SessionState` + `Runtime`).
+Therefore a database-wide catalog MUST NEVER store `Query` objects.
+
+- **Shared `DatabaseCatalog`** (thread-safe, owned by `AdbcDatabase` or standalone
+  for multi-connection ADBC; stores ONLY session-independent entries):
+  - `TableEntry { Table data; }` (immutable `quixote::Table`, no `SessionBinding`)
+  - `ParquetEntry { std::vector<std::string> paths; Schema schema; }` (re-creates
+    `ScanParquet` bound to the querying `Session`)
+  - `ViewEntry { std::string sql; std::vector<std::string> column_aliases; Schema schema; }`
+    (re-binds against the database/session catalog in the querying `Session`;
+    caller per-call `tables` map does NOT shadow persistent view dependencies)
+- **Session-local catalog** (on `SessionState`, mutex-protected):
+  - Stores temporary/session `TableEntry`, `ParquetEntry`, `ViewEntry`, plus
+    optional C++ `QueryEntry { Query query; }` for `Session::RegisterQuery`.
+  - `Session::Close()` and `~Session()` swap out and clear the session-local
+    catalog outside locks, breaking any `SessionState -> QueryData -> SessionState`
+    reference cycle.
+  - Registering a one-shot `BatchSource` query exposes a one-shot relation (first
+    execution claims it; subsequent execution fails with `Invalid`). Materialize
+    into a `Table` (as ADBC bulk ingest does) for reusable catalog tables.
+- **Name resolution order** for an unqualified table `t`:
+  1. Statement-local CTEs (innermost scope first).
+  2. Per-call `tables` map passed to `Session::Sql` / `Session::Execute` (only
+     for top-level statement references, not inside persistent view bodies).
+  3. Session-local / temporary catalog (`temp.t` or unqualified `t`).
+  4. Shared database catalog (`main.t` or `quixote.main.t`).
+- **Identifier case policy (DuckDB-compatible)**:
+  - ASCII case-insensitive lookup with preserved display casing for both
+    unquoted and quoted identifiers.
+  - Reject ambiguous imported column names (e.g., an Arrow table containing both
+    `A` and `a`) at lookup time with an ambiguity error.
+  - Duplicate top-level output column names receive deterministic `_1`, `_2`,
+    ... suffixes, avoiding collisions with existing names (such as `x, x, x_1`
+    producing `x, x_2, x_1`).
+
+### 2.2 Public C++ API
+
+Header split avoids circularity (`query.h` includes `runtime.h` and defines
+`ExecutionOptions`):
+- Declare `CatalogObjectKind`, `CatalogEntry`, `SqlCatalog`, and
+  `SqlExecutionResult` in `include/quixote/sql.h` (which includes `query.h`).
+- On `Session` (`include/quixote/runtime.h`, with `ExecutionOptions` forward-
+  declared or declared before `Session`):
+  - `void RegisterTable(std::string name, Table table);`
+  - `void RegisterQuery(std::string name, Query query);`
+  - `bool Unregister(std::string_view name);`
+  - `std::vector<CatalogEntry> ListTables() const;`
+  - `Schema GetTableSchema(std::string_view name) const;`
+  - `Query Sql(std::string_view statement, const SqlCatalog& tables = {}) const;`
+    - Pure `const`, single read-only query (`SELECT`, `WITH`, set ops, `VALUES`,
+      `EXPLAIN`, `SHOW TABLES`, `DESCRIBE`), zero source pulls. Captures the
+      catalog snapshot at bind time. Rejects DDL directing callers to `Execute`.
+  - `SqlExecutionResult Execute(std::string_view script, const SqlCatalog& tables = {}, ExecutionOptions options = {});`
+    - Executes single or semicolon-separated multi-statement scripts including
+      `CREATE [OR REPLACE] [TEMP|TEMPORARY] VIEW [IF NOT EXISTS]`,
+      `DROP VIEW [IF EXISTS]`,
+      `CREATE [OR REPLACE] [TEMP|TEMPORARY] TABLE [IF NOT EXISTS] ... AS <query>`,
+      `DROP TABLE [IF EXISTS]`,
+      `COPY (<query>) TO '<path>' [(FORMAT PARQUET, ...)]`, and queries.
+    - Non-transactional autocommit per statement: earlier completed statements
+      persist if a later statement fails (documented explicitly). Returns the
+      last statement's `SqlExecutionResult`.
+
+Parquet helpers in `include/quixote/parquet.h`:
+- `void EnableParquetSql(Session& session);`
+- `void RegisterParquet(Session& session, std::string name, const std::string& path);`
+- `void RegisterParquet(Session& session, std::string name, const std::vector<std::string>& paths);`
+
+### 2.3 Public Python API and GC cycle safety
+
+- Methods on `quixote.Session`:
+  - `session.register(name, source)` (accepts `Query`, `Result`, `Batch`, Arrow
+    PyCapsule array/stream producer, or Parquet path / directory / path list)
+  - `session.unregister(name) -> bool`
+  - `session.tables() -> list[str]`
+  - `session.sql(statement, *, tables=None) -> Query`
+  - `session.execute(statement, *, tables=None, memory_limit=None, max_contexts=None, profile=False) -> Result | None`
+- **GC-visible ownership** (using the proven `ProducerEdge` + `Sources` design):
+  - Every `FromArrow` import creates one `_ArrowProducer` Python GC object
+    (`ProducerEdge { std::weak_ptr<PythonOwner> owner; }`) whose `tp_traverse`
+    visits the exact `PyObject*` held by `PythonOwner` once.
+  - `PyQuery`, `PyGroupedQuery`, `PyStream`, `PyResult`, `PyBatch`, and
+    `PyBatchIterator` inherit `Sources` (`nb::object sources` with `tp_traverse`
+    and `tp_clear`), propagating source edges through every derived query
+    (`filter`, `select`, `join`, `union_all`, `sql`, etc.) and retaining them
+    across Arrow C Data/C Stream exports via `RetainedStream` and
+    `RetainExportSources`.
+  - `PySession` stores Python-registered `Query` entries in `nb::dict tables`
+    (traversed and cleared by `PySession`'s `tp_traverse`/`tp_clear`), passing
+    them into `Session::Sql`/`Execute` without storing `PyQuery`-backed cycles
+    inside native `SessionState`.
+  - Foreign release callbacks run outside catalog locks with proper GIL
+    handling (`WithoutGil` during native drains).
+
+## Part 3: SQL frontend (`src/sql/`)
+
+### 3.1 Dialect and grammar boundaries
+
+- Zero external dependencies. Handwritten C++20 lexer, recursive-descent + Pratt
+  parser with strict nesting depth (`kMaxParseDepth = 128`), view/CTE expansion
+  limit (`kMaxExpansionDepth = 32`), and expression-chain guard.
+- Dialect rules (aligned with DuckDB / Quixote semantics):
+  - `ORDER BY` defaults to `NULLS LAST` for both `ASC` and `DESC` (matching
+    DuckDB 2.0.1 and Quixote `SortKey`). Explicit `NULLS FIRST` / `NULLS LAST`
+    always honored.
+  - `SELECT` without `FROM` evaluates over a synthetic 1-row empty-schema input.
+  - `HAVING` without `GROUP BY` or aggregates creates an implicit global group
+    (1 row on empty or non-empty input; rejects ungrouped column references).
+  - `concat(a, b, ...)` ignores NULLs (converting NULL to `""` like DuckDB/Postgres);
+    `a || b` propagates NULL (SQL standard).
+  - `LIKE` / `ILIKE` require string literal patterns (runtime non-literal
+    patterns reject with `NotImplemented`); `ILIKE` performs ASCII/Unicode
+    case-folded matching via Quixote's UTF-8 `Lower()` + `Like()`.
+  - `SUBSTRING(s FROM pos FOR len)` / `SUBSTR(s, pos, len)` require integer
+    literal `pos`/`len` (matching Quixote `Expr::Substr`); optional `FOR len`
+    omitted uses `INT64_MAX`.
+  - `SUM` of signed integers returns `Int64` (matching Quixote's native
+    `GroupBy` / `Select` reduction); `SUM` of unsigned integers returns `UInt64`;
+    `SUM` of `Decimal128(p, s)` returns `Decimal128(38, s)`; `AVG` returns `Float64`.
+  - `CAST('YYYY-MM-DD' AS DATE)` and `DATE 'YYYY-MM-DD'` convert date string
+    literals at bind time (since core `Cast` does not parse UTF-8 dates);
+    `TIMESTAMP '...'` converts ISO-8601 literals; `INTERVAL 'N' UNIT` folds
+    exact calendar arithmetic on date/timestamp literals and lowers day offsets
+    to `DateAddDays`.
+  - Window functions support `PARTITION BY` and `ORDER BY` with Quixote's
+    default peer-group frame; explicit custom frame bounds reject with
+    `NotImplemented`.
+  - `WITH RECURSIVE`, `NATURAL JOIN`, inequality-only outer joins (`LEFT/RIGHT/FULL`
+    with zero equi-join keys), and subqueries inside `OR`/`NOT`/`CASE` reject at
+    bind time with `ErrorCode::NotImplemented`.
+
+### 3.2 Join ordering and outer-join pushdown boundaries
+
+- Parse explicit `JOIN` tighter than comma joins and honor parenthesized join
+  subtrees.
+- Reorder ONLY contiguous inner-join / comma-join regions using greedy connected
+  table selection over extracted equi-join predicates (including common equality
+  conjuncts extracted across all arms of a top-level `OR`, as in TPC-H Q19).
+- Outer-join pushdown boundaries:
+  - Never push `WHERE` conjuncts below an outer join (`LEFT`, `RIGHT`, `FULL`).
+  - `A LEFT JOIN B ON eq AND P(B)`: RHS-only conjuncts `P(B)` may push to `B`
+    before the join (exact semantics; accelerates Q13). All other `ON` terms
+    stay in join `residual_filter`.
+  - `A RIGHT JOIN B ON eq AND P(A)`: symmetric LHS-only pushdown to `A`.
+  - `A FULL OUTER JOIN B ON ...`: no `ON` conjunct pushes past the join.
+  - `USING (k1, ...)`: coalesces keys on `FULL JOIN` (`COALESCE(lhs.k, rhs.k)`),
+    places `USING` keys first in `*` expansion.
+
+### 3.3 Exact subquery decorrelation (`src/sql/decorrelate.cc`)
+
+All subqueries are decorrelated only in top-level `WHERE` / `HAVING` conjunct
+positions (scalar subqueries also in `SELECT` expressions and comparison arms);
+subqueries inside `OR`, `NOT`, or `CASE` (other than `NOT EXISTS` / `NOT IN` as
+a top-level conjunct) fail cleanly with `ErrorCode::NotImplemented`.
+
+1. **Uncorrelated `EXISTS` / `NOT EXISTS`**: inner `LIMIT 1` -> `count(*)` ->
+   `Cross` join -> `count > 0` (or `count == 0`).
+2. **Uncorrelated `x IN (SELECT y ...)`**: coerce `x` and `y` -> `LeftSemi` join
+   on `(x = y)`.
+3. **Uncorrelated `x NOT IN (SELECT y ...)`** (exact 3VL, including empty RHS):
+   - Always compute 1-row scalar summary `non_empty = (count(*) > 0)` and
+     `has_null = (count(*) > count(y))` (for non-nullable `y`, `has_null` is
+     `false` statically, while `non_empty` is STILL computed!).
+   - `Cross` join summary -> filter `NOT has_null AND (NOT non_empty OR x IS NOT NULL)`
+     -> `LeftAnti` join on `(x = y)`.
+4. **Correlated `x IN (SELECT y ... WHERE corr_eqs)`**: `LeftSemi` join on
+   `(corr_outer..., x) = (corr_inner..., y)` with any non-equi correlation
+   residual.
+5. **Correlated `x NOT IN (SELECT y ... WHERE corr_eqs)`** (exact 3VL):
+   - Group inner by `corr_inner` computing `non_empty = true` and
+     `has_null = (count(*) > count(y))`.
+   - `Left` join outer with grouped flags on `corr_outer = corr_inner` ->
+     filter `NOT COALESCE(has_null, false) AND (NOT COALESCE(non_empty, false) OR x IS NOT NULL)`
+     -> `LeftAnti` join on `(corr_outer..., x) = (corr_inner..., y)`.
+6. **Correlated `EXISTS` / `NOT EXISTS`**: split inner `WHERE` into inner-only
+   filters (pushed to RHS), equi-correlation keys, and non-equi correlation
+   residuals -> `LeftSemi` / `LeftAnti` join.
+7. **Uncorrelated scalar `(SELECT ...)`**:
+   - Require exactly 1 output column.
+   - Only skip `SingleRow` when the subquery is a pure ungrouped aggregate with
+     NO `GROUP BY`, NO `HAVING`, and NO `LIMIT`/`OFFSET`.
+   - Otherwise wrap with `SingleRow` stage (0 rows -> NULL; >1 rows -> error),
+     then `Cross` join.
+8. **Correlated scalar aggregate `(SELECT f(agg...) ... WHERE corr_eqs [HAVING ...])`**:
+   - Require exactly 1 output column.
+   - Filter inner by inner-only predicates, group by distinct correlation key
+     pairs (`i.k = o.a AND i.k = o.b` adds residual `o.a = o.b` or projects
+     separate keys), compute ONLY raw aggregates on RHS.
+   - `Left` join outer with grouped RHS on correlation keys.
+   - Restore empty-group defaults (`COALESCE(cnt, 0)` for `COUNT`/`COUNT(*)`,
+     `NULL` for `MIN`/`MAX`/`SUM`/`AVG`), apply inner `HAVING` (on unmatched
+     group, `HAVING` fails -> output becomes NULL), and THEN evaluate wrapper
+     expression `f(...)` on the joined result (so `COUNT(*) + 1` -> `1` and
+     `COALESCE(SUM(x), 7)` -> `7` on absent groups!).
+   - Optimization: convert `Left` to `Inner` ONLY when the entire enclosing
+     top-level `WHERE` predicate is proven strictly null-rejecting on the
+     absent-group value (no `COALESCE`/`IS NULL`/`CASE` recovery, no `COUNT`,
+     no `HAVING`, as in Q02, Q17, Q20).
+9. **Correlated non-aggregate scalar `(SELECT expr ... WHERE corr_eqs)`**:
+   - Require exactly 1 output column.
+   - Restrict inner to **demanded** outer correlation keys first via `LeftSemi`
+     join with outer keys (so unrequested inner keys with >1 rows never trigger
+     spurious errors!).
+   - Group restricted inner by correlation keys computing `cnt = count(*)` and
+     `val = any_value(expr)`, assert `cnt <= 1` via `Op::Assert`, then `Left`
+     join with outer on correlation keys.
+
+### 3.4 TPC-H Q01–Q22 verification contract
+
+- Verify all 22 unmodified DuckDB 2.0.1 TPC-H SQL queries against direct DuckDB
+  Arrow output on the same Parquet dataset (SF 0.01 generated once per test
+  session, with explicit local/cached fixture provisioning so wheel tests never
+  unexpectedly skip and fail if any query ID is missing).
+- Require exact column names, Arrow types (accounting explicitly and strictly
+  for the documented `SUM(int)` `Int64` vs DuckDB `Decimal128(38, 0)` difference
+  in Q12 only — no silent float coercion or aggregate renaming!), decimal scales,
+  multiplicity, and sort order (allowing permutations only within ties, and
+  float tolerance only for float columns).
+- Include a dedicated positive Q17 fixture (since SF 0.01 Q17 returns `NULL`)
+  verifying non-NULL exact output, plus a Q19 plan test asserting a keyed join
+  and a Q15 reuse test asserting shared CTE execution.
+
+## Part 4: ADBC 1.1 C API and Python integration
+
+### 4.1 Vendored specification header and CMake targets
+
+- Vendor canonical Apache Arrow ADBC 1.1.0 `adbc.h` (pinned release + SHA-256
+  in `third_party/provenance.json` + Apache-2.0 notice) into
+  `third_party/adbc/include/arrow-adbc/adbc.h` and install it under
+  `${CMAKE_INSTALL_INCLUDEDIR}/arrow-adbc/adbc.h`.
+- Public header `include/quixote/adbc.h` includes `<arrow-adbc/adbc.h>` and
+  declares `extern "C" QUIXOTE_EXPORT AdbcStatusCode QuixoteAdbcDriverInit(int, void*, struct AdbcError*)`.
+- Targets:
+  - `Quixote::adbc` (PIC static archive, installed as CMake component `adbc`;
+    `QuixoteConfig.cmake` pulls optional `parquet` dependency in link order and
+    preserves macOS private Zstd force-loading).
+  - `quixote_adbc_shared` (`libquixote_adbc.{so,dylib}`): exports ONLY
+    `AdbcDriverInit` and `QuixoteAdbcDriverInit` (all internal dispatch
+    functions stay hidden so loading beside a driver manager or a second ADBC
+    driver cannot interpose `Adbc*` symbols!). Installed under both the
+    `Development` and `Python` CMake components.
+
+### 4.2 ABI version negotiation, error handling, and cancellation
+
+- `AdbcDriverInit` / `QuixoteAdbcDriverInit`:
+  - `ADBC_VERSION_1_0_0`: writes ONLY `ADBC_DRIVER_1_0_0_SIZE` bytes.
+  - `ADBC_VERSION_1_1_0`: writes `ADBC_DRIVER_1_1_0_SIZE` bytes.
+  - Other versions: return `ADBC_STATUS_NOT_IMPLEMENTED`.
+- `AdbcError` handling:
+  - Accept `error == nullptr` on every call.
+  - Check `error->vendor_code == ADBC_ERROR_VENDOR_CODE_PRIVATE_DATA`
+    independently of driver version before accessing `private_data` /
+    `private_driver`, including on release and allocation failure.
+  - Non-allocating static fallback error message on OOM.
+  - Capture exact `AdbcStatusCode` before `ExportStream` collapses native errors
+    to `errno` (`EIO`).
+  - `ErrorFromArrayStream`: verifies stream ownership (via our `release`
+    function pointer), handles `status == nullptr`, returns stream-owned
+    borrowed `const AdbcError*` for our streams, and returns `nullptr` leaving
+    `*status` untouched for foreign streams.
+- Execution lifecycle and cancellation (strictly matching ADBC 1.1 spec):
+  - `AdbcDatabase` owns `Runtime` + thread-safe `DatabaseCatalog` + live
+    connection counter. `DatabaseRelease` fails with `ADBC_STATUS_INVALID_STATE`
+    if live connections remain.
+  - `AdbcConnection` owns `Session` + temp catalog + live statement counter.
+    `ConnectionRelease` fails with `ADBC_STATUS_INVALID_STATE` if live
+    statements remain; otherwise cancels and closes `Session`.
+  - `AdbcStatement` owns a per-execution token (`execution_id` + cancel hook
+    published before execution starts so queued admission is cancellable too!).
+    Per ADBC spec:
+    - Calling `StatementExecuteQuery`, `StatementPrepare`, `StatementExecuteSchema`,
+      or `StatementRelease` cancels and invalidates any active unconsumed stream
+      from a prior execution on that statement, without affecting previously
+      delivered `ArrowArray` batches (which stay independently releasable).
+    - Releasing a stale `ArrowArrayStream` never cancels a newer replacement
+      execution on the same statement.
+    - `StatementCancel` cancels only this statement's active execution (returning
+      `ADBC_STATUS_OK` when cancelling or when idle, per spec).
+    - `ConnectionCancel` calls `Session::Cancel()` and marks connection-level
+      cancel flag checked by ingest/metadata loops.
+
+### 4.3 Bulk ingest and metadata
+
+- **Bulk ingest (`adbc.ingest.*`)**:
+  - Supports `target_table`, `target_catalog`, `target_db_schema`, `temporary`
+    (rejecting `temporary="true"` combined with explicit catalog/schema per
+    ADBC spec), and modes `create` (default), `append`, `replace`,
+    `create_append`.
+  - Drains `ImportStream` / imports `ImportArray` OUTSIDE the catalog mutex into
+    a budgeted `Table` (validating schema and checking cancellation), then
+    atomically validates and publishes under the catalog lock (leaving prior
+    table untouched on failure/cancel, returning `NOT_FOUND` on missing `append`
+    target, `ALREADY_EXISTS` on duplicate `create` or schema mismatch on
+    `append`/`create_append`).
+- **Metadata (`src/adbc/metadata.cc`)**:
+  - Built directly with nanoarrow 0.9.0 C builders (exact ADBC 1.1 schemas even
+    on zero rows).
+  - `GetInfo`: `info_codes == nullptr` returns all supported codes;
+    `info_codes != nullptr && info_codes_length == 0` returns 0 rows; unknown
+    codes omitted.
+  - `GetObjects`: complete recursive schema including `table_constraints` and
+    `constraint_column_usage`, 1-based `ordinal_position`, `NULL` list for
+    depth-truncated children vs empty list for empty children, `NULL` filter =
+    no filter vs `""` filter = match empty string.
+  - `GetParameterSchema`: empty names for anonymous `?` placeholders, Arrow
+    `NullType` (`"n"`) for untyped placeholders.
+
+### 4.4 Python ADBC integration and wheel qualification
+
+- Keep `pyproject.toml` `dependencies = []`; add `adbc-driver-manager` to the
+  `interop` dependency group (and lock in `uv.lock`).
+- `python/quixote/adbc.py`:
+  - `driver_path() -> pathlib.Path` returning bundled `libquixote_adbc.{so,dylib}`.
+  - `connect(...)` wrapping `adbc_driver_manager.dbapi.connect(..., autocommit=True)`
+    (defaulting `autocommit=True` to avoid spurious driver-manager warnings;
+    documenting autocommit-only operation and optional PyArrow dependency for
+    `fetch_arrow_table`).
+  - `connect_lowlevel(...)` for direct `adbc_driver_manager.AdbcDatabase`/
+    `AdbcConnection` access.
+- Qualification updates (`tests/wheel/run.py`, `scripts/wheel_manifest.py`,
+  `tests/consumer/CMakeLists.txt`):
+  - Bare wheel check audits `libquixote_adbc` exported symbols and loaded
+    libraries (no `libarrow`, `libparquet`, `libzstd`, `libthrift`, `libpython`)
+    and verifies a standalone C11 process can `dlopen` the repaired wheel's
+    `libquixote_adbc` directly.
+  - Relocated C++ SDK consumers verify core-only SQL, Parquet SQL, static ADBC
+    with Parquet off/on, and dynamic ADBC loading.
+
+## Part 5: Sequential implementation milestones
+
+1. **1A (Core prerequisites)**: `LitNull`/`Op::TypedNull`, enable `Decimal128`
+   in `BindGroupBy`, `Op::Between`/`Op::InExprs`, `SingleRow`/`Op::Assert`,
+   with focused native & Python tests.
+2. **1B (Catalog & GC ownership)**: session-independent `DatabaseCatalog`,
+   session-local catalog with clean teardown, `EnableParquetSql`, Python
+   `_ArrowProducer`/`Sources` + `session.register`/`unregister`/`tables` + GC
+   cycle/multi-connection tests.
+3. **1C (SQL frontend & TPC-H Q01–Q22)**: lexer, parser, types, decorrelator,
+   planner, DDL/EXPLAIN/VALUES/set ops/windows, C++/Python APIs, docs/examples,
+   all 22 TPC-H queries against direct DuckDB Arrow output + positive Q17 +
+   decorrelation edge cases + ASan/UBSan -> **Astra xhigh Milestone 1 review** ->
+   push & open draft PR.
+4. **2A (ADBC 1.1 C driver)**: vendor `adbc.h` 1.1.0, `Quixote::adbc` +
+   `libquixote_adbc`, C11 1.0/1.1 ABI tests, `dlopen` tests, metadata/ingest/
+   cancel/lifetime tests, relocated SDK consumers.
+5. **2B (Python ADBC & wheel qualification)**: `quixote.adbc`, `uv.lock`,
+   `test_adbc.py` via `adbc_driver_manager`, wheel/manifest audits, docs/examples,
+   local wheel build & verification + ASan/UBSan -> **Astra xhigh Milestone 2
+   review** -> push & update draft PR.

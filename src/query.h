@@ -40,6 +40,8 @@ class ProfileCompletion {
 struct QueryAccess {
   static std::shared_ptr<ProfileCompletion> Completion(const ResultStream&);
   static Query SetOperation(const Query& left, const Query& right, SetKind);
+  static Query SingleRow(const Query& query);
+  static bool BelongsTo(const Session& session, const Query& query);
   static Query Make(const Session&, std::shared_ptr<Input>);
   static Collection StartCollect(const Query&, ExecutionOptions = {});
   static const Schema& OutputSchema(const Query&);

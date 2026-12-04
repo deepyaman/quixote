@@ -183,18 +183,21 @@ template <class Fn>
 void VisitExpression(KernelScratch& scratch, const BoundExpr& expr, std::span<const Column> batch,
                      uint64_t begin, uint64_t count, Selection selection, Fn fn) {
   scratch.next = 0;
+  scratch.error_message = {};
   ArithmeticErrors errors;
-  if (expr.op == Op::Column || expr.op == Op::Literal || IsBooleanOperator(expr.op) || expr.op >= Op::IfElse || ExtendedOp(expr)) {
+  if (expr.op == Op::Column || expr.op == Op::Literal || expr.op == Op::TypedNull || IsBooleanOperator(expr.op) || expr.op >= Op::IfElse || ExtendedOp(expr)) {
     const auto vector = Evaluate(scratch, expr, batch, begin, count, selection);
     if (AnyErrors(vector, {}, count, selection, false))
-      throw EngineError(ErrorCode::Invalid, expr.op == Op::Modulo
-          ? "invalid modulo: division by zero or operand overflow" : "expression overflow");
+      throw EngineError(ErrorCode::Invalid, !scratch.error_message.empty()
+          ? std::string(scratch.error_message)
+          : (expr.op == Op::Modulo ? "invalid modulo: division by zero or operand overflow" : "expression overflow"));
     VisitTypedValues(expr.type, vector, [&](auto get) { VisitValidity(vector, [&](auto valid) { fn(get, valid); }); });
   } else {
     const auto left = Evaluate(scratch, *expr.left, batch, begin, count, selection);
     const auto right = Evaluate(scratch, *expr.right, batch, begin, count, selection);
     if (AnyErrors(left, right, count, selection, true))
-      throw EngineError(ErrorCode::Invalid, "decimal arithmetic overflow");
+      throw EngineError(ErrorCode::Invalid, !scratch.error_message.empty()
+          ? std::string(scratch.error_message) : "decimal arithmetic overflow");
     auto consume = [&](auto get) {
       VisitBinaryValidity(left, right, [&](auto valid) { fn(get, valid); });
     };

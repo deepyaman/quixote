@@ -448,6 +448,7 @@ void Bind(nb::module_& module) {
   module.def("lit_uint32", &LitUInt32, "value"_a);
   module.def("lit_uint64", &LitUInt64, "value"_a);
   module.def("lit_float32", &LitFloat32, "value"_a, "Create a single-precision floating-point literal.");
+  module.def("lit_null", &LitNull, "type"_a, "Create a typed SQL NULL literal.");
   module.def("lit", Literal, "value"_a, "Create a scalar literal. Use bytes for binary and a naive or UTC datetime for timestamps.");
   module.def("row_number", RowNumber);
   module.def("rank", Rank);

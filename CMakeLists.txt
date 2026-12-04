@@ -53,12 +53,15 @@ add_library(quixote_core STATIC src/error.cc src/memory.cc src/batch.cc src/nest
   src/kernels.cc src/kernels_project.cc src/kernels_aggregate.cc src/kernels_group.cc
   src/kernels_ext.cc src/expr_ops.cc src/regex_engine.cc src/string_ops.cc src/grouping.cc src/group_hash.cc
   src/range_selection.cc src/simd_filter.cc src/selection.cc src/decimal_reduce.cc src/decimal_lanes.cc
-  src/filtered_collect.cc src/masked_projection.cc src/masked_reduce.cc)
+  src/filtered_collect.cc src/masked_projection.cc src/masked_reduce.cc
+  src/sql/catalog.cc src/sql/types.cc src/sql/parser.cc src/sql/decorrelate.cc src/sql/planner.cc)
 add_library(Quixote::core ALIAS quixote_core)
 set_target_properties(quixote_core PROPERTIES EXPORT_NAME core)
 target_compile_features(quixote_core PUBLIC cxx_std_20)
 target_link_libraries(quixote_core PUBLIC Quixote::thread_pool Threads::Threads)
-target_include_directories(quixote_core PUBLIC
+target_include_directories(quixote_core
+  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
+  PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 if(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
@@ -562,6 +565,15 @@ if(BUILD_TESTING)
   target_link_libraries(error_test PRIVATE Quixote::core)
   add_test(NAME error COMMAND error_test)
   set_tests_properties(error PROPERTIES LABELS core)
+  add_executable(sql_test tests/native/sql_test.cc)
+  target_include_directories(sql_test PRIVATE src tests/support)
+  target_link_libraries(sql_test PRIVATE Quixote::core)
+  if(QUIXOTE_BUILD_PARQUET)
+    target_link_libraries(sql_test PRIVATE Quixote::parquet)
+    target_compile_definitions(sql_test PRIVATE QUIXOTE_TEST_PARQUET=1)
+  endif()
+  add_test(NAME sql COMMAND sql_test)
+  set_tests_properties(sql PROPERTIES LABELS core TIMEOUT 30)
   add_subdirectory(tests/consumer)
 endif()
 

@@ -7,9 +7,9 @@
 #include "decimal.h"
 
 namespace quixote::detail {
-enum class Op { Column, Literal, Add, Multiply, Less, Equal, Sum, Count, CountRows, Alias, LessEqual,
+enum class Op { Column, Literal, TypedNull, Add, Multiply, Less, Equal, Sum, Count, CountRows, Alias, LessEqual,
                 Divide, Modulo, Negate, Cast, Avg, Min, Max, Subtract, NotEqual, And, Or, Not, IsNull, IsNotNull,
-                IfElse, NullIf, Year, Month, Day, DateAddDays, DateDiffDays, IsIn, StartsWith, EndsWith, Contains, Like, Substr,
+                IfElse, NullIf, Between, InExprs, Assert, Year, Month, Day, DateAddDays, DateDiffDays, IsIn, StartsWith, EndsWith, Contains, Like, Substr,
                 Length, ByteLength, Lower, Upper, Trim, LTrim, RTrim, Replace, RegexpLike, RegexpExtract, RegexpReplace, SplitPart, Concat, Coalesce, Abs, Floor, Ceil, Round, Hour, Minute, Second, DateTrunc,
                 ParseFloat32, FormatFloat32, ParseInteger, FormatInteger, CountDistinct, StddevSamp, StddevPop, VarSamp, VarPop, AnyValue, RowNumber, Rank, DenseRank, Lag, Lead, StructPack, StructField, ListLength, ListElement, ListContains, MapKeys, MapValues, MapGet };
 
@@ -41,6 +41,9 @@ struct ExprNode {
 struct ExprAccess {
   static Expr Make(ExprNode node) { return Expr(std::make_shared<ExprNode>(std::move(node))); }
   static const ExprNode& Get(const Expr& expr) { return *expr.node_; }
+  static Expr Between(Expr probe, Expr low, Expr high, bool symmetric = false);
+  static Expr InExprs(Expr probe, std::vector<Expr> values);
+  static Expr Assert(Expr condition, std::string message);
 };
 struct RegexProgram;
 struct BoundExpr {
@@ -82,6 +85,7 @@ struct BoundPlan {
   std::shared_ptr<const BoundPlan> upstream;
   std::optional<uint64_t> row_limit;
   uint64_t row_offset = 0;
+  bool single_row = false;
   struct OrderKey { std::size_t column; bool descending, nulls_first; };
   std::vector<OrderKey> order;
   std::shared_ptr<const WindowPlan> window;
@@ -91,6 +95,7 @@ BoundPlan BindFilter(const BoundPlan& input, const Expr& predicate);
 BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expressions);
 BoundPlan BindDistinct(const BoundPlan&);
 BoundPlan BindLimit(const BoundPlan& input, uint64_t rows, uint64_t offset = 0);
+BoundPlan BindSingleRow(const BoundPlan& input);
 BoundPlan BindSort(const BoundPlan& input, const std::vector<SortKey>& keys);
 BoundPlan BindWindow(const BoundPlan&, const std::vector<std::string>& partitions,
                      const std::vector<SortKey>& order, const std::vector<Expr>& expressions);

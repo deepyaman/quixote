@@ -1915,6 +1915,127 @@ void QueryProfiling() {
   CHECK(stream.profile()->total_wall_ns > 0);
 }
 
+void TypedNullBetweenInExprsSingleRowAndAssert() {
+  using namespace quixote::detail;
+  auto runtime = MakeTestRuntime({2, 1, 16 << 20});
+  Session session(runtime, 8 << 20);
+  const Schema schema{{{"x", Type::Int64, true, {}}, {"y", Type::Int64, true, {}}}, {}};
+  auto table = Table::FromBatches(schema, {FixtureBatch(schema, {{1, 2, {}, 5}, {0, 2, 3, 10}})});
+  auto q = session.FromTable(table);
+
+  // TypedNull: scalar, text, decimal, nested struct/list/map, COUNT(NULL), lower(NULL).
+  auto null_struct = Type::Struct({{"a", Type::Int32, true, {}}, {"b", Type::Utf8, true, {}}});
+  auto null_list = Type::List(Type::Int64);
+  auto null_map = Type::Map(Type::Utf8, Type::Int32);
+  auto nulls = q.Select({
+      LitNull(Type::Int32).Alias("ni"),
+      LitNull(Type::Utf8).Lower().Alias("ns"),
+      LitNull(Type::Decimal128(10, 2)).Alias("nd"),
+      LitNull(null_struct).Alias("nst"),
+      LitNull(null_list).Alias("nl"),
+      LitNull(null_map).Alias("nm"),
+      LitNull(Type::Int32).IsNull().Alias("is_n"),
+      LitNull(Type::Boolean).And(Lit(false)).Alias("null_and_f"),
+      LitNull(Type::Boolean).Or(Lit(true)).Alias("null_or_t"),
+  }).Collect();
+  CHECK(nulls.num_rows() == 4);
+  CHECK(Values(nulls, 0) == (std::vector<Cell>{{}, {}, {}, {}}));
+  CHECK(Values(nulls, 6) == (std::vector<Cell>{1, 1, 1, 1}));
+  CHECK(Values(nulls, 7) == (std::vector<Cell>{0, 0, 0, 0}));
+  CHECK(Values(nulls, 8) == (std::vector<Cell>{1, 1, 1, 1}));
+  auto count_null = q.Select({LitNull(Type::Int32).Count().Alias("c")}).Collect();
+  CHECK(Values(count_null, 0) == (std::vector<Cell>{0}));
+  // Empty input with TypedNull.
+  auto empty_q = session.FromTable(Table::FromBatches(schema, {}));
+  CHECK(empty_q.Select({LitNull(null_struct).Alias("s"), LitNull(Type::Utf8).Alias("t")}).Collect().num_rows() == 0);
+
+  // Single-evaluation Between: 3VL, SYMMETRIC, and unselected CASE error suppression.
+  auto b_null = q.Select({
+      ExprAccess::Between(Lit(int64_t{1}), LitNull(Type::Int64), Lit(int64_t{0})).Alias("b1"),
+      ExprAccess::Between(Lit(int64_t{1}), LitNull(Type::Int64), Lit(int64_t{5})).Alias("b2"),
+      ExprAccess::Between(Lit(int64_t{5}), Lit(int64_t{10}), Lit(int64_t{1}), true).Alias("bsym"),
+      ExprAccess::Between(Lit(int64_t{5}), Lit(int64_t{10}), Lit(int64_t{1}), false).Alias("bnorm"),
+      ExprAccess::Between(Col("x"), Lit(int64_t{1}), Lit(int64_t{2})).Alias("bx"),
+      IfElse(Col("x").Equal(Lit(int64_t{5})),
+             ExprAccess::Between(Col("y").Modulo(Col("x")), Lit(int64_t{0}), Lit(int64_t{10})),
+             Lit(true)).Alias("guarded"),
+  }).Collect();
+  CHECK(Values(b_null, 0) == (std::vector<Cell>{0, 0, 0, 0}));  // 1 BETWEEN NULL AND 0 -> false
+  CHECK(Values(b_null, 1) == (std::vector<Cell>{{}, {}, {}, {}}));  // 1 BETWEEN NULL AND 5 -> NULL
+  CHECK(Values(b_null, 2) == (std::vector<Cell>{1, 1, 1, 1}));  // 5 BETWEEN SYMMETRIC 10 AND 1 -> true
+  CHECK(Values(b_null, 3) == (std::vector<Cell>{0, 0, 0, 0}));
+  CHECK(Values(b_null, 4) == (std::vector<Cell>{1, 1, {}, 0}));
+  CHECK(Values(b_null, 5) == (std::vector<Cell>{1, 1, 1, 1}));
+  // Unselected CASE arm with modulo by zero inside Between must NOT fail.
+  auto safe_case = q.Select({
+      IfElse(Col("y").NotEqual(Lit(int64_t{0})),
+             ExprAccess::Between(Col("x").Modulo(Col("y")), Lit(int64_t{0}), Lit(int64_t{10})),
+             Lit(false)).Alias("ok")
+  }).Collect();
+  CHECK(Values(safe_case, 0) == (std::vector<Cell>{0, 1, {}, 1}));
+
+  // InExprs: 2 IN (NULL, 2) -> true, 2 IN (NULL, 3) -> NULL, NULL IN (1, 2) -> NULL, empty -> false.
+  auto in_res = q.Select({
+      ExprAccess::InExprs(Col("x"), {LitNull(Type::Int64), Lit(int64_t{2})}).Alias("i1"),
+      ExprAccess::InExprs(Col("x"), {Lit(int64_t{1}), Col("y")}).Alias("i2"),
+      ExprAccess::InExprs(Col("x"), {}).Alias("iempty"),
+  }).Collect();
+  CHECK(Values(in_res, 0) == (std::vector<Cell>{{}, 1, {}, {}}));
+  CHECK(Values(in_res, 1) == (std::vector<Cell>{1, 1, {}, 0}));
+  CHECK(Values(in_res, 2) == (std::vector<Cell>{0, 0, 0, 0}));
+
+  // Assert: passes when true, throws exact message when false, suppressed in unselected CASE arm.
+  CHECK(q.Select({ExprAccess::Assert(Lit(true), "should not fire").Alias("a")}).Collect().num_rows() == 4);
+  CHECK(q.Select({IfElse(Lit(false), ExprAccess::Assert(Lit(false), "dead arm"), Lit(true)).Alias("a")})
+            .Collect().num_rows() == 4);
+  bool assert_failed = false;
+  try {
+    (void)q.Select({ExprAccess::Assert(Col("x").Less(Lit(int64_t{3})), "custom assert msg").Alias("a")}).Collect();
+  } catch (const EngineError& e) {
+    CHECK(e.code() == ErrorCode::Invalid);
+    CHECK(std::string_view(e.what()).find("custom assert msg") != std::string_view::npos);
+    assert_failed = true;
+  }
+  CHECK(assert_failed);
+
+  // SingleRow: 0 rows -> 1 NULL row, 1 row -> 1 row, >1 rows across batches -> Invalid error.
+  auto s0 = QueryAccess::SingleRow(q.Filter(Lit(false))).Collect();
+  CHECK(s0.num_rows() == 1);
+  CHECK(s0.schema().fields[0].nullable && s0.schema().fields[1].nullable);
+  CHECK(Values(s0, 0) == (std::vector<Cell>{{}}));
+  CHECK(Values(s0, 1) == (std::vector<Cell>{{}}));
+
+  auto s1 = QueryAccess::SingleRow(q.Filter(Col("x").Equal(Lit(int64_t{2})))).Collect();
+  CHECK(s1.num_rows() == 1);
+  CHECK(Values(s1, 0) == (std::vector<Cell>{2}));
+  CHECK(Values(s1, 1) == (std::vector<Cell>{2}));
+
+  // Two single-row batches must still fail SingleRow.
+  auto two_batches = Table::FromBatches(schema, {
+      FixtureBatch(schema, {{1}, {10}}),
+      FixtureBatch(schema, {{2}, {20}}),
+  });
+  bool multi_failed = false;
+  try {
+    (void)QueryAccess::SingleRow(session.FromTable(two_batches)).Collect();
+  } catch (const EngineError& e) {
+    CHECK(e.code() == ErrorCode::Invalid);
+    CHECK(std::string_view(e.what()).find("more than one row") != std::string_view::npos);
+    multi_failed = true;
+  }
+  CHECK(multi_failed);
+  // SingleRow followed by Limit(1) must still fail on 2 rows!
+  bool limit_multi_failed = false;
+  try {
+    (void)QueryAccess::SingleRow(session.FromTable(two_batches)).Limit(1).Collect();
+  } catch (const EngineError& e) {
+    CHECK(e.code() == ErrorCode::Invalid);
+    limit_multi_failed = true;
+  }
+  CHECK(limit_multi_failed);
+  CHECK(QueryAccess::SingleRow(q).Explain().find("single row") != std::string::npos);
+}
+
 int main() {
   try {
     TraceIdIgnoresHostLocale();
@@ -2018,6 +2139,7 @@ int main() {
     RetainedSourceOwner();
     BindingErrors();
     SourceAdmissionRetryAndCompetingExecution();
+    TypedNullBetweenInExprsSingleRowAndAssert();
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

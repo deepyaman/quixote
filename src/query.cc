@@ -123,6 +123,14 @@ Query Query::Except(Query other, bool all) const {
   const auto kind = all ? detail::SetKind::ExceptAll : detail::SetKind::Except;
   return detail::QueryAccess::SetOperation(*this, other, kind);
 }
+Query detail::QueryAccess::SingleRow(const Query& query) {
+  return Query(detail::QueryData::Derive(query.data_, detail::BindSingleRow));
+}
+
+bool detail::QueryAccess::BelongsTo(const Session& session, const Query& query) {
+  return query.data_ && query.data_->binding.session == detail::RuntimeAccess::Bind(session).session;
+}
+
 Query detail::QueryAccess::SetOperation(const Query& left, const Query& other, SetKind kind) {
   const auto& data = left.data_;
   if (data->binding.session != other.data_->binding.session)
@@ -189,6 +197,10 @@ std::string ExplainPlan(const detail::Input& input, const detail::BoundPlan& pla
     const auto& stage = **it;
     if (stage.window) {
       result += " -> window";
+      continue;
+    }
+    if (stage.single_row) {
+      result += " -> single row";
       continue;
     }
     if (stage.distinct == detail::BoundPlan::Distinct::Mark) {
