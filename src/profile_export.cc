@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include "quixote/profile.h"
 #include <algorithm>
 #include <iomanip>

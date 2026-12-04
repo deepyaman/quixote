@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include <arrow/api.h>
 #include <chrono>
 #include <quixote/arrow.h>

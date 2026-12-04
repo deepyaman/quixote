@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // libquixote_adbc: the standard ADBC entry point for driver managers.
 #include "quixote/adbc.h"
 

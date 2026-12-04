@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include "kernels_visit.h"
 #include "nested.h"
 #include "kernels_output.h"

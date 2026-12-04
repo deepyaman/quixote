@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include "sql/planner_internal.h"
 #include "batch.h"
 #include "expression.h"

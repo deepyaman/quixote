@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Linux read-mechanism probe; this is not the engine's storage backend.
 #include <liburing.h>
 #include <algorithm>

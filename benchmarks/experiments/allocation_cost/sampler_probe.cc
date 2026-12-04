@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include <gperftools/profiler.h>
 #include <atomic>
 #include <array>

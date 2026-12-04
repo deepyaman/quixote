@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include "fused_context.h"
 #include "fused_kernel.h"
 #include "task_trace.h"

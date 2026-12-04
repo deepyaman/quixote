@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include "shared_subplan.h"
 #include "scan_predicate.h"
 #include <algorithm>

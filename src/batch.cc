@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include "batch.h"
 #include "table_input.h"
 #include "utf8.h"

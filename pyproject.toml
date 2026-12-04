@@ -8,10 +8,10 @@ version = "0.1.0a1"
 description = "Query Arrow data and Parquet files from Python or C++"
 readme = "README.md"
 requires-python = ">=3.11"
-license = "Apache-2.0"
+license = "MIT"
 license-files = ["LICENSE", "NOTICE"]
 dependencies = []
-authors = [{name = "Quixote contributors"}]
+authors = [{name = "Kenn Software, Inc."}]
 keywords = ["arrow", "parquet", "query engine", "columnar", "analytics"]
 classifiers = [
   "Development Status :: 3 - Alpha",

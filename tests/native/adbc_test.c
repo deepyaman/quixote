@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: MIT */
 /* ADBC 1.0/1.1 behavior of the statically linked driver, exercised from C11. */
 #define _POSIX_C_SOURCE 200809L
 #include <errno.h>

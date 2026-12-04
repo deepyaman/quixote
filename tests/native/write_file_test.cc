@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include "parquet/write_file.h"
 #include "quixote/parquet.h"
 #include "array_fixture.h"

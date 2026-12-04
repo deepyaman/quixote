@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include <limits>
 #include <string>
 #include <oneapi/tbb/version.h>

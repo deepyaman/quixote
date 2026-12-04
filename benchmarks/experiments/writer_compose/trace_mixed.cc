@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include <arrow/api.h>
 #include <arrow/io/file.h>
 #include <arrow/util/thread_pool.h>

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include "rle.h"
 #include "rle_unpack.h"
 #if defined(QUIXOTE_HAS_RLE_AVX2) && !defined(QUIXOTE_MASKS_PORTABLE)

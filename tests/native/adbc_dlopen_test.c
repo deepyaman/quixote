@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: MIT */
 /* Loads libquixote_adbc like a driver manager: only the ADBC entry points are visible. */
 #include <dlfcn.h>
 #include <stdint.h>

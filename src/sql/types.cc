@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include "sql/types.h"
 #include "sql/catalog.h"
 #include "expression.h"

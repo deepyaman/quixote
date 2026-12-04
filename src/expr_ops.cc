@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include "kernels_ext.h"
 #include "regex_engine.h"
 #include "string_ops.h"

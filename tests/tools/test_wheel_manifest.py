@@ -162,8 +162,8 @@ def candidates(tmp_path, request):
                 archive.writestr("quixote/py.typed", "")
                 driver = "libquixote_adbc.dylib" if platform.startswith("macosx") else "libquixote_adbc.so"
                 archive.writestr("quixote/" + driver, "fixture driver")
-                for name in ["adbc-LICENSE.txt", "adbc-NOTICE.txt", "arrow-NOTICE.txt", "nanoarrow-LICENSE.txt",
-                             "nanoarrow-NOTICE.txt",
+                for name in ["adbc-LICENSE.txt", "adbc-NOTICE.txt", "arrow-LICENSE.txt", "arrow-NOTICE.txt",
+                             "nanoarrow-LICENSE.txt", "nanoarrow-NOTICE.txt",
                              "nanobind.txt", "thrift-LICENSE.txt", "thrift-NOTICE.txt", "zstd-LICENSE.txt",
                              "unicode-LICENSE.txt"]:
                     if name == getattr(request, "param", None) and minor == 11 and platform.startswith("macosx"):

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include <iostream>
 #include "check.h"
 #include "quixote/runtime.h"

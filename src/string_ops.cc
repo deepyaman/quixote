@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include "string_ops.h"
 #include "string_search_block.h"
 #if defined(__aarch64__)

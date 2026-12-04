@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Allocation failures inside ADBC calls become status codes; nothing escapes the C ABI.
 #include <cstring>
 #include <iostream>

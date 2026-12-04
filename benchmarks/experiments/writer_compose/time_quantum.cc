@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include "write.h"
 #include "write_metadata.h"
 #include "write_delta.h"

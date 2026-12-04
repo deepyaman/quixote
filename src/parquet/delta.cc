@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Independent implementation of parquet-format Encodings.md DELTA_BINARY_PACKED.
 // Arrow 9b34c4a6's decoder and wraparound tests are behavior references.
 #include "delta.h"

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include "regex_engine.h"
 #include "quixote/error.h"
 #include <algorithm>

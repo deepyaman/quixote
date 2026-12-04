@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include <atomic>
 #include <latch>
 #include <oneapi/tbb/global_control.h>

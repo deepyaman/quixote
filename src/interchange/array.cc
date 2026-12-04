@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include "internal.h"
 #include "utf8.h"
 #include "vendor/arrow/bit_util.h"

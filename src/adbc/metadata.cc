@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // ADBC metadata results built with nanoarrow so their schemas match the
 // specification exactly, including on zero rows.
 #include "adbc/internal.h"

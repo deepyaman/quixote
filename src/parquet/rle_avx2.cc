@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include "rle_avx2.h"
 #include "rle_unpack.h"
 #include <cstring>

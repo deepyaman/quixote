@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include "masked_projection.h"
 #include "fused_kernel.h"
 #include <algorithm>

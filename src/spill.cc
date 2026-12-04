@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include "spill.h"
 #include "profile.h"
 #include "utf8.h"

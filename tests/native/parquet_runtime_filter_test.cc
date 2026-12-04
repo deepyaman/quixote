@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include <arrow/io/memory.h>
 #include <arrow/result.h>
 #include <parquet/column_writer.h>

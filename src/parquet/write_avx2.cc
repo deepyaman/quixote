@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include "pack_valid.h"
 #include "write_delta.h"
 #include <immintrin.h>

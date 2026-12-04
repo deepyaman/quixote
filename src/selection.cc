@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include "simd_filter.h"
 #include "vendor/arrow/bit_util.h"
 #include <array>

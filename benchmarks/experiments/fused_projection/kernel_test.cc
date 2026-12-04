@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include "fused_kernel.h"
 #include "array_fixture.h"
 #include <array>

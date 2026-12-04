@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include "profile.h"
 #include "native_thread_id.h"
 #include <algorithm>

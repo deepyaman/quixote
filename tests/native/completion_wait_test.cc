@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include "check.h"
 #include "controlled_source.h"
 #include "runtime.h"

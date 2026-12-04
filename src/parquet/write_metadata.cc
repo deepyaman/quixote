@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include "integer.h"
 #include "dremel.h"
 #include "write_metadata.h"

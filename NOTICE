@@ -1,11 +1,16 @@
 Quixote
-Copyright 2026 Quixote contributors
+Copyright 2026 Kenn Software, Inc.
 
-Licensed under the Apache License, Version 2.0.
+Licensed under the MIT License. See LICENSE.
+
+Parts of this product come from other projects and keep their own licenses.
 This product includes batch group lookup, bitmap helpers and flat Parquet cursor adaptations from
 Apache Arrow, IPC schema headers generated from the Apache Arrow format,
 FlatBuffers headers from Google, and C code from
-Apache Arrow nanoarrow. Their original notices are distributed with this product.
+Apache Arrow nanoarrow. Those files remain under the Apache License,
+Version 2.0, in third_party/licenses/arrow-LICENSE.txt (installed under
+licenses/), and name that license in their headers. Their original notices
+are distributed with this product.
 Copyright 2016-2026 The Apache Software Foundation.
 FlatBuffers copyright 2014 Google Inc.
 This product includes software developed at The Apache Software Foundation
@@ -18,6 +23,9 @@ transport and generated Apache Parquet format types. The Thrift license and
 notice are in third_party/licenses/thrift-{LICENSE,NOTICE}.txt.
 The component includes Zstandard, copyright Meta Platforms, Inc. and affiliates,
 under the BSD license in third_party/licenses/zstd-LICENSE.txt.
+The ADBC driver is built against the Apache Arrow ADBC C API header in
+third_party/adbc, under the Apache License, Version 2.0. Its license and notice
+are installed as licenses/adbc-LICENSE.txt and licenses/adbc-NOTICE.txt.
 The Python extension includes nanobind by Wenzel Jakob. Its license is in
 third_party/licenses/nanobind.txt. Binary distributions include the applicable
 licenses and notices in their licenses directory.

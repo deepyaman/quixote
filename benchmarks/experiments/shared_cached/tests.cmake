@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: MIT
 if(BUILD_TESTING)
   foreach(backend plain tbb)
     if(backend STREQUAL "tbb" AND NOT QUIXOTE_BUILD_TBB)

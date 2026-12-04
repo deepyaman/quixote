@@ -3,7 +3,7 @@
 [![Docs](https://img.shields.io/badge/docs-quixote.sh-0f766e)](https://quixote.sh/)
 [![Python](https://img.shields.io/badge/python-3.11%E2%80%933.14-3776ab)](https://quixote.sh/installation/)
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-00599c)](https://quixote.sh/cpp/)
-[![License](https://img.shields.io/badge/license-Apache--2.0-475569)](LICENSE)
+[![License](https://img.shields.io/badge/license-MIT-475569)](LICENSE)
 
 Quixote is a query engine for Arrow data and Parquet files. It is written in
 C++20, and you can call it from Python or C++. You build a query by chaining
@@ -86,3 +86,9 @@ the C++20 SDK.
 - Benchmarks: [quixote.sh/benchmarks/](https://quixote.sh/benchmarks/)
 - Agent exports: [llms.txt](https://quixote.sh/llms.txt) · [llms-full.txt](https://quixote.sh/llms-full.txt)
 - Examples: `examples/` and `benchmarks/tpch/`
+
+## License
+
+Quixote is released under the [MIT License](LICENSE). A few files adapted from
+Apache Arrow keep the Apache License 2.0, and the bundled libraries keep their
+own licenses. [NOTICE](NOTICE) lists them.

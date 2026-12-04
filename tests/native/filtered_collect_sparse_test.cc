@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include <iostream>
 #include "array_fixture.h"
 #include "quixote/query.h"

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include "swiss_table.h"
 #include "memory.h"
 #include "check.h"

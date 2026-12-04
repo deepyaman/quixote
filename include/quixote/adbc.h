@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: Apache-2.0 */
+/* SPDX-License-Identifier: MIT */
 /* Quixote ADBC 1.1 driver entry point. Link Quixote::adbc and pass
    QuixoteAdbcDriverInit to a driver manager, or load libquixote_adbc,
    which also exports the standard AdbcDriverInit name. */
