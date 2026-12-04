@@ -221,6 +221,9 @@ enum class IngestMode { Create, Append, Replace, CreateAppend };
 struct BoundData {
   ArrowSchema schema{};
   std::vector<ArrowArray> batches;
+  // Batches already imported by ToTable while converting multi-batch ingest data,
+  // retained so an allocation failure leaves every batch available on retry.
+  std::vector<Batch> converted;
   // Ingest data converted from batches (which conversion consumes), kept so that a
   // failed ingest can run again.
   std::optional<Table> table;
@@ -244,13 +247,32 @@ struct StatementState {
   bool temporary = false;
   IngestMode mode = IngestMode::Create;
   // Written by execute calls and read by StatementCancel from another thread.
-  std::atomic<std::shared_ptr<Execution>> active;
+  // Leaf lock because Apple libc++ does not implement std::atomic<std::shared_ptr<T>>.
+  mutable std::mutex active_mutex;
+  std::shared_ptr<Execution> active;
   std::atomic<bool> ddl_running{false};       // cancelled through the session
   std::atomic<bool> binding{false};           // BindStream or ingest in progress
   std::atomic<bool> cancel_requested{false};  // checked by binding and ingest
 
+  std::shared_ptr<Execution> LoadActive() const noexcept {
+    std::lock_guard lock(active_mutex);
+    return active;
+  }
+  void SetActive(std::shared_ptr<Execution> next) noexcept {
+    std::shared_ptr<Execution> previous;
+    {
+      std::lock_guard lock(active_mutex);
+      previous = std::move(active);
+      active = std::move(next);
+    }
+  }
   void InvalidateActive() noexcept {
-    if (auto previous = active.exchange(nullptr)) previous->Invalidate();
+    std::shared_ptr<Execution> previous;
+    {
+      std::lock_guard lock(active_mutex);
+      previous = std::move(active);
+    }
+    if (previous) previous->Invalidate();
   }
 };
 
@@ -470,16 +492,117 @@ int64_t ToMicros(int64_t value, ArrowTimeUnit unit) {
   return value;
 }
 
+template <class T>
+T LoadUnaligned(const void* base, int64_t index) noexcept {
+  T value{};
+  std::memcpy(&value, static_cast<const uint8_t*>(base) + static_cast<size_t>(index) * sizeof(T), sizeof(T));
+  return value;
+}
+
+bool BitIsSet(const void* bitmap, int64_t index) noexcept {
+  if (!bitmap) return true;
+  const auto byte = static_cast<const uint8_t*>(bitmap)[static_cast<size_t>(index >> 3)];
+  return ((byte >> (index & 7)) & 1u) != 0;
+}
+
+// Validates selected child offsets/views with unaligned-safe loads before reading parameter values.
+void ValidateParamChild(const ArrowSchemaView& schema_view, const ArrowArray& child,
+                        int64_t struct_offset, int64_t struct_length) {
+  if (child.length < 0 || child.offset < 0 || child.length > INT64_MAX - child.offset)
+    Fail(ADBC_STATUS_INVALID_ARGUMENT, "invalid parameter child array range");
+  if (struct_offset > child.length || struct_length > child.length - struct_offset)
+    Fail(ADBC_STATUS_INVALID_ARGUMENT, "parameter child array is shorter than selected range");
+  if (child.null_count < -1 || child.null_count > child.length)
+    Fail(ADBC_STATUS_INVALID_ARGUMENT, "invalid parameter child null count");
+  if (child.dictionary)
+    Fail(ADBC_STATUS_NOT_IMPLEMENTED, "dictionary parameter arrays are unsupported");
+  if (schema_view.type == NANOARROW_TYPE_NA) return;
+  if (child.null_count > 0 && (!child.buffers || child.n_buffers < 1 || !child.buffers[0]))
+    Fail(ADBC_STATUS_INVALID_ARGUMENT, "parameter child nulls require a validity buffer");
+  if (struct_length == 0) return;
+
+  const int64_t start = child.offset + struct_offset;
+  if (struct_length > INT64_MAX - start - 1)
+    Fail(ADBC_STATUS_INVALID_ARGUMENT, "parameter child array range overflows");
+  const int64_t end = start + struct_length;
+  switch (schema_view.type) {
+    case NANOARROW_TYPE_STRING:
+    case NANOARROW_TYPE_BINARY: {
+      if (!child.buffers || child.n_buffers < 3 || !child.buffers[1])
+        Fail(ADBC_STATUS_INVALID_ARGUMENT, "missing parameter offsets buffer");
+      int64_t prev = LoadUnaligned<int32_t>(child.buffers[1], start);
+      if (prev < 0) Fail(ADBC_STATUS_INVALID_ARGUMENT, "negative parameter byte offset");
+      for (int64_t i = start + 1; i <= end; ++i) {
+        const int64_t cur = LoadUnaligned<int32_t>(child.buffers[1], i);
+        if (cur < prev) Fail(ADBC_STATUS_INVALID_ARGUMENT, "non-monotonic parameter byte offsets");
+        prev = cur;
+      }
+      if (prev > 0 && !child.buffers[2])
+        Fail(ADBC_STATUS_INVALID_ARGUMENT, "missing parameter byte data buffer");
+      return;
+    }
+    case NANOARROW_TYPE_LARGE_STRING:
+    case NANOARROW_TYPE_LARGE_BINARY: {
+      if (!child.buffers || child.n_buffers < 3 || !child.buffers[1])
+        Fail(ADBC_STATUS_INVALID_ARGUMENT, "missing parameter offsets buffer");
+      int64_t prev = LoadUnaligned<int64_t>(child.buffers[1], start);
+      if (prev < 0) Fail(ADBC_STATUS_INVALID_ARGUMENT, "negative parameter byte offset");
+      for (int64_t i = start + 1; i <= end; ++i) {
+        const int64_t cur = LoadUnaligned<int64_t>(child.buffers[1], i);
+        if (cur < prev) Fail(ADBC_STATUS_INVALID_ARGUMENT, "non-monotonic parameter byte offsets");
+        prev = cur;
+      }
+      if (prev > 0 && !child.buffers[2])
+        Fail(ADBC_STATUS_INVALID_ARGUMENT, "missing parameter byte data buffer");
+      return;
+    }
+    case NANOARROW_TYPE_STRING_VIEW:
+    case NANOARROW_TYPE_BINARY_VIEW: {
+      if (!child.buffers || child.n_buffers < 3 || !child.buffers[1])
+        Fail(ADBC_STATUS_INVALID_ARGUMENT, "missing parameter view buffers");
+      const int64_t n_variadic = child.n_buffers - 3;
+      const void* sizes_buf = child.buffers[child.n_buffers - 1];
+      if (n_variadic > 0 && !sizes_buf)
+        Fail(ADBC_STATUS_INVALID_ARGUMENT, "missing parameter variadic buffer sizes");
+      for (int64_t k = 0; k < n_variadic; ++k) {
+        const int64_t sz = LoadUnaligned<int64_t>(sizes_buf, k);
+        if (sz < 0) Fail(ADBC_STATUS_INVALID_ARGUMENT, "negative parameter variadic buffer size");
+        if (sz > 0 && !child.buffers[2 + k])
+          Fail(ADBC_STATUS_INVALID_ARGUMENT, "missing parameter variadic data buffer");
+      }
+      return;
+    }
+    default:
+      if (!child.buffers || child.n_buffers < 2 || !child.buffers[1])
+        Fail(ADBC_STATUS_INVALID_ARGUMENT, "missing parameter data buffer");
+      return;
+  }
+}
+
 // One row of parameters per bound row. Columns are positional: their names are ignored.
 std::vector<std::vector<sql::BoundParam>> ParamRows(const BoundData& bound,
                                                     const std::vector<std::optional<Type>>& inferred) {
   ArrowError error;
+  if (bound.schema.n_children < 0 || (bound.schema.n_children > 0 && !bound.schema.children))
+    Fail(ADBC_STATUS_INVALID_ARGUMENT, "invalid parameter schema");
   const auto columns = static_cast<size_t>(bound.schema.n_children);
   std::vector<ArrowSchemaView> views(columns);
   std::vector<Type> types;
+  types.reserve(columns);
   for (size_t c = 0; c < columns; ++c) {
-    if (ArrowSchemaViewInit(&views[c], bound.schema.children[c], &error) != NANOARROW_OK)
+    const ArrowSchema* child_schema = bound.schema.children[c];
+    if (!child_schema || !child_schema->release)
+      Fail(ADBC_STATUS_INVALID_ARGUMENT, "missing or released parameter child schema");
+    if (child_schema->dictionary)
+      Fail(ADBC_STATUS_NOT_IMPLEMENTED, "dictionary parameter types are unsupported");
+    if (ArrowSchemaViewInit(&views[c], child_schema, &error) != NANOARROW_OK)
       Fail(ADBC_STATUS_INVALID_ARGUMENT, std::string("invalid parameter schema: ") + error.message);
+    if (views[c].extension_name.data || views[c].extension_metadata.data)
+      Fail(ADBC_STATUS_NOT_IMPLEMENTED, "extension parameter types are unsupported");
+    if (views[c].type == NANOARROW_TYPE_DECIMAL128 &&
+        (views[c].decimal_precision < 1 || views[c].decimal_precision > 38 ||
+         views[c].decimal_scale < 0 || views[c].decimal_scale > views[c].decimal_precision))
+      Fail(ADBC_STATUS_NOT_IMPLEMENTED, "unsupported decimal parameter precision or scale");
     types.push_back(ParamType(views[c], c < inferred.size() ? inferred[c] : std::nullopt));
   }
   ArrayViewOwner view;
@@ -487,50 +610,98 @@ std::vector<std::vector<sql::BoundParam>> ParamRows(const BoundData& bound,
     Fail(ADBC_STATUS_INVALID_ARGUMENT, std::string("invalid parameter schema: ") + error.message);
   std::vector<std::vector<sql::BoundParam>> rows;
   for (const auto& batch : bound.batches) {
-    if (ArrowArrayViewSetArray(&view.value, &batch, &error) != NANOARROW_OK)
+    // Use minimal validation so foreign unaligned buffers never trigger UB inside nanoarrow.
+    if (ArrowArrayViewSetArrayMinimal(&view.value, &batch, &error) != NANOARROW_OK)
       Fail(ADBC_STATUS_INVALID_ARGUMENT, std::string("invalid parameter array: ") + error.message);
+    if (batch.null_count < -1 || batch.null_count > batch.length ||
+        (batch.null_count > 0 && (!batch.buffers || batch.n_buffers < 1 || !batch.buffers[0])))
+      Fail(ADBC_STATUS_INVALID_ARGUMENT, "invalid parameter batch validity buffer");
+    for (size_t c = 0; c < columns; ++c) {
+      if (!batch.children || !batch.children[c])
+        Fail(ADBC_STATUS_INVALID_ARGUMENT, "missing parameter child array");
+      ValidateParamChild(views[c], *batch.children[c], batch.offset, batch.length);
+    }
     for (int64_t row_index = 0; row_index < batch.length; ++row_index) {
       // A null struct row makes every parameter null. Children are not offset by
       // the struct's slice offset, so their row is shifted explicitly.
-      const bool null_row = ArrowArrayViewIsNull(&view.value, row_index);
-      const int64_t r = view.value.offset + row_index;
+      const bool null_row = batch.buffers && batch.n_buffers > 0 && batch.buffers[0] &&
+                            !BitIsSet(batch.buffers[0], batch.offset + row_index);
+      const int64_t r = batch.offset + row_index;
       std::vector<sql::BoundParam> row(columns);
       for (size_t c = 0; c < columns; ++c) {
-        const ArrowArrayView* child = view.value.children[c];
+        const ArrowArray& child = *batch.children[c];
+        const int64_t phys = child.offset + r;
         auto& p = row[c];
         p.type = types[c];
-        p.is_null = null_row || views[c].type == NANOARROW_TYPE_NA || ArrowArrayViewIsNull(child, r);
+        p.is_null = null_row || views[c].type == NANOARROW_TYPE_NA ||
+                    (child.buffers && child.n_buffers > 0 && child.buffers[0] && !BitIsSet(child.buffers[0], phys));
         if (p.is_null) continue;
+        const void* buf1 = child.buffers[1];
         switch (views[c].type) {
-          case NANOARROW_TYPE_BOOL: p.bool_val = ArrowArrayViewGetIntUnsafe(child, r) != 0; break;
-          case NANOARROW_TYPE_INT8: case NANOARROW_TYPE_INT16: case NANOARROW_TYPE_INT32: case NANOARROW_TYPE_INT64:
-          case NANOARROW_TYPE_DATE32:
-            p.int_val = ArrowArrayViewGetIntUnsafe(child, r);
+          case NANOARROW_TYPE_BOOL: p.bool_val = BitIsSet(buf1, phys); break;
+          case NANOARROW_TYPE_INT8: p.int_val = LoadUnaligned<int8_t>(buf1, phys); break;
+          case NANOARROW_TYPE_INT16: p.int_val = LoadUnaligned<int16_t>(buf1, phys); break;
+          case NANOARROW_TYPE_INT32: case NANOARROW_TYPE_DATE32:
+            p.int_val = LoadUnaligned<int32_t>(buf1, phys);
             break;
-          case NANOARROW_TYPE_DATE64:
-            p.int_val = ArrowArrayViewGetIntUnsafe(child, r);
+          case NANOARROW_TYPE_INT64: case NANOARROW_TYPE_DATE64:
+            p.int_val = LoadUnaligned<int64_t>(buf1, phys);
             break;
           case NANOARROW_TYPE_TIMESTAMP:
-            p.int_val = ToMicros(ArrowArrayViewGetIntUnsafe(child, r), views[c].time_unit);
+            p.int_val = ToMicros(LoadUnaligned<int64_t>(buf1, phys), views[c].time_unit);
             break;
-          case NANOARROW_TYPE_UINT8: case NANOARROW_TYPE_UINT16: case NANOARROW_TYPE_UINT32: case NANOARROW_TYPE_UINT64:
-            p.uint_val = ArrowArrayViewGetUIntUnsafe(child, r);
-            break;
-          case NANOARROW_TYPE_FLOAT: p.float32_val = static_cast<float>(ArrowArrayViewGetDoubleUnsafe(child, r)); break;
-          case NANOARROW_TYPE_DOUBLE: p.float_val = ArrowArrayViewGetDoubleUnsafe(child, r); break;
+          case NANOARROW_TYPE_UINT8: p.uint_val = LoadUnaligned<uint8_t>(buf1, phys); break;
+          case NANOARROW_TYPE_UINT16: p.uint_val = LoadUnaligned<uint16_t>(buf1, phys); break;
+          case NANOARROW_TYPE_UINT32: p.uint_val = LoadUnaligned<uint32_t>(buf1, phys); break;
+          case NANOARROW_TYPE_UINT64: p.uint_val = LoadUnaligned<uint64_t>(buf1, phys); break;
+          case NANOARROW_TYPE_FLOAT: p.float32_val = LoadUnaligned<float>(buf1, phys); break;
+          case NANOARROW_TYPE_DOUBLE: p.float_val = LoadUnaligned<double>(buf1, phys); break;
           case NANOARROW_TYPE_DECIMAL128: {
-            ArrowDecimal decimal;
-            ArrowDecimalInit(&decimal, 128, views[c].decimal_precision, views[c].decimal_scale);
-            ArrowArrayViewGetDecimalUnsafe(child, r, &decimal);
+            uint64_t words[2];
+            std::memcpy(words, static_cast<const uint8_t*>(buf1) + static_cast<size_t>(phys) * 16, 16);
             const auto value = static_cast<detail::Int128>(
-                (static_cast<unsigned __int128>(decimal.words[1]) << 64) | decimal.words[0]);
+                (static_cast<unsigned __int128>(words[1]) << 64) | words[0]);
             p.decimal_str = detail::DecimalString(value, views[c].decimal_scale);
             break;
           }
-          default: {
-            const auto bytes = ArrowArrayViewGetBytesUnsafe(child, r);
-            p.text_val.assign(reinterpret_cast<const char*>(bytes.data.data), static_cast<size_t>(bytes.size_bytes));
+          case NANOARROW_TYPE_STRING: case NANOARROW_TYPE_BINARY: {
+            const int64_t start_off = LoadUnaligned<int32_t>(buf1, phys);
+            const int64_t end_off = LoadUnaligned<int32_t>(buf1, phys + 1);
+            const auto len = static_cast<size_t>(end_off - start_off);
+            if (len > 0) p.text_val.assign(static_cast<const char*>(child.buffers[2]) + start_off, len);
+            break;
           }
+          case NANOARROW_TYPE_LARGE_STRING: case NANOARROW_TYPE_LARGE_BINARY: {
+            const int64_t start_off = LoadUnaligned<int64_t>(buf1, phys);
+            const int64_t end_off = LoadUnaligned<int64_t>(buf1, phys + 1);
+            const auto len = static_cast<size_t>(end_off - start_off);
+            if (len > 0) p.text_val.assign(static_cast<const char*>(child.buffers[2]) + start_off, len);
+            break;
+          }
+          case NANOARROW_TYPE_STRING_VIEW: case NANOARROW_TYPE_BINARY_VIEW: {
+            uint8_t raw[16];
+            std::memcpy(raw, static_cast<const uint8_t*>(buf1) + static_cast<size_t>(phys) * 16, 16);
+            int32_t sz = 0;
+            std::memcpy(&sz, raw, 4);
+            if (sz < 0) Fail(ADBC_STATUS_INVALID_ARGUMENT, "negative parameter string/binary view length");
+            if (sz <= 12) {
+              p.text_val.assign(reinterpret_cast<const char*>(raw + 4), static_cast<size_t>(sz));
+            } else {
+              int32_t buf_idx = 0, buf_off = 0;
+              std::memcpy(&buf_idx, raw + 8, 4);
+              std::memcpy(&buf_off, raw + 12, 4);
+              const int64_t n_variadic = child.n_buffers - 3;
+              if (buf_idx < 0 || buf_idx >= n_variadic || buf_off < 0)
+                Fail(ADBC_STATUS_INVALID_ARGUMENT, "out-of-range parameter view buffer reference");
+              const int64_t buf_sz = LoadUnaligned<int64_t>(child.buffers[child.n_buffers - 1], buf_idx);
+              if (static_cast<int64_t>(buf_off) > buf_sz || sz > buf_sz - buf_off)
+                Fail(ADBC_STATUS_INVALID_ARGUMENT, "parameter view slice exceeds variadic buffer size");
+              p.text_val.assign(static_cast<const char*>(child.buffers[2 + buf_idx]) + buf_off, static_cast<size_t>(sz));
+            }
+            break;
+          }
+          default:
+            Fail(ADBC_STATUS_NOT_IMPLEMENTED, "unsupported parameter type");
         }
       }
       rows.push_back(std::move(row));
@@ -539,13 +710,48 @@ std::vector<std::vector<sql::BoundParam>> ParamRows(const BoundData& bound,
   return rows;
 }
 
-// Bytes referenced by an array's buffers, children and dictionary.
-uint64_t BufferBytes(const ArrowArrayView& view) {
+// Bytes referenced by an array's buffers, children and dictionary, computed with unaligned-safe reads.
+uint64_t BufferBytes(const ArrowArrayView& view, const ArrowArray& array) {
+  auto add_capped = [](uint64_t a, uint64_t b) {
+    return b > std::numeric_limits<uint64_t>::max() - a ? std::numeric_limits<uint64_t>::max() : a + b;
+  };
   uint64_t bytes = 0;
-  for (const auto& buffer : view.buffer_views) bytes += static_cast<uint64_t>(buffer.size_bytes);
-  for (int32_t i = 0; i < view.n_variadic_buffers; ++i) bytes += static_cast<uint64_t>(view.variadic_buffer_sizes[i]);
-  for (int64_t i = 0; i < view.n_children; ++i) bytes += BufferBytes(*view.children[i]);
-  if (view.dictionary) bytes += BufferBytes(*view.dictionary);
+  for (int i = 0; i < 2; ++i) {
+    if (view.buffer_views[i].size_bytes > 0)
+      bytes = add_capped(bytes, static_cast<uint64_t>(view.buffer_views[i].size_bytes));
+  }
+  if (array.offset < 0 || array.length < 0 || array.length > INT64_MAX - array.offset)
+    Fail(ADBC_STATUS_INVALID_ARGUMENT, "invalid bound array range");
+  if (array.length > 0 && array.buffers && array.n_buffers >= 2 && array.buffers[1]) {
+    const int64_t end = array.offset + array.length;
+    if (view.storage_type == NANOARROW_TYPE_STRING || view.storage_type == NANOARROW_TYPE_BINARY) {
+      const int64_t last = LoadUnaligned<int32_t>(array.buffers[1], end);
+      if (last < 0) Fail(ADBC_STATUS_INVALID_ARGUMENT, "negative byte offset in bound array");
+      bytes = add_capped(bytes, static_cast<uint64_t>(last));
+    } else if (view.storage_type == NANOARROW_TYPE_LARGE_STRING || view.storage_type == NANOARROW_TYPE_LARGE_BINARY) {
+      const int64_t last = LoadUnaligned<int64_t>(array.buffers[1], end);
+      if (last < 0) Fail(ADBC_STATUS_INVALID_ARGUMENT, "negative byte offset in bound array");
+      bytes = add_capped(bytes, static_cast<uint64_t>(last));
+    }
+  }
+  if ((view.storage_type == NANOARROW_TYPE_STRING_VIEW || view.storage_type == NANOARROW_TYPE_BINARY_VIEW) &&
+      view.n_variadic_buffers > 0) {
+    if (!array.buffers || array.n_buffers < 3 || !array.buffers[array.n_buffers - 1])
+      Fail(ADBC_STATUS_INVALID_ARGUMENT, "missing variadic buffer sizes in bound array");
+    const void* sizes = array.buffers[array.n_buffers - 1];
+    for (int32_t i = 0; i < view.n_variadic_buffers; ++i) {
+      const int64_t sz = LoadUnaligned<int64_t>(sizes, i);
+      if (sz < 0) Fail(ADBC_STATUS_INVALID_ARGUMENT, "negative variadic buffer size in bound array");
+      bytes = add_capped(bytes, static_cast<uint64_t>(sz));
+    }
+  }
+  for (int64_t i = 0; i < view.n_children; ++i) {
+    if (!array.children || !array.children[i])
+      Fail(ADBC_STATUS_INVALID_ARGUMENT, "missing child in bound array");
+    bytes = add_capped(bytes, BufferBytes(*view.children[i], *array.children[i]));
+  }
+  if (view.dictionary && array.dictionary)
+    bytes = add_capped(bytes, BufferBytes(*view.dictionary, *array.dictionary));
   return bytes;
 }
 
@@ -563,13 +769,15 @@ bool ProducesRows(const sql::StatementAst& stmt) {
 const Table& ToTable(BoundData& bound) {
   if (!bound.table) {
     const Schema schema = detail::interop::ReadSchema(&bound.schema);
-    std::vector<Batch> batches;
-    for (auto& array : bound.batches) {
+    bound.converted.reserve(bound.batches.size());
+    for (size_t i = bound.converted.size(); i < bound.batches.size(); ++i) {
       detail::interop::Owned<ArrowSchema> copy;
       if (ArrowSchemaDeepCopy(&bound.schema, &copy.value) != NANOARROW_OK) Fail(ADBC_STATUS_INTERNAL, "out of memory");
-      batches.push_back(ImportArray(&copy.value, &array));  // consumes both on success
+      bound.converted.push_back(ImportArray(&copy.value, &bound.batches[i]));  // consumes both on success; push_back cannot throw after reserve
     }
+    std::vector<Batch> batches = bound.converted;
     bound.table = Table::FromBatches(schema, std::move(batches));
+    bound.converted.clear();
   }
   return *bound.table;
 }
@@ -594,9 +802,11 @@ int64_t Ingest(StatementState& st, const Operation& operation) {
                   : st.mode == IngestMode::CreateAppend ? Mode::CreateAppend : Mode::Create;
   Table data = ToTable(*st.bound);  // a copy: the binding stays usable if ingest fails
   const auto rows = static_cast<int64_t>(data.num_rows());
-  if (operation.Cancelled()) Fail(ADBC_STATUS_CANCELLED, "ingest was cancelled");
-  switch (target->IngestTable(target->default_schema(), *st.target_table, std::move(data), mode)) {
+  switch (target->IngestTable(target->default_schema(), *st.target_table, std::move(data), mode,
+                              [&] { return operation.Cancelled(); })) {
     case detail::DatabaseCatalog::IngestStatus::Ok: break;
+    case detail::DatabaseCatalog::IngestStatus::Cancelled:
+      Fail(ADBC_STATUS_CANCELLED, "ingest was cancelled");
     case detail::DatabaseCatalog::IngestStatus::NotFound:
       Fail(ADBC_STATUS_NOT_FOUND, "ingest target does not exist: " + *st.target_table);
     case detail::DatabaseCatalog::IngestStatus::AlreadyExists:
@@ -689,7 +899,7 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
       if (ProducesRows(stmt)) {
         // Queries run as this statement's own stream, so StatementCancel stops only them.
         auto execution = StartStream(sql::PlanStatement(session, stmt, no_tables, params), st.connection->busy);
-        st.active.store(execution);
+        st.SetActive(execution);
         if (!(last && out)) Drain(*execution);
         continue;
       }
@@ -699,7 +909,7 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
         ExecutionOptions options;
         options.profile = true;
         auto execution = StartStream(planned, st.connection->busy, options);
-        st.active.store(execution);
+        st.SetActive(execution);
         Drain(*execution);
         if (last && out) plan = sql::ExplainAnalyzeResult(planned, execution->stream->profile());
         continue;
@@ -721,13 +931,14 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
   }
   if (out) {
     if (plan) {
-      st.active.store(nullptr);
+      st.SetActive(nullptr);
+      *out = {};  // ADBC callers do not have to zero-initialize output streams.
       ExportTable(*plan, out);
     } else if (count) {
-      st.active.store(nullptr);
+      st.SetActive(nullptr);
       ExportCount(*count, out);
     } else {
-      ExportExecution(st.active.load(), out);
+      ExportExecution(st.LoadActive(), out);
     }
   }
   if (rows_affected && any_count) *rows_affected = affected;
@@ -967,24 +1178,29 @@ AdbcStatusCode QxConnectionGetTableSchema(AdbcConnection* connection, const char
     auto* conn = Live(connection);
     const auto name = Required(table_name, "table_name");
     if (!schema) Fail(ADBC_STATUS_INVALID_ARGUMENT, "output schema is null");
+    auto cat = detail::CatalogAccess::Get(*conn->session);
+    const auto snapshot = cat->Snapshot();
+    auto resolve = [&](const detail::StoredCatalogObject& obj, bool is_temp) {
+      Schema resolved = sql::ResolveCatalogObjectSchema(*conn->session, snapshot, obj, is_temp);
+      detail::interop::WriteSchema(resolved, schema);
+    };
     if (!catalog && !db_schema) {
       // The table SQL would read: a temporary name shadows a main one.
-      Schema visible;
-      try {
-        visible = conn->session->GetTableSchema(name);
-      } catch (const EngineError&) {
-        Fail(ADBC_STATUS_NOT_FOUND, "table not found: " + std::string(name));
+      if (auto temp = snapshot.FindTemp(name)) { resolve(*temp, true); return; }
+      if (auto main = snapshot.FindMain("", name)) { resolve(*main, false); return; }
+      Fail(ADBC_STATUS_NOT_FOUND, "table not found: " + std::string(name));
+    }
+    const auto check_version = [&](const detail::DatabaseCatalog::Version& ver, bool is_temp) -> bool {
+      for (const auto& [_, obj] : *ver) {
+        if (catalog && detail::FoldAscii(obj.catalog) != detail::FoldAscii(catalog)) continue;
+        if (db_schema && detail::FoldAscii(obj.schema) != detail::FoldAscii(db_schema)) continue;
+        if (detail::FoldAscii(obj.name) != detail::FoldAscii(name)) continue;
+        resolve(obj, is_temp);
+        return true;
       }
-      detail::interop::WriteSchema(visible, schema);
-      return;
-    }
-    for (const auto& entry : conn->session->ListTables()) {
-      if (catalog && detail::FoldAscii(entry.catalog) != detail::FoldAscii(catalog)) continue;
-      if (db_schema && detail::FoldAscii(entry.schema) != detail::FoldAscii(db_schema)) continue;
-      if (detail::FoldAscii(entry.name) != detail::FoldAscii(name)) continue;
-      detail::interop::WriteSchema(entry.table_schema, schema);
-      return;
-    }
+      return false;
+    };
+    if (check_version(snapshot.temp, true) || check_version(snapshot.main, false)) return;
     Fail(ADBC_STATUS_NOT_FOUND, "table not found: " + std::string(name));
   });
 }
@@ -1159,12 +1375,14 @@ AdbcStatusCode QxStatementBindStream(AdbcStatement* statement, ArrowArrayStream*
         throw;
       }
       // Buffered input counts against the query memory limit, as a query's would.
-      if (ArrowArrayViewSetArray(&view.value, &data->batches.back(), &view_error) != NANOARROW_OK)
+      if (ArrowArrayViewSetArrayMinimal(&view.value, &data->batches.back(), &view_error) != NANOARROW_OK)
         Fail(ADBC_STATUS_INVALID_ARGUMENT, std::string("invalid bound array: ") + view_error.message);
-      bytes += BufferBytes(view.value);
-      if (bytes > st->connection->query_memory_limit)
+      const uint64_t batch_bytes = BufferBytes(view.value, data->batches.back());
+      if (batch_bytes > st->connection->query_memory_limit ||
+          bytes > st->connection->query_memory_limit - batch_bytes)
         Fail(ADBC_STATUS_INTERNAL, "bound stream exceeds the query memory limit of " +
                                        std::to_string(st->connection->query_memory_limit) + " bytes");
+      bytes += batch_bytes;
     }
     if (operation.Cancelled()) Fail(ADBC_STATUS_CANCELLED, "binding was cancelled");
     st->bound = std::move(data);
@@ -1217,7 +1435,7 @@ AdbcStatusCode QxStatementCancel(AdbcStatement* statement, AdbcError* error) {
     auto* st = LiveStatement(statement);
     bool cancelled = false;
     // An unfinished result stream (or synchronous query) of this statement only.
-    if (auto active = st->active.load(); active && !active->done) {
+    if (auto active = st->LoadActive(); active && !active->done) {
       active->Invalidate();
       cancelled = true;
     }

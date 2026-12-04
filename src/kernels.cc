@@ -158,6 +158,52 @@ Vector Evaluate(KernelScratch& scratch, const BoundExpr& expr, std::span<const C
     scratch.next = slot + 1;
     return result;
   }
+  if (expr.op == Op::ConcatWs) {
+    const auto sep = Evaluate(scratch, *expr.left, batch, begin, count, selection, narrow_decimals);
+    std::pmr::vector<Vector> parts(scratch.slots.get_allocator().resource());
+    parts.reserve(expr.fields.size());
+    for (const auto& field : expr.fields)
+      parts.push_back(Evaluate(scratch, *field, batch, begin, count, selection, narrow_decimals));
+    auto& out = scratch.slots[slot];
+    const auto rows = selection ? selection->size() : count;
+    out.strings.assign(count, std::string_view{});
+    out.owned_strings.clear();
+    out.owned_strings.resize(rows);
+    if (expr.nullable) out.validity.assign((count + 7) / 8, 0);
+    out.errors.assign((count + 7) / 8, 0);
+    Vector result;
+    result.strings = out.strings.data();
+    if (expr.nullable) result.validity = out.validity.data();
+    const size_t max_bytes = expr.type.offset_width() == 8 ? INT64_MAX : INT32_MAX;
+    for (size_t j = 0; j < rows; ++j) {
+      const auto row = selection ? (*selection)[j] : j;
+      bool failed = HasError(sep, row);
+      bool valid = !failed && IsValid(sep, row);
+      if (valid) {
+        const auto sep_sv = *ReadString(sep, row);
+        auto& buf = out.owned_strings[j];
+        bool written = false;
+        for (const auto& p : parts) {
+          if (HasError(p, row)) { failed = true; break; }
+          if (!IsValid(p, row)) continue;
+          const auto part_sv = *ReadString(p, row);
+          const size_t extra = (written ? sep_sv.size() : 0) + part_sv.size();
+          if (extra > max_bytes - buf.size()) { failed = true; break; }
+          if (written) buf.append(sep_sv.data(), sep_sv.size());
+          buf.append(part_sv.data(), part_sv.size());
+          written = true;
+        }
+        if (!failed) out.strings[row] = buf;
+      }
+      if (failed) {
+        bits::SetBitTo(out.errors.data(), row, true);
+        result.errors = out.errors.data();
+      }
+      if (result.validity) bits::SetBitTo(out.validity.data(), row, valid || failed);
+    }
+    scratch.next = slot + 1;
+    return result;
+  }
   if (expr.op >= Op::StructPack || expr.type.is_nested() ||
       ((expr.op == Op::Equal || expr.op == Op::NotEqual) && expr.left->type.is_nested()))
     return EvaluateNested(scratch, slot, expr, batch, begin, count, selection);

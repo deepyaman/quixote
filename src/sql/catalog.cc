@@ -110,34 +110,35 @@ DatabaseCatalog::Version DatabaseCatalog::TakeAll() noexcept {
 }
 
 DatabaseCatalog::IngestStatus DatabaseCatalog::IngestTable(std::string schema, std::string name,
-                                                           Table data, IngestMode mode) {
+                                                           Table data, IngestMode mode,
+                                                           const std::function<bool()>& cancelled) {
   if (name.empty()) throw EngineError(ErrorCode::Invalid, "target table name must be nonempty");
   if (schema.empty()) schema = default_schema_;
   auto key = MakeKey(schema, name);
   Version previous;  // released after the lock
   std::lock_guard lock(mutex_);
+  if (cancelled && cancelled()) return IngestStatus::Cancelled;
   auto it = entries_->find(key);
-  auto publish = [&](Table table) {
+  auto publish = [&](Table table) -> IngestStatus {
+    if (cancelled && cancelled()) return IngestStatus::Cancelled;
     auto next = std::make_shared<Entries>(*entries_);
     next->insert_or_assign(key, StoredCatalogObject{default_catalog_, schema, name, TableCatalogEntry{std::move(table)}});
     previous = std::exchange(entries_, std::move(next));
+    return IngestStatus::Ok;
   };
   switch (mode) {
     case IngestMode::Create:
       if (it != entries_->end()) return IngestStatus::AlreadyExists;
-      publish(std::move(data));
-      return IngestStatus::Ok;
+      return publish(std::move(data));
     case IngestMode::Replace:
-      publish(std::move(data));
-      return IngestStatus::Ok;
+      return publish(std::move(data));
     case IngestMode::Append:
     case IngestMode::CreateAppend:
       break;
   }
   if (it == entries_->end()) {
     if (mode == IngestMode::Append) return IngestStatus::NotFound;
-    publish(std::move(data));
-    return IngestStatus::Ok;
+    return publish(std::move(data));
   }
   const auto* existing = std::get_if<TableCatalogEntry>(&it->second.payload);
   if (!existing) return IngestStatus::AlreadyExists;
@@ -155,8 +156,7 @@ DatabaseCatalog::IngestStatus DatabaseCatalog::IngestTable(std::string schema, s
   combined.reserve(existing->table.batches().size() + data.batches().size());
   for (const auto& b : existing->table.batches()) combined.push_back(b);
   for (const auto& b : data.batches()) combined.push_back(b);
-  publish(Table::FromBatches(std::move(merged), std::move(combined)));
-  return IngestStatus::Ok;
+  return publish(Table::FromBatches(std::move(merged), std::move(combined)));
 }
 
 void DatabaseCatalog::Put(std::string schema, std::string name, SharedCatalogPayload payload, bool replace) {

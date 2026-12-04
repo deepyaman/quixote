@@ -91,8 +91,9 @@ class DatabaseCatalog {
 
   // Atomic ingest modes for ADBC bulk ingestion.
   enum class IngestMode : uint8_t { Create, Append, Replace, CreateAppend };
-  enum class IngestStatus : uint8_t { Ok, NotFound, AlreadyExists, SchemaMismatch };
-  IngestStatus IngestTable(std::string schema, std::string name, Table data, IngestMode mode);
+  enum class IngestStatus : uint8_t { Ok, NotFound, AlreadyExists, SchemaMismatch, Cancelled };
+  IngestStatus IngestTable(std::string schema, std::string name, Table data, IngestMode mode,
+                           const std::function<bool()>& cancelled = {});
 
   // Convenience forms for callers that hold no other lock.
   void Put(std::string schema, std::string name, SharedCatalogPayload payload, bool replace = true);
@@ -183,3 +184,10 @@ struct CatalogAccess {
 };
 
 }  // namespace quixote::detail
+
+namespace quixote::sql {
+// Resolves the live schema of a catalog object against one snapshot (re-binding views
+// so metadata agrees with query output after base table replacement).
+Schema ResolveCatalogObjectSchema(const Session& session, const detail::CatalogSnapshot& snapshot,
+                                  const detail::StoredCatalogObject& obj, bool is_temp);
+}  // namespace quixote::sql

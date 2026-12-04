@@ -109,22 +109,49 @@ TimestampValue ParseIsoTimestamp(std::string_view text, Position pos) {
   return TimestampValue{total_sec * 1000000LL + micros, utc};
 }
 
+namespace {
+int64_t CheckedAdd(int64_t a, int64_t b, Position pos) {
+  int64_t out = 0;
+  if (__builtin_add_overflow(a, b, &out)) Fail(pos, "interval arithmetic overflow");
+  return out;
+}
+int64_t CheckedMul(int64_t a, int64_t b, Position pos) {
+  int64_t out = 0;
+  if (__builtin_mul_overflow(a, b, &out)) Fail(pos, "interval arithmetic overflow");
+  return out;
+}
+}  // namespace
+
 std::chrono::sys_days AddIntervalToDate(std::chrono::sys_days d, int64_t value, std::string_view unit, Position pos) {
   using namespace std::chrono;
   const auto u = detail::FoldAscii(unit);
-  if (u == "day" || u == "days") return d + days{value};
-  if (u == "week" || u == "weeks") return d + days{value * 7};
+  auto check_date32 = [&](int64_t total_days) {
+    if (total_days < std::numeric_limits<int32_t>::min() || total_days > std::numeric_limits<int32_t>::max())
+      Fail(pos, "date interval result is outside the Date32 range");
+    return sys_days{days{static_cast<int32_t>(total_days)}};
+  };
+  if (u == "day" || u == "days") return check_date32(CheckedAdd(d.time_since_epoch().count(), value, pos));
+  if (u == "week" || u == "weeks") return check_date32(CheckedAdd(d.time_since_epoch().count(), CheckedMul(value, 7, pos), pos));
   if (u == "month" || u == "months" || u == "year" || u == "years") {
+    constexpr int64_t kMinYearDays = sys_days{year::min() / January / 1}.time_since_epoch().count();
+    constexpr int64_t kMaxYearDays = sys_days{year::max() / December / 31}.time_since_epoch().count();
+    const int64_t cur_days = d.time_since_epoch().count();
+    if (cur_days < kMinYearDays || cur_days > kMaxYearDays)
+      Fail(pos, "date interval result year is out of range");
     const year_month_day ymd{d};
-    const int64_t total_months = (static_cast<int64_t>(int{ymd.year()}) * 12 +
-                                  static_cast<int64_t>(unsigned{ymd.month()}) - 1) +
-                                 (u[0] == 'y' ? value * 12 : value);
+    const int64_t base_months = static_cast<int64_t>(int{ymd.year()}) * 12 +
+                                static_cast<int64_t>(unsigned{ymd.month()}) - 1;
+    const int64_t delta_months = (u[0] == 'y') ? CheckedMul(value, 12, pos) : value;
+    const int64_t total_months = CheckedAdd(base_months, delta_months, pos);
     int64_t ny = total_months / 12;
     int64_t nm = total_months % 12;
     if (nm < 0) { nm += 12; --ny; }
+    if (ny < int{year::min()} || ny > int{year::max()})
+      Fail(pos, "date interval result year is out of range");
     const year_month_day_last last_day{year{static_cast<int>(ny)} / month{static_cast<unsigned>(nm + 1)} / last};
     const unsigned clamped = std::min(unsigned{ymd.day()}, unsigned{last_day.day()});
-    return sys_days{year{static_cast<int>(ny)} / month{static_cast<unsigned>(nm + 1)} / day{clamped}};
+    const auto shifted = sys_days{year{static_cast<int>(ny)} / month{static_cast<unsigned>(nm + 1)} / day{clamped}};
+    return check_date32(shifted.time_since_epoch().count());
   }
   Fail(pos, "unsupported date interval unit: " + std::string(unit));
 }
@@ -132,18 +159,22 @@ std::chrono::sys_days AddIntervalToDate(std::chrono::sys_days d, int64_t value, 
 TimestampValue AddIntervalToTimestamp(TimestampValue ts, int64_t value, std::string_view unit, Position pos) {
   const auto u = detail::FoldAscii(unit);
   constexpr int64_t kSec = 1000000LL;
-  if (u == "second" || u == "seconds") return {ts.micros + value * kSec, ts.utc};
-  if (u == "minute" || u == "minutes") return {ts.micros + value * 60LL * kSec, ts.utc};
-  if (u == "hour" || u == "hours") return {ts.micros + value * 3600LL * kSec, ts.utc};
-  if (u == "day" || u == "days") return {ts.micros + value * 86400LL * kSec, ts.utc};
-  if (u == "week" || u == "weeks") return {ts.micros + value * 7LL * 86400LL * kSec, ts.utc};
+  if (u == "second" || u == "seconds") return {CheckedAdd(ts.micros, CheckedMul(value, kSec, pos), pos), ts.utc};
+  if (u == "minute" || u == "minutes") return {CheckedAdd(ts.micros, CheckedMul(value, 60LL * kSec, pos), pos), ts.utc};
+  if (u == "hour" || u == "hours") return {CheckedAdd(ts.micros, CheckedMul(value, 3600LL * kSec, pos), pos), ts.utc};
+  if (u == "day" || u == "days") return {CheckedAdd(ts.micros, CheckedMul(value, 86400LL * kSec, pos), pos), ts.utc};
+  if (u == "week" || u == "weeks") return {CheckedAdd(ts.micros, CheckedMul(value, 7LL * 86400LL * kSec, pos), pos), ts.utc};
   if (u == "month" || u == "months" || u == "year" || u == "years") {
     constexpr int64_t kDayUs = 86400LL * kSec;
     int64_t days = ts.micros / kDayUs;
     int64_t rem = ts.micros % kDayUs;
     if (rem < 0) { rem += kDayUs; --days; }
-    const auto shifted = AddIntervalToDate(std::chrono::sys_days{std::chrono::days{days}}, value, unit, pos);
-    return {shifted.time_since_epoch().count() * kDayUs + rem, ts.utc};
+    if (days < std::numeric_limits<int32_t>::min() || days > std::numeric_limits<int32_t>::max())
+      Fail(pos, "date interval result year is out of range");
+    const auto shifted = AddIntervalToDate(std::chrono::sys_days{std::chrono::days{static_cast<int32_t>(days)}},
+                                           value, unit, pos);
+    const int64_t shifted_us = CheckedMul(shifted.time_since_epoch().count(), kDayUs, pos);
+    return {CheckedAdd(shifted_us, rem, pos), ts.utc};
   }
   Fail(pos, "unsupported timestamp interval unit: " + std::string(unit));
 }

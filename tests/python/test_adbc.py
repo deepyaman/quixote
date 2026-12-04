@@ -188,3 +188,42 @@ def test_manifest_keeps_non_bmp_paths(tmp_path, monkeypatch):
     monkeypatch.setattr(qadbc, "driver_path", lambda: driver)
     path = qadbc.install_manifest(tmp_path)
     assert tomllib.loads(path.read_text(encoding="utf-8"))["Driver"]["shared"] == str(driver)
+
+
+def test_adbc_view_metadata_tracks_replaced_base_table(conn):
+    with conn.cursor() as cur:
+        cur.execute("CREATE TABLE vt AS SELECT 1 AS a")
+        cur.execute("CREATE VIEW vv AS SELECT * FROM vt")
+        assert [(f.name, f.type) for f in conn.adbc_get_table_schema("vv")] == [("a", pa.int64())]
+        cur.execute("CREATE OR REPLACE TABLE vt AS SELECT 'hi' AS a, 2.5e0 AS b")
+        expected = [("a", pa.string()), ("b", pa.float64())]
+        assert [(f.name, f.type) for f in conn.adbc_get_table_schema("vv")] == expected
+        assert [(f.name, f.type) for f in conn.adbc_get_table_schema("vv", db_schema_filter="main")] == expected
+        objects = conn.adbc_get_objects(depth="all", table_name_filter="vv").read_all().to_pylist()
+        cols = [
+            (col["column_name"], col["xdbc_type_name"])
+            for c in objects
+            for s in c["catalog_db_schemas"]
+            for t in (s["db_schema_tables"] or [])
+            for col in (t["table_columns"] or [])
+        ]
+        assert cols == [("a", "utf8"), ("b", "float64")]
+
+
+def test_adbc_rejects_extension_parameters(conn):
+    class UuidLike(pa.ExtensionType):
+        def __init__(self):
+            super().__init__(pa.int64(), "quixote.test.ext")
+
+        def __arrow_ext_serialize__(self):
+            return b""
+
+        @classmethod
+        def __arrow_ext_deserialize__(cls, storage_type, serialized):
+            return cls()
+
+    arr = pa.ExtensionArray.from_storage(UuidLike(), pa.array([7], type=pa.int64()))
+    batch = pa.record_batch([arr], names=["p"])
+    with conn.cursor() as cur:
+        with pytest.raises(adbc_dbapi.NotSupportedError, match="extension"):
+            cur.execute("SELECT ? AS x", batch)

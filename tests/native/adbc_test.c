@@ -632,6 +632,158 @@ static void ReleaseOrder(struct AdbcDatabase* db, struct AdbcConnection* conn) {
   error.release(&error);
 }
 
+struct UnalignedStreamState {
+  int sent;
+  unsigned char raw_i64[1 + 2 * sizeof(int64_t)];
+  unsigned char raw_off[1 + 3 * sizeof(int32_t)];
+  char chars[5];
+  const void* c0_bufs[2];
+  const void* c1_bufs[3];
+  const void* struct_bufs[1];
+  struct ArrowArray c0, c1;
+  struct ArrowArray* children[2];
+  struct ArrowSchema s0, s1;
+  struct ArrowSchema* child_schemas[2];
+};
+static int UnalignedGetSchema(struct ArrowArrayStream* s, struct ArrowSchema* out) {
+  struct UnalignedStreamState* u = (struct UnalignedStreamState*)s->private_data;
+  *out = (struct ArrowSchema){"+s", "", NULL, 0, 2, u->child_schemas, NULL, ReleaseChildSchema, NULL};
+  return 0;
+}
+static int UnalignedGetNext(struct ArrowArrayStream* s, struct ArrowArray* out) {
+  struct UnalignedStreamState* u = (struct UnalignedStreamState*)s->private_data;
+  if (u->sent) { out->release = NULL; return 0; }
+  u->sent = 1;
+  *out = (struct ArrowArray){2, 0, 0, 1, 2, u->struct_bufs, u->children, NULL, ReleaseChildArray, NULL};
+  return 0;
+}
+static const char* UnalignedError(struct ArrowArrayStream* s) { (void)s; return NULL; }
+static void UnalignedRelease(struct ArrowArrayStream* s) { s->release = NULL; }
+
+static void InvalidUnalignedAndExtensionParams(struct AdbcConnection* conn) {
+  /* H5: two-row UTF-8 parameter batch with non-monotonic offsets [0, 100, 1] and 1-byte buffer
+     must be rejected with INVALID_ARGUMENT before copying bytes. */
+  {
+    struct AdbcStatement stmt = {0};
+    struct AdbcError error = ADBC_ERROR_INIT;
+    OK(driver.StatementNew(conn, &stmt, &ok_error));
+    OK(driver.StatementSetSqlQuery(&stmt, "SELECT ? AS s", &ok_error));
+    int32_t bad_offsets[3] = {0, 100, 1};
+    char one_byte[1] = {'x'};
+    const void* child_bufs[3] = {NULL, bad_offsets, one_byte};
+    struct ArrowArray child = {2, 0, 0, 3, 0, child_bufs, NULL, NULL, ReleaseChildArray, NULL};
+    struct ArrowArray* children[1] = {&child};
+    const void* struct_bufs[1] = {NULL};
+    struct ArrowArray batch = {2, 0, 0, 1, 1, struct_bufs, children, NULL, ReleaseChildArray, NULL};
+    struct ArrowSchema child_schema = {"u", "p0", NULL, ARROW_FLAG_NULLABLE, 0, NULL, NULL, ReleaseChildSchema, NULL};
+    struct ArrowSchema* child_schemas[1] = {&child_schema};
+    struct ArrowSchema schema = {"+s", "", NULL, 0, 1, child_schemas, NULL, ReleaseChildSchema, NULL};
+    OK(driver.StatementBind(&stmt, &batch, &schema, &ok_error));
+    struct ArrowArrayStream out;
+    CHECK(driver.StatementExecuteQuery(&stmt, &out, NULL, &error) == ADBC_STATUS_INVALID_ARGUMENT);
+    CHECK(error.message && strstr(error.message, "offset"));
+    error.release(&error);
+    OK(driver.StatementRelease(&stmt, &ok_error));
+  }
+
+  /* M10: unaligned int64 values and unaligned int32 string offsets must succeed without UB
+     in both StatementBind (ParamRows) and StatementBindStream (BufferBytes). */
+  {
+    unsigned char raw_i64[1 + 2 * sizeof(int64_t)];
+    unsigned char raw_off[1 + 3 * sizeof(int32_t)];
+    const int64_t vals[2] = {10, 32};
+    const int32_t offs[3] = {0, 2, 5};
+    const char chars[5] = {'h', 'i', 'b', 'y', 'e'};
+    memcpy(raw_i64 + 1, vals, sizeof(vals));
+    memcpy(raw_off + 1, offs, sizeof(offs));
+    const void* c0_bufs[2] = {NULL, raw_i64 + 1};
+    const void* c1_bufs[3] = {NULL, raw_off + 1, chars};
+    struct ArrowArray c0 = {2, 0, 0, 2, 0, c0_bufs, NULL, NULL, ReleaseChildArray, NULL};
+    struct ArrowArray c1 = {2, 0, 0, 3, 0, c1_bufs, NULL, NULL, ReleaseChildArray, NULL};
+    struct ArrowArray* children[2] = {&c0, &c1};
+    const void* struct_bufs[1] = {NULL};
+    /* Slice 1 row at offset 1 so unaligned loads and non-zero offsets are exercised with a result set. */
+    struct ArrowArray batch = {1, 0, 1, 1, 2, struct_bufs, children, NULL, ReleaseChildArray, NULL};
+    struct ArrowSchema s0 = {"l", "n", NULL, 0, 0, NULL, NULL, ReleaseChildSchema, NULL};
+    struct ArrowSchema s1 = {"u", "s", NULL, 0, 0, NULL, NULL, ReleaseChildSchema, NULL};
+    struct ArrowSchema* child_schemas[2] = {&s0, &s1};
+    struct ArrowSchema schema = {"+s", "", NULL, 0, 2, child_schemas, NULL, ReleaseChildSchema, NULL};
+
+    struct AdbcStatement stmt = {0};
+    OK(driver.StatementNew(conn, &stmt, &ok_error));
+    OK(driver.StatementSetSqlQuery(&stmt, "SELECT ? + length(?) AS total", &ok_error));
+    OK(driver.StatementBind(&stmt, &batch, &schema, &ok_error));
+    struct ArrowArrayStream out;
+    OK(driver.StatementExecuteQuery(&stmt, &out, NULL, &ok_error));
+    int64_t sum = 0;
+    CHECK(ReadInt64Sum(&out, &sum) == 1 && sum == 32 + 3);
+    OK(driver.StatementRelease(&stmt, &ok_error));
+
+    /* Also exercise StatementBindStream on unaligned buffers (BufferBytes + multi-row ParamRows). */
+    struct UnalignedStreamState u;
+    memset(&u, 0, sizeof(u));
+    memcpy(u.raw_i64 + 1, vals, sizeof(vals));
+    memcpy(u.raw_off + 1, offs, sizeof(offs));
+    memcpy(u.chars, chars, sizeof(chars));
+    u.c0_bufs[1] = u.raw_i64 + 1;
+    u.c1_bufs[1] = u.raw_off + 1;
+    u.c1_bufs[2] = u.chars;
+    u.c0 = (struct ArrowArray){2, 0, 0, 2, 0, u.c0_bufs, NULL, NULL, ReleaseChildArray, NULL};
+    u.c1 = (struct ArrowArray){2, 0, 0, 3, 0, u.c1_bufs, NULL, NULL, ReleaseChildArray, NULL};
+    u.children[0] = &u.c0;
+    u.children[1] = &u.c1;
+    u.s0 = (struct ArrowSchema){"l", "n", NULL, 0, 0, NULL, NULL, ReleaseChildSchema, NULL};
+    u.s1 = (struct ArrowSchema){"u", "s", NULL, 0, 0, NULL, NULL, ReleaseChildSchema, NULL};
+    u.child_schemas[0] = &u.s0;
+    u.child_schemas[1] = &u.s1;
+    struct ArrowArrayStream ustream = {UnalignedGetSchema, UnalignedGetNext, UnalignedError, UnalignedRelease, &u};
+    OK(driver.StatementNew(conn, &stmt, &ok_error));
+    OK(driver.StatementSetSqlQuery(&stmt, "CREATE OR REPLACE TABLE unaligned_res AS SELECT ? + length(?) AS total",
+                                   &ok_error));
+    OK(driver.StatementBindStream(&stmt, &ustream, &ok_error));
+    int64_t rows = -1;
+    OK(driver.StatementExecuteQuery(&stmt, NULL, &rows, &ok_error));
+    CHECK(rows == 2);
+    OK(driver.StatementRelease(&stmt, &ok_error));
+    sum = 0;
+    CHECK(QueryInt64Sum(conn, "SELECT total FROM unaligned_res", &sum) == 1 && sum == 32 + 3);
+    CHECK(Update(conn, "DROP TABLE unaligned_res", NULL) == ADBC_STATUS_OK);
+  }
+
+  /* M12: Arrow extension metadata on a parameter column must be rejected with NOT_IMPLEMENTED. */
+  {
+    /* Encoded Arrow metadata: 1 entry, key="ARROW:extension:name" (20 bytes), value="example.ext" (11 bytes). */
+    unsigned char meta[4 + 4 + 20 + 4 + 11];
+    int32_t n = 1, klen = 20, vlen = 11;
+    memcpy(meta, &n, 4);
+    memcpy(meta + 4, &klen, 4);
+    memcpy(meta + 8, "ARROW:extension:name", 20);
+    memcpy(meta + 28, &vlen, 4);
+    memcpy(meta + 32, "example.ext", 11);
+
+    int64_t val = 7;
+    const void* c_bufs[2] = {NULL, &val};
+    struct ArrowArray c0 = {1, 0, 0, 2, 0, c_bufs, NULL, NULL, ReleaseChildArray, NULL};
+    struct ArrowArray* children[1] = {&c0};
+    const void* struct_bufs[1] = {NULL};
+    struct ArrowArray batch = {1, 0, 0, 1, 1, struct_bufs, children, NULL, ReleaseChildArray, NULL};
+    struct ArrowSchema s0 = {"l", "ext_col", (const char*)meta, 0, 0, NULL, NULL, ReleaseChildSchema, NULL};
+    struct ArrowSchema* child_schemas[1] = {&s0};
+    struct ArrowSchema schema = {"+s", "", NULL, 0, 1, child_schemas, NULL, ReleaseChildSchema, NULL};
+
+    struct AdbcStatement stmt = {0};
+    struct AdbcError error = ADBC_ERROR_INIT;
+    OK(driver.StatementNew(conn, &stmt, &ok_error));
+    OK(driver.StatementSetSqlQuery(&stmt, "SELECT ? AS x", &ok_error));
+    OK(driver.StatementBind(&stmt, &batch, &schema, &ok_error));
+    struct ArrowArrayStream out;
+    CHECK(driver.StatementExecuteQuery(&stmt, &out, NULL, &error) == ADBC_STATUS_NOT_IMPLEMENTED);
+    CHECK(error.message && strstr(error.message, "extension"));
+    error.release(&error);
+    OK(driver.StatementRelease(&stmt, &ok_error));
+  }
+}
+
 static void SharedDatabaseCatalog(struct AdbcDatabase* db) {
   struct AdbcConnection other = {0};
   OK(driver.ConnectionNew(&other, &ok_error));
@@ -684,6 +836,7 @@ int main(void) {
   FinishedWorkIsNotCancellable(&conn);
   ExplainAnalyzeIsOwnedByItsStatement(&conn);
   SmallMemoryLimit();
+  InvalidUnalignedAndExtensionParams(&conn);
   SharedDatabaseCatalog(&db);
   ReleaseOrder(&db, &conn);
 

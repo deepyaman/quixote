@@ -587,6 +587,179 @@ void SharedCatalogAndDdlTests() {
   ExpectThrows([&] { (void)s2.Sql("SELECT * FROM mat"); }, ErrorCode::Invalid, "unknown table");
 }
 
+void ReviewRegressionTests() {
+  auto rt = MakeTestRuntime({2, 1, 16 << 20});
+  Session s(rt, 4 << 20);
+
+  // H1: interval overflow & range errors (no UB under fatal UBSan)
+  ExpectThrows([&] {
+    (void)s.Sql("SELECT TIMESTAMP '2000-01-01 00:00:00' + INTERVAL '9223372036854775807' SECOND");
+  }, ErrorCode::Invalid, "overflow");
+  ExpectThrows([&] {
+    (void)s.Sql("SELECT DATE '2000-01-01' - INTERVAL '-9223372036854775808' DAY");
+  }, ErrorCode::Invalid, "overflow");
+  ExpectThrows([&] {
+    (void)s.Sql("SELECT DATE '2000-01-01' + INTERVAL '100000' YEAR");
+  }, ErrorCode::Invalid, "out of range");
+  ExpectThrows([&] {
+    (void)s.Sql("SELECT d + INTERVAL '9223372036854775807' WEEK FROM (VALUES (DATE '2000-01-01')) t(d)");
+  }, ErrorCode::Invalid, "overflow");
+
+  // H2: window SUM(Float32) and YEAR() report exact native types so explicit casts stay effective
+  auto wsum = s.Sql(
+      "SELECT CAST(SUM(x) OVER () AS REAL) AS s FROM (VALUES (CAST(16777216 AS REAL)), (CAST(1 AS REAL))) t(x)")
+      .Collect();
+  CHECK(wsum.schema().fields[0].type == Type::Float32);
+  auto yr_cast = s.Sql("SELECT CAST(YEAR(DATE '2024-05-01') AS INT) AS y, YEAR(DATE '2024-05-01') AS y64").Collect();
+  CHECK(yr_cast.schema().fields[0].type == Type::Int32);
+  CHECK(yr_cast.schema().fields[1].type == Type::Int64);
+
+  // H3: ILIKE uses consistent Unicode folding with or without ESCAPE
+  auto ilike = s.Sql("SELECT '\xE2\x84\xAA' ILIKE 'k' AS a, '\xE2\x84\xAA' ILIKE 'k' ESCAPE '!' AS b").Collect();
+  CHECK(BoolValues(ilike, 0) == (std::vector<std::optional<bool>>{true}));
+  CHECK(BoolValues(ilike, 1) == (std::vector<std::optional<bool>>{true}));
+
+  // H4: comma-FROM and deeper dot chains enforce depth limits cleanly
+  {
+    std::string from_sql = "SELECT 1 FROM t a0";
+    for (int i = 1; i <= 1005; ++i) from_sql += ", t a" + std::to_string(i);
+    ExpectThrows([&] { (void)s.Sql(from_sql); }, ErrorCode::Invalid, "depth limit");
+
+    std::string dot_sql = "SELECT a";
+    for (int i = 0; i <= 1005; ++i) dot_sql += ".f" + std::to_string(i);
+    ExpectThrows([&] { (void)s.Sql(dot_sql); }, ErrorCode::Invalid, "depth limit");
+  }
+
+  // H6: DatabaseCatalog::IngestTable checks cancellation under catalog lock before replacing
+  {
+    auto db = std::make_shared<detail::DatabaseCatalog>();
+    CHECK(db->IngestTable("main", "t", IntTable("x", {1, 2}), detail::DatabaseCatalog::IngestMode::Create) ==
+          detail::DatabaseCatalog::IngestStatus::Ok);
+    CHECK(db->IngestTable("main", "t", IntTable("x", {99}), detail::DatabaseCatalog::IngestMode::Replace,
+                          [] { return true; }) == detail::DatabaseCatalog::IngestStatus::Cancelled);
+    auto kept = db->Lookup("main", "t");
+    CHECK(kept.has_value());
+    CHECK(std::get<detail::TableCatalogEntry>(kept->payload).table.num_rows() == 2);
+  }
+
+  // M1: global COUNT(DISTINCT ...) works on non-empty, mixed, and empty inputs
+  auto cd1 = s.Sql("SELECT COUNT(DISTINCT x) AS n, SUM(x) AS s FROM (VALUES (1), (1), (2), (NULL)) t(x)").Collect();
+  CHECK(IntValues(cd1, 0) == (std::vector<std::optional<int64_t>>{2}));
+  CHECK(IntValues(cd1, 1) == (std::vector<std::optional<int64_t>>{4}));
+  s.RegisterTable("empty_cd", IntTable("x", {}));
+  auto cd0 = s.Sql("SELECT COUNT(DISTINCT x) AS n, SUM(x) AS s FROM empty_cd").Collect();
+  CHECK(IntValues(cd0, 0) == (std::vector<std::optional<int64_t>>{0}));
+  CHECK(IntValues(cd0, 1) == (std::vector<std::optional<int64_t>>{std::nullopt}));
+
+  // M2: BETWEEN masks operand errors per strict comparison
+  auto btw_null = s.Sql(
+      "SELECT CAST(NULL AS BIGINT) BETWEEN CAST(s AS BIGINT) AND 1 AS a, "
+      "CAST(NULL AS BIGINT) BETWEEN SYMMETRIC CAST(s AS BIGINT) AND 1 AS b, "
+      "CAST(s AS BIGINT) BETWEEN CAST(NULL AS BIGINT) AND CAST(NULL AS BIGINT) AS c "
+      "FROM (VALUES ('bad')) t(s)").Collect();
+  CHECK(BoolValues(btw_null, 0) == (std::vector<std::optional<bool>>{std::nullopt}));
+  CHECK(BoolValues(btw_null, 1) == (std::vector<std::optional<bool>>{std::nullopt}));
+  CHECK(BoolValues(btw_null, 2) == (std::vector<std::optional<bool>>{std::nullopt}));
+  ExpectThrows([&] {
+    (void)s.Sql("SELECT 5 BETWEEN CAST(s AS BIGINT) AND 1 FROM (VALUES ('bad')) t(s)").Collect();
+  }, ErrorCode::Invalid);
+
+  // M3: ROUND rejects digits outside int32 range instead of narrowing
+  ExpectThrows([&] { (void)s.Sql("SELECT ROUND(1.25e0, 4294967296)"); }, ErrorCode::Invalid, "out of range");
+  ExpectThrows([&] { (void)s.Sql("SELECT ROUND(1.25e0, -4294967296)"); }, ErrorCode::Invalid, "out of range");
+
+  // M4: single-argument COALESCE
+  auto coal1 = s.Sql("SELECT COALESCE(42) AS a, COALESCE(NULL) AS b").Collect();
+  CHECK(IntValues(coal1, 0) == (std::vector<std::optional<int64_t>>{42}));
+  CHECK(coal1.num_rows() == 1);
+
+  // M5: CONCAT_WS scales linearly to many arguments and keeps null-skipping semantics
+  {
+    std::string sql = "SELECT CONCAT_WS('-'";
+    std::string expected;
+    for (int i = 0; i < 25; ++i) {
+      if (i % 3 == 1) {
+        sql += ", NULL";
+      } else {
+        sql += ", 'v" + std::to_string(i) + "'";
+        if (!expected.empty()) expected += "-";
+        expected += "v" + std::to_string(i);
+      }
+    }
+    sql += ") AS joined, CONCAT_WS(NULL, 'a', 'b') AS null_sep, CONCAT_WS('-', NULL, '', 'x') AS empty_part";
+    auto ws = s.Sql(sql).Collect();
+    CHECK(StringValues(ws, 0) == (std::vector<std::optional<std::string>>{expected}));
+    CHECK(StringValues(ws, 1) == (std::vector<std::optional<std::string>>{std::nullopt}));
+    CHECK(StringValues(ws, 2) == (std::vector<std::optional<std::string>>{"-x"}));
+  }
+
+  // M6: CollectLeafDeps handles struct-field fallback in multi-table joins
+  s.Execute("CREATE TABLE sa AS SELECT 1 AS k");
+  s.Execute("CREATE TABLE sb AS SELECT struct_pack(v := 7) AS payload");
+  auto st_join = s.Sql("SELECT sb.payload.v AS v FROM sa CROSS JOIN sb WHERE payload.v > 0").Collect();
+  CHECK(IntValues(st_join, 0) == (std::vector<std::optional<int64_t>>{7}));
+
+  // M7: ORDER BY temporary columns do not collide with user aliases like __ord0 / __ord1
+  auto ord_col = s.Sql("SELECT 1 AS __ord0, 2 AS __ord1 ORDER BY 3 + 0").Collect();
+  CHECK(ord_col.schema().fields[0].name == "__ord0");
+  CHECK(ord_col.schema().fields[1].name == "__ord1");
+  CHECK(IntValues(ord_col, 0) == (std::vector<std::optional<int64_t>>{1}));
+
+  // M8: Session::Close rejected on a runtime worker thread must not clear or close the catalog
+  {
+    Session ws(rt, 4 << 20);
+    ws.RegisterTable("kept", IntTable("k", {42}));
+    struct ClosingSource : BatchSource {
+      Session* sess;
+      Schema sc;
+      bool rejected = false;
+      bool emitted = false;
+      ClosingSource(Session* sess, Schema sc) : sess(sess), sc(std::move(sc)) {}
+      const Schema& schema() const override { return sc; }
+      std::optional<Batch> Next() override {
+        if (emitted) return std::nullopt;
+        emitted = true;
+        try {
+          sess->Close();
+        } catch (const EngineError& e) {
+          rejected = (e.code() == ErrorCode::Invalid);
+        }
+        return std::nullopt;
+      }
+      void RequestCancel() noexcept override {}
+    };
+    auto src = std::make_shared<ClosingSource>(&ws, Schema{{{"x", Type::Int64, true, {}}}, {}});
+    CHECK(ws.FromSource(src).Collect().num_rows() == 0);
+    CHECK(src->rejected);
+    CHECK(IntValues(ws.Sql("SELECT k FROM kept").Collect(), 0) == (std::vector<std::optional<int64_t>>{42}));
+    ws.RegisterTable("after", IntTable("k", {9}));
+    CHECK(IntValues(ws.Sql("SELECT k FROM after").Collect(), 0) == (std::vector<std::optional<int64_t>>{9}));
+  }
+
+  // M9: GetTableSchema and ListTables reflect live view schema after base table replacement
+  {
+    s.Execute("CREATE TABLE live_base AS SELECT 1 AS a");
+    s.Execute("CREATE VIEW live_view AS SELECT * FROM live_base");
+    CHECK(s.GetTableSchema("live_view").fields.size() == 1);
+    CHECK(s.GetTableSchema("live_view").fields[0].type == Type::Int64);
+    s.Execute("CREATE OR REPLACE TABLE live_base AS SELECT 'hi' AS a, 2.5e0 AS b");
+    auto vs = s.GetTableSchema("live_view");
+    CHECK(vs.fields.size() == 2);
+    CHECK(vs.fields[0].type == Type::Utf8);
+    CHECK(vs.fields[1].type == Type::Float64);
+    bool found_view = false;
+    for (const auto& e : s.ListTables()) {
+      if (e.name == "live_view") {
+        found_view = true;
+        CHECK(e.table_schema.fields.size() == 2);
+        CHECK(e.table_schema.fields[0].type == Type::Utf8);
+        CHECK(e.table_schema.fields[1].type == Type::Float64);
+      }
+    }
+    CHECK(found_view);
+  }
+}
+
 #ifdef QUIXOTE_TEST_PARQUET
 void ParquetSqlTests() {
   auto rt = MakeTestRuntime({2, 1, 16 << 20});
@@ -624,6 +797,7 @@ int main() {
   SharedCatalogAndDdlTests();
   CatalogConsistencyTests();
   FailedRegistrationTests();
+  ReviewRegressionTests();
 #ifdef QUIXOTE_TEST_PARQUET
   ParquetSqlTests();
 #endif

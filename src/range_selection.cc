@@ -121,6 +121,7 @@ bool IsNonThrowingScanExpr(const BoundExpr& e) {
     case Op::Between:
       return IsNonThrowingScanExpr(*e.left) && IsNonThrowingScanExpr(*e.right) && IsNonThrowingScanExpr(*e.otherwise);
     case Op::InExprs:
+    case Op::ConcatWs:
       return IsNonThrowingScanExpr(*e.left) &&
              std::ranges::all_of(e.fields, [](const auto& f) { return IsNonThrowingScanExpr(*f); });
     default: return false;

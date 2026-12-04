@@ -942,6 +942,7 @@ Session::Session(std::shared_ptr<Runtime> runtime, std::shared_ptr<detail::Sessi
 Session::~Session() { Close(); }
 void Session::Cancel() noexcept { runtime_->state_->CancelSession(state_, false); }
 void Session::Close() {
+  if (runtime_) runtime_->state_->CheckExternal();
   // Release session-bound queries first: they hold this SessionState alive.
   if (state_ && state_->catalog) state_->catalog->Close();
   runtime_->state_->CloseSession(state_);
@@ -960,12 +961,34 @@ void Session::RegisterQuery(std::string name, Query query) {
 
 bool Session::Unregister(std::string_view name) { return state_->catalog->Unregister(name); }
 
-std::vector<CatalogEntry> Session::ListTables() const { return state_->catalog->Snapshot().List(); }
+std::vector<CatalogEntry> Session::ListTables() const {
+  const auto snapshot = state_->catalog->Snapshot();
+  std::vector<CatalogEntry> out;
+  auto append = [&](const detail::DatabaseCatalog::Version& version, bool is_temp) {
+    for (const auto& [_, obj] : *version) {
+      Schema schema = obj.table_schema();
+      if (obj.kind() == CatalogObjectKind::View) {
+        try {
+          schema = sql::ResolveCatalogObjectSchema(*this, snapshot, obj, is_temp);
+        } catch (const EngineError&) {
+          // Keep the stored creation-time schema if a view's dependency was dropped or became cyclic.
+        }
+      }
+      out.push_back({obj.catalog, obj.schema, obj.name, obj.kind(), std::move(schema)});
+    }
+  };
+  out.reserve(snapshot.main->size() + snapshot.temp->size());
+  append(snapshot.main, false);
+  append(snapshot.temp, true);
+  return out;
+}
 
 Schema Session::GetTableSchema(std::string_view name) const {
   const auto snapshot = state_->catalog->Snapshot();
-  if (auto temp = snapshot.FindTemp(name)) return temp->table_schema();
-  if (auto main = snapshot.FindMain("", name)) return main->table_schema();
+  if (auto temp = snapshot.FindTemp(name))
+    return sql::ResolveCatalogObjectSchema(*this, snapshot, *temp, true);
+  if (auto main = snapshot.FindMain("", name))
+    return sql::ResolveCatalogObjectSchema(*this, snapshot, *main, false);
   throw EngineError(ErrorCode::Invalid, "unknown table or view: " + std::string(name));
 }
 

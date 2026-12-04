@@ -426,11 +426,23 @@ void CollectLeafDeps(const ExprAst& ast, const std::vector<Relation>& leaves, st
     // is bound against the combined scope and reports the ambiguity.
     const auto fq = detail::FoldAscii(ast.qualifier);
     const auto fn = detail::FoldAscii(ast.text);
+    const size_t before = deps.size();
     for (size_t i = 0; i < leaves.size(); ++i) {
       for (const auto& c : leaves[i].columns) {
         if (c.folded_name == fn && (fq.empty() || c.folded_qualifier == fq)) {
           deps.insert(i);
           break;
+        }
+      }
+    }
+    // Mirror BindExpr's struct-field fallback (struct_col.field) when no table-qualified column matched.
+    if (deps.size() == before && !fq.empty()) {
+      for (size_t i = 0; i < leaves.size(); ++i) {
+        for (const auto& c : leaves[i].columns) {
+          if (c.folded_name == fq && c.type.id() == TypeId::kStruct) {
+            deps.insert(i);
+            break;
+          }
         }
       }
     }
@@ -1163,7 +1175,11 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
       gb_aggs.push_back(a.agg_expr);
       post_cols.push_back({"", "", a.physical, detail::FoldAscii(a.physical), a.physical, a.result_type, !a.is_count, true});
     }
-    if (gb_keys.empty()) {
+    const bool has_distinct_agg = std::any_of(gb_aggs.begin(), gb_aggs.end(), [](const Expr& e) {
+      const auto& n = detail::ExprAccess::Get(e);
+      return n.op == detail::Op::CountDistinct || (n.left && n.left->op == detail::Op::CountDistinct);
+    });
+    if (gb_keys.empty() && !has_distinct_agg) {
       // Global aggregation (including implicit grouping for SELECT 1 FROM t HAVING ... without aggregates!).
       if (gb_aggs.empty()) {
         std::string dummy_cnt = st.FreshCol("__gcnt");
@@ -1319,8 +1335,11 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
   proj_exprs.reserve(items.size() + eff_order_by.size());
   std::vector<ColumnRef> out_cols;
   out_cols.reserve(items.size());
+  std::unordered_set<std::string> proj_names;
+  proj_names.reserve(items.size() + eff_order_by.size());
   for (size_t i = 0; i < items.size(); ++i) {
     std::string phys = out_names[i];
+    proj_names.insert(phys);
     proj_exprs.push_back(std::move(bound_items[i].expr).Alias(phys));
     out_cols.push_back({"", "", phys, detail::FoldAscii(phys), phys, bound_items[i].type, true, false,
                         untyped_items[i]});
@@ -1372,7 +1391,8 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
     auto ob = BindExpr(st, o.expr, rel.columns, nullptr, &ord_wins);
     if (ob.is_untyped_null) ob = CoerceTo(st, std::move(ob), Type::Int32, o.expr.pos);
     ApplyWindowStages(st, rel, ord_wins);
-    std::string sp = st.FreshCol("__ord");
+    std::string sp;
+    do { sp = st.FreshCol("__ord"); } while (!proj_names.insert(sp).second);
     proj_exprs.push_back(std::move(ob.expr).Alias(sp));
     sort_keys.push_back({sp, o.descending, o.nulls_first});
     ++extra_sort_cols;
@@ -1769,6 +1789,27 @@ std::vector<std::optional<Type>> InferParameterTypes(const Session& session, con
     (void)PlanQuery(st, *cp->query);
   }
   return inferred;
+}
+
+Schema ResolveCatalogObjectSchema(const Session& session, const detail::CatalogSnapshot& snapshot,
+                                  const detail::StoredCatalogObject& obj, bool is_temp) {
+  if (!std::holds_alternative<detail::ViewCatalogEntry>(obj.payload)) return obj.table_schema();
+  const std::map<std::string, Query> empty_tables;
+  const std::vector<BoundParam> empty_params;
+  PlannerState st{session, empty_tables, empty_params, snapshot};
+  Relation rel = ExpandStoredObject(st, obj, is_temp, obj.name, nullptr, Position{1, 1});
+  const auto& fields = rel.query.schema().fields;
+  Schema out;
+  out.fields.reserve(rel.columns.size());
+  for (const auto& c : rel.columns) {
+    if (c.hidden) continue;
+    bool nullable = c.nullable;
+    for (const auto& f : fields) {
+      if (f.name == c.physical) { nullable = f.nullable; break; }
+    }
+    out.fields.push_back({c.name, c.type, nullable, {}});
+  }
+  return out;
 }
 
 }  // namespace quixote::sql

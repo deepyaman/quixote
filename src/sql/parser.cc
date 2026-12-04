@@ -703,7 +703,9 @@ class Parser {
   // Explicit JOIN binds tighter than comma joins (SQL standard).
   std::shared_ptr<TableRefAst> ParseFromClause() {
     auto left = ParseJoinedTable();
+    size_t links = 0;
     while (MatchSym(",")) {
+      CountChain(links, Peek().pos);
       const Position p = Peek().pos;
       auto right = ParseJoinedTable();
       auto j = std::make_shared<TableRefAst>();
@@ -1350,7 +1352,9 @@ class Parser {
         col.qualifier = name;
         col.text = std::move(second);
         // Handle deeper dot chains (e.g. t.struct_col.field) as struct_field calls
+        size_t dot_links = 0;
         while (MatchSym(".")) {
+          CountChain(dot_links, Peek().pos);
           std::string field = ParseIdent();
           ExprAst access;
           access.kind = ExprKind::Call;

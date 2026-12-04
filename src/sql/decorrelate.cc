@@ -94,6 +94,11 @@ std::string RequireConstString(const ExprAst& ast, std::string_view what, ErrorC
   Fail(ast.pos, std::string(what) + " requires a constant string literal", code);
 }
 
+int64_t NegateIntervalCount(int64_t cnt, Position pos) {
+  if (cnt == std::numeric_limits<int64_t>::min()) Fail(pos, "interval arithmetic overflow");
+  return -cnt;
+}
+
 bool TryExtractConstDate(const ExprAst& ast, std::chrono::sys_days& out) {
   if (ast.kind == ExprKind::Date) {
     out = ParseIsoDate(ast.text, ast.pos);
@@ -110,7 +115,7 @@ bool TryExtractConstDate(const ExprAst& ast, std::chrono::sys_days& out) {
     std::chrono::sys_days base;
     if (TryExtractConstDate(ast.args[0], base) && ast.args[1].kind == ExprKind::Interval) {
       int64_t cnt = ParseSqlInt64(ast.args[1].extra, ast.args[1].pos);
-      if (ast.text == "-") cnt = -cnt;
+      if (ast.text == "-") cnt = NegateIntervalCount(cnt, ast.pos);
       out = AddIntervalToDate(base, cnt, ast.args[1].text, ast.pos);
       return true;
     }
@@ -141,7 +146,7 @@ bool TryExtractConstTimestamp(const ExprAst& ast, TimestampValue& out) {
     TimestampValue base;
     if (TryExtractConstTimestamp(ast.args[0], base) && ast.args[1].kind == ExprKind::Interval) {
       int64_t cnt = ParseSqlInt64(ast.args[1].extra, ast.args[1].pos);
-      if (ast.text == "-") cnt = -cnt;
+      if (ast.text == "-") cnt = NegateIntervalCount(cnt, ast.pos);
       out = AddIntervalToTimestamp(base, cnt, ast.args[1].text, ast.pos);
       return true;
     }
@@ -674,23 +679,17 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
     else if (fn == "avg") raw_win = val.expr.Avg();
     else if (fn == "min") raw_win = val.expr.Min();
     else raw_win = val.expr.Max();
-
-    // Match BindWindow's output type rules (integer/bool SUM -> Decimal128(38, 0)).
-    if (fn == "sum" && (val.type == Type::Boolean || val.type.integer_bits())) {
-      result_type = Type::Decimal128(38, 0);
-    } else if (fn == "avg") {
-      result_type = Type::Float64;
-    } else if (fn == "sum" && val.type.id() == TypeId::Decimal128) {
-      result_type = Type::Decimal128(38, val.type.scale());
-    } else {
-      result_type = val.type;
-    }
   } else {
     Fail(ast.pos, "unsupported window function: " + fn, ErrorCode::NotImplemented);
   }
 
   std::string phys = st.FreshCol("__win");
-  windows.push_back({phys, raw_win.Alias(phys), result_type, ast.window});
+  Expr aliased = raw_win.Alias(phys);
+  Schema sc;
+  sc.fields.reserve(cols.size());
+  for (const auto& c : cols) sc.fields.push_back({c.physical, c.type, c.nullable, {}});
+  result_type = detail::BindWindow(detail::BindInput(sc), {}, {}, {aliased}).schema.fields.back().type;
+  windows.push_back({phys, std::move(aliased), result_type, ast.window});
   return {Col(phys), result_type, false, nullptr};
 }
 
@@ -870,10 +869,12 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
         const auto& dt_ast = lhs_intv ? ast.args[1] : ast.args[0];
         auto dt = BindExpr(st, dt_ast, cols, group_env, windows);
         int64_t cnt = ParseSqlInt64(intv.extra, intv.pos);
-        if (op == "-") cnt = -cnt;
+        if (op == "-") cnt = NegateIntervalCount(cnt, ast.pos);
         const auto u = detail::FoldAscii(intv.text);
         if (dt.type.is_date() && (u == "day" || u == "days" || u == "week" || u == "weeks")) {
-          const int64_t days = (u[0] == 'w') ? cnt * 7 : cnt;
+          int64_t days = cnt;
+          if (u[0] == 'w' && __builtin_mul_overflow(cnt, int64_t{7}, &days))
+            Fail(ast.pos, "interval arithmetic overflow");
           return {dt.expr.DateAddDays(Lit(days)), dt.type, false, nullptr};
         }
         Fail(ast.pos, "runtime INTERVAL arithmetic only supports DAY/WEEK on DATE columns", ErrorCode::NotImplemented);
@@ -1045,14 +1046,11 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
       const std::string pat = RequireConstString(ast.args[1], ast.flag2 ? "ILIKE pattern" : "LIKE pattern",
                                                  ErrorCode::NotImplemented);
       Expr res = Lit(false);
-      // Lower() folds ASCII only. That is exact for an ASCII pattern, whose letters can only
-      // match ASCII letters; other ILIKE patterns use the case-insensitive Unicode regex.
-      const bool ascii = std::all_of(pat.begin(), pat.end(), [](char c) { return static_cast<unsigned char>(c) < 0x80; });
-      if (!ast.extra.empty() || (ast.flag2 && !ascii)) {
+      // ILIKE always uses the Unicode case-insensitive regex so folding agrees regardless of
+      // whether ESCAPE is specified or whether the input contains non-ASCII fold targets (e.g. 'K').
+      if (!ast.extra.empty() || ast.flag2) {
         if (ast.extra.size() > 1) Fail(ast.pos, "ESCAPE must be a single ASCII character");
         res = lhs.expr.RegexpLike(LikeToRegex(pat, ast.extra.empty() ? '\0' : ast.extra[0], ast.flag2));
-      } else if (ast.flag2) {
-        res = lhs.expr.Lower().Like(detail::FoldAscii(pat));
       } else {
         res = lhs.expr.Like(pat);
       }
@@ -1247,6 +1245,7 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
         std::vector<Expr> exprs;
         exprs.reserve(vals.size());
         for (auto& bv : vals) exprs.push_back(CoerceTo(st, std::move(bv), target, ast.pos).expr);
+        if (exprs.size() == 1) return {std::move(exprs[0]), target, false, nullptr};
         return {Coalesce(std::move(exprs)), target, false, nullptr};
       }
       if (fn == "nullif") {
@@ -1279,7 +1278,13 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
         if (ast.args.empty() || ast.args.size() > 2) Fail(ast.pos, "ROUND requires 1 or 2 arguments");
         auto v = BindExpr(st, ast.args[0], cols, group_env, windows, expected_type);
         if (v.is_untyped_null) v = CoerceTo(st, std::move(v), Type::Float64, ast.pos);
-        const int32_t digits = ast.args.size() == 2 ? static_cast<int32_t>(RequireConstInt(ast.args[1], "ROUND digits")) : 0;
+        int32_t digits = 0;
+        if (ast.args.size() == 2) {
+          const int64_t d64 = RequireConstInt(ast.args[1], "ROUND digits");
+          if (d64 < std::numeric_limits<int32_t>::min() || d64 > std::numeric_limits<int32_t>::max())
+            Fail(ast.args[1].pos, "ROUND digits out of range");
+          digits = static_cast<int32_t>(d64);
+        }
         if (v.type.integer_bits()) v = CoerceTo(st, std::move(v), Type::Float64, ast.pos);
         const Type out_t = (v.type.id() == TypeId::Decimal128)
                                ? Type::Decimal128(v.type.precision(), std::clamp<int>(digits, 0, v.type.scale()))
@@ -1294,7 +1299,7 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
         auto v = BindExpr(st, ast.args[0], cols, group_env, windows, def_t);
         if (v.is_untyped_null) v = CoerceTo(st, std::move(v), def_t, ast.pos);
         if (v.literal_ast && v.literal_ast->kind == ExprKind::String) v = CoerceTo(st, std::move(v), def_t, ast.pos);
-        if (fn == "year") return {v.expr.Year(), Type::Int32, false, nullptr};
+        if (fn == "year") return {v.expr.Year(), Type::Int64, false, nullptr};
         if (fn == "month") return {v.expr.Month(), Type::Int32, false, nullptr};
         if (fn == "day") return {v.expr.Day(), Type::Int32, false, nullptr};
         if (fn == "hour") return {v.expr.Hour(), Type::Int32, false, nullptr};
@@ -1379,16 +1384,13 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
       if (fn == "concat_ws") {
         if (ast.args.size() < 2) Fail(ast.pos, "CONCAT_WS requires separator and at least 1 value");
         auto sep = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.args[0].pos);
-        Expr acc = LitNull(Type::Utf8);
+        std::vector<Expr> parts;
+        parts.reserve(ast.args.size() - 1);
         for (size_t i = 1; i < ast.args.size(); ++i) {
           auto v = CoerceTo(st, BindExpr(st, ast.args[i], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.args[i].pos);
-          if (i == 1) {
-            acc = std::move(v.expr);
-          } else {
-            acc = IfElse(acc.IsNull(), v.expr, IfElse(v.expr.IsNull(), acc, acc.Concat(sep.expr).Concat(v.expr)));
-          }
+          parts.push_back(std::move(v.expr));
         }
-        return {IfElse(sep.expr.IsNull(), LitNull(Type::Utf8), Coalesce({std::move(acc), LitUtf8("")})), Type::Utf8, false, nullptr};
+        return {detail::ExprAccess::ConcatWs(std::move(sep.expr), std::move(parts)), Type::Utf8, false, nullptr};
       }
       if (fn == "substring" || fn == "substr") {
         if (ast.args.size() != 2 && ast.args.size() != 3) Fail(ast.pos, fn + " requires 2 or 3 arguments");

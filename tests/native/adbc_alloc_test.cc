@@ -19,6 +19,72 @@ void Clear(AdbcError* error) {
   if (error->release) error->release(error);
   *error = ADBC_ERROR_INIT;
 }
+
+struct TwoBatchStream {
+  int sent = 0;
+  int64_t b0[2] = {10, 20};
+  int64_t b1[2] = {30, 40};
+};
+
+struct BatchOwned {
+  int64_t values[2];
+  const void* buffers[2];
+  ArrowArray child;
+  ArrowArray* children[1];
+  ArrowSchema child_schema;
+  ArrowSchema* child_schemas[1];
+};
+
+void ReleaseOwnedArray(ArrowArray* a) {
+  delete static_cast<BatchOwned*>(a->private_data);
+  a->private_data = nullptr;
+  a->release = nullptr;
+}
+void ReleaseNoopArray(ArrowArray* a) { a->release = nullptr; }
+void ReleaseOwnedSchema(ArrowSchema* s) {
+  delete static_cast<BatchOwned*>(s->private_data);
+  s->private_data = nullptr;
+  s->release = nullptr;
+}
+void ReleaseNoopSchema(ArrowSchema* s) { s->release = nullptr; }
+
+void FillInt64Schema(ArrowSchema* out) {
+  auto* owned = new BatchOwned{};
+  owned->child_schema = {"l", "v", nullptr, 0, 0, nullptr, nullptr, ReleaseNoopSchema, nullptr};
+  owned->child_schemas[0] = &owned->child_schema;
+  *out = {"+s", "", nullptr, 0, 1, owned->child_schemas, nullptr, ReleaseOwnedSchema, owned};
+}
+
+int TwoBatchGetSchema(ArrowArrayStream*, ArrowSchema* out) {
+  FillInt64Schema(out);
+  return 0;
+}
+
+int TwoBatchGetNext(ArrowArrayStream* s, ArrowArray* out) {
+  auto* st = static_cast<TwoBatchStream*>(s->private_data);
+  if (st->sent >= 2) {
+    out->release = nullptr;
+    return 0;
+  }
+  auto* owned = new BatchOwned{};
+  const int64_t* src = st->sent == 0 ? st->b0 : st->b1;
+  ++st->sent;
+  std::memcpy(owned->values, src, sizeof(owned->values));
+  owned->buffers[0] = nullptr;
+  owned->buffers[1] = owned->values;
+  owned->child = {2, 0, 0, 2, 0, owned->buffers, nullptr, nullptr, ReleaseNoopArray, nullptr};
+  owned->children[0] = &owned->child;
+  static const void* struct_bufs[1] = {nullptr};
+  *out = {2, 0, 0, 1, 1, struct_bufs, owned->children, nullptr, ReleaseOwnedArray, owned};
+  return 0;
+}
+
+const char* TwoBatchError(ArrowArrayStream*) { return nullptr; }
+void TwoBatchRelease(ArrowArrayStream* s) {
+  delete static_cast<TwoBatchStream*>(s->private_data);
+  s->private_data = nullptr;
+  s->release = nullptr;
+}
 }  // namespace
 
 int main() {
@@ -63,6 +129,37 @@ int main() {
     Clear(&error);
   }
   CHECK(succeeded);
+
+  // M11: allocation failure partway through multi-batch ToTable conversion must leave
+  // every bound batch available so retrying ingest publishes all 4 rows.
+  bool saw_mid_conversion_failure = false;
+  for (int n = 0; n < 200; ++n) {
+    AdbcStatement st{};
+    CHECK(driver.StatementNew(&conn, &st, &error) == ADBC_STATUS_OK);
+    const std::string tname = "retry_t_" + std::to_string(n);
+    CHECK(driver.StatementSetOption(&st, ADBC_INGEST_OPTION_TARGET_TABLE, tname.c_str(), &error) == ADBC_STATUS_OK);
+    ArrowArrayStream input{TwoBatchGetSchema, TwoBatchGetNext, TwoBatchError, TwoBatchRelease, new TwoBatchStream()};
+    CHECK(driver.StatementBindStream(&st, &input, &error) == ADBC_STATUS_OK);
+
+    int64_t affected = -1;
+    FailNewAfter(n);
+    const auto status = driver.StatementExecuteQuery(&st, nullptr, &affected, &error);
+    FailNewAfter(-1);
+    Clear(&error);
+    if (status == ADBC_STATUS_OK) {
+      CHECK(affected == 4);
+      CHECK(driver.StatementRelease(&st, &error) == ADBC_STATUS_OK);
+      break;
+    }
+    saw_mid_conversion_failure = true;
+    CHECK(status == ADBC_STATUS_INTERNAL);
+    // Retry on the same statement without rebinding: all 4 rows across both batches must land.
+    affected = -1;
+    CHECK(driver.StatementExecuteQuery(&st, nullptr, &affected, &error) == ADBC_STATUS_OK);
+    CHECK(affected == 4);
+    CHECK(driver.StatementRelease(&st, &error) == ADBC_STATUS_OK);
+  }
+  CHECK(saw_mid_conversion_failure);
 
   CHECK(driver.ConnectionRelease(&conn, &error) == ADBC_STATUS_OK);
   CHECK(driver.DatabaseRelease(&db, &error) == ADBC_STATUS_OK);

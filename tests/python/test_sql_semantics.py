@@ -270,3 +270,58 @@ def test_release_that_closes_the_session_during_register():
         assert s.tables() == []
         with pytest.raises(ValueError, match="closed"):
             s.register("q", pa.table({"x": [3]}))
+
+
+def test_review_sql_semantics_regressions():
+    with make_runtime() as runtime:
+        s = qe.Session(runtime)
+        # H1: checked interval overflow
+        with pytest.raises(ValueError, match="overflow"):
+            s.sql("SELECT TIMESTAMP '2000-01-01 00:00:00' + INTERVAL '9223372036854775807' SECOND")
+
+        # H2: explicit CAST after window SUM(Float32) and YEAR()
+        wsum = pa.table(
+            s.sql(
+                "SELECT CAST(SUM(x) OVER () AS REAL) AS s "
+                "FROM (VALUES (CAST(16777216 AS REAL)), (CAST(1 AS REAL))) t(x)"
+            ).collect()
+        )
+        assert wsum.schema.field("s").type == pa.float32()
+        assert wsum["s"].to_pylist() == [16777216.0, 16777216.0]
+
+        yr = pa.table(s.sql("SELECT CAST(YEAR(DATE '2024-05-01') AS INT) AS y").collect())
+        assert yr.schema.field("y").type == pa.int32()
+        assert yr["y"].to_pylist() == [2024]
+
+        # H3: Unicode ILIKE consistency with and without ESCAPE
+        il = pa.table(s.sql("SELECT '\u212a' ILIKE 'k' AS a, '\u212a' ILIKE 'k' ESCAPE '!' AS b").collect())
+        assert il.to_pydict() == {"a": [True], "b": [True]}
+
+        # M1: global COUNT(DISTINCT)
+        cd = pa.table(s.sql("SELECT COUNT(DISTINCT x) AS n FROM (VALUES (1), (1), (2)) t(x)").collect())
+        assert cd.to_pydict() == {"n": [2]}
+
+        # M2: BETWEEN masks operand error when probe is NULL
+        btw = pa.table(
+            s.sql("SELECT CAST(NULL AS BIGINT) BETWEEN CAST(s AS BIGINT) AND 1 AS b FROM (VALUES ('bad')) t(s)").collect()
+        )
+        assert btw.to_pydict() == {"b": [None]}
+
+        # M3: ROUND rejects out-of-range digits
+        with pytest.raises(ValueError, match="out of range"):
+            s.sql("SELECT ROUND(1.25e0, 4294967296)")
+
+        # M4 & M5: single-arg COALESCE and 25-arg CONCAT_WS
+        c1 = pa.table(s.sql("SELECT COALESCE(42) AS c").collect())
+        assert c1.to_pydict() == {"c": [42]}
+        args = ", ".join(f"'a{i}'" for i in range(25))
+        ws = pa.table(s.sql(f"SELECT CONCAT_WS(',', {args}) AS s").collect())
+        assert ws["s"].to_pylist() == [",".join(f"a{i}" for i in range(25))]
+
+        # M6 & M7: struct-field fallback in join WHERE and __ord alias collision
+        s.execute("CREATE TABLE sa AS SELECT 1 AS k")
+        s.execute("CREATE TABLE sb AS SELECT struct_pack(v := 9) AS payload")
+        sj = pa.table(s.sql("SELECT sb.payload.v AS v FROM sa CROSS JOIN sb WHERE payload.v > 0").collect())
+        assert sj.to_pydict() == {"v": [9]}
+        ord_res = pa.table(s.sql("SELECT 1 AS __ord1 ORDER BY 2 + 0").collect())
+        assert ord_res.to_pydict() == {"__ord1": [1]}

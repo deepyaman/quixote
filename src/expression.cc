@@ -98,6 +98,12 @@ Expr detail::ExprAccess::InExprs(Expr probe, std::vector<Expr> values) {
 Expr detail::ExprAccess::Assert(Expr condition, std::string message) {
   return Make({Op::Assert, std::move(message), 0, Type::Boolean, condition.node_});
 }
+Expr detail::ExprAccess::ConcatWs(Expr separator, std::vector<Expr> values) {
+  ExprNode node{Op::ConcatWs, {}, 0, Type::Utf8, separator.node_};
+  node.fields.reserve(values.size());
+  for (auto& v : values) node.fields.emplace_back("", std::move(v));
+  return Make(std::move(node));
+}
 Expr Expr::Add(Expr other) const {
   return detail::ExprAccess::Make({detail::Op::Add, {}, 0, Type::Int64, node_, other.node_});
 }
@@ -699,6 +705,23 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     result->type = Type::Boolean;
     result->nullable = false;
     return {result, {"assert(" + left.field.name + ")", Type::Boolean, false}};
+  }
+  if (node.op == Op::ConcatWs) {
+    if (!left.field.type.is_text())
+      throw EngineError(ErrorCode::Type, "concat_ws requires UTF-8 separator");
+    Type out_type = left.field.type;
+    result->fields.reserve(node.fields.size());
+    for (const auto& f : node.fields) {
+      auto item = Bind(ExprAccess::Get(f.second), input, false, extract);
+      if (!item.field.type.is_text())
+        throw EngineError(ErrorCode::Type, "concat_ws requires UTF-8 arguments");
+      if (item.field.type.offset_width() == 8) out_type = Type::LargeUtf8();
+      result->fields.push_back(std::move(item.expr));
+    }
+    result->left = left.expr;
+    result->type = out_type;
+    result->nullable = left.field.nullable;
+    return {result, {"concat_ws(" + left.field.name + ")", out_type, left.field.nullable}};
   }
   if (node.op >= Op::Year) {
     result->left = left.expr;
