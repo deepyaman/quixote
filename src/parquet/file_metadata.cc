@@ -790,7 +790,7 @@ struct DecodedGroups {
 // no scan uses without checking their required fields.
 class GroupDecoder {
  public:
-  explicit GroupDecoder(const LeafPlan& plan) : plan_(plan) {}
+  explicit GroupDecoder(const LeafPlan& plan) : plan_(&plan) {}
 
   // `in` starts at the header of the row group list.
   DecodedGroups Read(CompactReader& in) {
@@ -800,12 +800,27 @@ class GroupDecoder {
     return out;
   }
 
+  // Passes over the row group list exactly as Read does, keeping nothing and
+  // judging nothing against a schema. A generic skip would follow the element
+  // types on the wire, which Read and the generated readers ignore.
+  static void Skip(CompactReader& in) {
+    GroupDecoder decoder;
+    DecodedGroups unused;
+    const auto groups = in.Sequence();
+    for (uint32_t i = 0; i < groups.count; ++i) {
+      unused.rows.clear();
+      decoder.ReadGroup(in, unused);
+    }
+  }
+
  private:
   using In = CompactReader;
   [[noreturn]] static void Missing() { In::Fail("Parquet metadata lacks a required field"); }
 
+  GroupDecoder() = default;
+
   void ReadGroup(In& in, DecodedGroups& out) {
-    const auto leaves = plan_.leaves.size();
+    const auto leaves = plan_ ? plan_->leaves.size() : 0;
     const auto group = out.rows.size();
     out.rows.push_back(0);
     bool has_columns = false, has_bytes = false, has_rows = false, fits = false;
@@ -816,19 +831,19 @@ class GroupDecoder {
         // Keep per-leaf state only for a column list that fits the schema.
         // A footer with many groups of the wrong width must not make this
         // allocate schema width times group count before it is rejected.
-        fits = chunks.count == leaves;
+        fits = plan_ && chunks.count == leaves;
         if (fits) {
           // Shrinking first resets a group whose column list is repeated.
           out.checks.resize(group * leaves);
           out.checks.resize(CheckedSize(group + 1, leaves));
-          out.selected.resize(group * plan_.slot_count);
-          out.selected.resize(CheckedSize(group + 1, plan_.slot_count));
+          out.selected.resize(group * plan_->slot_count);
+          out.selected.resize(CheckedSize(group + 1, plan_->slot_count));
         }
         for (uint32_t i = 0; i < chunks.count; ++i) {
-          const auto slot = fits ? plan_.slots[i] : SIZE_MAX;
+          const auto slot = fits ? plan_->slots[i] : SIZE_MAX;
           ChunkCheck unused;
-          ReadChunk(in, slot == SIZE_MAX ? nullptr : &out.selected[group * plan_.slot_count + slot],
-                    fits ? out.checks[group * leaves + i] : unused, fits ? &plan_.paths[i] : nullptr);
+          ReadChunk(in, slot == SIZE_MAX ? nullptr : &out.selected[group * plan_->slot_count + slot],
+                    fits ? out.checks[group * leaves + i] : unused, fits ? &plan_->paths[i] : nullptr);
         }
         has_columns = true;
       } else if (id == 2 && type == In::I64) {
@@ -844,7 +859,7 @@ class GroupDecoder {
       }
     }
     if (!has_columns || !has_bytes || !has_rows) Missing();
-    if (!fits) Invalid("Parquet column count disagrees with schema");
+    if (plan_ && !fits) Invalid("Parquet column count disagrees with schema");
   }
 
   // `chunk` is null for a column the scan does not read. Its fields are
@@ -988,7 +1003,7 @@ class GroupDecoder {
     return id > 0 && static_cast<size_t>(id) < N ? types[id] : 0xff;
   }
 
-  const LeafPlan& plan_;
+  const LeafPlan* plan_ = nullptr;  // Null while only passing over the row groups.
   std::vector<int32_t> encodings_;
 };
 
@@ -1045,7 +1060,7 @@ FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std:
   const uint8_t* groups_begin = nullptr;
   const uint8_t* groups_end = nullptr;
   constexpr uint8_t empty_struct_list = 0x0c;
-  {
+  auto walk = [&](bool eager) {
     CompactReader in(begin, end);
     bool ascending = true;
     unsigned seen = 0;  // Bit n is set once field n has been read.
@@ -1060,7 +1075,7 @@ FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std:
         if (groups_begin) Invalid("Parquet metadata repeats its row groups");
         groups_begin = in.position();
         // Version, schema and row count: every field the generated reader requires.
-        if (ascending && (seen & 0b1110) == 0b1110) {
+        if (eager && ascending && (seen & 0b1110) == 0b1110) {
           std::vector<uint8_t> head(begin, groups_begin);
           head.push_back(empty_struct_list);
           head.push_back(CompactReader::Stop);
@@ -1072,8 +1087,9 @@ FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std:
           continue;
         }
       }
-      // The schema, row groups, key-value metadata and column orders are lists of structs.
-      if (list && (id == 2 || id == 4 || id == 5 || id == 7)) in.SkipStructs();
+      // The schema, key-value metadata and column orders are lists of structs.
+      if (id == 4 && list) GroupDecoder::Skip(in);
+      else if (list && (id == 2 || id == 5 || id == 7)) in.SkipStructs();
       else in.Skip(type, true);
       if (id == 4 && list) groups_end = in.position();
       if (id >= 1 && id <= 3 && type == (id == 1 ? CompactReader::I32 : id == 2 ? CompactReader::List : CompactReader::I64))
@@ -1085,6 +1101,17 @@ FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std:
       plan.reset();
       decoded.reset();
     }
+  };
+  try {
+    walk(true);
+  } catch (const EngineError&) {
+    // The schema read so far may not be the final one, so an error against it
+    // proves nothing. Find the row groups again and judge them below against
+    // the whole footer, which raises the same error if it was real.
+    plan.reset();
+    decoded.reset();
+    groups_begin = groups_end = nullptr;
+    walk(false);
   }
   std::vector<uint8_t> rest;
   if (groups_begin) {

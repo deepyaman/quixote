@@ -267,6 +267,23 @@ void FieldOrderDoesNotChangeTheResult(const std::vector<std::byte>& file) {
   const auto repeated = WithFooter(file, *ref, {1, 2, 3, 4, 2, 5, 7}, &annotated);
   CHECK(ReadMetadata(MemoryFile(repeated), {}).schema.fields[0].type.is_unsigned_integer());
   CHECK(Rejected(WithFooter(file, *ref, {1, 2, 3, 4, 4, 5, 7})));
+  // A first schema that does not describe the row groups must not fail the
+  // file when a later one does: one with another column name, one too narrow.
+  for (int narrow = 0; narrow < 2; ++narrow) {
+    auto first = *ref;
+    if (narrow) {
+      first.schema.resize(2);
+      first.schema.front().__set_num_children(1);
+    } else {
+      first.schema[1].__set_name("old");
+    }
+    const auto replaced = WithFooter(file, first, {1, 2, 3, 4, 2, 5, 7}, &ref->schema);
+    const auto parsed = Reference(replaced);
+    CHECK(parsed && parsed->schema[1].name == ref->schema[1].name);
+    Compare(ReadMetadata(MemoryFile(replaced), {}), *parsed, AllLeaves(*parsed));
+    const std::vector<std::string> named{ref->schema[1].name};
+    CHECK(ReadMetadata(MemoryFile(replaced), named).schema.fields.size() == 1);
+  }
 }
 
 // A row group whose column list does not fit the schema is rejected.
