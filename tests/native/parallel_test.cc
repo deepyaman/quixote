@@ -39,7 +39,7 @@ void OrderedWindow() {
   auto ledger = std::make_shared<MemoryLedger>();
   auto budget = std::make_shared<QueryBudget>(ledger, 4096);
   BudgetResource resource(budget);
-  OrderedBatches window(2, &resource);
+  OrderedBatches window(2, 1, &resource);
   window.Reserve(0, 0, 1); window.Reserve(1, 1, 1);
   CHECK(window.full() && !window.available(0) && !window.available(1));
   window.Publish(1, FixtureBatch(schema, {{20}}));
@@ -54,6 +54,48 @@ void OrderedWindow() {
   head = window.Take();
   CHECK(Values(Table::FromBatches(schema, {*head})) == (std::vector<Cell>{20}));
   CHECK(window.front_ready() && !window.Take() && window.empty());
+}
+
+// With several slots each, a context that finished a later batch starts
+// another while an earlier batch is outstanding, until enough rows wait.
+void OrderedRunAhead() {
+  const Schema schema{{{"x", Type::Int64, false, {}}}, {}};
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 4096);
+  BudgetResource resource(budget);
+  auto values = [&](const std::optional<Batch>& batch) { return Values(Table::FromBatches(schema, {*batch})); };
+  OrderedBatches window(2, 3, &resource);
+  CHECK(window.FreeSlot(0, 8) == 0);
+  window.Reserve(0, 0, 1);  // Context 0 is still producing the first batch.
+  CHECK(window.FreeSlot(0, 8) == 2);
+  CHECK(window.FreeSlot(1, 8) == 1);
+  window.Reserve(1, 1, 1);
+  window.Publish(1, FixtureBatch(schema, {{20, 21}}));
+  CHECK(window.FreeSlot(1, 8) == 3);
+  window.Reserve(3, 2, 1);
+  window.Publish(3, FixtureBatch(schema, {{30}}));
+  CHECK(!window.front_ready());
+  // Three rows wait. A context may not take an extra slot once that many do.
+  CHECK(window.FreeSlot(1, 4) == 5 && window.FreeSlot(1, 3) == SIZE_MAX);
+  window.Reserve(5, 3, 1);
+  window.Publish(5, {});
+  CHECK(window.FreeSlot(1, 8) == SIZE_MAX);  // All of its slots are taken.
+  window.Publish(0, FixtureBatch(schema, {{10}}));
+  CHECK(values(window.Take()) == (std::vector<Cell>{10}));
+  CHECK(window.FreeSlot(0, 0) == 0);  // Its first slot never depends on the rows waiting.
+  CHECK(values(window.Take()) == (std::vector<Cell>{20, 21}));
+  CHECK(values(window.Take()) == (std::vector<Cell>{30}));
+  CHECK(window.front_ready() && !window.Take() && window.empty() && !window.front_ready());
+
+  // Without an order, any finished batch can leave.
+  OrderedBatches any(2, 2, &resource, false);
+  any.Reserve(0, 0, 1);
+  any.Reserve(3, 7, 1);
+  CHECK(!any.front_ready());
+  any.Publish(3, FixtureBatch(schema, {{70}}));
+  CHECK(any.front_ready() && values(any.Take()) == (std::vector<Cell>{70}) && !any.front_ready());
+  any.Publish(0, FixtureBatch(schema, {{1}}));
+  CHECK(values(any.Take()) == (std::vector<Cell>{1}) && any.empty());
 }
 
 void ParallelQueries(std::size_t workers, std::size_t contexts) {
@@ -179,6 +221,7 @@ int main() {
   try {
     CpuParallelismWithinQuery();
     OrderedWindow();
+    OrderedRunAhead();
     IndependentReadiness(1);
     IndependentReadiness(2);
     FailureDrainsSiblings();

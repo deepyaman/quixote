@@ -479,7 +479,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         runtime_filters_(resource_.get()), payload_filters_(resource_.get()),
         scan_ahead_(contexts > 1 && input_->scan && (projection.filtering || filters) && output_->internal_sink &&
                     !plan_->aggregate && !plan_->row_limit),
-        ordered_(scan_ahead_ ? CheckedSize(contexts, 2) : contexts, resource_.get(), output_->ordered_output || plan_->row_limit.has_value()),
+        ordered_(contexts, scan_ahead_ ? kScanAhead : 1, resource_.get(), output_->ordered_output || plan_->row_limit.has_value()),
         collected_resource_(std::make_shared<BudgetResource>(budget_)),
         collected_(collected_resource_.get()), replay_(std::move(replay)) {
     locals_.reserve(contexts);
@@ -694,8 +694,11 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         std::lock_guard output_lock(output_->mutex);
         // A later row group may finish its first page before the preceding
         // group. Allow one more filtered batch per context in a staged scan.
-        if (scan_ahead_ && !ordered_.available(slot)) slot += locals_.size();
-        if (!ordered_.available(slot) || ordered_.full(output_->Count())) {
+        // A filtered scan may finish later row groups while an earlier one is
+        // still being read. Let each context hold as many extra rows as one
+        // unfiltered batch, in however many small batches that takes.
+        slot = ordered_.FreeSlot(index, scan_ahead_ ? locals_.size() * uint64_t{32768} : 0);
+        if (slot == SIZE_MAX || ordered_.full(output_->Count())) {
           ordered_waiting_ = true;
           if (output_->batch) return output_->BlockProducer();
           return InvokeResult::Waiting;
@@ -1894,6 +1897,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   std::unique_ptr<ScanState> scan_;
   std::pmr::vector<ScanKeyFilter> runtime_filters_;
   std::pmr::vector<PayloadFilter> payload_filters_;
+  // Slots per context for a filtered scan that feeds another stage.
+  static constexpr std::size_t kScanAhead = 16;
   const bool scan_ahead_;
   OrderedBatches ordered_;
   std::shared_ptr<BudgetResource> collected_resource_;
