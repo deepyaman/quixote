@@ -2,7 +2,9 @@
 #pragma once
 #include <atomic>
 #include <condition_variable>
+#include <deque>
 #include <mutex>
+#include <utility>
 #include "expression.h"
 #include "profile.h"
 #include "kernels.h"
@@ -51,24 +53,44 @@ struct OutputState {
   void Notify() noexcept {
     if (internal_sink) has_batch.store(batch.has_value(), std::memory_order_release);
     sink_wake = true;
-    changed.notify_all();
+    if (!internal_sink) changed.notify_all();
   }
-  // The channel mutex protects both slots. Only consumers using TakeBatch
-  // enable the second slot, and both batches retain their working charge.
-  bool Full() const { return second || (!buffered && batch); }
-  void PushBatch(Batch value) { (batch ? second : batch).emplace(std::move(value)); }
-  std::optional<Batch> TakeBatch() {
+  // The channel mutex protects batch and extra. Only consumers using TakeBatch
+  // enable max_buffered > 1, and all buffered batches retain their working charge.
+  size_t Count() const noexcept { return size_t(batch.has_value()) + extra.size(); }
+  bool Full() const noexcept {
+    if (!batch) return false;
+    return Count() >= max_buffered || (max_buffered_rows && buffered_rows >= max_buffered_rows);
+  }
+  InvokeResult BlockProducer() noexcept {
+    producer_blocked = true;
+    return InvokeResult::OutputBlocked;
+  }
+  void PushBatch(Batch value) {
+    buffered_rows += value.num_rows();
+    if (!batch) batch.emplace(std::move(value));
+    else extra.push_back(std::move(value));
+  }
+  std::optional<Batch> TakeBatch(bool* wake_producer = nullptr) {
     std::optional<Batch> first;
     first.swap(batch);
-    batch.swap(second);
+    if (first) buffered_rows = buffered_rows > first->num_rows() ? buffered_rows - first->num_rows() : 0;
+    if (!extra.empty()) {
+      batch.emplace(std::move(extra.front()));
+      extra.pop_front();
+    }
     has_batch.store(batch.has_value(), std::memory_order_release);
+    if (wake_producer && first) *wake_producer |= std::exchange(producer_blocked, false);
     return first;
   }
   std::mutex mutex;
   std::condition_variable changed;
-  std::optional<Batch> batch, second;
+  std::optional<Batch> batch;
+  std::deque<Batch> extra;
   std::atomic<bool> has_batch{false};
-  bool buffered = false, ordered_output = true;
+  size_t max_buffered = 1;
+  uint64_t max_buffered_rows = 0, buffered_rows = 0;
+  bool ordered_output = true, producer_blocked = false;
   size_t consumer = SIZE_MAX;
   std::optional<Table> table;
   // Fixed before execution; private sink storage is never handed to a caller.

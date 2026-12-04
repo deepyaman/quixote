@@ -362,7 +362,7 @@ class SortState {
     {
       std::lock_guard lock(output_->mutex);
       if (output_->failed) return InvokeResult::Cancelled;
-      if (output_->batch) return InvokeResult::OutputBlocked;
+      if (output_->batch) return output_->BlockProducer();
     }
     ProfileScope publish(output_->op);
     const size_t output_rows = std::min<uint64_t>(plan_->row_limit.value_or(UINT64_MAX), order_.rows.size());
@@ -532,7 +532,7 @@ class SortState {
     if (ext.emitted < limit) {
       if (ext.final_merge) {
         std::lock_guard lock(output_->mutex);
-        if (output_->batch) return InvokeResult::OutputBlocked;
+        if (output_->batch) return output_->BlockProducer();
       }
       for (auto& run : runs) {
         if (run.head && run.row == run.head->num_rows()) run.head.reset();

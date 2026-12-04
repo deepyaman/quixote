@@ -478,7 +478,9 @@ void UncontendedReadyTurnsShareOneDispatch() {
     }
     std::size_t capacity() const noexcept override { return pool_->capacity(); }
     std::size_t metadata_bytes() const noexcept override { return sizeof(*this) + pool_->metadata_bytes(); }
-    bool CanContinueInPlace() const noexcept override { return pool_->CanContinueInPlace(); }
+    bool CanContinueInPlace(std::size_t runtime_queued = 0) const noexcept override {
+      return pool_->CanContinueInPlace(runtime_queued);
+    }
     bool IsWorker() const noexcept override { return pool_->IsWorker(); }
     void Drain() override { pool_->Drain(); }
     void Close() override { pool_->Close(); }
@@ -1076,6 +1078,35 @@ void SubmittedOwnContextsAndCancellationDoNotStarve() {
 }
 #endif
 
+void ConcurrentWakeAndDirectHandoffStress() {
+  auto runtime = MakeTestRuntime({8, 1, 16 * MiB});
+  Session session(runtime, 8 * MiB);
+  constexpr std::size_t contexts = 16;
+  constexpr int rounds = 200;
+  std::atomic<int> released{0};
+  std::vector<int> progress(contexts, 0);
+  auto query = RuntimeAccess::Start(session, [&](QueryState& state, std::size_t index) {
+    if (index == 0) {
+      const int cur = released.load(std::memory_order_acquire);
+      if (cur >= rounds) return InvokeResult::Finished;
+      released.store(cur + 1, std::memory_order_release);
+      state.Wake();
+      return InvokeResult::Ready;
+    }
+    const int target = released.load(std::memory_order_acquire);
+    if (progress[index] < target) {
+      progress[index] = target;
+      return progress[index] >= rounds ? InvokeResult::Finished : InvokeResult::Ready;
+    }
+    return progress[index] >= rounds ? InvokeResult::Finished : InvokeResult::Waiting;
+  }, {}, {}, contexts);
+  CHECK(query->WaitFor(5s));
+  query->Wait();
+  for (std::size_t i = 1; i < contexts; ++i) CHECK(progress[i] == rounds);
+  CHECK(runtime->stats().active_reserved_bytes == 0);
+  CHECK(runtime->stats().working_live_bytes == 0);
+}
+
 int main() {
   try {
     InitialGrantSafety();
@@ -1105,6 +1136,7 @@ int main() {
     ReadyContinuationYieldsToExecutorWork(true);
     UncontendedReadyTurnsShareOneDispatch();
     WakeBeforeSuspensionAndRotation();
+    ConcurrentWakeAndDirectHandoffStress();
     OutstandingIOAcrossWordBoundary();
     BlockedIOAndFirstFailure();
     PendingIOCancellationAndSessionClose();

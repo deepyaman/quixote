@@ -63,13 +63,16 @@ size_t SetCountBatchRows(const GroupState& groups, size_t begin, size_t count, u
 }
 
 void OutputState::Fail() noexcept {
-  std::optional<Batch> discard_batch, discard_second;
+  std::optional<Batch> discard_batch;
+  std::deque<Batch> discard_extra;
   std::optional<Table> discard_table;
   {
     std::lock_guard lock(mutex);
     failed = true;
+    producer_blocked = false;
+    buffered_rows = 0;
     discard_batch.swap(batch);
-    discard_second.swap(second);
+    discard_extra.swap(extra);
     discard_table.swap(table);
     Notify();
   }
@@ -596,7 +599,6 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     do {
       result = InvokeBatch<spillable>(query, index, remaining, scan_work);
     } while (scan_ && result == InvokeResult::Ready && remaining && scan_work.read_bytes);
-    if (scan_ && remaining != quantum) query.Wake();
     return result;
   }
 
@@ -610,12 +612,22 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     Selection selection;
     uint64_t begin = 0, count = 0;
     bool end_of_range = false;
+    bool wake_after_lock = false;
+    struct WakeGuard {
+      QueryState& query;
+      bool& flag;
+      ~WakeGuard() { if (flag) query.Wake(); }
+    };
     {
+      WakeGuard wake_guard{query, wake_after_lock};
       std::unique_lock lock(mutex_);
       if (output_->stopped) return InvokeResult::Finished;
       if (output_->failed) return InvokeResult::Cancelled;
       if (spillable && spill_->coordinating) return InvokeResult::Waiting;
-      DrainOrdered();
+      if (DrainOrdered() && ordered_waiting_) {
+        ordered_waiting_ = false;
+        wake_after_lock = true;
+      }
       if (spillable && !finished_) {
         if (eof_ && spill_->spilled && spill_->phase == GroupSpill::Phase::Input)
           spill_->phase = GroupSpill::Phase::Flush;
@@ -668,7 +680,10 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       if (finished_) {
         std::lock_guard output_lock(output_->mutex);
         if (output_->failed) return InvokeResult::Cancelled;
-        if (collect_ || output_->batch) return InvokeResult::OutputBlocked;
+        if (collect_ || output_->batch) {
+          if (output_->batch) output_->producer_blocked = true;
+          return InvokeResult::OutputBlocked;
+        }
         output_->finished = true;
         output_->Notify();
         return InvokeResult::Finished;
@@ -678,8 +693,11 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         // A later row group may finish its first page before the preceding
         // group. Allow one more filtered batch per context in a staged scan.
         if (scan_ahead_ && !ordered_.available(slot)) slot += locals_.size();
-        if (!ordered_.available(slot) || ordered_.full(size_t(output_->batch.has_value()) + output_->second.has_value()))
-          return output_->batch ? InvokeResult::OutputBlocked : InvokeResult::Waiting;
+        if (!ordered_.available(slot) || ordered_.full(output_->Count())) {
+          ordered_waiting_ = true;
+          if (output_->batch) return output_->BlockProducer();
+          return InvokeResult::Waiting;
+        }
       }
       if (scan_) {
         if (locals_[index].finished) return InvokeResult::Waiting;
@@ -687,7 +705,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         replay = replay_;
       } else {
         ProfileScope acquire(output_->scan_op);
-        work = Acquire<spillable>(query, index, remaining);
+        work = Acquire<spillable>(query, index, remaining, wake_after_lock);
         if (!work) return eof_ && active_ == 0 ? InvokeResult::Ready : InvokeResult::Waiting;
         if (!plan_->aggregate) ordered_.Reserve(slot, next_ordinal_++, 1);
       }
@@ -751,28 +769,40 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       }
       if (next.status == ScanStatus::Skipped) {
         if (output_->filter_op) output_->filter_op->Input(next.rows);
-        std::lock_guard lock(mutex_);
-        if (!plan_->aggregate) {
-          ordered_.Reserve(slot, next.ordinal, next.rows);
-          ordered_.Publish(slot, {});
+        bool wake_all = false;
+        {
+          std::lock_guard lock(mutex_);
+          if (!plan_->aggregate) {
+            ordered_.Reserve(slot, next.ordinal, next.rows);
+            ordered_.Publish(slot, {});
+          }
+          --active_;
+          // The last active reader wakes context zero if it is waiting to start a flush.
+          if (spillable && !active_ && spill_->phase == GroupSpill::Phase::Flush) wake_all = true;
         }
-        --active_;
+        if (wake_all) query.Wake();
         remaining -= std::min(remaining, next.rows);
         return InvokeResult::Ready;
       }
       if (next.status != ScanStatus::Ready) {
+        bool wake_all = false;
         {
           std::lock_guard lock(mutex_);
           --active_;
           // A pending scan read wakes its own context. The last active reader
           // must also wake context zero if it was waiting to start a flush.
-          if (!active_ && spillable && spill_->phase == GroupSpill::Phase::Flush) query.Wake();
+          if (!active_ && spillable && spill_->phase == GroupSpill::Phase::Flush) wake_all = true;
           if (next.status == ScanStatus::Finished) {
             local.finished = true;
             eof_ = ++finished_inputs_ == locals_.size();
+            if (eof_) wake_all = true;
+          }
+          if (!wake_all && ordered_waiting_ && !plan_->aggregate) {
+            ordered_waiting_ = false;
+            wake_all = true;
           }
         }
-        if (next.status == ScanStatus::Finished) query.Wake();
+        if (wake_all) query.Wake();
         if (next.status == ScanStatus::Yield) {
           scan_work.read_bytes = 0;
           return InvokeResult::Ready;
@@ -917,6 +947,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
           result = OwnSharedBuffers(budget_, resource_.get(), std::move(*result));
       }
     }
+    bool wake_all = false;
     {
       std::lock_guard lock(mutex_);
       if (spillable && (spill_->deferred_bitmaps[index] || (groups_[index].state->size() &&
@@ -926,6 +957,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       }
       if (!plan_->aggregate) ordered_.Publish(slot, std::move(result));
       --active_;
+      // The last active reader wakes context zero if it is waiting to start a flush.
+      if (spillable && !active_ && spill_->phase == GroupSpill::Phase::Flush) wake_all = true;
+      if (!scan_) wake_all = true;
       // Finite scalar input needs no later invocation to discover EOF.
       if (collect_ && input_->table && plan_->aggregate && groups_.empty() &&
           active_ == 0 && current_ && table_index_ == input_->table->batches().size() &&
@@ -938,7 +972,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         return InvokeResult::Waiting;
       }
     }
-    if (!scan_) query.Wake();
+    if (wake_all) query.Wake();
     return InvokeResult::Ready;
   }
 
@@ -1038,7 +1072,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   };
 
   template<bool spillable>
-  std::optional<Work> Acquire(QueryState& query, std::size_t context, size_t remaining) {
+  std::optional<Work> Acquire(QueryState& query, std::size_t context, size_t remaining, bool& wake_producer) {
     if (eof_) return {};
     if (!current_ || position_ == current_->num_rows()) {
       current_.reset();
@@ -1060,14 +1094,13 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         {
           std::lock_guard channel_lock(channel.mutex);
           if (channel.batch) {
-            current_ = channel.TakeBatch();
+            current_ = channel.TakeBatch(&wake_producer);
             consumed = true;
           } else if (channel.finished) eof_ = true;
         }
         if (consumed) {
           if (current_->schema() != input_->schema)
             throw EngineError(ErrorCode::Internal, "stage output schema changed");
-          query.Wake();
         } else if (!eof_) return {};
       } else {
         if (reading_) return {};
@@ -1108,13 +1141,15 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     return work;
   }
 
-  void DrainOrdered() {
+  bool DrainOrdered() {
+    bool drained = false;
     while (ordered_.front_ready()) {
       std::lock_guard output_lock(output_->mutex);
       const bool quota_met = plan_->row_limit && emitted_rows_ == *plan_->row_limit;
-      if (output_->failed || (output_->Full() && !quota_met)) return;
+      if (output_->failed || (output_->Full() && !quota_met)) return drained;
       ProfileScope publish(output_->op);
       auto batch = ordered_.Take();
+      drained = true;
       if (!batch || quota_met) continue;
       if (plan_->row_limit) {
         const auto skip = std::min(batch->num_rows(), plan_->row_offset - skipped_rows_);
@@ -1147,6 +1182,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         output_->Notify();
       }
     }
+    return drained;
   }
 
   struct GroupSlice {
@@ -1374,7 +1410,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     if (group_slices_.empty() || !ordered_.available(index)) {
       {
         std::lock_guard output_lock(output_->mutex);
-        if (output_->batch) return InvokeResult::OutputBlocked;
+        if (output_->batch) return output_->BlockProducer();
         if (!ordered_.empty()) return InvokeResult::Waiting;
         if (collect_)
           output_->table.emplace(MakeTable(prefix_ ? prefix_->schema : plan_->schema, collected_resource_, std::move(collected_)));
@@ -1695,7 +1731,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       spill.Write(query, budget_, spill.prefixes, batch, 0, resource_.get());
     } else {
       std::lock_guard lock(output_->mutex);
-      if (output_->batch) return InvokeResult::OutputBlocked;
+      if (output_->batch) return output_->BlockProducer();
       const auto n = GroupBatchRows(target, position, target.size(), 1024);
       auto batch = sum_filter_ ? sum_filter_->Reduce(budget_, resource_.get(), target, position, n) :
           std::optional(ReduceGroups(budget_, resource_.get(), plan, target, position, n));
@@ -1749,7 +1785,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     }
     std::lock_guard output_lock(output_->mutex);
     if (output_->failed) return InvokeResult::Cancelled;
-    if (output_->batch) return InvokeResult::OutputBlocked;
+    if (output_->batch) return output_->BlockProducer();
     size_t end = target.size();
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
     if (target.DistinctWords()) {
@@ -1790,7 +1826,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   void Finish() {
     ProfileScope phase(output_->op);
     std::lock_guard output_lock(output_->mutex);
-    if (output_->batch || output_->failed) return;
+    if (output_->failed) return;
+    if (output_->batch) { output_->producer_blocked = true; return; }
     if (plan_->aggregate) {
       std::pmr::vector<Accumulator> merged(plan_->values.size(), resource_.get());
       std::pmr::vector<DecimalSum> decimals(resource_.get());
@@ -1868,7 +1905,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   uint64_t next_ordinal_ = 0;
   uint64_t position_ = 0;
   uint64_t emitted_rows_ = 0, skipped_rows_ = 0;
-  bool eof_ = false, reading_ = false, received_ready_ = false, finished_ = false;
+  bool eof_ = false, reading_ = false, received_ready_ = false, finished_ = false, ordered_waiting_ = false;
 };
 struct LazyPipeline {
   std::mutex mutex;
@@ -1886,7 +1923,7 @@ static Invocation MarkDistinct(std::shared_ptr<Input> input, std::shared_ptr<con
   return [input, plan, output, previous = std::optional<Batch>{}](QueryState& query, size_t index) mutable {
     if (index) return InvokeResult::Waiting;
     std::unique_lock out_lock(output->mutex);
-    if (output->batch) return InvokeResult::OutputBlocked;
+    if (output->batch) return output->BlockProducer();
     std::optional<Batch> batch;
     {
       std::lock_guard lock(input->channel->mutex);
@@ -2181,7 +2218,10 @@ Invocation Concatenate(std::vector<UnionBranch> branches,
     std::shared_ptr<UnionWork> retired;
     std::lock_guard lock(output->mutex);
     if (output->stopped || output->finished) return InvokeResult::Finished;
-    if (output->batch || quota == 0) return InvokeResult::OutputBlocked;
+    if (output->batch || quota == 0) {
+      if (output->batch) output->producer_blocked = true;
+      return InvokeResult::OutputBlocked;
+    }
     if (index == branches.size() || !*branches[index].open) return InvokeResult::Waiting;
     auto& branch = branches[index];
     std::lock_guard input_lock(branch.channel->mutex);
@@ -2299,9 +2339,15 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     auto left = Channel(output->profiler), right = Channel(output->profiler), joined = forward ? output : Channel(output->profiler);
     joined->ordered_output = ordered;
     left->ordered_output = ordered;
-    // A second in-memory build slot competes with the filtered scan's
-    // own lookahead before the probe can start.
-    left->buffered = contexts > 1 && limit / contexts >= (64U << 20);
+    // Allow multiple batches in flight on internal channels when the budget
+    // gives each context headroom. Row caps keep memory bounded for wide full
+    // batches while absorbing dozens of small filtered batches without stalling.
+    if (contexts > 1 && limit / contexts >= (64U << 20)) {
+      left->max_buffered = std::min<size_t>(contexts, 32);
+      left->max_buffered_rows = std::min<size_t>(contexts, 8) * 32768;
+      right->max_buffered = std::min<size_t>(contexts, 64);
+      right->max_buffered_rows = 65536;
+    }
     auto built = std::make_shared<std::atomic<bool>>(false);
     auto probe_filters = BindRuntimeFilters(*join);
     if (probe_filters) probe_filters->downstream = filters;
@@ -2383,8 +2429,11 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     if (!last) destination->ordered_output = stage_order[std::distance(it, plans.rend()) - 1];
     if (input->channel) {
       input->channel->consumer = stages.size();
-      if (!stage->window && stage->order.empty() && stage->distinct != BoundPlan::Distinct::Mark)
-        input->channel->buffered = contexts > 1 && limit / contexts >= (64U << 20);
+      if (!stage->window && stage->order.empty() && stage->distinct != BoundPlan::Distinct::Mark &&
+          contexts > 1 && limit / contexts >= (64U << 20)) {
+        input->channel->max_buffered = std::min<size_t>(contexts, 32);
+        input->channel->max_buffered_rows = std::min<size_t>(contexts, 8) * 32768;
+      }
     }
     if ((*it)->row_limit == 0)
       for (auto j = begin; j < stages.size(); ++j) stages[j].output->stopped = true;
@@ -2449,6 +2498,14 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
     release();
     if (query.IsTerminal()) return InvokeResult::Cancelled;
     size_t hops = 0;
+    OutputState* deferred_wake = nullptr;
+    size_t blocked_hop_consumer = SIZE_MAX;
+    auto flush_deferred = [&] {
+      if (deferred_wake) {
+        if (deferred_wake->has_batch.load(std::memory_order_acquire)) query.Wake();
+        deferred_wake = nullptr;
+      }
+    };
     for (auto i = stages->size(); i-- > 0;) {
       const auto& stage = (*stages)[i];
       const bool last = i + 1 == stages->size();
@@ -2456,7 +2513,7 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       if (std::ranges::any_of(stage.build_gates, [](const auto& gate) { return !*gate; })) continue;
       if (stage.output->stopped) continue;
       if (stage.output->finished.load(std::memory_order_acquire)) {
-        if (last) return InvokeResult::Finished;
+        if (last) { flush_deferred(); return InvokeResult::Finished; }
         i = stage.begin;
         continue;
       }
@@ -2470,6 +2527,7 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       }
       const auto& invoke = active.empty() ? stage.invoke : active.back()->invocations[stage.branch_offset];
       const auto result = invoke(query, index);
+      flush_deferred();
       if (stage.producer) {
         std::lock_guard lock(stage.output->mutex);
         if (stage.output->table && !stage.output->finished) {
@@ -2481,13 +2539,17 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
         for (auto j = stage.begin; j < i; ++j) {
           auto& previous = (*stages)[j];
           previous.output->stopped = true;
-          std::optional<Batch> discard, second;
+          std::optional<Batch> discard;
+          std::deque<Batch> discard_extra;
           bool finished;
           {
             std::lock_guard lock(previous.output->mutex);
             finished = previous.output->finished;
-            discard = previous.output->TakeBatch();
-            second = previous.output->TakeBatch();
+            previous.output->producer_blocked = false;
+            previous.output->buffered_rows = 0;
+            discard.swap(previous.output->batch);
+            discard_extra.swap(previous.output->extra);
+            previous.output->has_batch.store(false, std::memory_order_release);
           }
           if (auto source = previous.source_input) {
             const auto replay = source->source_replay;
@@ -2501,8 +2563,9 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
         query.Wake();
       }
       const bool published = !last && stage.output->sink_wake.exchange(false);
-      if (published) query.Wake();
+      const bool stage_done = !last && stage.output->finished.load(std::memory_order_acquire);
       if (!active.empty() && query.HasOutstandingIO(index)) {
+        if (stage_done || published) query.Wake();
         // Replay reads belong to all readers and own their state independently.
         // The next branch can consume cached rows while that read is pending.
         const auto replay = stage.source_input ? stage.source_input->source_replay : nullptr;
@@ -2510,10 +2573,13 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
         return InvokeResult::Waiting;
       }
       release();
-      if (result == InvokeResult::Ready && published && stage.output->consumer != SIZE_MAX &&
+      const bool will_hop = result == InvokeResult::Ready && published && stage.output->consumer != SIZE_MAX &&
           hops < 3 && stage.output->has_batch.load(std::memory_order_acquire) &&
-          !query.IsTerminal() && !query.ShouldYield() && !query.HasOutstandingIO(index)) {
+          !query.IsTerminal() && !query.ShouldYield() && !query.HasOutstandingIO(index);
+      if (stage_done || (published && !will_hop)) query.Wake();
+      if (will_hop) {
         ++hops;
+        deferred_wake = stage.output.get();
         i = stage.output->consumer + 1;
         continue;
       }
@@ -2521,13 +2587,26 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
       if (last && result == InvokeResult::Finished) return result;
       if (query.IsTerminal()) return InvokeResult::Cancelled;
       // A context waiting to publish must remain available when the output
-      // slot opens or the preceding range finishes. Skip its input stages.
-      if (result == InvokeResult::OutputBlocked) { i = stage.begin; continue; }
+      // slot opens or the preceding range finishes. Skip its input stages,
+      // unless its downstream consumer can immediately drain the full channel.
+      if (result == InvokeResult::OutputBlocked) {
+        if (stage.output->consumer != SIZE_MAX && stage.output->consumer != blocked_hop_consumer &&
+            hops < 3 && stage.output->has_batch.load(std::memory_order_acquire) &&
+            !query.IsTerminal() && !query.ShouldYield() && !query.HasOutstandingIO(index)) {
+          ++hops;
+          blocked_hop_consumer = stage.output->consumer;
+          i = stage.output->consumer + 1;
+          continue;
+        }
+        i = stage.begin;
+        continue;
+      }
       // At a subtree boundary the next stage belongs to a sibling. A channel
       // wait can fall through, but a context with a pending read must yield.
       if (result == InvokeResult::Waiting && i == stage.begin && i != 0 &&
           query.HasOutstandingIO(index)) return InvokeResult::Waiting;
     }
+    flush_deferred();
     return InvokeResult::Waiting;
   }, limit, false, std::move(cancel)};
 }

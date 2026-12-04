@@ -1310,7 +1310,7 @@ class GraceJoin {
     if (p.pending) {
       {
         std::lock_guard lock(out.mutex);
-        if (out.batch) return InvokeResult::OutputBlocked;
+        if (out.batch) return out.BlockProducer();
         out.batch.swap(p.pending);
         out.CountOutput(out.batch->num_rows());
         out.Notify();
@@ -1863,6 +1863,7 @@ class JoinState {
         }
       };
       const auto partitions = partitions_.load();
+      bool wake = false;
       if (!partitions) {
         // A blocking producer can spend most of the query computing one batch.
         // Leave that empty channel to context zero until it starts streaming.
@@ -1878,106 +1879,135 @@ class JoinState {
             return InvokeResult::Ready;
           sequence_.reset();
         }
-        std::optional<Batch> batch;
-        {
-          std::lock_guard lock(right.mutex);
-          batch = right.TakeBatch();
-          if (!batch && !right.finished) return InvokeResult::Waiting;
-        }
-        ProfileScope phase(output.op, "HashJoin.Build", ProfilePhase::Build);
-        if (batch) {
-          if (output.op) {
-            phase.rows = batch->num_rows();
-            output.op->BuildInput(phase.rows);
-          }
-          received_build_batch_.store(true, std::memory_order_relaxed);
-          if (sequence_ && batch->num_rows()) {
-            const auto key = plan_.right_keys.front();
-            const auto& col = Columns(*batch)[key];
-            const auto type = batch->schema().fields[key].type;
-            const auto base = store_->row_count();
-            const auto rows = batch->num_rows();
-            if (!col.validity.size()) {
-              const auto low = static_cast<int64_t>(KeyValue(type, col, 0));
-              const auto high = Int128(low) + rows - 1;
-              if (high <= INT64_MAX && (!base || Int128(sequence_->range.high) + 1 == low) &&
-                  KeyValue(type, col, rows - 1) == high) {
-                if (!base) sequence_->range.low = low;
-                sequence_->range.high = static_cast<int64_t>(high);
-                store_->Append(*batch, Local(0).lookup, query, true);
-                ++sequence_->active;
-                append.unlock();
-                const bool matches = ConsecutiveKeys(*batch, key, low, query);
-                append.lock();
-                sequence_->matches &= matches;
-                --sequence_->active;
-                append.unlock();
-                query.Wake();
-                return InvokeResult::Ready;
-              }
+        uint64_t appended_rows = 0;
+        bool wake_producer = false;
+        for (;;) {
+          std::optional<Batch> batch;
+          {
+            std::lock_guard lock(right.mutex);
+            batch = right.TakeBatch(&wake_producer);
+            if (!batch && !right.finished) {
+              if (appended_rows) break;
+              return InvokeResult::Waiting;
             }
-            if (!base) sequence_.reset();
-            else sequence_->matches = false;
           }
-          store_->Append(std::move(*batch), Local(0).lookup, query, sequence_.has_value());
-        } else {
-          if (sequence_) {
-            if (sequence_->active) return InvokeResult::Waiting;
-            if (store_->row_count()) store_->SetSequence(sequence_->range);
-            sequence_.reset();
-          }
-          if (KeepUnmatchedRight(plan_.type)) matched_build_.resize(store_->row_count());
-          filter_only_ = store_->TryScanMembership(filters, resource_, query);
-          if (query.IsTerminal()) return InvokeResult::Cancelled;
-          if (filter_only_) {
-            store_.reset();
-            locals_.clear();
-            built = true;
+          ProfileScope phase(output.op, "HashJoin.Build", ProfilePhase::Build);
+          if (batch) {
+            const auto rows = batch->num_rows();
+            if (output.op) {
+              phase.rows = rows;
+              output.op->BuildInput(rows);
+            }
+            received_build_batch_.store(true, std::memory_order_relaxed);
+            if (sequence_ && rows) {
+              const auto key = plan_.right_keys.front();
+              const auto& col = Columns(*batch)[key];
+              const auto type = batch->schema().fields[key].type;
+              const auto base = store_->row_count();
+              if (!col.validity.size()) {
+                const auto low = static_cast<int64_t>(KeyValue(type, col, 0));
+                const auto high = Int128(low) + rows - 1;
+                if (high <= INT64_MAX && (!base || Int128(sequence_->range.high) + 1 == low) &&
+                    KeyValue(type, col, rows - 1) == high) {
+                  if (!base) sequence_->range.low = low;
+                  sequence_->range.high = static_cast<int64_t>(high);
+                  store_->Append(*batch, Local(0).lookup, query, true);
+                  ++sequence_->active;
+                  append.unlock();
+                  const bool matches = ConsecutiveKeys(*batch, key, low, query);
+                  append.lock();
+                  sequence_->matches &= matches;
+                  --sequence_->active;
+                  append.unlock();
+                  query.Wake();
+                  return InvokeResult::Ready;
+                }
+              }
+              if (!base) sequence_.reset();
+              else sequence_->matches = false;
+            }
+            store_->Append(std::move(*batch), Local(0).lookup, query, sequence_.has_value());
+            appended_rows += rows;
+            if (appended_rows >= 65536 || query.IsTerminal() || !right.has_batch.load(std::memory_order_acquire))
+              break;
           } else {
-            const auto count = store_->Prepare(locals_.size(), filters, query);
-            if (count) partitions_ = count;
-            else publish();
+            if (sequence_) {
+              if (sequence_->active) {
+                append.unlock();
+                if (wake_producer) query.Wake();
+                return appended_rows ? InvokeResult::Ready : InvokeResult::Waiting;
+              }
+              if (store_->row_count()) store_->SetSequence(sequence_->range);
+              sequence_.reset();
+            }
+            if (KeepUnmatchedRight(plan_.type)) matched_build_.resize(store_->row_count());
+            filter_only_ = store_->TryScanMembership(filters, resource_, query);
+            if (query.IsTerminal()) return InvokeResult::Cancelled;
+            if (filter_only_) {
+              store_.reset();
+              locals_.clear();
+              built = true;
+            } else {
+              const auto count = store_->Prepare(locals_.size(), filters, query);
+              if (count) partitions_ = count;
+              else publish();
+            }
+            wake = true;
+            break;
           }
         }
+        append.unlock();
+        if (wake || wake_producer) query.Wake();
+        return InvokeResult::Ready;
       } else {
         auto task = next_partition_.load();
         while (task < partitions && !next_partition_.compare_exchange_weak(task, task + 1)) {}
         if (task >= partitions) return InvokeResult::Waiting;
         ProfileScope phase(output.op, "HashJoin.Build", ProfilePhase::Build);
         store_->Build(task, Local(index).lookup, query);
-        if (++completed_ == partitions) publish();
+        if (++completed_ == partitions) {
+          publish();
+          wake = true;
+        }
       }
-      query.Wake();
+      if (wake) query.Wake();
       return InvokeResult::Ready;
     }
     if (filter_only_) {
-      std::scoped_lock lock(left.mutex, output.mutex);
-      if (output.batch) return InvokeResult::OutputBlocked;
-      if (left.batch) {
-        ProfileScope phase(output.op, "HashJoin.Probe", ProfilePhase::Probe);
-        if (plan_.output_columns.empty()) {
-          output.batch = left.TakeBatch();
+      bool wake_producer = false;
+      {
+        std::scoped_lock lock(left.mutex, output.mutex);
+        if (output.Full()) return output.BlockProducer();
+        if (left.batch) {
+          ProfileScope phase(output.op, "HashJoin.Probe", ProfilePhase::Probe);
+          std::optional<Batch> forwarded;
+          if (plan_.output_columns.empty()) {
+            forwarded = left.TakeBatch(&wake_producer);
+          } else {
+            const auto probe = Columns(*left.batch);
+            std::pmr::vector<Column> projected(resource_.get());
+            projected.reserve(plan_.output_columns.size());
+            for (auto col : plan_.output_columns) projected.push_back(probe[col]);
+            forwarded = MakeSinkBatch(budget_, plan_.schema, left.batch->num_rows(), projected);
+            left.TakeBatch(&wake_producer);
+          }
+          const auto rows = forwarded->num_rows();
+          output.PushBatch(std::move(*forwarded));
+          output.CountOutput(rows);
+          if (output.op) {
+            phase.rows = rows;
+            output.op->ProbeInput(rows);
+          }
+          output.Notify();
         } else {
-          const auto probe = Columns(*left.batch);
-          std::pmr::vector<Column> projected(resource_.get());
-          projected.reserve(plan_.output_columns.size());
-          for (auto col : plan_.output_columns) projected.push_back(probe[col]);
-          output.batch = MakeSinkBatch(budget_, plan_.schema, left.batch->num_rows(), projected);
-          left.TakeBatch();
+          if (!left.finished) return InvokeResult::Waiting;
+          output.finished = true;
+          output.Notify();
+          return InvokeResult::Finished;
         }
-        output.CountOutput(output.batch->num_rows());
-        if (output.op) {
-          phase.rows = output.batch->num_rows();
-          output.op->ProbeInput(phase.rows);
-        }
-        output.Notify();
-        query.Wake();
-        return InvokeResult::Ready;
       }
-      if (!left.finished) return InvokeResult::Waiting;
-      output.finished = true;
-      output.Notify();
-      return InvokeResult::Finished;
+      if (wake_producer) query.Wake();
+      return InvokeResult::Ready;
     }
     std::unique_lock lock(mutex_);
     if (!store_) return InvokeResult::Finished;
@@ -1990,7 +2020,7 @@ class JoinState {
         if (output.ordered_output && local.ordinal != publish_) return InvokeResult::OutputBlocked;
         if (local.pending) {
           std::lock_guard out(output.mutex);
-          if (output.Full()) return InvokeResult::OutputBlocked;
+          if (output.Full()) return output.BlockProducer();
           ProfileScope phase(output.op, "HashJoin.Probe", ProfilePhase::Probe);
           // Publication is serialized, and the residual has already selected the pairs.
           if (!matched_build_.empty()) {
@@ -2002,22 +2032,23 @@ class JoinState {
           local.pending.reset();
           output.Notify();
         }
+        const bool wake_peer = output.ordered_output && local.lane == local.count;
         if (local.lane == local.count) { local.left.reset(); ++publish_; }
+        const bool wake_finish = !current_ && left.finished && publish_ == assigned_;
         lock.unlock();
-        query.Wake();
+        if (wake_peer || wake_finish) query.Wake();
         return InvokeResult::Ready;
       }
       if (!local.left) {
         if (!current_) {
           {
             std::lock_guard in(left.mutex);
-            current_ = left.TakeBatch();
+            current_ = left.TakeBatch(&consumed);
             if (output.op && current_) output.op->ProbeInput(current_->num_rows());
             if (!current_ && (!left.finished || publish_ != assigned_)) return InvokeResult::Waiting;
           }
           if (!current_) return FinishProbe(query, local, output);
           position_ = 0;
-          consumed = true;
         }
         local.ordinal = assigned_++;
         local.left = current_;
@@ -2063,9 +2094,12 @@ class JoinState {
       output.Notify();
       return InvokeResult::Finished;
     }
-    if (output.batch) return InvokeResult::OutputBlocked;
-    output.batch = store_->GatherUnmatched(budget_, matched_build_, tail_position_, local.selection);
-    if (output.batch) { output.CountOutput(output.batch->num_rows()); output.Notify(); }
+    if (output.Full()) return output.BlockProducer();
+    if (auto unmatched = store_->GatherUnmatched(budget_, matched_build_, tail_position_, local.selection)) {
+      output.CountOutput(unmatched->num_rows());
+      output.PushBatch(std::move(*unmatched));
+      output.Notify();
+    }
     query.Wake();
     return InvokeResult::Ready;
   }
@@ -2301,7 +2335,8 @@ Invocation MakeJoinPipeline(std::shared_ptr<const JoinPlan> plan, std::shared_pt
         // next slot. Use the same grant threshold as the probe channel.
         {
           std::lock_guard lock(right->mutex);
-          right->buffered = left->buffered;
+          right->max_buffered = std::max(right->max_buffered, left->max_buffered);
+          right->max_buffered_rows = std::max(right->max_buffered_rows, left->max_buffered_rows);
         }
         lazy->spill = std::allocate_shared<SpillableJoinState>(ResourceAllocator<SpillableJoinState>(r),
             r, query.budget(), *plan, contexts);

@@ -77,11 +77,14 @@ class QueryState {
   std::size_t pending_ = 0;
   std::list<std::shared_ptr<QueryState>>::iterator registry_position_;
   QueryQueueLink cpu_link_, io_link_;
-  std::size_t cpu_running_ = 0, cpu_ready_ = 0, cpu_queued_ = 0, io_ready_ = 0;
+  std::size_t cpu_running_ = 0, cpu_ready_ = 0, io_ready_ = 0;
+  std::atomic<std::size_t> cpu_queued_{0};
   enum class CpuQueue { None, Unassigned, Assigned };
   Phase phase_ = Phase::Admission;
   CpuQueue cpu_queue_ = CpuQueue::None;
   bool io_queued_ = false, has_runnable_cpu_ = false;
+  // True while at least one context of this query is Ready and waiting for a CPU slot.
+  std::atomic<bool> has_cpu_ready_{false};
   // Low bit records parked contexts. Each broadcast advances the generation by two.
   std::atomic<uint64_t> wake_state_{0};
   // Keep frequently updated context I/O bits off the scheduler bookkeeping line.

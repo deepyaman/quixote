@@ -91,7 +91,7 @@ Invocation EmitSetRows(SetKind kind, Schema schema, std::shared_ptr<OutputState>
           cursor = SetRowCursor{}](QueryState& query, size_t) mutable {
     std::lock_guard publish(output->mutex);
     if (output->stopped || output->finished) return InvokeResult::Finished;
-    if (output->batch) return InvokeResult::OutputBlocked;
+    if (output->batch) return output->BlockProducer();
     if (!batch) {
       std::lock_guard consume(groups->mutex);
       batch.swap(groups->batch);

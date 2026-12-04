@@ -31,8 +31,8 @@ struct alignas(64) TaskQueue {
     return true;
   }
 
-  bool Pop(Task& task, bool prefer_newest, bool parking) {
-    if (!parking && !count.load(std::memory_order_acquire)) return false;
+  bool Pop(Task& task, bool prefer_newest) {
+    if (!count.load(std::memory_order_acquire)) return false;
     std::lock_guard lock(mutex);
     const auto size = count.load(std::memory_order_relaxed);
     if (!size) return false;
@@ -42,7 +42,7 @@ struct alignas(64) TaskQueue {
     task.swap(slots[index]);
     if (!newest) first = Slot(1);
     oldest_due = newest && size > 1;
-    count.store(size - 1, std::memory_order_relaxed);
+    count.store(size - 1, std::memory_order_release);
     return true;
   }
 
@@ -79,7 +79,10 @@ class ThreadPool final : public Executor {
     // A global slot is already reserved. A full local deque can always spill
     // into the injection queue, which holds the pool's entire queued capacity.
     if (!IsWorker() || !locals_[worker_index_].Push(task)) injection_.Push(task);
-    if (parked_.load()) {
+    // Publish after Push completes so a waking thread sees the queued task
+    // without locking queues under park_mutex_. Signed accounting handles an
+    // active worker stealing the task before this increment runs.
+    if (available_.fetch_add(1, std::memory_order_seq_cst) >= 0 && parked_.load(std::memory_order_seq_cst)) {
       std::lock_guard lock(park_mutex_);
       ready_.notify_one();
     }
@@ -92,8 +95,8 @@ class ThreadPool final : public Executor {
            locals_.size() * locals_.front().slots.capacity() * sizeof(Task) +
            workers_.capacity() * sizeof(workers_[0]);
   }
-  bool CanContinueInPlace() const noexcept override {
-    return queued_.load(std::memory_order_acquire) == 0;
+  bool CanContinueInPlace(std::size_t runtime_queued = 0) const noexcept override {
+    return (queued_.load(std::memory_order_acquire) & ~closed_bit) <= runtime_queued;
   }
   bool IsWorker() const noexcept override { return current_ == this; }
   void Drain() override {
@@ -119,49 +122,50 @@ class ThreadPool final : public Executor {
     bool local_first = false;
   };
 
-  bool TakeLocalOrExternal(WorkerSchedule& worker, Task& task, bool parking) {
+  bool TakeLocalOrExternal(WorkerSchedule& worker, Task& task) {
     auto& local = locals_[worker.index];
     auto& first = worker.local_first ? local : injection_;
     auto& second = worker.local_first ? injection_ : local;
     // Alternate when both queues have work. A reserved local turn serves its oldest task.
-    if (first.Pop(task, false, parking)) {
+    if (first.Pop(task, false)) {
       worker.local_first = !worker.local_first;
       return true;
     }
-    return second.Pop(task, !worker.local_first, parking);
+    return second.Pop(task, !worker.local_first);
   }
 
-  bool Steal(WorkerSchedule& worker, Task& task, std::size_t attempts, bool parking) {
+  bool Steal(WorkerSchedule& worker, Task& task, std::size_t attempts) {
     const auto next = [size = locals_.size()](std::size_t index) {
       return index + 1 == size ? std::size_t{0} : index + 1;
     };
     for (std::size_t i = 0; i < attempts; ++i) {
       worker.last_peer = next(worker.last_peer);
       if (worker.last_peer == worker.index) worker.last_peer = next(worker.index);
-      if (locals_[worker.last_peer].Pop(task, false, parking)) return true;
+      if (locals_[worker.last_peer].Pop(task, false)) return true;
     }
     return false;
   }
 
-  bool Take(WorkerSchedule& worker, Task& task, bool parking = false) {
-    if (!(queued_.load() & ~closed_bit)) return false;
+  bool Take(WorkerSchedule& worker, Task& task) {
+    if (!(queued_.load(std::memory_order_acquire) & ~closed_bit)) return false;
     const auto peers = locals_.size() - 1;
     // Busy workers probe one peer per interval. Idle workers try every peer
     // before parking. Both advance the same cursor on hits and misses.
     constexpr unsigned peer_interval = 16;
     if (worker.nonsteal_pops == peer_interval) {
       worker.nonsteal_pops = 0;
-      if (peers) Steal(worker, task, 1, parking);
+      if (peers) Steal(worker, task, 1);
     }
     if (!task) {
-      if (TakeLocalOrExternal(worker, task, parking)) {
+      if (TakeLocalOrExternal(worker, task)) {
         ++worker.nonsteal_pops;
       } else {
-        if (!Steal(worker, task, peers, parking)) return false;
+        if (!Steal(worker, task, peers)) return false;
         worker.nonsteal_pops = 0;
       }
     }
-    queued_.fetch_sub(1);
+    available_.fetch_sub(1, std::memory_order_relaxed);
+    queued_.fetch_sub(1, std::memory_order_acq_rel);
     return true;
   }
 
@@ -179,14 +183,17 @@ class ThreadPool final : public Executor {
       if (!task) {
         std::unique_lock lock(park_mutex_);
         ++parked_;
-        // Recheck every queue under its lock before parking so an enqueue
-        // that observed no sleepers cannot be missed.
-        ready_.wait(lock, [&] { return Take(schedule, task, true) || (queued_.load() & closed_bit); });
+        ready_.wait(lock, [&] {
+          return available_.load(std::memory_order_seq_cst) > 0 ||
+                 (queued_.load(std::memory_order_seq_cst) & closed_bit) != 0;
+        });
         --parked_;
-        if (!task) {
-          if (queued_.load() == closed_bit) break;
-          continue;
-        }
+        const bool closing = available_.load(std::memory_order_relaxed) <= 0 &&
+                             queued_.load(std::memory_order_relaxed) == closed_bit;
+        lock.unlock();
+        if (closing) break;
+        just_ran = false;
+        continue;
       }
       QUIXOTE_TRACE(task_trace::WorkerScope trace_worker;)
       task();
@@ -206,6 +213,7 @@ class ThreadPool final : public Executor {
   TaskQueue injection_;
   std::vector<std::thread> workers_;
   alignas(64) std::atomic<std::size_t> queued_{0}, outstanding_{0};
+  alignas(64) std::atomic<int64_t> available_{0};
   alignas(64) std::atomic<std::size_t> parked_{0};
   std::mutex park_mutex_;
   std::condition_variable ready_;

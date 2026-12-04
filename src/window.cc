@@ -119,7 +119,7 @@ class WindowState {
     {
       std::lock_guard lock(output.mutex);
       if (output.failed) return InvokeResult::Cancelled;
-      if (output.batch) return InvokeResult::OutputBlocked;
+      if (output.batch) return output.BlockProducer();
       if (position_ == rows_) {
         output.finished = true;
         output.Notify();
