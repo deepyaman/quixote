@@ -5,8 +5,8 @@ Usage:
     --data-dir build/tpch-data/sf100 --out-dir build/tpch-results/sf100 \\
     --engines quixote,duckdb,acero,datafusion --threads 64,32,16,8,4,2,1 --runs 3
 
-Each (thread count, engine) pair runs in a fresh process and writes
-`<engine>-<threads>t.json` in the harness report format. On Linux with
+Each engine runs in a fresh process for each thread count and writes JSON
+results to `<engine>-<threads>t.json`. On Linux with
 `numactl`, `--pin physical` (the default there) binds each run to the first N
 physical cores of `--numa-node` and to that node's memory, so N threads means N
 cores. `suite.json` records the commands, source revision, host and the load
