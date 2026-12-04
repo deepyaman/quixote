@@ -1,0 +1,289 @@
+{
+  "engine": "duckdb",
+  "version": "2.0.1",
+  "scale": "100",
+  "threads": 2,
+  "runs": 3,
+  "settings": {
+    "memory_limit": null
+  },
+  "host": {
+    "platform": "Linux-7.0.0-38-generic-x86_64-with-glibc2.43",
+    "machine": "x86_64",
+    "cpu_model": "AMD EPYC 7763 64-Core Processor",
+    "visible_cpus": 2,
+    "python": "3.14.4"
+  },
+  "total_median_ms": 341608.122,
+  "summary": {
+    "passed": 22,
+    "failed": 0,
+    "total": 22
+  },
+  "queries": [
+    {
+      "query": "Q01",
+      "status": "pass",
+      "rows": 4,
+      "median_ms": 14637.298,
+      "min_ms": 14624.178,
+      "samples_ms": [
+        14650.535,
+        14637.298,
+        14624.178
+      ]
+    },
+    {
+      "query": "Q02",
+      "status": "pass",
+      "rows": 100,
+      "median_ms": 3183.939,
+      "min_ms": 3176.762,
+      "samples_ms": [
+        3176.762,
+        3187.271,
+        3183.939
+      ]
+    },
+    {
+      "query": "Q03",
+      "status": "pass",
+      "rows": 10,
+      "median_ms": 17132.318,
+      "min_ms": 16928.792,
+      "samples_ms": [
+        16928.792,
+        17132.318,
+        17428.171
+      ]
+    },
+    {
+      "query": "Q04",
+      "status": "pass",
+      "rows": 5,
+      "median_ms": 9583.656,
+      "min_ms": 9511.547,
+      "samples_ms": [
+        9645.967,
+        9583.656,
+        9511.547
+      ]
+    },
+    {
+      "query": "Q05",
+      "status": "pass",
+      "rows": 5,
+      "median_ms": 19403.976,
+      "min_ms": 19317.129,
+      "samples_ms": [
+        19498.915,
+        19403.976,
+        19317.129
+      ]
+    },
+    {
+      "query": "Q06",
+      "status": "pass",
+      "rows": 1,
+      "median_ms": 7596.694,
+      "min_ms": 7573.501,
+      "samples_ms": [
+        7596.694,
+        7573.501,
+        7644.663
+      ]
+    },
+    {
+      "query": "Q07",
+      "status": "pass",
+      "rows": 4,
+      "median_ms": 18069.422,
+      "min_ms": 18057.15,
+      "samples_ms": [
+        18057.15,
+        18141.622,
+        18069.422
+      ]
+    },
+    {
+      "query": "Q08",
+      "status": "pass",
+      "rows": 2,
+      "median_ms": 24074.904,
+      "min_ms": 23620.158,
+      "samples_ms": [
+        23620.158,
+        24085.852,
+        24074.904
+      ]
+    },
+    {
+      "query": "Q09",
+      "status": "pass",
+      "rows": 175,
+      "median_ms": 32273.325,
+      "min_ms": 32210.289,
+      "samples_ms": [
+        32210.289,
+        32273.325,
+        32301.968
+      ]
+    },
+    {
+      "query": "Q10",
+      "status": "pass",
+      "rows": 20,
+      "median_ms": 18797.207,
+      "min_ms": 18583.944,
+      "samples_ms": [
+        18797.207,
+        18583.944,
+        18953.272
+      ]
+    },
+    {
+      "query": "Q11",
+      "status": "pass",
+      "rows": 0,
+      "median_ms": 3105.676,
+      "min_ms": 3105.624,
+      "samples_ms": [
+        3119.899,
+        3105.624,
+        3105.676
+      ]
+    },
+    {
+      "query": "Q12",
+      "status": "pass",
+      "rows": 2,
+      "median_ms": 9019.054,
+      "min_ms": 8965.268,
+      "samples_ms": [
+        9019.054,
+        8965.268,
+        9047.639
+      ]
+    },
+    {
+      "query": "Q13",
+      "status": "pass",
+      "rows": 45,
+      "median_ms": 22979.024,
+      "min_ms": 22748.233,
+      "samples_ms": [
+        23042.988,
+        22979.024,
+        22748.233
+      ]
+    },
+    {
+      "query": "Q14",
+      "status": "pass",
+      "rows": 1,
+      "median_ms": 12684.584,
+      "min_ms": 12667.769,
+      "samples_ms": [
+        12667.769,
+        12684.584,
+        12731.197
+      ]
+    },
+    {
+      "query": "Q15",
+      "status": "pass",
+      "rows": 1,
+      "median_ms": 11327.933,
+      "min_ms": 11273.658,
+      "samples_ms": [
+        11457.704,
+        11327.933,
+        11273.658
+      ]
+    },
+    {
+      "query": "Q16",
+      "status": "pass",
+      "rows": 27840,
+      "median_ms": 3058.528,
+      "min_ms": 3054.28,
+      "samples_ms": [
+        3054.28,
+        3058.528,
+        3116.005
+      ]
+    },
+    {
+      "query": "Q17",
+      "status": "pass",
+      "rows": 1,
+      "median_ms": 19052.16,
+      "min_ms": 19024.111,
+      "samples_ms": [
+        19052.16,
+        19024.111,
+        19079.668
+      ]
+    },
+    {
+      "query": "Q18",
+      "status": "pass",
+      "rows": 100,
+      "median_ms": 30373.025,
+      "min_ms": 30315.737,
+      "samples_ms": [
+        30315.737,
+        30459.423,
+        30373.025
+      ]
+    },
+    {
+      "query": "Q19",
+      "status": "pass",
+      "rows": 1,
+      "median_ms": 13680.464,
+      "min_ms": 13670.335,
+      "samples_ms": [
+        13718.907,
+        13670.335,
+        13680.464
+      ]
+    },
+    {
+      "query": "Q20",
+      "status": "pass",
+      "rows": 17971,
+      "median_ms": 14326.875,
+      "min_ms": 14321.657,
+      "samples_ms": [
+        14329.381,
+        14321.657,
+        14326.875
+      ]
+    },
+    {
+      "query": "Q21",
+      "status": "pass",
+      "rows": 100,
+      "median_ms": 32902.4,
+      "min_ms": 32815.523,
+      "samples_ms": [
+        33167.768,
+        32902.4,
+        32815.523
+      ]
+    },
+    {
+      "query": "Q22",
+      "status": "pass",
+      "rows": 7,
+      "median_ms": 4345.66,
+      "min_ms": 4336.242,
+      "samples_ms": [
+        4336.242,
+        4345.66,
+        4403.75
+      ]
+    }
+  ]
+}

@@ -23,8 +23,9 @@ commit, the exact command for every run and the CPUs it was bound to.
 | `tpch/sf100-8t/` | SF 100 at 8 threads on a Linux workstation and an Apple M4 laptop, from commit `8c70ca9`. These runs predate the suite, core pinning and the Acero runner. |
 | `tpch/sf100-scaling/sweep/` | The first core-scaling sweep on one socket of a dual AMD EPYC 7763 server: four engines at 64 down to 2 cores. Its Quixote runs predate the high-thread contention fix (`c9a3c4e`). |
 | `tpch/sf100-scaling/rerun/` | The same host and data after that fix: Quixote at every core count from 64 down to 1, plus the 1-core DuckDB and Acero runs the sweep had not reached. |
+| `tpch/sf100-scaling/2026-12-04-d6ed218/` | The first sweep with quiet-machine measurements and hashed reports, on the same server: four engines at 64 down to 2 cores, and Quixote at 1 core. Quixote is built from `d6ed218`, before the fixes for scaling past 32 cores (`ac770db`). The sweep was stopped before the other engines' 1-core runs. DataFusion timed out at 2 cores after 90 minutes. |
 
-The two scaling directories are history, not publishable results. They were
+`sweep/` and `rerun/` are history, not publishable results. They were
 recorded before the suite measured what other processes used during a run and
 before it hashed its reports, so the chart script refuses to publish them. It
 still draws them for local viewing.
