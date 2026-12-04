@@ -25,6 +25,8 @@ TimestampValue AddIntervalToTimestamp(TimestampValue ts, int64_t value, std::str
 Type CommonSqlType(Type a, Type b, Position pos);
 // Exact decimal type for an integer operand (e.g. Int32 -> Decimal128(10, 0)); nullopt otherwise.
 std::optional<Type> IntegerAsDecimal(Type t);
+// True unless a and b are decimal/integer types whose common decimal needs over 38 digits.
+bool DecimalCommonFits(Type a, Type b);
 
 // Casts an expression to target type, handling SQL literal conversions (e.g. '1998-09-02' -> Date32).
 Expr SqlCast(Expr expr, Type source_type, Type target_type, Position pos, const ExprAst* literal_ast = nullptr);

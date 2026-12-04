@@ -948,47 +948,29 @@ void Session::Close() {
 }
 
 void Session::RegisterTable(std::string name, Table table) {
-  auto& catalog = *state_->catalog;
-  catalog.CheckOpen();
-  // Registering a name replaces the visible object, including a temporary one.
-  catalog.EraseSessionQuery(name);
-  (void)catalog.temp->Drop("temp", name);
-  catalog.database->Put(catalog.database->default_schema(), std::move(name),
-                        detail::TableCatalogEntry{std::move(table)}, true);
+  state_->catalog->Register(false, std::move(name), detail::TableCatalogEntry{std::move(table)});
 }
 
 void Session::RegisterQuery(std::string name, Query query) {
   if (name.empty()) throw EngineError(ErrorCode::Invalid, "table name must be nonempty");
   if (!detail::QueryAccess::BelongsTo(*this, query))
     throw EngineError(ErrorCode::Invalid, "registered query must belong to the same session");
-  auto& catalog = *state_->catalog;
-  (void)catalog.temp->Drop("temp", name);
-  catalog.PutSessionQuery(std::move(name), std::move(query));
+  state_->catalog->Register(true, std::move(name), detail::QueryCatalogEntry{std::move(query)});
 }
 
-bool Session::Unregister(std::string_view name) {
-  auto& catalog = *state_->catalog;
-  bool removed = catalog.EraseSessionQuery(name);
-  removed |= catalog.temp->Drop("temp", name);
-  removed |= catalog.database->Drop(catalog.database->default_schema(), name);
-  return removed;
-}
+bool Session::Unregister(std::string_view name) { return state_->catalog->Unregister(name); }
 
 std::vector<CatalogEntry> Session::ListTables() const {
   auto& catalog = *state_->catalog;
   std::vector<CatalogEntry> out = catalog.database->List();
   auto temps = catalog.temp->List();
   out.insert(out.end(), std::make_move_iterator(temps.begin()), std::make_move_iterator(temps.end()));
-  for (auto& [name, schema] : catalog.ListSessionQueries()) {
-    out.push_back({"quixote", "temp", std::move(name), CatalogObjectKind::Table, std::move(schema)});
-  }
   return out;
 }
 
 Schema Session::GetTableSchema(std::string_view name) const {
   auto& catalog = *state_->catalog;
-  if (auto query = catalog.FindSessionQuery(name)) return query->schema();
-  if (auto temp = catalog.temp->Lookup("temp", name)) return temp->table_schema();
+  if (auto temp = catalog.temp->Lookup(catalog.temp->default_schema(), name)) return temp->table_schema();
   if (auto main = catalog.database->Lookup(catalog.database->default_schema(), name)) return main->table_schema();
   throw EngineError(ErrorCode::Invalid, "unknown table or view: " + std::string(name));
 }
@@ -1013,14 +995,8 @@ void CatalogAccess::SetParquetHooks(Session& session, ParquetSqlHooks hooks) {
 }
 void CatalogAccess::RegisterParquetEntry(Session& session, std::string name, std::vector<std::string> paths,
                                          Schema schema, bool temporary) {
-  session.state_->catalog->CheckOpen();
-  if (!temporary) {
-    session.state_->catalog->EraseSessionQuery(name);
-    (void)session.state_->catalog->temp->Drop("temp", name);
-  }
-  auto& target = temporary ? *session.state_->catalog->temp : *session.state_->catalog->database;
-  target.Put(temporary ? "temp" : "main", std::move(name),
-             ParquetCatalogEntry{std::move(paths), std::move(schema)}, true);
+  session.state_->catalog->Register(temporary, std::move(name),
+                                    ParquetCatalogEntry{std::move(paths), std::move(schema)});
 }
 }  // namespace detail
 }  // namespace quixote

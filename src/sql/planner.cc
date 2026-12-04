@@ -243,6 +243,11 @@ Relation ExpandStoredObject(PlannerState& st, const detail::StoredCatalogObject&
     q = RenameToFresh(st, q, std::move(qualifier), cols, col_aliases);
     return {std::move(q), std::move(cols)};
   }
+  if (const auto* r = std::get_if<detail::QueryCatalogEntry>(&obj.payload)) {
+    std::vector<ColumnRef> cols;
+    Query q = RenameToFresh(st, r->query, std::move(qualifier), cols, col_aliases);
+    return {std::move(q), std::move(cols)};
+  }
   if (const auto* p = std::get_if<detail::ParquetCatalogEntry>(&obj.payload)) {
     auto hooks = detail::CatalogAccess::Get(st.session)->GetParquetHooks();
     if (!hooks.scan) {
@@ -335,22 +340,16 @@ Relation ResolveNamedTable(PlannerState& st, const TableRefAst& ref) {
       }
     }
     auto cat = detail::CatalogAccess::Get(st.session);
-    std::optional<Query> session_q = cat->FindSessionQuery(ref.name);
-    // Session-registered queries are temporary objects: plain queries and TEMP views may read them.
-    if (session_q && st.allow_temp_in_view) {
-      std::vector<ColumnRef> cols;
-      Query q = RenameToFresh(st, *session_q, disp_qual, cols, aliases);
-      return {std::move(q), std::move(cols)};
-    }
-    if (st.allow_temp_in_view) {
-      if (auto obj = cat->temp->Lookup("temp", ref.name)) {
-        return ExpandStoredObject(st, *obj, true, disp_qual, aliases, ref.pos);
-      }
+    // Temporary objects (including registered queries) shadow main ones; plain queries
+    // and TEMP views may read them, persistent views may not.
+    auto temp_obj = cat->temp->Lookup(cat->temp->default_schema(), ref.name);
+    if (temp_obj && st.allow_temp_in_view) {
+      return ExpandStoredObject(st, *temp_obj, true, disp_qual, aliases, ref.pos);
     }
     if (auto obj = cat->database->Lookup(cat->database->default_schema(), ref.name)) {
       return ExpandStoredObject(st, *obj, false, disp_qual, aliases, ref.pos);
     }
-    if (session_q || cat->temp->Lookup("temp", ref.name)) {
+    if (temp_obj) {
       Fail(ref.pos, "persistent view cannot reference temporary object: " + ref.name + "; use CREATE TEMP VIEW");
     }
     Fail(ref.pos, "unknown table or view: " + ref.name);
@@ -360,11 +359,6 @@ Relation ResolveNamedTable(PlannerState& st, const TableRefAst& ref) {
   auto cat = detail::CatalogAccess::Get(st.session);
   if (folded_schema == "temp" && (folded_catalog.empty() || folded_catalog == detail::FoldAscii(cat->temp->default_catalog()))) {
     if (!st.allow_temp_in_view) Fail(ref.pos, "persistent view cannot reference temporary object: " + ref.name);
-    if (auto session_q = cat->FindSessionQuery(ref.name)) {
-      std::vector<ColumnRef> cols;
-      Query q = RenameToFresh(st, *session_q, disp_qual, cols, aliases);
-      return {std::move(q), std::move(cols)};
-    }
     if (auto obj = cat->temp->Lookup("temp", ref.name)) {
       return ExpandStoredObject(st, *obj, true, disp_qual, aliases, ref.pos);
     }
@@ -426,9 +420,16 @@ void CollectLeafDeps(const ExprAst& ast, const std::vector<Relation>& leaves, st
       }
       return;
     }
+    // Count a leaf with any match, including an ambiguous one, so a multi-leaf predicate
+    // is bound against the combined scope and reports the ambiguity.
+    const auto fq = detail::FoldAscii(ast.qualifier);
+    const auto fn = detail::FoldAscii(ast.text);
     for (size_t i = 0; i < leaves.size(); ++i) {
-      if (ResolveColumn(leaves[i].columns, ast.qualifier, ast.text, ast.pos, true)) {
-        deps.insert(i);
+      for (const auto& c : leaves[i].columns) {
+        if (c.folded_name == fn && (fq.empty() || c.folded_qualifier == fq)) {
+          deps.insert(i);
+          break;
+        }
       }
     }
     return;
@@ -708,6 +709,12 @@ Relation PlanOuterOrUsingJoin(PlannerState& st, const TableRefAst& ref) {
     left.query = left.query.Select(std::move(lproj));
     right.query = right.query.Select(std::move(rproj));
     Query joined = left.query.Join(right.query, lkeys, rkeys, ref.join_type);
+    if (ref.join_type == JoinType::LeftSemi || ref.join_type == JoinType::LeftAnti) {
+      // Semi and anti joins output only the left input; there is no merged key.
+      std::vector<Expr> left_only;
+      for (const auto& c : left.columns) left_only.push_back(Col(c.physical));
+      return {joined.Select(std::move(left_only)), std::move(left.columns)};
+    }
 
     // Output columns: coalesced USING columns first (unqualified, visible to SELECT *),
     // then non-USING left columns, then non-USING right columns, plus hidden qualified originals.
@@ -946,14 +953,16 @@ std::vector<SelectItemAst> ExpandSelectStars(const std::vector<SelectItemAst>& i
 
 // Keeps the first use of each name and gives repeats the lowest free `_N` suffix.
 // Every name the query wrote is reserved first, so `x, x, x_1` becomes `x, x_2, x_1`.
+// Names compare without regard to ASCII case, as lookups do; display spelling is kept.
 std::vector<std::string> UniqueOutputNames(std::vector<std::string> names) {
-  std::unordered_set<std::string> taken(names.begin(), names.end());
+  std::unordered_set<std::string> taken;
+  for (const auto& name : names) taken.insert(detail::FoldAscii(name));
   std::unordered_set<std::string> seen;
   for (auto& name : names) {
-    if (seen.insert(name).second) continue;
+    if (seen.insert(detail::FoldAscii(name)).second) continue;
     for (size_t k = 1;; ++k) {
       std::string candidate = name + "_" + std::to_string(k);
-      if (taken.insert(candidate).second) {
+      if (taken.insert(detail::FoldAscii(candidate)).second) {
         name = std::move(candidate);
         break;
       }
@@ -1387,8 +1396,10 @@ Relation PlanSetOp(PlannerState& st, const SetOpAst& op,
     const auto& rc = right.columns[i];
     const Type target = lc.untyped_null ? rc.type : rc.untyped_null ? lc.type : CommonSqlType(lc.type, rc.type, op.pos);
     const std::string name = left.columns[i].name;
-    lproj.push_back(SqlCast(Col(left.columns[i].physical), left.columns[i].type, target, op.pos).Alias(name));
-    rproj.push_back(SqlCast(Col(right.columns[i].physical), right.columns[i].type, target, op.pos).Alias(name));
+    // A bare NULL arm becomes a NULL of the target type; casting its placeholder Int32
+    // would fail for types such as DATE.
+    lproj.push_back((lc.untyped_null ? LitNull(target) : SqlCast(Col(lc.physical), lc.type, target, op.pos)).Alias(name));
+    rproj.push_back((rc.untyped_null ? LitNull(target) : SqlCast(Col(rc.physical), rc.type, target, op.pos)).Alias(name));
     out_cols.push_back({"", "", name, detail::FoldAscii(name), name, target, true, false,
                         lc.untyped_null && rc.untyped_null});
   }
@@ -1607,12 +1618,7 @@ bool DropObject(detail::SessionCatalog& cat, const std::string& catalog, const s
   if (main_only && folded_schema != detail::FoldAscii(cat.database->default_schema())) {
     Fail(pos, "unknown schema: " + schema);
   }
-  if (!main_only) {
-    if (kind == CatalogObjectKind::Table && cat.EraseSessionQuery(name)) return true;
-    if (cat.temp->Drop("temp", name, kind)) return true;
-    if (temp_only) return false;
-  }
-  return cat.database->Drop(cat.database->default_schema(), name, kind);
+  return cat.DropVisible(temp_only ? "temp" : main_only ? cat.database->default_schema() : "", name, kind);
 }
 
 SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
@@ -1661,7 +1667,7 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
       }
       for (size_t i = 0; i < cv->columns.size(); ++i) view_schema.fields[i].name = cv->columns[i];
     }
-    target_db->Put(schema, cv->name, detail::ViewCatalogEntry{cv->query_sql, cv->columns, std::move(view_schema)},
+    cat->PutObject(target.temporary, cv->name, detail::ViewCatalogEntry{cv->query_sql, cv->columns, std::move(view_schema)},
                    cv->or_replace);
     return {std::nullopt, 0};
   }
@@ -1683,7 +1689,7 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
     Query planned = PlanQuery(st, *ct->query).query;
     Table materialized = planned.Collect(options);
     const int64_t nrows = static_cast<int64_t>(materialized.num_rows());
-    target_db->Put(schema, ct->name, detail::TableCatalogEntry{std::move(materialized)}, ct->or_replace);
+    cat->PutObject(target.temporary, ct->name, detail::TableCatalogEntry{std::move(materialized)}, ct->or_replace);
     return {std::nullopt, nrows};
   }
 

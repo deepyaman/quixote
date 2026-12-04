@@ -1,4 +1,5 @@
 """SQL results on small inputs where a planner shortcut would change the answer."""
+from decimal import Decimal
 import gc
 import weakref
 
@@ -14,6 +15,10 @@ def session():
         s.register("o", pa.table({"k": [1, 2], "val": [10, 20]}))
         s.register("i", pa.table({"k": [1], "j": [1], "v": [7], "val": [5]}))
         s.register("dup", pa.table({"k": [1, 1], "v": [7, 7]}))
+        s.register("dec", pa.table({
+            "a": pa.array([Decimal("9007199254740993")], pa.decimal128(38, 0)),
+            "b": pa.array([Decimal("9007199254740992.0")], pa.decimal128(38, 1)),
+        }))
         yield s
 
 
@@ -39,24 +44,29 @@ CASES = [
     ("SELECT * FROM (VALUES (1)) a(x), (VALUES (2)) b(y), (VALUES (1)) c(z) WHERE a.x = c.z",
      [{"x": 1, "y": 2, "z": 1}]),
     # Window specifications distinguish otherwise identical calls.
-    ("SELECT x FROM (VALUES (1), (2)) t(x) ORDER BY row_number() OVER (ORDER BY x DESC)", [{"x": 2}, {"x": 1}]),
+    ("SELECT x, row_number() OVER (ORDER BY x) AS rn FROM (VALUES (1), (2)) t(x) "
+     "ORDER BY row_number() OVER (ORDER BY x DESC)", [{"x": 2, "rn": 2}, {"x": 1, "rn": 1}]),
     # A parenthesized query keeps its own LIMIT and CTEs.
     ("(SELECT x FROM (VALUES (1), (2)) t(x) ORDER BY x LIMIT 1) LIMIT 2", [{"x": 1}]),
     ("(WITH a AS (SELECT 1 AS x) SELECT * FROM a)", [{"x": 1}]),
-    # Decimals that differ beyond float precision compare exactly.
-    ("SELECT CAST('9007199254740993' AS DECIMAL(38,0)) = CAST('9007199254740992.0' AS DECIMAL(38,1)) AS r",
-     [{"r": False}]),
+    # Decimals that differ beyond float precision compare exactly, with every comparison form.
+    ("SELECT a = b AS eq, a IS NOT DISTINCT FROM b AS nd, a BETWEEN b AND b AS bt, a IN (b, b + 0) AS i FROM dec",
+     [{"eq": False, "nd": False, "bt": False, "i": False}]),
+    ("SELECT 1::DECIMAL(38,0) IS NOT DISTINCT FROM 1::DECIMAL(38,1) AS r", [{"r": True}]),
     # DISTINCT applies before the scalar cardinality check.
     ("SELECT k, (SELECT DISTINCT v FROM dup WHERE dup.k = o.k) AS r FROM o ORDER BY k",
      [{"k": 1, "r": 7}, {"k": 2, "r": None}]),
-    # EXISTS reads only existence, not the select list.
-    ("SELECT 1 AS a WHERE EXISTS (SELECT CAST(x AS INT) FROM (VALUES ('bad')) t(x))", [{"a": 1}]),
     # Unqualified names in a correlated subquery belong to the inner table.
-    ("SELECT k FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.j = o.k AND val > 1) ORDER BY k", [{"k": 1}]),
+    ("SELECT k FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.j = o.k AND val < o.val) ORDER BY k", [{"k": 1}]),
+    # An aggregate in ORDER BY also makes one global group; EXISTS keeps ORDER BY aliases.
+    ("SELECT k FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.k = o.k ORDER BY count(*)) ORDER BY k", [{"k": 1}, {"k": 2}]),
+    ("SELECT k FROM o WHERE EXISTS (SELECT k AS a FROM i ORDER BY a) ORDER BY k", [{"k": 1}, {"k": 2}]),
     # Inner joins can follow an outer join; semi joins return the left input.
     ("SELECT * FROM (VALUES (1)) a(x) LEFT JOIN (VALUES (1)) b(y) ON a.x = b.y CROSS JOIN (VALUES (3)) c(z)",
      [{"x": 1, "y": 1, "z": 3}]),
     ("SELECT * FROM (VALUES (1), (2)) a(x) SEMI JOIN (VALUES (1)) b(y) ON a.x = b.y", [{"x": 1}]),
+    ("SELECT * FROM (VALUES (1), (2)) a(k) SEMI JOIN (VALUES (2)) b(k) USING (k)", [{"k": 2}]),
+    ("SELECT * FROM (VALUES (1), (2)) a(k) ANTI JOIN (VALUES (2)) b(k) USING (k)", [{"k": 1}]),
     # alias.* keeps that input's USING key.
     ("SELECT a.* FROM (VALUES (1, 2)) a(x, y) JOIN (VALUES (1)) b(x) USING (x)", [{"x": 1, "y": 2}]),
     # ORDER BY names an output alias before an input column.
@@ -65,6 +75,7 @@ CASES = [
     ("SELECT * FROM (VALUES (1)) t(x) GROUP BY x", [{"x": 1}]),
     # A bare NULL takes its type from the other operands.
     ("SELECT 'a' AS c UNION ALL SELECT NULL", [{"c": "a"}, {"c": None}]),
+    ("SELECT DATE '2024-01-01' AS d UNION ALL SELECT NULL", [{"d": __import__("datetime").date(2024, 1, 1)}, {"d": None}]),
     ("SELECT NULL BETWEEN NULL AND DATE '2000-01-01' AS r", [{"r": None}]),
     # IN matches the equivalent = / OR chain: a NULL probe masks candidate errors.
     ("SELECT NULL::BIGINT IN (CAST(x AS BIGINT), 0) AS r FROM (VALUES ('bad')) t(x)", [{"r": None}]),
@@ -74,7 +85,18 @@ CASES = [
 
 @pytest.mark.parametrize(("sql", "expected"), CASES)
 def test_result(session, sql, expected):
-    assert rows(session, sql) == expected
+    table = pa.table(session.sql(sql).collect())
+    if expected:
+        assert table.column_names == list(expected[0])
+    assert table.to_pylist() == expected
+
+
+def test_in_matches_equality_or_chain(session):
+    # Both candidates are NULL, so each comparison is NULL and masks the probe's error.
+    session.register("n", pa.table({"x": ["bad"], "a": pa.array([None], pa.int32()), "b": pa.array([None], pa.int32())}))
+    in_form = rows(session, "SELECT CAST(x AS INT) IN (a, b) AS r FROM n")
+    or_form = rows(session, "SELECT CAST(x AS INT) = a OR CAST(x AS INT) = b AS r FROM n")
+    assert in_form == or_form == [{"r": None}]
 
 
 def test_scalar_subquery_sees_only_rows_that_pass_other_conjuncts(session):
@@ -87,6 +109,8 @@ def test_scalar_subquery_sees_only_rows_that_pass_other_conjuncts(session):
 
 def test_output_names_keep_explicit_names(session):
     assert [f.name for f in session.sql("SELECT 1 AS x, 2 AS x, 3 AS x_1").schema.fields] == ["x", "x_2", "x_1"]
+    # Suffixes are unique without regard to case, as name lookup is.
+    assert [f.name for f in session.sql("SELECT 1 AS x, 2 AS x, 3 AS X_1").schema.fields] == ["x", "x_2", "X_1"]
 
 
 @pytest.mark.parametrize(("sql", "error"), [
@@ -95,7 +119,12 @@ def test_output_names_keep_explicit_names(session):
     ("SELECT first(v) FROM (VALUES (1)) t(v)", NotImplementedError),
     ("SELECT " + "NOT " * 129 + "TRUE", ValueError),
     ("SELECT " + " OR ".join(["TRUE"] * 1002), ValueError),
-], ids=["unknown-column", "nonliteral-like", "first", "not-depth", "or-chain"])
+    ("SELECT k FROM o WHERE EXISTS (SELECT count(*) FROM i WHERE i.k = o.k AND missing_column)", ValueError),
+    ("SELECT k, (SELECT val FROM i WHERE i.k = o.k HAVING TRUE) AS r FROM o", ValueError),
+    ("SELECT c.k FROM (VALUES (1)) a(k) LEFT JOIN (VALUES (1)) b(k) ON a.k = b.k CROSS JOIN (VALUES (2)) c(k) "
+     "WHERE k = 2", ValueError),
+], ids=["unknown-column", "nonliteral-like", "first", "not-depth", "or-chain", "exists-binds",
+        "having-ungrouped-inner", "ambiguous-after-pushdown"])
 def test_rejected(session, sql, error):
     with pytest.raises(error):
         session.sql(sql)
@@ -117,11 +146,32 @@ def test_view_ignores_caller_ctes(session):
     assert rows(session, "WITH base AS (SELECT 2 AS x) SELECT * FROM v") == [{"x": 1}]
 
 
+def test_drop_reads_the_visible_object(session):
+    session.execute("CREATE VIEW v AS SELECT 1 AS x; CREATE TEMP TABLE v AS SELECT 2 AS x")
+    with pytest.raises(ValueError, match="not a view"):
+        session.execute("DROP VIEW v")
+    assert rows(session, "SELECT x FROM main.v") == [{"x": 1}]
+    assert rows(session, "SELECT x FROM v") == [{"x": 2}]
+
+
+def test_temporary_ddl_replaces_registered_query(session):
+    session.register("r", session.from_arrow(pa.record_batch({"x": [11]})))
+    with pytest.raises(ValueError, match="already exists"):
+        session.execute("CREATE TEMP TABLE r AS SELECT 22 AS x")
+    session.execute("CREATE OR REPLACE TEMP TABLE r AS SELECT 33 AS x")
+    assert rows(session, "SELECT x FROM temp.r") == [{"x": 33}]
+    session.execute("DROP TABLE r")
+    assert "r" not in session.tables()
+
+
 def test_register_replaces_visible_name_across_kinds(session):
     session.register("r", session.from_arrow(pa.record_batch({"x": [1]})))
     session.register("r", pa.table({"x": [2]}))
     assert [n for n in session.tables() if n == "r"] == ["r"]
     assert rows(session, "SELECT x FROM r") == [{"x": 2}]
+    session.register("r", session.from_arrow(pa.record_batch({"x": [3]})))
+    assert [n for n in session.tables() if n == "r"] == ["r"]
+    assert rows(session, "SELECT x FROM r") == [{"x": 3}]
     session.register("q", session.from_arrow(pa.record_batch({"x": [3]})))
     assert rows(session, "SELECT x FROM temp.q") == [{"x": 3}]
     session.execute("DROP TABLE q")
@@ -149,3 +199,24 @@ def test_close_rejects_registration_and_releases_entries():
         with pytest.raises(ValueError, match="closed"):
             s.register("new", bound)
         assert s.tables() == []
+
+
+def test_release_that_closes_the_session_during_register():
+    with make_runtime() as runtime:
+        s = qe.Session(runtime)
+
+        class ClosesOnRelease:
+            def __arrow_c_array__(self, requested_schema=None):
+                return pa.record_batch({"x": [1]}).__arrow_c_array__(requested_schema)
+
+            def __del__(self):
+                s.close()
+
+        s.register("p", s.from_arrow(ClosesOnRelease()))
+        gc.collect()
+        # Replacing "p" releases the old producer outside the catalog lock; it closes the session.
+        s.register("p", pa.table({"x": [2]}))
+        gc.collect()
+        assert s.tables() == []
+        with pytest.raises(ValueError, match="closed"):
+            s.register("q", pa.table({"x": [3]}))

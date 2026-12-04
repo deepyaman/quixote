@@ -393,6 +393,18 @@ void SharedCatalogAndDdlTests() {
     s1.Close();
   }
 
+  // A closed session cannot change the shared catalog that other sessions still use.
+  {
+    auto closed = detail::CatalogAccess::MakeSession(rt, 4 << 20, shared_db);
+    auto live = detail::CatalogAccess::MakeSession(rt, 4 << 20, shared_db);
+    closed.Close();
+    live.Execute("CREATE TABLE live_t AS SELECT 1 AS x");
+    ExpectThrows([&] { (void)closed.Unregister("live_t"); }, ErrorCode::Invalid, "closed");
+    ExpectThrows([&] { closed.RegisterTable("other", IntTable("x", {1})); }, ErrorCode::Invalid, "closed");
+    CHECK(live.Sql("SELECT x FROM live_t").Collect().num_rows() == 1);
+    live.Execute("DROP TABLE live_t");
+  }
+
   // Session 2 shares the same DatabaseCatalog: sees base, doubled, mat, NOT local_only!
   auto s2 = detail::CatalogAccess::MakeSession(rt, 4 << 20, shared_db);
   ExpectThrows([&] { (void)s2.Sql("SELECT * FROM local_only"); }, ErrorCode::Invalid, "unknown table");

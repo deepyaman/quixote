@@ -212,6 +212,16 @@ std::optional<Type> IntegerAsDecimal(Type t) {
   return Type::Decimal128(digits, 0);
 }
 
+bool DecimalCommonFits(Type a, Type b) {
+  if (a.id() != TypeId::Decimal128 && b.id() != TypeId::Decimal128) return true;
+  const int ap = a.id() == TypeId::Decimal128 ? a.precision() : IntegerDecimalDigits(a);
+  const int as = a.id() == TypeId::Decimal128 ? a.scale() : 0;
+  const int bp = b.id() == TypeId::Decimal128 ? b.precision() : IntegerDecimalDigits(b);
+  const int bs = b.id() == TypeId::Decimal128 ? b.scale() : 0;
+  if (ap == 0 || bp == 0) return true;  // not decimal/integer: CommonSqlType decides
+  return std::max(ap - as, bp - bs) + std::max(as, bs) <= 38;
+}
+
 Type CommonSqlType(Type a, Type b, Position pos) {
   if (a == b) return a;
   if (a.is_text() && b.is_text()) return (a.offset_width() == 8 || b.offset_width() == 8) ? Type::LargeUtf8() : Type::Utf8;

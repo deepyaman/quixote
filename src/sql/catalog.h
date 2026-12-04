@@ -37,7 +37,13 @@ struct ViewCatalogEntry {
   Schema schema;
 };
 
-using SharedCatalogPayload = std::variant<TableCatalogEntry, ParquetCatalogEntry, ViewCatalogEntry>;
+// A Query registered by one session. Only that session's temporary catalog stores it:
+// a Query keeps its session alive, so a shared database never holds one.
+struct QueryCatalogEntry {
+  Query query;
+};
+
+using SharedCatalogPayload = std::variant<TableCatalogEntry, ParquetCatalogEntry, ViewCatalogEntry, QueryCatalogEntry>;
 
 struct StoredCatalogObject {
   std::string catalog;
@@ -51,12 +57,13 @@ struct StoredCatalogObject {
   const Schema& table_schema() const noexcept {
     if (const auto* t = std::get_if<TableCatalogEntry>(&payload)) return t->table.schema();
     if (const auto* p = std::get_if<ParquetCatalogEntry>(&payload)) return p->schema;
+    if (const auto* q = std::get_if<QueryCatalogEntry>(&payload)) return q->query.schema();
     return std::get<ViewCatalogEntry>(payload).schema;
   }
 };
 
-// Session-independent catalog safe to share across ADBC connections on one Database.
-// Never stores session-bound Query objects.
+// Catalog of named tables and views, safe to share across ADBC connections on one
+// Database. A shared instance never stores QueryCatalogEntry (see above).
 class DatabaseCatalog {
  public:
   explicit DatabaseCatalog(std::string default_catalog = "quixote", std::string default_schema = "main");
@@ -65,6 +72,13 @@ class DatabaseCatalog {
   const std::string& default_schema() const noexcept { return default_schema_; }
 
   void Put(std::string schema, std::string name, SharedCatalogPayload payload, bool replace = true);
+  // Like Put/Drop, but hand the replaced or removed object to the caller so it can be
+  // destroyed after the caller's own locks are released.
+  std::optional<StoredCatalogObject> Replace(std::string schema, std::string name, SharedCatalogPayload payload,
+                                             bool replace);
+  std::optional<StoredCatalogObject> Remove(std::string_view schema, std::string_view name,
+                                            std::optional<CatalogObjectKind> expected_kind = {});
+  std::vector<StoredCatalogObject> TakeAll();
   // Atomic ingest modes for ADBC bulk ingestion.
   enum class IngestMode : uint8_t { Create, Append, Replace, CreateAppend };
   enum class IngestStatus : uint8_t { Ok, NotFound, AlreadyExists, SchemaMismatch };
@@ -83,7 +97,9 @@ class DatabaseCatalog {
   std::map<Key, StoredCatalogObject> entries_;
 };
 
-// Per-session catalog container stored on SessionState.
+// Per-session catalog container stored on SessionState: the session's temporary
+// objects (including registered Query objects) and the main database, which may be
+// shared with other sessions.
 class SessionCatalog {
  public:
   // A null shared database gives the session its own, cleared on Close().
@@ -91,15 +107,21 @@ class SessionCatalog {
   std::shared_ptr<DatabaseCatalog> database;
   std::shared_ptr<DatabaseCatalog> temp;
 
-  // Session-registered queries are temporary tables that hold this session alive.
-  std::optional<Query> FindSessionQuery(std::string_view name) const;
-  bool EraseSessionQuery(std::string_view name);
-  void PutSessionQuery(std::string name, Query query);
-  std::vector<std::pair<std::string, Schema>> ListSessionQueries() const;
-  // Throws Invalid once the session is closed.
+  // Every mutation below holds the admission lock, fails once the session is closed,
+  // and destroys replaced or removed objects only after that lock is released (their
+  // release can run foreign code that re-enters the session).
+
+  // Creates or replaces one object in the temporary or main schema (DDL).
+  void PutObject(bool temporary, std::string name, SharedCatalogPayload payload, bool replace);
+  // Registers a name so that it reads `payload`: a temporary registration also removes
+  // the name from a session-owned main schema; a main one removes the temporary object.
+  void Register(bool temporary, std::string name, SharedCatalogPayload payload);
+  // Drops the object a statement would read: schema "" checks temp first, then main.
+  // A visible object of another kind fails without removing anything.
+  bool DropVisible(std::string_view schema, std::string_view name, CatalogObjectKind kind);
+  // Removes the name from both the temporary and main schemas.
+  bool Unregister(std::string_view name);
   void CheckOpen() const;
-  // Refuses new entries and releases session-owned entries outside locks. A shared
-  // database keeps its entries for other sessions.
   void Close() noexcept;
 
   ParquetSqlHooks GetParquetHooks();
@@ -107,9 +129,8 @@ class SessionCatalog {
 
  private:
   bool owns_database_;
-  mutable std::mutex queries_mutex_;
+  mutable std::mutex admission_;
   bool closed_ = false;
-  std::map<std::string, std::pair<std::string, Query>> session_queries_;  // folded -> (display, Query)
   std::mutex hooks_mutex_;
   ParquetSqlHooks parquet_hooks_;
 };

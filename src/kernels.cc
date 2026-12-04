@@ -102,15 +102,17 @@ Vector Evaluate(KernelScratch& scratch, const BoundExpr& expr, std::span<const C
     const auto rows = selection ? selection->size() : count;
     for (size_t j = 0; j < rows; ++j) {
       const auto row = selection ? (*selection)[j] : j;
-      bool failed = HasError(left, row);
-      const bool p_valid = IsValid(left, row);
-      bool matched = false, has_null = false;
-      // Same result as (p = c1) OR (p = c2) ...: a NULL probe masks candidate errors as it
-      // does for `=`, and a match does not hide a later candidate's error, as with OR.
-      for (size_t k = 0; k < candidates.size() && p_valid && !failed; ++k) {
+      // Same result as (p = c1) OR (p = c2) ...: in each comparison a NULL operand (without
+      // an error) gives NULL and masks the other side's error; otherwise an error on either
+      // side is an error. OR then reports any error, else TRUE, else NULL, else FALSE.
+      const bool p_error = HasError(left, row);
+      const bool p_null = !p_error && !IsValid(left, row);
+      bool failed = false, matched = false, has_null = false;
+      for (size_t k = 0; k < candidates.size(); ++k) {
         const auto& c = candidates[k];
-        if (HasError(c, row)) { failed = true; break; }
-        if (!IsValid(c, row)) { has_null = true; continue; }
+        const bool c_error = HasError(c, row);
+        if (p_null || (!c_error && !IsValid(c, row))) { has_null = true; continue; }
+        if (p_error || c_error) { failed = true; break; }
         if (matched) continue;
         bool eq = false;
         if (nested) eq = CellsEqual(lhs_type, CellAt(lhs_type, left, row), CellAt(expr.fields[k]->type, c, row));
@@ -120,6 +122,7 @@ Vector Evaluate(KernelScratch& scratch, const BoundExpr& expr, std::span<const C
         else eq = ReadLane(left, row) == ReadLane(c, row);
         matched = eq;
       }
+      const bool p_valid = !p_null;
       if (failed) {
         bits::SetBitTo(out.errors.data(), row, true);
         result.errors = out.errors.data();

@@ -2,6 +2,7 @@
 #include <string_view>
 #include <map>
 #include "array_fixture.h"
+#include "utf8.h"
 #include "runtime_factory.h"
 #include "quixote/query.h"
 #include "quixote/error.h"
@@ -783,6 +784,7 @@ void Decimal128GroupingKeysAndAggregates(const std::filesystem::path& spill) {
       const auto tags = Values(grouped, 2);
       const auto sums = Values(grouped, 3);
       const auto counts = Values(grouped, 4);
+      const auto distincts = Values(grouped, 5);
       for (size_t r = 0; r < keys.size(); ++r) {
         std::optional<int64_t> id;
         if (keys[r]) {
@@ -793,6 +795,10 @@ void Decimal128GroupingKeysAndAggregates(const std::filesystem::path& spill) {
         CHECK(it != expected_sum.end());
         CHECK(sums[r] == Cell{it->second});
         CHECK(counts[r] == Cell{15});
+        CHECK(distincts[r] == Cell{5});
+        // The UTF-8 key column carries the label it was grouped on.
+        const auto tag = detail::StringAt(detail::Columns(grouped.batches()[0])[1], r);
+        CHECK(grouped.batches().size() == 1 && tag && *tag == std::to_string(*tags[r]));
       }
     }
   }
