@@ -3,6 +3,8 @@
 #include "quixote/error.h"
 #ifdef QUIXOTE_WITH_PARQUET
 #include "quixote/parquet.h"
+#include "quixote/sql.h"
+#include "sql/catalog.h"
 #include "parquet/write.h"
 #endif
 #ifdef QUIXOTE_WITH_TBB
@@ -12,8 +14,10 @@
 #include <limits>
 #include <string_view>
 #include <nanobind/stl/string.h>
+#include <nanobind/stl/string_view.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/vector.h>
+#include <nanobind/stl/map.h>
 #include <nanobind/stl/unique_ptr.h>
 #include <nanobind/make_iterator.h>
 
@@ -157,6 +161,24 @@ ExecutionOptions Options(nb::handle memory, nb::handle contexts, bool profile) {
 void CheckSignals() {
   if (PyErr_CheckSignals() != 0) throw nb::python_error();
 }
+bool IsPathLike(nb::handle input) {
+  return PyUnicode_Check(input.ptr()) || PyBytes_Check(input.ptr()) || PyByteArray_Check(input.ptr()) ||
+         PyObject_HasAttrString(input.type().ptr(), "__fspath__");
+}
+bool IsPathList(nb::handle input) {
+  if (!PyList_Check(input.ptr()) && !PyTuple_Check(input.ptr())) return false;
+  if (nb::len(input) == 0) return false;
+  for (auto item : input) {
+    if (!IsPathLike(item)) return false;
+  }
+  return true;
+}
+std::vector<std::string> FilePaths(nb::handle input) {
+  if (IsPathLike(input)) return {FilePath(input)};
+  std::vector<std::string> paths;
+  for (auto item : input) paths.push_back(FilePath(item));
+  return paths;
+}
 template <class Operation, class Finish>
 auto Wait(Operation& operation, Finish finish) {
   try {
@@ -176,6 +198,74 @@ auto Wait(Operation& operation, Finish finish) {
     { WithoutGil unlock; try { operation.Close(); } catch (...) {} }
     std::rethrow_exception(first);
   }
+}
+Table Materialize(const Query& query) {
+  auto collection = [&] { WithoutGil unlock; return detail::QueryAccess::StartCollect(query); }();
+  return Wait(collection, [&] { return collection.Finish(); });
+}
+Query SqlSource(PySession& session, nb::handle source) {
+  if (nb::isinstance<PyQuery>(source)) {
+    auto& query = nb::cast<PyQuery&>(source);
+    if (query.session != session.value) throw nb::value_error("query belongs to a different session");
+    return *query.value;
+  }
+  if (IsPathLike(source) || IsPathList(source)) {
+#ifdef QUIXOTE_WITH_PARQUET
+    auto paths = FilePaths(source);
+    WithoutGil unlock;
+    if (paths.size() == 1) return ScanParquet(*session.value, paths[0]);
+    return ScanParquet(*session.value, paths);
+#else
+    throw EngineError(ErrorCode::NotImplemented, "Quixote was built without Parquet support");
+#endif
+  }
+  return *FromArrow(session, source)->value;
+}
+std::map<std::string, Query> SqlTables(PySession& session, nb::handle tables) {
+  std::map<std::string, Query> out;
+  if (tables.is_none()) return out;
+  if (!PyDict_Check(tables.ptr())) throw nb::type_error("tables must be a dict mapping names to sources");
+  for (auto [key, value] : nb::cast<nb::dict>(tables)) {
+    out.insert_or_assign(nb::cast<std::string>(key), SqlSource(session, value));
+  }
+  return out;
+}
+void RegisterSource(PySession& session, std::string name, nb::handle source) {
+  if (nb::isinstance<PyQuery>(source)) {
+    auto query = SqlSource(session, source);
+    WithoutGil unlock;
+    session.value->RegisterQuery(std::move(name), std::move(query));
+    return;
+  }
+  if (nb::isinstance<Table>(source)) {
+    auto table = nb::cast<Table>(source);
+    WithoutGil unlock;
+    session.value->RegisterTable(std::move(name), std::move(table));
+    return;
+  }
+  if (nb::isinstance<Batch>(source)) {
+    auto batch = nb::cast<Batch>(source);
+    WithoutGil unlock;
+    session.value->RegisterTable(std::move(name), Table::FromBatches(batch.schema(), {batch}));
+    return;
+  }
+  if (IsPathLike(source) || IsPathList(source)) {
+#ifdef QUIXOTE_WITH_PARQUET
+    auto paths = FilePaths(source);
+    WithoutGil unlock;
+    if (paths.size() == 1) RegisterParquet(*session.value, std::move(name), paths[0]);
+    else RegisterParquet(*session.value, std::move(name), paths);
+    return;
+#else
+    throw EngineError(ErrorCode::NotImplemented, "Quixote was built without Parquet support");
+#endif
+  }
+  // Arrow producers may be one-shot streams; materialize so the name can be queried repeatedly.
+  auto imported = FromArrow(session, source);
+  auto table = Materialize(*imported->value);
+  imported.reset();
+  WithoutGil unlock;
+  session.value->RegisterTable(std::move(name), std::move(table));
 }
 void Close(PyStream& stream) {
   if (stream.busy) throw nb::value_error("stream is already in use");
@@ -262,6 +352,9 @@ void Bind(nb::module_& module) {
       auto session = std::shared_ptr<Session>(new Session(runtime.value, limit), [](Session* session) {
         WithoutGil unlock; delete session;
       });
+#ifdef QUIXOTE_WITH_PARQUET
+      EnableParquetSql(*session);
+#endif
       new (self) PySession{std::move(session)};
     }, "runtime"_a, nb::kw_only(), "query_memory_limit"_a = "128 MiB")
     .def("from_arrow", FromArrow, "input"_a,
@@ -284,6 +377,39 @@ void Bind(nb::module_& module) {
 #endif
     }, "path"_a, nb::kw_only(), "columns"_a = nb::none(),
        "Scan a local path or an iterable of paths in order. columns limits input fields.\nMetadata is read during planning; data reads and decode run on execution.")
+    .def("register", RegisterSource, "name"_a, "source"_a,
+         "Register a SQL table name. source is a Query, Result, Batch, Arrow PyCapsule producer,\n"
+         "or a Parquet file, directory or list of files. Arrow streams are materialized once.\n"
+         "Registering an existing name replaces it.")
+    .def("unregister", [](PySession& self, std::string_view name) {
+      WithoutGil unlock; return self.value->Unregister(name);
+    }, "name"_a, "Remove a registered table or view. Returns False when the name is unknown.")
+    .def("tables", [](const PySession& self) {
+      auto entries = [&] { WithoutGil unlock; return self.value->ListTables(); }();
+      nb::list names;
+      for (const auto& entry : entries) names.append(nb::str(entry.name.c_str(), entry.name.size()));
+      return names;
+    }, "Names of registered tables and views.")
+    .def("sql", [](PySession& self, std::string_view statement, nb::handle tables) {
+      auto extra = SqlTables(self, tables);
+      WithoutGil unlock;
+      return std::make_unique<PyQuery>(self.value->Sql(statement, extra), self.value);
+    }, "statement"_a, nb::kw_only(), "tables"_a = nb::none(),
+       "Plan one read-only SQL statement as a lazy Query without reading data.\n"
+       "tables maps extra names to sources for this statement only. Use execute() for DDL.")
+    .def("execute", [](PySession& self, std::string_view script, nb::handle tables, nb::handle memory,
+                       nb::handle contexts, bool profile) -> nb::object {
+      CheckSignals();
+      auto extra = SqlTables(self, tables);
+      const auto options = Options(memory, contexts, profile);
+      auto result = [&] { WithoutGil unlock; return self.value->Execute(script, extra, options); }();
+      if (!result.table) return nb::none();
+      return nb::cast(std::move(*result.table));
+    }, "statement"_a, nb::kw_only(), "tables"_a = nb::none(), "memory_limit"_a = nb::none(),
+       "max_contexts"_a = nb::none(), "profile"_a = false,
+       "Run one or more semicolon-separated SQL statements, including CREATE/DROP VIEW,\n"
+       "CREATE TABLE AS, DROP TABLE and COPY. Each statement commits on its own.\n"
+       "Returns the last statement's Result, or None when it produces no rows.")
     .def("cancel", [](PySession& self) { WithoutGil unlock; self.value->Cancel(); })
     .def("close", [](PySession& self) { WithoutGil unlock; self.value->Close(); })
     .def("__enter__", [](PySession& self) -> PySession& { return self; }, nb::rv_policy::reference_internal)

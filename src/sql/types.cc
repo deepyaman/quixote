@@ -206,6 +206,12 @@ int IntegerDecimalDigits(Type t) {
 }
 }  // namespace
 
+std::optional<Type> IntegerAsDecimal(Type t) {
+  const int digits = IntegerDecimalDigits(t);
+  if (digits == 0) return std::nullopt;
+  return Type::Decimal128(digits, 0);
+}
+
 Type CommonSqlType(Type a, Type b, Position pos) {
   if (a == b) return a;
   if (a.is_text() && b.is_text()) return (a.offset_width() == 8 || b.offset_width() == 8) ? Type::LargeUtf8() : Type::Utf8;

@@ -335,7 +335,8 @@ void JoinsPushdownAndCteTests() {
       "SELECT a.k, b.bv FROM a, b "
       "WHERE (a.k = b.k AND a.av = 10) OR (a.k = b.k AND a.av = 20) ORDER BY a.k");
   const std::string plan_text = q19_like.Explain();
-  CHECK(plan_text.find("Cross") == std::string::npos);
+  CHECK(plan_text.find("cross join") == std::string::npos);
+  CHECK(plan_text.find("inner join") != std::string::npos);
   auto q19_res = q19_like.Collect();
   CHECK(IntValues(q19_res, 0) == (std::vector<std::optional<int64_t>>{1, 2}));
 

@@ -329,20 +329,20 @@ Relation ResolveNamedTable(PlannerState& st, const TableRefAst& ref) {
         Query q = RenameToFresh(st, *per_call_hit, disp_qual, cols, aliases);
         return {std::move(q), std::move(cols)};
       }
-      auto cat = detail::CatalogAccess::Get(st.session);
-      std::optional<Query> session_q;
-      {
-        std::lock_guard lock(cat->queries_mutex);
-        auto it = cat->session_queries.find(folded_name);
-        if (it != cat->session_queries.end()) session_q = it->second.second;
-      }
-      if (session_q) {
-        std::vector<ColumnRef> cols;
-        Query q = RenameToFresh(st, *session_q, disp_qual, cols, aliases);
-        return {std::move(q), std::move(cols)};
-      }
     }
     auto cat = detail::CatalogAccess::Get(st.session);
+    std::optional<Query> session_q;
+    {
+      std::lock_guard lock(cat->queries_mutex);
+      auto it = cat->session_queries.find(folded_name);
+      if (it != cat->session_queries.end()) session_q = it->second.second;
+    }
+    // Session-registered queries are temporary objects: plain queries and TEMP views may read them.
+    if (session_q && st.allow_temp_in_view) {
+      std::vector<ColumnRef> cols;
+      Query q = RenameToFresh(st, *session_q, disp_qual, cols, aliases);
+      return {std::move(q), std::move(cols)};
+    }
     if (st.allow_temp_in_view) {
       if (auto obj = cat->temp->Lookup("temp", ref.name)) {
         return ExpandStoredObject(st, *obj, true, disp_qual, aliases, ref.pos);
@@ -350,6 +350,9 @@ Relation ResolveNamedTable(PlannerState& st, const TableRefAst& ref) {
     }
     if (auto obj = cat->database->Lookup(cat->database->default_schema(), ref.name)) {
       return ExpandStoredObject(st, *obj, false, disp_qual, aliases, ref.pos);
+    }
+    if (session_q || cat->temp->Lookup("temp", ref.name)) {
+      Fail(ref.pos, "persistent view cannot reference temporary object: " + ref.name + "; use CREATE TEMP VIEW");
     }
     Fail(ref.pos, "unknown table or view: " + ref.name);
   }
@@ -540,8 +543,18 @@ Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
     std::set<size_t> deps;
     bool synthetic_key_only = false;  // extracted from OR disjunction (must keep original OR too)
     bool consumed = false;
+    // Leaf dependencies of each side of an equality, resolved before leaves move into the join.
+    std::set<size_t> lhs_deps, rhs_deps;
   };
   std::vector<PredInfo> multi;
+  auto add_multi = [&](ExprAst ast, std::set<size_t> deps, bool synthetic) {
+    PredInfo info{std::move(ast), std::move(deps), synthetic, false, {}, {}};
+    if (info.ast.kind == ExprKind::Binary && info.ast.text == "=" && info.ast.args.size() == 2) {
+      CollectLeafDeps(info.ast.args[0], leaves, info.lhs_deps);
+      CollectLeafDeps(info.ast.args[1], leaves, info.rhs_deps);
+    }
+    multi.push_back(std::move(info));
+  };
   for (const auto& p : preds) {
     if (ContainsSubquery(p)) { leftover_preds.push_back(p); continue; }
     std::set<size_t> deps;
@@ -560,10 +573,10 @@ Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
         for (auto& eq : ExtractCommonOrEqualities(p)) {
           std::set<size_t> eq_deps;
           CollectLeafDeps(eq, leaves, eq_deps);
-          if (eq_deps.size() >= 2) multi.push_back({std::move(eq), std::move(eq_deps), true, false});
+          if (eq_deps.size() >= 2) add_multi(std::move(eq), std::move(eq_deps), true);
         }
       }
-      multi.push_back({p, std::move(deps), false, false});
+      add_multi(p, std::move(deps), false);
     }
   }
 
@@ -577,9 +590,8 @@ Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
   auto is_eq_between = [&](const PredInfo& pi, const std::set<size_t>& lhs_set, size_t rhs_idx,
                            ExprAst& out_l, ExprAst& out_r) -> bool {
     if (pi.ast.kind != ExprKind::Binary || pi.ast.text != "=" || pi.ast.args.size() != 2) return false;
-    std::set<size_t> d0, d1;
-    CollectLeafDeps(pi.ast.args[0], leaves, d0);
-    CollectLeafDeps(pi.ast.args[1], leaves, d1);
+    const auto& d0 = pi.lhs_deps;
+    const auto& d1 = pi.rhs_deps;
     if (d0.empty() || d1.empty()) return false;
     auto all_in = [](const std::set<size_t>& sub, const std::set<size_t>& sup) {
       for (size_t x : sub) if (!sup.count(x)) return false;
@@ -847,6 +859,29 @@ Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
 
 }  // namespace
 
+Relation PlanFromWithPredicates(PlannerState& st, const TableRefAst& from, std::vector<ExprAst> preds) {
+  if (!IsContiguousInnerJoinTree(from)) {
+    Relation r = PlanSingleTableRef(st, from);
+    for (const auto& p : preds) {
+      ExprAst rw = DecorrelatePredicate(st, r, p, true);
+      auto pb = CoerceTo(st, BindExpr(st, rw, r.columns, nullptr, nullptr, Type::Boolean), Type::Boolean, rw.pos);
+      r.query = r.query.Filter(std::move(pb.expr));
+    }
+    return r;
+  }
+  std::vector<Relation> leaves;
+  std::vector<ExprAst> region_preds, leftover;
+  CollectInnerRegion(st, from, leaves, region_preds);
+  for (auto& p : preds) region_preds.push_back(std::move(p));
+  Relation r = PlanInnerRegion(st, std::move(leaves), std::move(region_preds), leftover);
+  for (const auto& p : leftover) {
+    ExprAst rw = DecorrelatePredicate(st, r, p, true);
+    auto pb = CoerceTo(st, BindExpr(st, rw, r.columns, nullptr, nullptr, Type::Boolean), Type::Boolean, rw.pos);
+    r.query = r.query.Filter(std::move(pb.expr));
+  }
+  return r;
+}
+
 Relation PlanFromClause(PlannerState& st, const TableRefAst* from) {
   if (!from) {
     Table dummy = MakeDummyOneRowTable();
@@ -956,19 +991,11 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
   Relation rel = [&]() {
     if (!sel.from) return PlanFromClause(st, nullptr);
     if (sel.where && IsContiguousInnerJoinTree(*sel.from)) {
-      std::vector<Relation> leaves;
-      std::vector<ExprAst> preds, leftover;
-      CollectInnerRegion(st, *sel.from, leaves, preds);
       std::vector<const ExprAst*> wcs;
       SplitConjuncts(*sel.where, wcs);
+      std::vector<ExprAst> preds;
       for (const ExprAst* c : wcs) preds.push_back(*c);
-      Relation r = PlanInnerRegion(st, std::move(leaves), std::move(preds), leftover);
-      for (const auto& p : leftover) {
-        ExprAst rw = DecorrelatePredicate(st, r, p, true);
-        auto pb = CoerceTo(st, BindExpr(st, rw, r.columns, nullptr, nullptr, Type::Boolean), Type::Boolean, rw.pos);
-        r.query = r.query.Filter(std::move(pb.expr));
-      }
-      return r;
+      return PlanFromWithPredicates(st, *sel.from, std::move(preds));
     }
     Relation r = PlanFromClause(st, sel.from.get());
     if (sel.where) {
@@ -982,6 +1009,13 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
   // 2. Expand SELECT * / t.*
   auto items = ExpandSelectStars(sel.items, rel.columns);
   if (items.empty()) Fail(sel.pos, "SELECT list cannot be empty");
+  // Name unaliased items from the original expressions, before aggregates, group keys and
+  // subqueries are rewritten to internal columns.
+  std::vector<std::string> raw_names;
+  raw_names.reserve(items.size());
+  for (const auto& it : items) {
+    raw_names.push_back(!it.alias.empty() ? it.alias : ExprDefaultName(it.expr, rel.columns));
+  }
 
   // 3. Determine whether grouping/aggregation applies.
   bool has_agg = !sel.group_by.empty() || sel.having.has_value();
@@ -1215,8 +1249,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
   std::vector<std::string> out_names;
   out_names.reserve(items.size());
   for (size_t i = 0; i < items.size(); ++i) {
-    std::string raw = !items[i].alias.empty() ? items[i].alias : ExprDefaultName(items[i].expr, rel.columns);
-    out_names.push_back(DeduplicateName(std::move(raw), used_names));
+    out_names.push_back(DeduplicateName(std::move(raw_names[i]), used_names));
   }
 
   // 8. Bind ORDER BY (resolving 1-based positions, output aliases, or input expressions).

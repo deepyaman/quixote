@@ -1123,8 +1123,8 @@ class Parser {
       e.kind = ExprKind::Number;
       e.pos = p;
       e.text = t.text;
-      e.flag = t.is_float;
       e.flag2 = !t.folded.empty();  // decimal point without exponent
+      e.flag = t.is_float || e.flag2;  // any non-integer literal
       Advance();
       return e;
     }

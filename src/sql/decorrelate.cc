@@ -754,6 +754,14 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
           }
           return {l.expr.Divide(r.expr), Type::Float64, false, nullptr};
         }
+        // Integer operands of decimal arithmetic become Decimal128(p, 0), so decimal(15,2) * int keeps scale 2.
+        if (op == "+" || op == "-" || op == "*") {
+          if (l.type.id() == TypeId::Decimal128 && r.type.id() != TypeId::Decimal128) {
+            if (auto dt = IntegerAsDecimal(r.type)) r = CoerceTo(st, std::move(r), *dt, ast.pos);
+          } else if (r.type.id() == TypeId::Decimal128 && l.type.id() != TypeId::Decimal128) {
+            if (auto dt = IntegerAsDecimal(l.type)) l = CoerceTo(st, std::move(l), *dt, ast.pos);
+          }
+        }
         if (l.type.id() == TypeId::Decimal128 && r.type.id() == TypeId::Decimal128 && (op == "+" || op == "-" || op == "*")) {
           // Let Quixote compute exact decimal arithmetic precision/scale natively!
           Expr res = (op == "+") ? l.expr.Add(r.expr) : (op == "-") ? l.expr.Subtract(r.expr) : l.expr.Multiply(r.expr);
@@ -1370,8 +1378,9 @@ bool SelectReferencesOuter(const SelectAst& s, const std::vector<ColumnRef>& out
 // We expose a small internal helper for FROM planning from planner.cc.
 }  // namespace
 
-// Forward declaration implemented in planner.cc:
+// Forward declarations implemented in planner.cc:
 Relation PlanFromClause(PlannerState& st, const TableRefAst* from);
+Relation PlanFromWithPredicates(PlannerState& st, const TableRefAst& from, std::vector<ExprAst> preds);
 
 namespace {
 
@@ -1448,7 +1457,11 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
   }
 
   // Apply inner-only WHERE predicates (including nested uncorrelated subqueries inside inner!).
-  if (auto inner_where = CombineConjuncts(split.inner_only)) {
+  // Replan the inner FROM with its inner-only predicates so they become join keys
+  // and scan filters instead of a filter over a cross product (TPC-H Q02).
+  if (!split.inner_only.empty() && sel.from) {
+    inner = PlanFromWithPredicates(st, *sel.from, split.inner_only);
+  } else if (auto inner_where = CombineConjuncts(split.inner_only)) {
     ExprAst rewritten = DecorrelatePredicate(st, inner, *inner_where, true);
     auto pred = CoerceTo(st, BindExpr(st, rewritten, inner.columns, nullptr, nullptr, Type::Boolean),
                          Type::Boolean, rewritten.pos);
@@ -1488,8 +1501,13 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
     }
 
     // Combined scope for collecting aggregates (inner + outer physicals so outer refs bind cleanly).
+    // Outer references are already bound to physical names above; hide the outer copies
+    // so unqualified inner names shadow same-named outer columns (TPC-H Q02).
     std::vector<ColumnRef> combined_collect = inner.columns;
-    combined_collect.insert(combined_collect.end(), rel.columns.begin(), rel.columns.end());
+    for (auto oc : rel.columns) {
+      oc.hidden = true;
+      combined_collect.push_back(std::move(oc));
+    }
     // Also mark outer columns as group keys so post-agg expressions referencing outer cols are accepted.
     for (const auto& oc : rel.columns) {
       genv.keys.push_back({nullptr, oc.physical, oc.type});
@@ -1648,7 +1666,11 @@ std::optional<ExprAst> DecorrelateExists(PlannerState& st, Relation& rel, const 
   if (split.corr_eqs.empty()) {
     Fail(ex_ast.pos, "correlated EXISTS requires at least one equality correlation predicate", ErrorCode::NotImplemented);
   }
-  if (auto inner_where = CombineConjuncts(split.inner_only)) {
+  // Replan the inner FROM with its inner-only predicates so they become join keys
+  // and scan filters instead of a filter over a cross product (TPC-H Q02).
+  if (!split.inner_only.empty() && sel.from) {
+    inner = PlanFromWithPredicates(st, *sel.from, split.inner_only);
+  } else if (auto inner_where = CombineConjuncts(split.inner_only)) {
     ExprAst rewritten = DecorrelatePredicate(st, inner, *inner_where, true);
     auto pred = CoerceTo(st, BindExpr(st, rewritten, inner.columns, nullptr, nullptr, Type::Boolean),
                          Type::Boolean, rewritten.pos);
@@ -1745,7 +1767,11 @@ std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, co
     Fail(in_ast.pos, "correlated NOT IN with non-equality correlation predicates is not supported",
          ErrorCode::NotImplemented);
   }
-  if (auto inner_where = CombineConjuncts(split.inner_only)) {
+  // Replan the inner FROM with its inner-only predicates so they become join keys
+  // and scan filters instead of a filter over a cross product (TPC-H Q02).
+  if (!split.inner_only.empty() && sel.from) {
+    inner = PlanFromWithPredicates(st, *sel.from, split.inner_only);
+  } else if (auto inner_where = CombineConjuncts(split.inner_only)) {
     ExprAst rewritten = DecorrelatePredicate(st, inner, *inner_where, true);
     auto pred = CoerceTo(st, BindExpr(st, rewritten, inner.columns, nullptr, nullptr, Type::Boolean),
                          Type::Boolean, rewritten.pos);
