@@ -199,6 +199,7 @@ struct RuntimeState : MemoryObserver {
   struct NextCpuTask {
     std::shared_ptr<QueryState> query;
     std::size_t index = 0;
+    QUIXOTE_TRACE(uint64_t trace_task = 0;)
   };
 
   struct Completion {
@@ -226,52 +227,64 @@ struct RuntimeState : MemoryObserver {
     }
   };
 
-  void RunCpuLoop(std::shared_ptr<QueryState> query, std::size_t index) noexcept {
+  void RunCpuLoop(std::shared_ptr<QueryState> query, std::size_t index
+                  QUIXOTE_TRACE(, uint64_t trace_task)) noexcept {
     auto& executor = *cpu;
     constexpr unsigned executor_check_interval = 8;
     constexpr unsigned max_handoffs = 8;
     for (unsigned handoffs = 0;; ++handoffs) {
-      Completion completion{query, index, true, 0};
-      try {
-        QUIXOTE_TRACE(task_trace::InvokeScope trace_invoke;)
-        if (!query->IsTerminal()) {
-          auto& context = (*query->contexts_)[index];
-          for (unsigned turn = 0;; ++turn) {
-            const auto gen = query->wake_state_.load(std::memory_order_acquire) >> 1;
-            completion.wake_generation = gen;
-            completion.result = context.invoke(*query, index);
-            if (query->IsTerminal()) break;
-            if (completion.result == InvokeResult::Waiting ||
-                completion.result == InvokeResult::OutputBlocked) {
-              if (!query->HasOutstandingIO(index) &&
-                  (query->wake_state_.load(std::memory_order_acquire) >> 1) != gen &&
-                  !query->ShouldYield() &&
-                  !query->has_cpu_ready_.load(std::memory_order_acquire) &&
-                  turn < 4) {
-                continue;
-              }
-              break;
-            }
-            if (completion.result != InvokeResult::Ready ||
-                query->ShouldYield() ||
-                query->has_cpu_ready_.load(std::memory_order_acquire) ||
-                query->HasOutstandingIO(index) ||
-                std::atomic_ref(context.io_wake).load(std::memory_order_acquire)) break;
-            // Query work is visible on every turn. Also check the executor
-            // on entry and periodically for work submitted outside the runtime.
-            if (turn % executor_check_interval == 0 &&
-                !executor.CanContinueInPlace(cpu_queued_total.load(std::memory_order_acquire))) break;
-          }
+      NextCpuTask next;
+      {
+        QUIXOTE_TRACE(task_trace::RuntimeScope trace_scope(query.get(), trace_task, (index << 1) | 1);)
+        if (handoffs == 0) {
+          query->cpu_queued_.fetch_sub(1, std::memory_order_release);
+          cpu_queued_total.fetch_sub(1, std::memory_order_release);
         }
-      } catch (...) {
-        completion.error = std::current_exception();
+        QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::entry_ready);)
+        Completion completion{query, index, true, 0};
+        try {
+          if (!query->IsTerminal()) {
+            QUIXOTE_TRACE(task_trace::InvokeScope trace_invoke;)
+            auto& context = (*query->contexts_)[index];
+            for (unsigned turn = 0;; ++turn) {
+              const auto gen = query->wake_state_.load(std::memory_order_acquire) >> 1;
+              completion.wake_generation = gen;
+              completion.result = context.invoke(*query, index);
+              if (query->IsTerminal()) break;
+              if (completion.result == InvokeResult::Waiting ||
+                  completion.result == InvokeResult::OutputBlocked) {
+                if (!query->HasOutstandingIO(index) &&
+                    (query->wake_state_.load(std::memory_order_acquire) >> 1) != gen &&
+                    !query->ShouldYield() &&
+                    !query->has_cpu_ready_.load(std::memory_order_acquire) &&
+                    turn < 4) {
+                  continue;
+                }
+                break;
+              }
+              if (completion.result != InvokeResult::Ready ||
+                  query->ShouldYield() ||
+                  query->has_cpu_ready_.load(std::memory_order_acquire) ||
+                  query->HasOutstandingIO(index) ||
+                  std::atomic_ref(context.io_wake).load(std::memory_order_acquire)) break;
+              // Query work is visible on every turn. Also check the executor
+              // on entry and periodically for work submitted outside the runtime.
+              if (turn % executor_check_interval == 0 &&
+                  !executor.CanContinueInPlace(cpu_queued_total.load(std::memory_order_acquire))) break;
+            }
+          }
+        } catch (...) {
+          completion.error = std::current_exception();
+        }
+        const bool can_handoff = handoffs < max_handoffs &&
+            executor.CanContinueInPlace(cpu_queued_total.load(std::memory_order_acquire));
+        next = completion.FinishCpu(can_handoff);
       }
-      const bool can_handoff = handoffs < max_handoffs &&
-          executor.CanContinueInPlace(cpu_queued_total.load(std::memory_order_acquire));
-      auto next = completion.FinishCpu(can_handoff);
       if (!next.query) return;
+      QUIXOTE_TRACE(task_trace::FinishHandoff();)
       query = std::move(next.query);
       index = next.index;
+      QUIXOTE_TRACE(trace_task = next.trace_task;)
     }
   }
 
@@ -301,10 +314,7 @@ struct RuntimeState : MemoryObserver {
       std::function<void()> task;
       if (cpu_task) {
         task = [query, index QUIXOTE_TRACE_CAPTURE(trace_task)] {
-          QUIXOTE_TRACE(task_trace::RuntimeScope trace_scope(query.get(), trace_task, (index << 1) | 1);)
-          query->cpu_queued_.fetch_sub(1, std::memory_order_release);
-          query->runtime_->cpu_queued_total.fetch_sub(1, std::memory_order_release);
-          query->runtime_->RunCpuLoop(query, index);
+          query->runtime_->RunCpuLoop(query, index QUIXOTE_TRACE(, trace_task));
         };
       } else {
         task = [query, index QUIXOTE_TRACE_CAPTURE(trace_task)] {
@@ -420,7 +430,9 @@ struct RuntimeState : MemoryObserver {
     context.phase = ExecutionContext::Phase::Running;
     context.io_wake = false;
     RefreshCpu(query);
-    return {*query.registry_position_, index};
+    QUIXOTE_TRACE(const auto trace_task = task_trace::NextID();
+      task_trace::Record(task_trace::Kind::task_submit, &query, trace_task, (index << 1) | 1);)
+    return {*query.registry_position_, index QUIXOTE_TRACE(, trace_task)};
   }
 
   NextCpuTask Complete(const std::shared_ptr<QueryState>& query, std::size_t index, bool cpu_task,

@@ -64,13 +64,15 @@ size_t SetCountBatchRows(const GroupState& groups, size_t begin, size_t count, u
 
 void OutputState::Fail() noexcept {
   std::optional<Batch> discard_batch;
-  std::deque<Batch> discard_extra;
+  std::vector<std::optional<Batch>> discard_extra;
   std::optional<Table> discard_table;
   {
     std::lock_guard lock(mutex);
     failed = true;
     producer_blocked = false;
     buffered_rows = 0;
+    extra_head = 0;
+    extra_count = 0;
     discard_batch.swap(batch);
     discard_extra.swap(extra);
     discard_table.swap(table);
@@ -2540,13 +2542,15 @@ PreparedPipeline MakePipeline(std::shared_ptr<Input> input, std::shared_ptr<cons
           auto& previous = (*stages)[j];
           previous.output->stopped = true;
           std::optional<Batch> discard;
-          std::deque<Batch> discard_extra;
+          std::vector<std::optional<Batch>> discard_extra;
           bool finished;
           {
             std::lock_guard lock(previous.output->mutex);
             finished = previous.output->finished;
             previous.output->producer_blocked = false;
             previous.output->buffered_rows = 0;
+            previous.output->extra_head = 0;
+            previous.output->extra_count = 0;
             discard.swap(previous.output->batch);
             discard_extra.swap(previous.output->extra);
             previous.output->has_batch.store(false, std::memory_order_release);

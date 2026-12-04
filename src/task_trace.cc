@@ -22,7 +22,7 @@ struct Event {
 };
 constexpr const char* names[] = {
   "caller_begin", "caller_end", "query_create", "query_queue", "query_admit", "query_done",
-  "context_ready", "task_submit", "worker_begin", "runtime_begin", "entry_locked",
+  "context_ready", "task_submit", "worker_begin", "runtime_begin", "entry_locked", "entry_ready",
   "invoke_begin", "invoke_end", "complete_begin", "complete_locked", "complete_unlocked",
   "runtime_end", "body_end", "captures_released", "worker_end", "wait_begin", "wait_ready", "wait_return",
   "output_publish", "output_wait_begin", "output_wait_ready", "output_handoff",
@@ -206,6 +206,22 @@ void WorkerScope::Attach(const void* query, uint64_t task, uint64_t value) noexc
   query_ = query; task_ = task; value_ = value;
   if (recorder_) recorder_->impl_->Add(Kind::worker_begin, query_, task_, value_, begin_);
 }
+void WorkerScope::FinishHandoff() noexcept {
+  if (!recorder_) return;
+  if (task_ && recorder_->impl_->tasks) {
+    Mark(Kind::body_end);
+    Mark(Kind::captures_released);
+    const auto cpu = recorder_->impl_->CPUElapsed(cpu_begin_);
+    const auto end = Now();
+    recorder_->impl_->Add(Kind::worker_cpu, query_, task_, cpu, end);
+    recorder_->impl_->Add(Kind::worker_end, query_, task_, value_, end);
+    begin_ = end;
+    cpu_begin_ = recorder_->impl_->CPU();
+  }
+  query_ = nullptr;
+  task_ = 0;
+  value_ = 0;
+}
 void WorkerScope::Mark(Kind kind) const noexcept {
   if (task_) Record(kind, query_, task_, value_);
 }
@@ -231,6 +247,7 @@ InitializationScope::~InitializationScope() {
 }
 void Mark(Kind kind) noexcept { if (worker) worker->Mark(kind); }
 void MarkQuery(Kind kind) noexcept { if (worker) worker->MarkQuery(kind); }
+void FinishHandoff() noexcept { if (worker) worker->FinishHandoff(); }
 RuntimeScope::RuntimeScope(const void* query, uint64_t task, uint64_t value) noexcept {
   if (worker) worker->Attach(query, task, value);
   Mark(Kind::runtime_begin);

@@ -14,6 +14,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <latch>
+#include <thread>
 
 using namespace quixote;
 using namespace quixote::detail;
@@ -71,6 +73,32 @@ int main(int argc, char** argv) {
         .Select({Col("x").Sum()}).Collect();
     CHECK(Values(result) == (std::vector<Cell>{11}));
   }
+  // Exercise cross-query direct handoff on a single CPU worker and verify
+  // output publication attributes to the handed-off query in both detail modes.
+  {
+    const Schema schema{{{"x", Type::Int64, true, {}}}, {}};
+    auto table = Table::FromBatches(schema, {FixtureBatch(schema, {{4, 5}})});
+    std::latch entered(1), second_queued(1);
+    int first_turns = 0;
+    auto first = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+      if (++first_turns == 1) {
+        entered.count_down();
+        second_queued.wait();
+        return InvokeResult::Ready;
+      }
+      return InvokeResult::Finished;
+    });
+    entered.wait();
+    std::optional<Table> second_result;
+    std::thread second_thread([&] {
+      task_trace::CallerScope caller(true, 2);
+      second_queued.count_down();
+      second_result = session.FromTable(table).Select({Col("x").Sum()}).Collect();
+    });
+    second_thread.join();
+    first->Wait();
+    CHECK(second_result && Values(*second_result) == (std::vector<Cell>{9}));
+  }
   runtime->Close();
   CHECK(value == 137 && runtime->stats().active_reserved_bytes == 0);
   std::string path;
@@ -102,12 +130,12 @@ int main(int argc, char** argv) {
     zstd_begin += line.find(",zstd_begin,") != std::string::npos;
     zstd_end += line.find(",zstd_end,") != std::string::npos;
     if (line.find(",output_publish,") != std::string::npos)
-      CHECK(queries_only || initialized == 1);
+      CHECK(queries_only || initialized >= 1);
   }
-  CHECK((queries_only ? submitted == 0 : submitted >= 3) && settled == submitted && released == submitted);
-  CHECK(published == 1 && pulled == 1);
-  CHECK(worker_cpu == submitted && caller_cpu == 2);
-  CHECK(owners == (queries_only ? 0 : 1) && constructed == owners && built == owners && initialized == owners);
+  CHECK((queries_only ? submitted == 0 : submitted >= 5) && settled == submitted && released == submitted);
+  CHECK(published == 2 && pulled == 2);
+  CHECK(worker_cpu == submitted && caller_cpu == 3);
+  CHECK(owners == (queries_only ? 0 : 2) && constructed == owners && built == owners && initialized == owners);
 #ifdef QUIXOTE_TEST_PARQUET
   CHECK(zstd_begin == (queries_only ? 0 : 3) && zstd_end == zstd_begin);
 #endif

@@ -1739,7 +1739,7 @@ class GraceJoin {
       if (p.begin != published_) return InvokeResult::OutputBlocked;
       if (p.pending) {
         std::lock_guard output(out.mutex);
-        if (out.batch) return InvokeResult::OutputBlocked;
+        if (out.batch) return out.BlockProducer();
         out.batch.swap(p.pending);
         out.CountOutput(out.batch->num_rows());
         out.Notify();

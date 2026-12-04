@@ -15,7 +15,7 @@
 namespace quixote::detail::task_trace {
 enum class Kind {
   caller_begin, caller_end, query_create, query_queue, query_admit, query_done,
-  context_ready, task_submit, worker_begin, runtime_begin, entry_locked,
+  context_ready, task_submit, worker_begin, runtime_begin, entry_locked, entry_ready,
   invoke_begin, invoke_end, complete_begin, complete_locked, complete_unlocked,
   runtime_end, body_end, captures_released, worker_end, wait_begin, wait_ready, wait_return,
   output_publish, output_wait_begin, output_wait_ready, output_handoff,
@@ -67,6 +67,7 @@ class WorkerScope {
   WorkerScope() noexcept;
   ~WorkerScope();
   void Attach(const void* query, uint64_t task, uint64_t value) noexcept;
+  void FinishHandoff() noexcept;
   void Mark(Kind kind) const noexcept;
   void MarkQuery(Kind kind) const noexcept;
   void InitializationEnd(uint64_t cpu_ns) const noexcept;
@@ -78,6 +79,7 @@ class WorkerScope {
 };
 void Mark(Kind kind) noexcept;
 void MarkQuery(Kind kind) noexcept;
+void FinishHandoff() noexcept;
 class RuntimeScope {
  public:
   RuntimeScope(const void* query, uint64_t task, uint64_t value) noexcept;

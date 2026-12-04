@@ -2,9 +2,9 @@
 #pragma once
 #include <atomic>
 #include <condition_variable>
-#include <deque>
 #include <mutex>
 #include <utility>
+#include <vector>
 #include "expression.h"
 #include "profile.h"
 #include "kernels.h"
@@ -57,7 +57,7 @@ struct OutputState {
   }
   // The channel mutex protects batch and extra. Only consumers using TakeBatch
   // enable max_buffered > 1, and all buffered batches retain their working charge.
-  size_t Count() const noexcept { return size_t(batch.has_value()) + extra.size(); }
+  size_t Count() const noexcept { return size_t(batch.has_value()) + extra_count; }
   bool Full() const noexcept {
     if (!batch) return false;
     return Count() >= max_buffered || (max_buffered_rows && buffered_rows >= max_buffered_rows);
@@ -68,16 +68,23 @@ struct OutputState {
   }
   void PushBatch(Batch value) {
     buffered_rows += value.num_rows();
-    if (!batch) batch.emplace(std::move(value));
-    else extra.push_back(std::move(value));
+    if (!batch) {
+      batch.emplace(std::move(value));
+      return;
+    }
+    if (extra.empty()) extra.resize(max_buffered > 1 ? max_buffered - 1 : 1);
+    const auto slot = (extra_head + extra_count) % extra.size();
+    extra[slot].emplace(std::move(value));
+    ++extra_count;
   }
   std::optional<Batch> TakeBatch(bool* wake_producer = nullptr) {
     std::optional<Batch> first;
     first.swap(batch);
     if (first) buffered_rows = buffered_rows > first->num_rows() ? buffered_rows - first->num_rows() : 0;
-    if (!extra.empty()) {
-      batch.emplace(std::move(extra.front()));
-      extra.pop_front();
+    if (extra_count) {
+      batch.swap(extra[extra_head]);
+      extra_head = (extra_head + 1) % extra.size();
+      --extra_count;
     }
     has_batch.store(batch.has_value(), std::memory_order_release);
     if (wake_producer && first) *wake_producer |= std::exchange(producer_blocked, false);
@@ -86,7 +93,8 @@ struct OutputState {
   std::mutex mutex;
   std::condition_variable changed;
   std::optional<Batch> batch;
-  std::deque<Batch> extra;
+  std::vector<std::optional<Batch>> extra;
+  size_t extra_head = 0, extra_count = 0;
   std::atomic<bool> has_batch{false};
   size_t max_buffered = 1;
   uint64_t max_buffered_rows = 0, buffered_rows = 0;

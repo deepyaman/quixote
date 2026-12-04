@@ -526,6 +526,29 @@ void BufferedSmallBatchesJoin() {
   CHECK(limited.num_rows() == 25);
   CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
 }
+
+void NestedSpilledJoinFeedsCrossJoinBuild() {
+  auto directory = (std::filesystem::temp_directory_path() / "quixote-join-nested-spill-XXXXXX").string();
+  CHECK(mkdtemp(directory.data()));
+  const Schema schema{{{"k", Type::Int64, false, {}}}, {}};
+  auto runtime = MakeTestRuntime({4, 2, 64 << 20, std::filesystem::canonical(directory), 2 << 20});
+  Session session(runtime, 4 << 20);
+  std::vector<Cell> keys(128);
+  for (size_t i = 0; i < keys.size(); ++i) keys[i] = i;
+  auto batch = FixtureBatch(schema, {keys});
+  auto inner_build = session.FromTable(Table::FromBatches(schema, std::vector<Batch>(512, batch)));
+  auto inner_probe = session.FromTable(Table::FromBatches(schema, {batch}));
+  auto spilled = inner_probe.Join(inner_build, {"k"}, {"k"}).Select({Col("k")});
+  auto outer_probe = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {{1, 2}})}));
+  auto stream = outer_probe.Join(spilled, {}, {}, JoinType::Cross).Stream();
+  size_t rows = 0;
+  while (auto next = stream.Next()) rows += next->num_rows();
+  CHECK(rows == 2 * 65536);
+  CHECK(runtime->stats().total_spilled_bytes && !runtime->stats().spilled_bytes);
+  CHECK(runtime->stats().working_live_bytes == 0 && runtime->stats().active_reserved_bytes == 0);
+  CHECK(std::filesystem::is_empty(directory));
+  std::filesystem::remove(directory);
+}
 }  // namespace
 
 int main() {
@@ -546,6 +569,7 @@ int main() {
   DuplicateChainBeforeLeftEOF(2, 2, 65536, 8);
   DuplicateChainAcrossBatches();
   BufferedSmallBatchesJoin();
+  NestedSpilledJoinFeedsCrossJoinBuild();
   SpillSmallBatchesWithinQuota(false);
   SpillSmallBatchesWithinQuota(true);
   SpillSkewedFullJoin();

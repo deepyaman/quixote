@@ -13,6 +13,7 @@ TASK_SPANS = {
     "ready_to_submit_us": ("ready", "task_submit"),
     "submit_to_worker_us": ("task_submit", "worker_begin"),
     "entry_to_locked_us": ("runtime_begin", "entry_locked"),
+    "entry_to_ready_us": ("runtime_begin", "entry_ready"),
     "invoke_us": ("invoke_begin", "invoke_end"),
     "initialization_us": ("initialization_begin", "initialization_end"),
     "initialization_build_us": ("initialization_owner", "initialization_built"),
@@ -349,11 +350,12 @@ def replay(path, receipt=None):
 
     metrics = {"cpu": {}, "io": {}}
     zstd_scopes = [] if zstd_enabled and detail == 'tasks' else None
-    required = {"task_submit", "worker_begin", "runtime_begin", "entry_locked",
-                "complete_begin", "complete_locked", "complete_unlocked", "runtime_end",
-                "body_end", "captures_released", "worker_cpu", "worker_end"}
+    required_common = {"task_submit", "worker_begin", "runtime_begin",
+                       "complete_begin", "complete_locked", "complete_unlocked", "runtime_end",
+                       "body_end", "captures_released", "worker_cpu", "worker_end"}
     for task in tasks.values():
-        missing = required - task["events"].keys()
+        entry_event = "entry_ready" if (task["value"] & 1) else "entry_locked"
+        missing = (required_common | {entry_event}) - task["events"].keys()
         if missing:
             raise ValueError(f"incomplete task: missing {sorted(missing)}")
         task["costs"] = {}
