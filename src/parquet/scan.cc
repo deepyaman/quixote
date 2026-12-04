@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "profile.h"
 #include "quixote/parquet.h"
+#include "sql/catalog.h"
 #include "batch.h"
 #include "file.h"
 #include "column.h"
@@ -1454,5 +1455,39 @@ Query ScanParquet(const Session& session, const std::vector<std::string>& paths,
   auto ledger = detail::RuntimeAccess::Ledger(detail::RuntimeAccess::Bind(session));
   auto scan = std::make_shared<detail::parquet_scan::Plan>(paths, std::move(ledger), std::move(columns));
   return detail::QueryAccess::Make(session, std::make_shared<detail::Input>(std::move(scan)));
+}
+
+void EnableParquetSql(Session& session) {
+  detail::ParquetSqlHooks hooks;
+  hooks.scan = [](const Session& s, const std::vector<std::string>& paths) {
+    return ScanParquet(s, paths);
+  };
+  hooks.inspect = [](const Session& s, const std::vector<std::string>& paths) {
+    return ScanParquet(s, paths).schema();
+  };
+  hooks.write = [](const Query& query, const std::string& path, std::string_view compression,
+                   bool overwrite, ExecutionOptions options) {
+    ParquetWriteOptions wo;
+    wo.overwrite = overwrite;
+    if (compression.empty() || compression == "zstd") wo.compression = ParquetCompression::Zstd;
+    else if (compression == "uncompressed" || compression == "none") wo.compression = ParquetCompression::Uncompressed;
+    else if (compression == "snappy") wo.compression = ParquetCompression::Snappy;
+    else if (compression == "lz4") wo.compression = ParquetCompression::Lz4Raw;
+    else if (compression == "gzip") wo.compression = ParquetCompression::Gzip;
+    else throw EngineError(ErrorCode::Invalid, "unknown Parquet compression: " + std::string(compression));
+    WriteParquet(query, path, wo, options);
+  };
+  detail::CatalogAccess::SetParquetHooks(session, std::move(hooks));
+}
+
+void RegisterParquet(Session& session, std::string name, const std::string& path) {
+  RegisterParquet(session, std::move(name), detail::CatalogAccess::ExpandParquetPath(path));
+}
+
+void RegisterParquet(Session& session, std::string name, const std::vector<std::string>& paths) {
+  if (paths.empty()) throw EngineError(ErrorCode::Invalid, "RegisterParquet requires at least one path");
+  EnableParquetSql(session);
+  auto schema = ScanParquet(session, paths).schema();
+  detail::CatalogAccess::RegisterParquetEntry(session, std::move(name), paths, std::move(schema), false);
 }
 }  // namespace quixote

@@ -1,0 +1,196 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <variant>
+#include <vector>
+
+#include "quixote/sql.h"
+
+namespace quixote::detail {
+
+std::string FoldAscii(std::string_view text);
+
+struct ParquetSqlHooks {
+  std::function<Query(const Session&, const std::vector<std::string>&)> scan;
+  std::function<Schema(const Session&, const std::vector<std::string>&)> inspect;
+  std::function<void(const Query&, const std::string&, std::string_view compression, bool overwrite, ExecutionOptions)> write;
+};
+
+struct TableCatalogEntry {
+  Table table;
+};
+
+struct ParquetCatalogEntry {
+  std::vector<std::string> paths;
+  Schema schema;
+};
+
+struct ViewCatalogEntry {
+  std::string sql;
+  std::vector<std::string> column_aliases;
+  Schema schema;
+};
+
+// A Query registered by one session. Only that session's temporary catalog stores it:
+// a Query keeps its session alive, so a shared database never holds one.
+struct QueryCatalogEntry {
+  Query query;
+};
+
+using SharedCatalogPayload = std::variant<TableCatalogEntry, ParquetCatalogEntry, ViewCatalogEntry, QueryCatalogEntry>;
+
+struct StoredCatalogObject {
+  std::string catalog;
+  std::string schema;
+  std::string name;
+  SharedCatalogPayload payload;
+
+  CatalogObjectKind kind() const noexcept {
+    return std::holds_alternative<ViewCatalogEntry>(payload) ? CatalogObjectKind::View : CatalogObjectKind::Table;
+  }
+  const Schema& table_schema() const noexcept {
+    if (const auto* t = std::get_if<TableCatalogEntry>(&payload)) return t->table.schema();
+    if (const auto* p = std::get_if<ParquetCatalogEntry>(&payload)) return p->schema;
+    if (const auto* q = std::get_if<QueryCatalogEntry>(&payload)) return q->query.schema();
+    return std::get<ViewCatalogEntry>(payload).schema;
+  }
+};
+
+// Catalog of named tables and views, safe to share across ADBC connections on one
+// Database. A shared instance never stores QueryCatalogEntry (see above).
+//
+// Entries are immutable versions: readers take the current version (a pointer copy)
+// and writers publish a modified copy. Mutations return the version they replaced, so
+// callers can release it, and the objects it alone holds, after their own locks.
+class DatabaseCatalog {
+ public:
+  using Key = std::pair<std::string, std::string>;  // (folded_schema, folded_name)
+  using Entries = std::map<Key, StoredCatalogObject>;
+  using Version = std::shared_ptr<const Entries>;
+
+  explicit DatabaseCatalog(std::string default_catalog = "quixote", std::string default_schema = "main");
+
+  const std::string& default_catalog() const noexcept { return default_catalog_; }
+  const std::string& default_schema() const noexcept { return default_schema_; }
+
+  Version Current() const;
+  std::optional<StoredCatalogObject> Find(const Version& version, std::string_view schema, std::string_view name) const;
+  std::vector<CatalogEntry> List(const Version& version) const;
+
+  Version Replace(std::string schema, std::string name, SharedCatalogPayload payload, bool replace);
+  // Returns null when nothing matched; throws Invalid when the object has another kind.
+  Version Remove(std::string_view schema, std::string_view name, std::optional<CatalogObjectKind> expected_kind = {});
+  // Publishes an empty version without allocating.
+  Version TakeAll() noexcept;
+
+  // Atomic ingest modes for ADBC bulk ingestion.
+  enum class IngestMode : uint8_t { Create, Append, Replace, CreateAppend };
+  enum class IngestStatus : uint8_t { Ok, NotFound, AlreadyExists, SchemaMismatch, Cancelled };
+  IngestStatus IngestTable(std::string schema, std::string name, Table data, IngestMode mode,
+                           const std::function<bool()>& cancelled = {});
+
+  // Convenience forms for callers that hold no other lock.
+  void Put(std::string schema, std::string name, SharedCatalogPayload payload, bool replace = true);
+  bool Drop(std::string_view schema, std::string_view name, std::optional<CatalogObjectKind> expected_kind = {});
+  std::optional<StoredCatalogObject> Lookup(std::string_view schema, std::string_view name) const;
+  std::vector<CatalogEntry> List() const;
+  void Clear();
+
+ private:
+  friend class SessionCatalog;
+  Key MakeKey(std::string_view schema, std::string_view name) const;
+  // Pure builders: a new version derived from `base`; nothing is published.
+  Version With(const Version& base, std::string schema, std::string name, const SharedCatalogPayload& payload) const;
+  Version Without(const Version& base, std::string_view name, std::optional<CatalogObjectKind> expected_kind) const;
+  std::string default_catalog_;
+  std::string default_schema_;
+  mutable std::mutex mutex_;
+  Version entries_;
+};
+
+// One consistent view of a session's temporary and main schemas, taken once per
+// statement so every table reference in it reads the same versions.
+struct CatalogSnapshot {
+  std::shared_ptr<const DatabaseCatalog> temp_catalog, main_catalog;
+  DatabaseCatalog::Version temp, main;
+  std::optional<StoredCatalogObject> FindTemp(std::string_view name) const;
+  std::optional<StoredCatalogObject> FindMain(std::string_view schema, std::string_view name) const;
+  std::vector<CatalogEntry> List() const;
+};
+
+// Per-session catalog container stored on SessionState: the session's temporary
+// objects (including registered Query objects) and the main database, which may be
+// shared with other sessions.
+class SessionCatalog {
+ public:
+  // A null shared database gives the session its own, cleared on Close().
+  explicit SessionCatalog(std::shared_ptr<DatabaseCatalog> shared_database = {});
+  std::shared_ptr<DatabaseCatalog> database;
+  std::shared_ptr<DatabaseCatalog> temp;
+
+  // Every mutation below holds the admission lock, fails once the session is closed,
+  // builds all new versions before publishing any (so a failure changes nothing), and
+  // destroys replaced, removed or rejected objects only after that lock is released
+  // (their release can run foreign code that re-enters the session).
+
+  // Creates one object in the temporary or main schema (DDL). Returns false when the
+  // name exists and `existing` is Skip; throws when it exists and `existing` is Fail,
+  // or throws Cancelled when `cancelled()` is true under the catalog lock.
+  enum class Existing : uint8_t { Replace, Fail, Skip };
+  bool PutObject(bool temporary, std::string name, SharedCatalogPayload payload, Existing existing,
+                 const std::function<bool()>& cancelled = {});
+  // Registers a name so that it reads `payload`: a temporary registration also removes
+  // the name from a session-owned main schema; a main one removes the temporary object.
+  void Register(bool temporary, std::string name, SharedCatalogPayload payload);
+  // Drops the object a statement would read: schema "" checks temp first, then main.
+  // A visible object of another kind fails without removing anything.
+  bool DropVisible(std::string_view schema, std::string_view name, CatalogObjectKind kind,
+                   const std::function<bool()>& cancelled = {});
+  // Removes the visible object: the temporary one if present, otherwise the main one.
+  bool Unregister(std::string_view name);
+  CatalogSnapshot Snapshot() const;
+  void CheckOpen() const;
+  void Close() noexcept;
+
+  ParquetSqlHooks GetParquetHooks();
+  void SetParquetHooks(ParquetSqlHooks hooks);
+
+ private:
+  bool owns_database_;
+  mutable std::mutex admission_;
+  bool closed_ = false;
+  std::mutex hooks_mutex_;
+  ParquetSqlHooks parquet_hooks_;
+};
+
+// Internal access for Parquet hooks, ADBC shared catalogs, and SQL planner.
+struct CatalogAccess {
+  static std::shared_ptr<SessionCatalog> Get(const Session& session);
+  static Session MakeSession(std::shared_ptr<Runtime> runtime, uint64_t query_memory_limit,
+                             std::shared_ptr<DatabaseCatalog> shared_database);
+  // Same, for owners that hold a Session by pointer (Session cannot be moved).
+  static std::unique_ptr<Session> NewSession(std::shared_ptr<Runtime> runtime, uint64_t query_memory_limit,
+                                             std::shared_ptr<DatabaseCatalog> shared_database);
+  static std::shared_ptr<SessionState> NewSessionState(const std::shared_ptr<Runtime>& runtime,
+                                                       uint64_t query_memory_limit,
+                                                       std::shared_ptr<DatabaseCatalog> shared_database);
+  static void SetParquetHooks(Session& session, ParquetSqlHooks hooks);
+  static void RegisterParquetEntry(Session& session, std::string name, std::vector<std::string> paths,
+                                   Schema schema, bool temporary = false);
+  static std::vector<std::string> ExpandParquetPath(const std::string& path);
+};
+
+}  // namespace quixote::detail
+
+namespace quixote::sql {
+// Resolves the live schema of a catalog object against one snapshot (re-binding views
+// so metadata agrees with query output after base table replacement).
+Schema ResolveCatalogObjectSchema(const Session& session, const detail::CatalogSnapshot& snapshot,
+                                  const detail::StoredCatalogObject& obj, bool is_temp);
+}  // namespace quixote::sql

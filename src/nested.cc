@@ -64,9 +64,9 @@ bool BoundEncodedWinner(WorkingBound& bytes, const BoundExpr& expr, std::span<co
     }
   } else if (!expr.type.is_nested() && !expr.type.has_byte_offsets()) {
     bytes.Add(rows, 1 + sizeof(Int128));
-  } else if (expr.op == Op::Literal) {
+  } else if (expr.op == Op::Literal || expr.op == Op::TypedNull) {
     bytes.Add(rows);
-    bytes.Add(rows, expr.text.size());
+    if (expr.op == Op::Literal) bytes.Add(rows, expr.text.size());
   } else if (expr.op == Op::StructField || expr.op == Op::ListElement || expr.op == Op::MapKeys ||
              expr.op == Op::MapValues || expr.op == Op::MapGet || expr.op == Op::NullIf) {
     return BoundEncodedWinner(bytes, *expr.left, columns, begin, rows);
@@ -74,6 +74,12 @@ bool BoundEncodedWinner(WorkingBound& bytes, const BoundExpr& expr, std::span<co
     const bool conditional = expr.op == Op::IfElse;
     return BoundEncodedWinner(bytes, *(conditional ? expr.right : expr.left), columns, begin, rows) &&
            BoundEncodedWinner(bytes, *(conditional ? expr.otherwise : expr.right), columns, begin, rows);
+  } else if (expr.op == Op::SimpleCase) {
+    if (!BoundEncodedWinner(bytes, *expr.otherwise, columns, begin, rows)) return false;
+    for (size_t k = 1; k < expr.fields.size(); k += 2) {
+      if (!BoundEncodedWinner(bytes, *expr.fields[k], columns, begin, rows)) return false;
+    }
+    return true;
   } else {
     // Some computed strings can expand beyond their inputs.
     return false;
@@ -263,6 +269,59 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
     for (const auto& v : nested.fields) if (v.errors) {
       for (size_t i = 0; i < errors.size(); ++i) errors[i] |= v.errors[i];
       result.errors = errors.data();
+    }
+    return result;
+  }
+  if (expr.op == Op::SimpleCase) {
+    const auto op_vec = operand(*expr.left);
+    const auto else_vec = operand(*expr.otherwise);
+    std::pmr::vector<Vector> vecs(resource);
+    vecs.reserve(expr.fields.size());
+    for (const auto& field : expr.fields) vecs.push_back(operand(*field));
+    auto& out = scratch.slots[slot];
+    out.validity.assign((count + 7) / 8, 0);
+    out.errors.assign((count + 7) / 8, 0);
+    result.validity = out.validity.data();
+    nested.rows.resize(count);
+    result.nested_rows = nested.rows.data();
+    const auto& op_type = expr.left->type;
+    const size_t arms = vecs.size() / 2;
+    for (size_t j = 0; j < (selection ? selection->size() : count); ++j) {
+      const auto row = selection ? (*selection)[j] : j;
+      auto error = [&](const Vector& v) { return v.errors && bits::GetBit(v.errors, row); };
+      const bool op_err = error(op_vec);
+      const bool op_null = !op_err && !IsValid(op_vec, row);
+      bool failed = false;
+      const Vector* winner = nullptr;
+      for (size_t k = 0; k < arms; ++k) {
+        const auto& w = vecs[2 * k];
+        const bool w_err = error(w);
+        const bool w_null = !w_err && !IsValid(w, row);
+        if (op_null || w_null) continue;
+        if (op_err || w_err) { failed = true; break; }
+        const auto& wt = expr.fields[2 * k]->type;
+        bool eq = false;
+        if (op_type.is_nested()) eq = CellsEqual(op_type, CellAt(op_type, op_vec, row), CellAt(wt, w, row));
+        else if (op_type.has_byte_offsets()) eq = *ReadString(op_vec, row) == *ReadString(w, row);
+        else if (op_type.is_floating())
+          eq = FloatCompare(FloatValue(ReadLane(op_vec, row), op_type), FloatValue(ReadLane(w, row), wt)) == 0;
+        else if (op_type.id() == TypeId::Decimal128)
+          eq = CompareDecimal(ReadLane(op_vec, row), op_type.scale(), ReadLane(w, row), wt.scale()) == 0;
+        else eq = ReadLane(op_vec, row) == ReadLane(w, row);
+        if (eq) { winner = &vecs[2 * k + 1]; break; }
+      }
+      if (!failed && !winner) winner = &else_vec;
+      CellValue value;
+      if (!failed) {
+        failed = error(*winner);
+        if (!failed) value = CellAt(expr.type, *winner, row);
+      }
+      if (failed) {
+        bits::SetBitTo(out.errors.data(), row, true);
+        result.errors = out.errors.data();
+      }
+      bits::SetBitTo(out.validity.data(), row, failed || value.valid);
+      if (!failed && value.valid) nested.rows[row] = value.nested;
     }
     return result;
   }

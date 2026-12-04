@@ -90,6 +90,7 @@ uint64_t ScratchSlots(const BoundExpr& expr, uint64_t cap) {
   if (expr.left) count.Add(ScratchSlots(*expr.left, cap - count.bytes()));
   if (expr.right) count.Add(ScratchSlots(*expr.right, cap - count.bytes()));
   if (expr.otherwise) count.Add(ScratchSlots(*expr.otherwise, cap - count.bytes()));
+  for (const auto& field : expr.fields) count.Add(ScratchSlots(*field, cap - count.bytes()));
   return count.bytes();
 }
 
@@ -343,10 +344,10 @@ bool CanCountPrefixes(const BoundPlan& distinct, const BoundPlan& count) {
 #if defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
   return false;
 #else
-  if (!distinct.aggregate || !distinct.values.empty() || distinct.row_limit ||
+  if (!distinct.aggregate || !distinct.values.empty() || distinct.row_limit || distinct.single_row ||
       !count.aggregate || !count.predicates.empty() || count.keys.empty() ||
       count.keys.size() >= distinct.keys.size() || count.values.size() != 1 ||
-      count.values[0]->op != Op::CountRows || count.row_limit) return false;
+      count.values[0]->op != Op::CountRows || count.row_limit || count.single_row) return false;
   for (size_t i = 0; i < count.keys.size(); ++i)
     if (count.keys[i]->op != Op::Column || count.keys[i]->column != i) return false;
   return true;
@@ -1969,12 +1970,92 @@ static Invocation Timed(ProfileSlot* slot, Invocation invoke) {
     return invoke(state, index);
   };
 }
+static Invocation MakeSingleRowPipeline(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
+                                        std::shared_ptr<OutputState> output, bool collect) {
+  struct State {
+    std::optional<Batch> row;
+    uint64_t seen = 0;
+    bool finished = false;
+  };
+  return [input = std::move(input), plan = std::move(plan), output = std::move(output), collect,
+          state = std::make_shared<State>()](QueryState& query, size_t index) -> InvokeResult {
+    if (index) return InvokeResult::Waiting;
+    {
+      std::lock_guard out_lock(output->mutex);
+      if (output->failed || output->stopped || state->finished) {
+        state->row.reset();
+        return InvokeResult::Finished;
+      }
+      if (!collect && output->batch) return output->BlockProducer();
+    }
+    if (!input->channel) throw EngineError(ErrorCode::Internal, "single row stage requires an upstream channel");
+    for (;;) {
+      std::optional<Batch> batch;
+      bool upstream_eof = false;
+      bool wake_producer = false;
+      {
+        std::lock_guard in_lock(input->channel->mutex);
+        batch = input->channel->TakeBatch(&wake_producer);
+        upstream_eof = !batch && input->channel->finished;
+      }
+      if (wake_producer) query.Wake();
+      if (batch) {
+        const auto rows = batch->num_rows();
+        if (output->op) output->op->Input(rows);
+        if (!rows) continue;
+        if (state->seen + rows > 1) {
+          state->row.reset();
+          throw EngineError(ErrorCode::Invalid, "scalar subquery returned more than one row");
+        }
+        state->seen = 1;
+        const auto budget = query.budget();
+        BudgetResource resource(budget);
+        const auto cols = Columns(*batch);
+        const uint32_t zero = 0;
+        std::pmr::vector<Column> owned(&resource);
+        owned.reserve(plan->schema.fields.size());
+        for (size_t i = 0; i < plan->schema.fields.size(); ++i)
+          owned.push_back(GatherColumn(budget, plan->schema.fields[i], cols[i], std::span<const uint32_t>(&zero, 1), false));
+        state->row = output->internal_sink ? MakeSinkBatch(budget, plan->schema, 1, owned)
+                                           : MakeBatch(budget, plan->schema, 1, owned);
+        return InvokeResult::Ready;
+      }
+      if (!upstream_eof) return InvokeResult::Waiting;
+      Batch result = [&] {
+        if (state->row) return std::move(*state->row);
+        const auto budget = query.budget();
+        BudgetResource resource(budget);
+        std::pmr::vector<Column> cols(&resource);
+        cols.reserve(plan->schema.fields.size());
+        for (const auto& field : plan->schema.fields)
+          cols.push_back(PackCells(budget, field.type, 1, [](size_t) { return CellValue{}; }));
+        return output->internal_sink ? MakeSinkBatch(budget, plan->schema, 1, cols)
+                                     : MakeBatch(budget, plan->schema, 1, cols);
+      }();
+      state->row.reset();
+      state->finished = true;
+      output->CountOutput(1);
+      {
+        std::lock_guard out_lock(output->mutex);
+        if (!output->failed && !output->stopped) {
+          if (collect) output->table = Table::FromBatches(plan->schema, {std::move(result)});
+          else output->batch = std::move(result);
+          output->finished = true;
+          output->Notify();
+        }
+      }
+      return InvokeResult::Finished;
+    }
+  };
+}
+
 static PreparedPipeline PrepareStage(std::shared_ptr<Input> input, std::shared_ptr<const BoundPlan> plan,
     std::shared_ptr<OutputState> output, bool collect, std::size_t contexts, uint64_t limit,
     bool restrict_memory, std::shared_ptr<JoinFilters> filters = {}, std::optional<SumFilter> sum_filter = {},
     std::shared_ptr<const BoundPlan> prefix = {}) {
   auto* op = output->op;
   if (plan->distinct == BoundPlan::Distinct::Mark) return {MarkDistinct(input, plan, output), limit};
+  if (plan->single_row) return {Timed(op, MakeSingleRowPipeline(std::move(input), std::move(plan), std::move(output), collect)), limit};
   if (plan->window) return {MakeWindowPipeline(input, plan, output), limit};
   if (!plan->order.empty())
     return {MakeSortPipeline(std::move(input), std::move(plan), std::move(output), collect), limit};
@@ -2166,7 +2247,7 @@ std::shared_ptr<JoinFilters> BindRuntimeFilters(const JoinPlan& join) {
     auto column = join.left_keys[k];
     for (;;) {
       const auto& plan = *probe->plan;
-      if (plan.upstream || plan.aggregate || plan.row_limit || !plan.order.empty()) break;
+      if (plan.upstream || plan.aggregate || plan.row_limit || plan.single_row || !plan.order.empty()) break;
       const auto safe = [](const auto& e) { return IsNonThrowingScanExpr(*e); };
       if (!std::ranges::all_of(plan.predicates, safe) || !std::ranges::all_of(plan.values, safe)) break;
       const auto& e = *plan.values[column];
@@ -2192,7 +2273,7 @@ std::shared_ptr<JoinFilters> BindRuntimeFilters(const JoinPlan& join) {
 
 bool IsIdentityProjection(const BoundPlan& plan, const Schema& schema) {
   if (plan.upstream || plan.aggregate || !plan.predicates.empty() || !plan.order.empty() ||
-      plan.row_limit || plan.schema != schema) return false;
+      plan.row_limit || plan.single_row || plan.schema != schema) return false;
   for (size_t i = 0; i < plan.values.size(); ++i)
     if (plan.values[i]->op != Op::Column || plan.values[i]->column != i) return false;
   return true;
@@ -2277,7 +2358,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
   std::vector<bool> stage_order;
   for (const auto& stage : plans) {
     stage_order.push_back(ordered);
-    if (stage->row_limit || stage->window || !stage->order.empty()) ordered = true;
+    if (stage->row_limit || stage->single_row || stage->window || !stage->order.empty()) ordered = true;
     else if (stage->aggregate) ordered = false;
   }
   const auto begin = stages.size();
@@ -2302,7 +2383,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     std::shared_ptr<const BoundPlan> projection;
     const auto& first_plan = *plans.back();
     if (plans.size() > 1 && plans[plans.size() - 2]->row_limit && !first_plan.aggregate &&
-        !first_plan.window && first_plan.order.empty() && !first_plan.row_limit) {
+        !first_plan.window && !first_plan.single_row && first_plan.order.empty() && !first_plan.row_limit) {
       const auto& page = *plans[plans.size() - 2];
       const auto rows = *page.row_limit;
       if (!rows) quota = 0;
@@ -2390,7 +2471,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     // Keep all inputs to residual evaluation. A filter-only semi join can
     // forward its probe batch directly, so keep its full schema as well.
     if (!forward && !join->filter && join->type != JoinType::LeftSemi &&
-        join->type != JoinType::LeftAnti && plans.back()->order.empty()) {
+        join->type != JoinType::LeftAnti && plans.back()->order.empty() && !plans.back()->single_row) {
       auto consumer = std::make_shared<BoundPlan>(*plans.back());
       auto columns = PruneJoinInput(*consumer, join->schema.fields.size());
       if (!columns.empty()) {
@@ -2438,7 +2519,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     if (!last) destination->ordered_output = stage_order[std::distance(it, plans.rend()) - 1];
     if (input->channel) {
       input->channel->consumer = stages.size();
-      if (!stage->window && stage->order.empty() && stage->distinct != BoundPlan::Distinct::Mark &&
+      if (!stage->window && !stage->single_row && stage->order.empty() && stage->distinct != BoundPlan::Distinct::Mark &&
           contexts > 1 && limit / contexts >= (64U << 20)) {
         input->channel->max_buffered = std::min<size_t>(contexts, 32);
         input->channel->max_buffered_rows = std::min<size_t>(contexts, 8) * 32768;

@@ -1,0 +1,2 @@
+_AdbcDriverInit
+_QuixoteAdbcDriverInit

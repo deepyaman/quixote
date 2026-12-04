@@ -1,0 +1,271 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <variant>
+#include <vector>
+
+#include "quixote/error.h"
+#include "quixote/query.h"
+
+namespace quixote::sql {
+
+struct Position {
+  size_t line = 1;
+  size_t column = 1;
+};
+
+[[noreturn]] void Fail(Position pos, std::string message, ErrorCode code = ErrorCode::Invalid);
+
+struct ExprAst;
+struct QueryAst;
+struct WindowAst;
+
+enum class ExprKind : uint8_t {
+  Column,
+  Star,
+  Number,
+  String,
+  Boolean,
+  Null,
+  Date,
+  Timestamp,
+  Interval,
+  Decimal,
+  Param,
+  Unary,
+  Binary,
+  IsNull,
+  IsBool,
+  Between,
+  Like,
+  InList,
+  InSubquery,
+  Exists,
+  ScalarSubquery,
+  Case,
+  Cast,
+  Call,
+  Subscript,
+};
+
+struct ExprAst {
+  ExprKind kind = ExprKind::Null;
+  Position pos{};
+  std::string text;           // identifier / op / literal / function / type name / interval unit
+  std::string qualifier;      // table qualifier for Column / Star
+  std::string extra;          // ESCAPE char for LIKE, or param name
+  std::string_view spelling;  // original source slice for default output labels
+  bool flag = false;          // negated (IsNull/Between/Like/In/Exists), distinct (Call), non-integer (Number), bool val
+  bool flag2 = false;         // symmetric (Between), ilike (Like), expected_bool (IsBool), fixed-point decimal (Number)
+  int64_t param_index = 0;    // 1-based parameter index for Param
+  std::vector<ExprAst> args;
+  std::shared_ptr<ExprAst> filter;  // aggregate FILTER (WHERE ...)
+  std::shared_ptr<WindowAst> window;
+  std::shared_ptr<QueryAst> subquery;
+  // Internal physical column binding set during star expansion or decorrelation.
+  std::string physical;
+  // Subtree height tracked during parsing to bound recursive traversals and destruction.
+  uint32_t ast_depth = 1;
+};
+
+struct OrderAst {
+  ExprAst expr;
+  bool descending = false;
+  bool nulls_first = false;  // Default NULLS LAST for both ASC and DESC (DuckDB/Quixote).
+};
+
+struct WindowAst {
+  std::vector<ExprAst> partition_by;
+  std::vector<OrderAst> order_by;
+};
+
+struct SelectItemAst {
+  ExprAst expr;
+  std::string alias;
+};
+
+enum class TableRefKind : uint8_t { Table, Subquery, Values, TableFunc, Join };
+
+struct TableRefAst {
+  TableRefKind kind = TableRefKind::Table;
+  Position pos{};
+  std::string catalog;
+  std::string schema;
+  std::string name;
+  std::string alias;
+  std::vector<std::string> column_aliases;
+  std::shared_ptr<QueryAst> subquery;
+  std::vector<std::vector<ExprAst>> values_rows;
+  std::vector<ExprAst> func_args;
+  // For Join:
+  std::shared_ptr<TableRefAst> left;
+  std::shared_ptr<TableRefAst> right;
+  JoinType join_type = JoinType::Inner;
+  bool comma_join = false;
+  std::optional<ExprAst> on;
+  std::vector<std::string> using_cols;
+  uint32_t ast_depth = 1;
+};
+
+struct CteAst {
+  std::string name;
+  std::vector<std::string> column_aliases;
+  std::shared_ptr<QueryAst> query;
+  Position pos{};
+};
+
+enum class SetOpKind : uint8_t { Union, UnionAll, Intersect, IntersectAll, Except, ExceptAll };
+
+struct SelectAst {
+  Position pos{};
+  bool distinct = false;
+  std::vector<SelectItemAst> items;
+  std::shared_ptr<TableRefAst> from;  // nullptr for SELECT without FROM
+  std::optional<ExprAst> where;
+  std::vector<ExprAst> group_by;
+  std::optional<ExprAst> having;
+};
+
+struct SetOpAst {
+  SetOpKind kind = SetOpKind::UnionAll;
+  std::shared_ptr<QueryAst> left;
+  std::shared_ptr<QueryAst> right;
+  Position pos{};
+};
+
+struct ValuesAst {
+  Position pos{};
+  std::vector<std::vector<ExprAst>> rows;
+};
+
+struct QueryAst {
+  Position pos{};
+  std::vector<CteAst> ctes;
+  std::variant<SelectAst, SetOpAst, ValuesAst> body;
+  std::vector<OrderAst> order_by;
+  std::optional<uint64_t> limit;
+  uint64_t offset = 0;
+  uint32_t ast_depth = 1;
+};
+
+struct ExplainAst {
+  Position pos{};
+  bool analyze = false;
+  std::shared_ptr<QueryAst> query;
+};
+
+struct CreateViewAst {
+  Position pos{};
+  bool or_replace = false;
+  bool temporary = false;
+  bool if_not_exists = false;
+  std::string catalog, schema, name;
+  std::vector<std::string> columns;
+  std::string query_sql;
+  std::shared_ptr<QueryAst> query;
+};
+
+struct DropViewAst {
+  Position pos{};
+  bool if_exists = false;
+  std::string catalog, schema, name;
+};
+
+struct CreateTableAsAst {
+  Position pos{};
+  bool or_replace = false;
+  bool temporary = false;
+  bool if_not_exists = false;
+  std::string catalog, schema, name;
+  std::shared_ptr<QueryAst> query;
+};
+
+struct DropTableAst {
+  Position pos{};
+  bool if_exists = false;
+  std::string catalog, schema, name;
+};
+
+struct CopyAst {
+  Position pos{};
+  std::shared_ptr<QueryAst> query;
+  std::string path;
+  std::string format = "parquet";
+  std::string compression = "zstd";
+  bool overwrite = true;
+};
+
+struct ShowTablesAst {
+  Position pos{};
+};
+
+struct DescribeAst {
+  Position pos{};
+  std::string catalog, schema, name;
+  std::shared_ptr<QueryAst> query;
+};
+
+using StatementBody = std::variant<
+    QueryAst,
+    ExplainAst,
+    CreateViewAst,
+    DropViewAst,
+    CreateTableAsAst,
+    DropTableAst,
+    CopyAst,
+    ShowTablesAst,
+    DescribeAst>;
+
+struct StatementAst {
+  StatementBody body;
+  size_t param_count = 0;
+  bool numbered_params = false;
+  std::string source_text;
+};
+
+StatementAst ParseStatement(std::string_view sql);
+std::vector<StatementAst> ParseScript(std::string_view script);
+
+// Prepared parameter binding (used by ADBC prepared statements).
+struct BoundParam {
+  Type type = Type::Int32;
+  bool is_null = true;
+  int64_t int_val = 0;
+  uint64_t uint_val = 0;
+  double float_val = 0.0;
+  float float32_val = 0.0f;
+  bool bool_val = false;
+  std::string text_val;
+  std::string decimal_str;
+};
+
+Query PlanStatement(const Session& session, const StatementAst& stmt,
+                    const std::map<std::string, Query>& tables,
+                    const std::vector<BoundParam>& params = {});
+
+SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
+                                    const std::map<std::string, Query>& tables,
+                                    ExecutionOptions options,
+                                    const std::vector<BoundParam>& params = {},
+                                    const std::function<bool()>& cancelled = {});
+
+// EXPLAIN ANALYZE in two parts, for callers that run the profiled query as their
+// own stream: the query an EXPLAIN statement describes, and the one-row "plan"
+// table reporting it with the profile of its run.
+Query PlanExplained(const Session& session, const StatementAst& stmt,
+                    const std::map<std::string, Query>& tables,
+                    const std::vector<BoundParam>& params = {});
+Table ExplainAnalyzeResult(const Query& planned, const std::optional<QueryProfile>& profile);
+
+// Inspect expected parameter types from a parsed statement where inferable.
+// Unknown/unconstrained placeholders return std::nullopt (mapped to Arrow NullType in ADBC).
+std::vector<std::optional<Type>> InferParameterTypes(const Session& session, const StatementAst& stmt,
+                                                     const std::map<std::string, Query>& tables = {});
+
+}  // namespace quixote::sql

@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 #include "runtime.h"
 #include "profile.h"
+#include "query.h"
 #include "spill.h"
+#include "sql/catalog.h"
+#include "shared_subplan.h"
 
 #include <condition_variable>
 #include <list>
@@ -16,11 +19,14 @@
 namespace quixote::detail {
 
 struct SessionState {
-  SessionState(const std::shared_ptr<MemoryLedger>& ledger, uint64_t limit)
-      : limit(limit), metadata(ledger, sizeof(SessionState)) {}
+  SessionState(const std::shared_ptr<MemoryLedger>& ledger, uint64_t limit,
+               std::shared_ptr<DatabaseCatalog> shared_db = {})
+      : limit(limit), metadata(ledger, sizeof(SessionState)),
+        catalog(std::make_shared<SessionCatalog>(std::move(shared_db))) {}
   uint64_t limit;
   bool closed = false;
   MetadataCharge metadata;
+  std::shared_ptr<SessionCatalog> catalog;
 };
 
 struct RuntimeState : MemoryObserver {
@@ -931,7 +937,92 @@ Session::Session(std::shared_ptr<Runtime> runtime, uint64_t query_memory_limit)
   if (runtime_->state_->closed) throw EngineError(ErrorCode::Invalid, "runtime is closed");
   state_ = std::move(state);
 }
+Session::Session(std::shared_ptr<Runtime> runtime, std::shared_ptr<detail::SessionState> state)
+    : runtime_(std::move(runtime)), state_(std::move(state)) {}
 Session::~Session() { Close(); }
 void Session::Cancel() noexcept { runtime_->state_->CancelSession(state_, false); }
-void Session::Close() { runtime_->state_->CloseSession(state_); }
+void Session::Close() {
+  if (runtime_) runtime_->state_->CheckExternal();
+  // Release session-bound queries first: they hold this SessionState alive.
+  if (state_ && state_->catalog) state_->catalog->Close();
+  runtime_->state_->CloseSession(state_);
+}
+
+void Session::RegisterTable(std::string name, Table table) {
+  state_->catalog->Register(false, std::move(name), detail::TableCatalogEntry{std::move(table)});
+}
+
+void Session::RegisterQuery(std::string name, Query query) {
+  if (name.empty()) throw EngineError(ErrorCode::Invalid, "table name must be nonempty");
+  if (!detail::QueryAccess::BelongsTo(*this, query))
+    throw EngineError(ErrorCode::Invalid, "registered query must belong to the same session");
+  state_->catalog->Register(true, std::move(name), detail::QueryCatalogEntry{std::move(query)});
+}
+
+bool Session::Unregister(std::string_view name) { return state_->catalog->Unregister(name); }
+
+std::vector<CatalogEntry> Session::ListTables() const {
+  const auto snapshot = state_->catalog->Snapshot();
+  std::vector<CatalogEntry> out;
+  auto append = [&](const detail::DatabaseCatalog::Version& version, bool is_temp) {
+    for (const auto& [_, obj] : *version) {
+      Schema schema = obj.table_schema();
+      if (obj.kind() == CatalogObjectKind::View) {
+        try {
+          schema = sql::ResolveCatalogObjectSchema(*this, snapshot, obj, is_temp);
+        } catch (const EngineError&) {
+          // Keep the stored creation-time schema if a view's dependency was dropped or became cyclic.
+        }
+      }
+      out.push_back({obj.catalog, obj.schema, obj.name, obj.kind(), std::move(schema)});
+    }
+  };
+  out.reserve(snapshot.main->size() + snapshot.temp->size());
+  append(snapshot.main, false);
+  append(snapshot.temp, true);
+  return out;
+}
+
+Schema Session::GetTableSchema(std::string_view name) const {
+  const auto snapshot = state_->catalog->Snapshot();
+  if (auto temp = snapshot.FindTemp(name))
+    return sql::ResolveCatalogObjectSchema(*this, snapshot, *temp, true);
+  if (auto main = snapshot.FindMain("", name))
+    return sql::ResolveCatalogObjectSchema(*this, snapshot, *main, false);
+  throw EngineError(ErrorCode::Invalid, "unknown table or view: " + std::string(name));
+}
+
+namespace detail {
+std::shared_ptr<SessionCatalog> CatalogAccess::Get(const Session& session) {
+  return session.state_->catalog;
+}
+Session CatalogAccess::MakeSession(std::shared_ptr<Runtime> runtime, uint64_t query_memory_limit,
+                                   std::shared_ptr<DatabaseCatalog> shared_database) {
+  auto state = NewSessionState(runtime, query_memory_limit, std::move(shared_database));
+  return Session(std::move(runtime), std::move(state));
+}
+std::unique_ptr<Session> CatalogAccess::NewSession(std::shared_ptr<Runtime> runtime, uint64_t query_memory_limit,
+                                                   std::shared_ptr<DatabaseCatalog> shared_database) {
+  auto state = NewSessionState(runtime, query_memory_limit, std::move(shared_database));
+  return std::unique_ptr<Session>(new Session(std::move(runtime), std::move(state)));
+}
+std::shared_ptr<SessionState> CatalogAccess::NewSessionState(const std::shared_ptr<Runtime>& runtime,
+                                                            uint64_t query_memory_limit,
+                                                            std::shared_ptr<DatabaseCatalog> shared_database) {
+  if (!runtime || query_memory_limit == 0)
+    throw EngineError(ErrorCode::Invalid, "session needs a runtime and positive query budget");
+  auto state = std::make_shared<SessionState>(runtime->state_->ledger, query_memory_limit, std::move(shared_database));
+  std::lock_guard lock(runtime->state_->mutex);
+  if (runtime->state_->closed) throw EngineError(ErrorCode::Invalid, "runtime is closed");
+  return state;
+}
+void CatalogAccess::SetParquetHooks(Session& session, ParquetSqlHooks hooks) {
+  session.state_->catalog->SetParquetHooks(std::move(hooks));
+}
+void CatalogAccess::RegisterParquetEntry(Session& session, std::string name, std::vector<std::string> paths,
+                                         Schema schema, bool temporary) {
+  session.state_->catalog->Register(temporary, std::move(name),
+                                    ParquetCatalogEntry{std::move(paths), std::move(schema)});
+}
+}  // namespace detail
 }  // namespace quixote

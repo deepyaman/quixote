@@ -3,7 +3,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
 
 #include "quixote/export.h"
 #include "quixote/memory.h"
@@ -12,10 +16,15 @@ namespace quixote {
 class Table;
 class Query;
 class BatchSource;
+struct Schema;
+struct ExecutionOptions;
+struct CatalogEntry;
+struct SqlExecutionResult;
 namespace detail {
 struct RuntimeState;
 struct SessionState;
 struct RuntimeAccess;
+struct CatalogAccess;
 }
 struct RuntimeOptions {
   std::size_t cpu_threads = 1;
@@ -36,6 +45,7 @@ class QUIXOTE_EXPORT Runtime {
  private:
   friend class Session;
   friend struct detail::RuntimeAccess;
+  friend struct detail::CatalogAccess;
   explicit Runtime(std::shared_ptr<detail::RuntimeState> state);
   std::shared_ptr<detail::RuntimeState> state_;
 };
@@ -51,8 +61,19 @@ class QUIXOTE_EXPORT Session {
   void Close();
   Query FromTable(Table table) const;
   Query FromSource(std::shared_ptr<BatchSource> source) const;
+  void RegisterTable(std::string name, Table table);
+  void RegisterQuery(std::string name, Query query);
+  bool Unregister(std::string_view name);
+  std::vector<CatalogEntry> ListTables() const;
+  Schema GetTableSchema(std::string_view name) const;
+  Query Sql(std::string_view statement, const std::map<std::string, Query>& tables = {}) const;
+  SqlExecutionResult Execute(std::string_view script, const std::map<std::string, Query>& tables = {});
+  SqlExecutionResult Execute(std::string_view script, const std::map<std::string, Query>& tables,
+                             ExecutionOptions options);
  private:
   friend struct detail::RuntimeAccess;
+  friend struct detail::CatalogAccess;
+  Session(std::shared_ptr<Runtime> runtime, std::shared_ptr<detail::SessionState> state);
   std::shared_ptr<Runtime> runtime_;
   std::shared_ptr<detail::SessionState> state_;
 };

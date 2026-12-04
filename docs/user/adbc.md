@@ -1,0 +1,72 @@
+# ADBC
+
+Quixote ships an [ADBC](https://arrow.apache.org/adbc/) 1.1 driver, so tools that
+speak Arrow Database Connectivity can run [SQL](sql.md) on Quixote and receive Arrow
+results. The driver is a standalone library inside the Python package; it does not
+load Python, Arrow C++ or Parquet libraries.
+
+## Python
+
+Install `adbc-driver-manager` (and PyArrow for Arrow-returning methods), then run
+`examples/adbc_query.py`:
+
+```python
+--8<-- "examples/adbc_query.py"
+```
+
+`quixote.adbc.connect()` opens a DB-API connection to a new in-memory database.
+`quixote.adbc.driver_path()` returns the driver library for other driver managers;
+its entry point is `AdbcDriverInit`.
+
+Pass settings with `connect(db_kwargs={...})`: `quixote.cpu_threads`,
+`quixote.io_threads`, `quixote.memory_limit` and `quixote.query_memory_limit`
+(byte counts and thread counts as strings).
+
+## Other ADBC tools
+
+Tools such as [databow](https://github.com/columnar-tech/databow) find drivers by
+name through a driver manifest. Write one for this installation, then refer to
+the driver as `quixote` or with a `quixote://` URI:
+
+```sh
+python -m quixote.adbc install
+databow --driver quixote --query "SELECT count(*) FROM read_parquet('data.parquet')"
+databow --uri quixote://
+```
+
+`install` writes `quixote.toml` to your user ADBC driver directory
+(`~/.config/adbc/drivers` on Linux, `~/Library/Application Support/ADBC/Drivers`
+on macOS); pass `--dir` to choose another directory listed in `ADBC_DRIVER_PATH`.
+The manifest points at this Python environment, so run it again after moving or
+recreating the environment. `python -m quixote.adbc path` prints the driver
+library, which any tool can also load directly.
+
+Each connection starts with an empty in-memory database. Query files with
+`read_parquet(...)`, or create tables with `CREATE TABLE ... AS`. A statement
+that returns no rows reports a `Count` column with its affected row count.
+
+## Behavior
+
+- Connections to one database share its tables and views. Temporary objects
+  belong to one connection.
+- Quixote runs in autocommit mode only; each statement takes effect when it
+  finishes.
+- Bulk ingest (`adbc_ingest`) supports the `create`, `append`, `replace` and
+  `create_append` modes. Data bound as a stream is held in memory and counts
+  against `quixote.query_memory_limit`.
+- Parameters use `?` or `$1` and are positional: bind exactly one value per
+  placeholder (`None` is a typed null). A query that returns rows accepts one
+  row of parameters; statements without results accept many, and zero rows run
+  nothing. Scripts of several statements and view definitions cannot use
+  parameters.
+- Running a statement again, or cancelling or closing it, ends the stream from
+  its previous run. Batches you already received stay valid. Cancelling a
+  statement stops only its own query, except during DDL such as
+  `CREATE TABLE AS`, which cancels the connection's running queries.
+- Partitioned results, Substrait plans and statistics are not supported.
+
+## C and C++
+
+Link `Quixote::adbc` and pass `QuixoteAdbcDriverInit` to a driver manager, or
+load `libquixote_adbc` from the SDK's library directory. Include
+`<quixote/adbc.h>`; it includes the standard `<arrow-adbc/adbc.h>`.

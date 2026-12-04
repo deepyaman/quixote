@@ -1,0 +1,68 @@
+# SQL
+
+`session.sql(statement)` turns one SQL query into the same lazy `Query` the
+Python API builds. Nothing is read until you call `collect()` or `stream()`.
+
+## Register tables and run a query
+
+Run `examples/sql.py` to register an Arrow table, create a view and group it.
+
+```python
+--8<-- "examples/sql.py"
+```
+
+`session.register(name, source)` accepts a `Query`, a `Result`, a `Batch`, an
+Arrow table or stream (anything with `__arrow_c_stream__` or `__arrow_c_array__`),
+or a Parquet file, directory or list of files. Arrow streams are read once when
+you register them, so the name can be queried many times. Registering a name
+again replaces it. `session.unregister(name)` removes it and `session.tables()`
+lists the names.
+
+To use a source for one statement only, pass `tables={"name": source}` to
+`sql()` or `execute()`.
+
+Names match without regard to ASCII case and keep the spelling you gave them.
+
+## Scripts, views and tables
+
+`session.execute(script)` runs one or more statements separated by semicolons
+and returns the last statement's `Result`, or `None` when it returns no rows.
+The whole script is parsed first, so a syntax error runs none of it. After that,
+each statement takes effect when it finishes; a later failure does not undo it.
+`execute()` responds to Ctrl+C only after the running statement finishes; use
+`sql(...).collect()` for long queries you may need to interrupt.
+
+- `CREATE [OR REPLACE] [TEMP] VIEW name AS query` and `DROP VIEW [IF EXISTS] name`
+- `CREATE [OR REPLACE] [TEMP] TABLE name AS query` and `DROP TABLE [IF EXISTS] name`
+- `COPY (query) TO 'file.parquet' (FORMAT PARQUET)`
+- `SHOW TABLES`, `DESCRIBE name`, `EXPLAIN query` and `EXPLAIN ANALYZE query`
+
+A view stores its SQL and reads the current tables each time you query it.
+A view that uses a `Query` registered from Python must be a `TEMP` view.
+`sql()` accepts only read-only statements; use `execute()` for the others.
+
+## Dialect
+
+Quixote follows PostgreSQL syntax with DuckDB's analytical conventions. It runs
+DuckDB's TPC-H queries Q01–Q22 unchanged. Where the two differ, Quixote uses:
+
+- `ORDER BY` puts nulls last for both `ASC` and `DESC` unless you write
+  `NULLS FIRST`.
+- `/` returns a floating-point result.
+- `SUM` of signed integers returns `int64`, not a decimal.
+- `concat(...)` skips nulls; `a || b` returns null when either side is null.
+
+These forms are not supported yet: `WITH RECURSIVE`, `NATURAL JOIN`, outer joins
+without an equality condition, custom window frames, window functions over
+aggregates such as `rank() OVER (ORDER BY sum(x))`, `first()` (use `any_value()`),
+non-literal `LIKE` patterns, subqueries inside `OR`, `NOT` or `CASE`, and a
+correlated `IN` over an aggregate that uses `HAVING` or a non-equality correlation.
+They raise `NotImplementedError` or `ValueError`.
+
+## C++
+
+Include `<quixote/sql.h>` and call `session.Sql(statement)` or
+`session.Execute(script)`. Use `RegisterTable` and `RegisterQuery` to add
+names. With `Quixote::parquet`, call `EnableParquetSql(session)` to allow
+`read_parquet(...)` and `COPY`, and `RegisterParquet(session, name, path)`
+to register files.

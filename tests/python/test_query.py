@@ -157,8 +157,9 @@ def test_decimal_budget_failure_and_retained_result():
         nulls = session.from_arrow(pa.record_batch({"x": pa.array([None, None], type=pa.decimal128(15, 2))}))
         summary = pa.table(nulls.select(qe.col("x").sum().alias("sum"), qe.col("x").count().alias("count")).collect())
         assert summary.to_pydict() == {"sum": [None], "count": [0]}
-        with pytest.raises(NotImplementedError):
-            source.group_by("x").agg(qe.count_rows())
+        grouped = pa.table(source.group_by("x").agg(qe.count_rows().alias("n")).collect())
+        assert grouped.to_pydict() == {"x": [Decimal("1.00")], "n": [4096]}
+        assert grouped.schema.field("x").type == pa.decimal128(15, 2)
     assert pa.table(retained).to_pydict() == {"y": [Decimal("4.00")] * 4096}
 
 

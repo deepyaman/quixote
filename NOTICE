@@ -23,6 +23,9 @@ transport and generated Apache Parquet format types. The Thrift license and
 notice are in third_party/licenses/thrift-{LICENSE,NOTICE}.txt.
 The component includes Zstandard, copyright Meta Platforms, Inc. and affiliates,
 under the BSD license in third_party/licenses/zstd-LICENSE.txt.
+The ADBC driver is built against the Apache Arrow ADBC C API header in
+third_party/adbc, under the Apache License, Version 2.0. Its license and notice
+are installed as licenses/adbc-LICENSE.txt and licenses/adbc-NOTICE.txt.
 The Python extension includes nanobind by Wenzel Jakob. Its license is in
 third_party/licenses/nanobind.txt. Binary distributions include the applicable
 licenses and notices in their licenses directory.

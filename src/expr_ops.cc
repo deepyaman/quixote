@@ -300,7 +300,7 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
     const auto row = selection ? (*selection)[j] : j;
     bool valid = Valid(left, row);
     bool failed = Failed(left, row);
-    if (expr.right && expr.op != Op::IfElse && expr.op != Op::Coalesce && expr.op != Op::NullIf) {
+    if (expr.right && expr.op != Op::IfElse && expr.op != Op::Coalesce && expr.op != Op::NullIf && expr.op != Op::Between) {
       valid = valid && Valid(right, row);
       failed = valid && (failed || Failed(right, row));
     }
@@ -323,6 +323,55 @@ Vector EvaluateExprOp(const BoundExpr& expr, const Vector& left, const Vector& r
         else if (decimal) failed = !ConvertNumeric(ReadLane(left, row), expr.left->type, expr.type, out.decimals[row]);
         else out.values[row] = static_cast<int64_t>(ReadLane(left, row));
       }
+    } else if (expr.op == Op::Between) {
+      const auto p_type = expr.left->type;
+      const auto lo_type = expr.right->type;
+      const auto hi_type = expr.otherwise->type;
+      // Match (probe >= lo) AND (probe <= hi) under the engine's strict-comparison
+      // and eager-boolean error contract: a non-error NULL masks the peer's error in
+      // that comparison, while any surviving comparison error fails the conjunction/disjunction.
+      const bool p_err = Failed(left, row), lo_err = Failed(right, row), hi_err = Failed(other, row);
+      const bool p_null = !p_err && !Valid(left, row);
+      const bool lo_null = !lo_err && !Valid(right, row);
+      const bool hi_null = !hi_err && !Valid(other, row);
+      auto cmp = [&](const Vector& a, Type at, const Vector& b, Type bt) -> int {
+        if (at.has_byte_offsets()) {
+          const int c = ReadString(a, row)->compare(*ReadString(b, row));
+          return (c > 0) - (c < 0);
+        }
+        if (at.is_floating()) return FloatCompare(FloatValue(ReadLane(a, row), at), FloatValue(ReadLane(b, row), bt));
+        if (at.id() == TypeId::Decimal128) return CompareDecimal(ReadLane(a, row), at.scale(), ReadLane(b, row), bt.scale());
+        const auto av = ReadLane(a, row), bv = ReadLane(b, row);
+        return (av > bv) - (av < bv);
+      };
+      struct Tri { bool valid, value, err; };
+      auto eval_cmp = [&](const Vector& bound, Type bt, bool b_null, bool b_err, bool ge_mode) -> Tri {
+        if (p_null || b_null) return {false, false, false};
+        if (p_err || b_err) return {false, false, true};
+        const int c = cmp(left, p_type, bound, bt);
+        return {true, ge_mode ? (c >= 0) : (c <= 0), false};
+      };
+      auto range = [&](const Vector& lo, Type lt, bool l_null, bool l_err,
+                       const Vector& hi, Type ht, bool h_null, bool h_err) -> Tri {
+        const Tri ge = eval_cmp(lo, lt, l_null, l_err, true);
+        const Tri le = eval_cmp(hi, ht, h_null, h_err, false);
+        if (ge.err || le.err) return {false, false, true};
+        const bool v = (ge.valid && le.valid) || (ge.valid && !ge.value) || (le.valid && !le.value);
+        return {v, ge.value && le.value, false};
+      };
+      Tri r = range(right, lo_type, lo_null, lo_err, other, hi_type, hi_null, hi_err);
+      if (expr.value) {
+        const Tri r2 = range(other, hi_type, hi_null, hi_err, right, lo_type, lo_null, lo_err);
+        if (r.err || r2.err) {
+          r = {false, false, true};
+        } else {
+          const bool v = (r.valid && r2.valid) || (r.valid && r.value) || (r2.valid && r2.value);
+          r = {v, r.value || r2.value, false};
+        }
+      }
+      failed = r.err;
+      valid = r.valid;
+      out.values[row] = r.value ? 1 : 0;
     } else if (expr.op == Op::IfElse || expr.op == Op::Coalesce) {
       const bool coalesce = expr.op == Op::Coalesce;
       const bool first = coalesce ? valid : !failed && valid && ReadLane(left, row);

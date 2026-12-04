@@ -1,0 +1,7 @@
+{
+  global:
+    AdbcDriverInit;
+    QuixoteAdbcDriverInit;
+  local:
+    *;
+};

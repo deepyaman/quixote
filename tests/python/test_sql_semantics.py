@@ -1,0 +1,368 @@
+"""SQL results on small inputs where a planner shortcut would change the answer."""
+from decimal import Decimal
+import gc
+import weakref
+
+import pyarrow as pa
+import pytest
+import quixote as qe
+from runtime_factory import make_runtime
+
+
+@pytest.fixture
+def session():
+    with make_runtime(cpu_threads=2, io_threads=1) as runtime, qe.Session(runtime) as s:
+        s.register("o", pa.table({"k": [1, 2], "val": [10, 20]}))
+        s.register("i", pa.table({"k": [1], "j": [1], "v": [7], "val": [5]}))
+        s.register("dup", pa.table({"k": [1, 1], "v": [7, 7]}))
+        s.register("objs", pa.table({"k": [1, 2], "payload": [{"v": 3}, {"v": 5}]}))
+        s.register("t", pa.table({"p": [1, 2], "v": [100, 100], "payload": [{"v": 3}, {"v": 5}]}))
+        s.register("si", pa.table({"k": [1], "t": [{"v": 3}]}))
+        s.register("dec", pa.table({
+            "a": pa.array([Decimal("9007199254740993")], pa.decimal128(38, 0)),
+            "b": pa.array([Decimal("9007199254740992.0")], pa.decimal128(38, 1)),
+        }))
+        yield s
+
+
+def rows(session, sql):
+    return pa.table(session.sql(sql).collect()).to_pylist()
+
+
+CASES = [
+    # WHERE applies without FROM.
+    ("SELECT 1 AS a WHERE FALSE", []),
+    ("SELECT (SELECT 1 WHERE FALSE) AS a", [{"a": None}]),
+    # An ungrouped aggregate yields one row for every outer key, matched or not.
+    ("SELECT k FROM o WHERE EXISTS (SELECT count(*) FROM i WHERE i.k = o.k) ORDER BY k", [{"k": 1}, {"k": 2}]),
+    ("SELECT k FROM o WHERE NOT EXISTS (SELECT count(*) FROM i WHERE i.k = o.k)", []),
+    # HAVING without GROUP BY forms one group per correlated key, including absent keys.
+    ("SELECT k, (SELECT 1 FROM i WHERE i.k = o.k HAVING FALSE) AS r FROM o ORDER BY k",
+     [{"k": 1, "r": None}, {"k": 2, "r": None}]),
+    ("SELECT k, (SELECT 1 FROM i WHERE i.k = o.k HAVING count(*) = 0) AS r FROM o ORDER BY k",
+     [{"k": 1, "r": None}, {"k": 2, "r": 1}]),
+    # A cast changes the value; a later cast must not re-read the source literal.
+    ("SELECT CAST(CAST('1.25' AS DECIMAL(3,0)) AS DOUBLE) AS r", [{"r": 1.0}]),
+    # SELECT * follows FROM order even when joins are reordered.
+    ("SELECT * FROM (VALUES (1)) a(x), (VALUES (2)) b(y), (VALUES (1)) c(z) WHERE a.x = c.z",
+     [{"x": 1, "y": 2, "z": 1}]),
+    # Window specifications distinguish otherwise identical calls.
+    ("SELECT x, row_number() OVER (ORDER BY x) AS rn FROM (VALUES (1), (2)) t(x) "
+     "ORDER BY row_number() OVER (ORDER BY x DESC)", [{"x": 2, "rn": 2}, {"x": 1, "rn": 1}]),
+    # A parenthesized query keeps its own LIMIT and CTEs.
+    ("(SELECT x FROM (VALUES (1), (2)) t(x) ORDER BY x LIMIT 1) LIMIT 2", [{"x": 1}]),
+    ("(WITH a AS (SELECT 1 AS x) SELECT * FROM a)", [{"x": 1}]),
+    # Decimals that differ beyond float precision compare exactly, with every comparison form.
+    ("SELECT a = b AS eq, a IS NOT DISTINCT FROM b AS nd, a BETWEEN b AND b AS bt, a IN (b, b + 0) AS i FROM dec",
+     [{"eq": False, "nd": False, "bt": False, "i": False}]),
+    ("SELECT 1::DECIMAL(38,0) IS NOT DISTINCT FROM 1::DECIMAL(38,1) AS r", [{"r": True}]),
+    # DISTINCT applies before the scalar cardinality check.
+    ("SELECT k, (SELECT DISTINCT v FROM dup WHERE dup.k = o.k) AS r FROM o ORDER BY k",
+     [{"k": 1, "r": 7}, {"k": 2, "r": None}]),
+    # Unqualified names in a correlated subquery belong to the inner table.
+    ("SELECT k FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.j = o.k AND val < o.val) ORDER BY k", [{"k": 1}]),
+    # An aggregate in ORDER BY also makes one global group; EXISTS keeps ORDER BY aliases.
+    ("SELECT k FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.k = o.k ORDER BY count(*)) ORDER BY k", [{"k": 1}, {"k": 2}]),
+    ("SELECT k FROM o WHERE EXISTS (SELECT k AS a FROM i ORDER BY a) ORDER BY k", [{"k": 1}, {"k": 2}]),
+    # Inner joins can follow an outer join; semi joins return the left input.
+    ("SELECT * FROM (VALUES (1)) a(x) LEFT JOIN (VALUES (1)) b(y) ON a.x = b.y CROSS JOIN (VALUES (3)) c(z)",
+     [{"x": 1, "y": 1, "z": 3}]),
+    ("SELECT * FROM (VALUES (1), (2)) a(x) SEMI JOIN (VALUES (1)) b(y) ON a.x = b.y", [{"x": 1}]),
+    ("SELECT * FROM (VALUES (1), (2)) a(k) SEMI JOIN (VALUES (2)) b(k) USING (k)", [{"k": 2}]),
+    ("SELECT * FROM (VALUES (1), (2)) a(k) ANTI JOIN (VALUES (2)) b(k) USING (k)", [{"k": 1}]),
+    # alias.* keeps that input's USING key.
+    ("SELECT a.* FROM (VALUES (1, 2)) a(x, y) JOIN (VALUES (1)) b(x) USING (x)", [{"x": 1, "y": 2}]),
+    # ORDER BY names an output alias before an input column.
+    ("SELECT x AS y, count(*) AS n FROM (VALUES (1, 1), (2, 0)) t(x, y) GROUP BY x, y ORDER BY y",
+     [{"y": 1, "n": 1}, {"y": 2, "n": 1}]),
+    ("SELECT * FROM (VALUES (1)) t(x) GROUP BY x", [{"x": 1}]),
+    # A bare NULL takes its type from the other operands.
+    ("SELECT 'a' AS c UNION ALL SELECT NULL", [{"c": "a"}, {"c": None}]),
+    ("SELECT DATE '2024-01-01' AS d UNION ALL SELECT NULL", [{"d": __import__("datetime").date(2024, 1, 1)}, {"d": None}]),
+    ("SELECT NULL BETWEEN NULL AND DATE '2000-01-01' AS r", [{"r": None}]),
+    # IN matches the equivalent = / OR chain: a NULL probe masks candidate errors.
+    ("SELECT NULL::BIGINT IN (CAST(x AS BIGINT), 0) AS r FROM (VALUES ('bad')) t(x)", [{"r": None}]),
+    ("SELECT 'Ä' ILIKE 'ä' AS u, 'abc' ILIKE 'A_C' AS a, 'abc' ILIKE 'a.c' AS dot", [{"u": True, "a": True, "dot": False}]),
+    # A quoted bound compared with a decimal keeps its own scale.
+    ("SELECT 0::DECIMAL(4,0) BETWEEN -1.1 AND '-0.1' AS r", [{"r": False}]),
+    # The IN comparison type comes from the whole list.
+    ("SELECT 1::DECIMAL(38,0) IN (1::DECIMAL(38,1), 2::DOUBLE) AS a, 1::DECIMAL(38,0) IN (2::DOUBLE, 1::DECIMAL(38,1)) AS b",
+     [{"a": True, "b": True}]),
+    # A bare NULL keeps taking its type through derived tables and VALUES.
+    ("SELECT DATE '2024-01-01' AS d UNION ALL (SELECT NULL LIMIT 1)",
+     [{"d": __import__("datetime").date(2024, 1, 1)}, {"d": None}]),
+    ("SELECT DATE '2024-01-01' AS d UNION ALL VALUES (NULL)",
+     [{"d": __import__("datetime").date(2024, 1, 1)}, {"d": None}]),
+    # A quoted literal takes the other operand's type in = and IN (only BETWEEN infers a wider one).
+    ("SELECT 0::DECIMAL(4,0) = '-0.1' AS a, 0::DECIMAL(4,0) IN ('-0.1') AS b", [{"a": True, "b": True}]),
+    # t.v names the inner struct column t, not the outer table t.
+    ("SELECT p FROM t WHERE EXISTS (SELECT 1 FROM si WHERE si.k = p AND t.v < p + 10)", [{"p": 1}]),
+    # An aggregate only in ORDER BY still forms one global group per outer row.
+    ("SELECT p, (SELECT 1 FROM si WHERE si.k = p ORDER BY count(*)) AS r FROM t ORDER BY p",
+     [{"p": 1, "r": 1}, {"p": 2, "r": 1}]),
+    ("SELECT p FROM t WHERE 1 IN (SELECT 1 FROM si WHERE si.k = p ORDER BY count(*)) ORDER BY p", [{"p": 1}, {"p": 2}]),
+    ("SELECT (SELECT struct_pack(x := payload.v, n := count(*)) FROM si WHERE si.k = p) AS s FROM t ORDER BY p",
+     [{"s": {"x": 3, "n": 1}}, {"s": {"x": 5, "n": 0}}]),
+    ("WITH a(x) AS (VALUES (NULL)) SELECT DATE '2024-01-01' AS d UNION ALL SELECT x FROM a",
+     [{"d": __import__("datetime").date(2024, 1, 1)}, {"d": None}]),
+    # Quoted literals round to the comparison scale, and BETWEEN infers any typed common type.
+    ("SELECT 0::DECIMAL(4,0) = '0.9' AS a, 1::DECIMAL(4,0) = '0.9' AS b, 0::DECIMAL(4,0) = '-0.1' AS c",
+     [{"a": False, "b": True, "c": True}]),
+    ("SELECT 0::DECIMAL(38,0) BETWEEN -1::DECIMAL(38,1) AND '-0.1' AS a, '-0.1' BETWEEN 0::DECIMAL(4,0) AND 1::DOUBLE AS b",
+     [{"a": False, "b": False}]),
+    # EXISTS ignores its select list (windows and scalar subqueries included) and ORDER BY aliases.
+    ("SELECT k FROM o WHERE EXISTS (SELECT row_number() OVER () FROM i WHERE i.k = o.k) ORDER BY k", [{"k": 1}]),
+    ("SELECT k FROM o WHERE EXISTS (SELECT (SELECT 1) FROM i WHERE i.k = o.k) ORDER BY k", [{"k": 1}]),
+    ("SELECT k FROM o WHERE EXISTS (SELECT count(*) AS n FROM i WHERE i.k = o.k ORDER BY n + 1) ORDER BY k",
+     [{"k": 1}, {"k": 2}]),
+    # Outer struct fields bind inside a correlated aggregate.
+    ("SELECT k, (SELECT count(*) + payload.v FROM i WHERE i.k = objs.k) AS r FROM objs ORDER BY k",
+     [{"k": 1, "r": 4}, {"k": 2, "r": 5}]),
+]
+
+
+@pytest.mark.parametrize(("sql", "expected"), CASES)
+def test_result(session, sql, expected):
+    table = pa.table(session.sql(sql).collect())
+    if expected:
+        assert table.column_names == list(expected[0])
+    assert table.to_pylist() == expected
+
+
+def test_in_matches_equality_or_chain(session):
+    # Both candidates are NULL, so each comparison is NULL and masks the probe's error.
+    session.register("n", pa.table({"x": ["bad"], "a": pa.array([None], pa.int32()), "b": pa.array([None], pa.int32())}))
+    in_form = rows(session, "SELECT CAST(x AS INT) IN (a, b) AS r FROM n")
+    or_form = rows(session, "SELECT CAST(x AS INT) = a OR CAST(x AS INT) = b AS r FROM n")
+    assert in_form == or_form == [{"r": None}]
+    literal = rows(session, "SELECT CAST(x AS INT) IN (NULL, NULL) AS r, CAST(x AS INT) NOT IN (NULL) AS s FROM n")
+    assert literal == [{"r": None, "s": None}]
+
+
+def test_scalar_subquery_sees_only_rows_that_pass_other_conjuncts(session):
+    # Key 2 has two inner rows, but j.k = 1 removes it before the cardinality check.
+    session.register("inner_rows", pa.table({"k": [1, 2, 2], "v": [1, 6, 7]}))
+    sql = ("SELECT o.k FROM o LEFT JOIN (VALUES (1)) j(k) ON o.k = j.k "
+           "WHERE j.k = 1 AND (SELECT v FROM inner_rows WHERE inner_rows.k = o.k) = 1")
+    assert rows(session, sql) == [{"k": 1}]
+
+
+def test_output_names_keep_explicit_names(session):
+    assert [f.name for f in session.sql("SELECT 1 AS x, 2 AS x, 3 AS x_1").schema.fields] == ["x", "x_2", "x_1"]
+    # Suffixes are unique without regard to case, as name lookup is.
+    assert [f.name for f in session.sql("SELECT 1 AS x, 2 AS x, 3 AS X_1").schema.fields] == ["x", "x_2", "X_1"]
+
+
+@pytest.mark.parametrize(("sql", "error"), [
+    ("SELECT 1 WHERE missing_identifier > 0", ValueError),
+    ("SELECT x LIKE x AS r FROM (VALUES ('a')) t(x)", NotImplementedError),
+    ("SELECT first(v) FROM (VALUES (1)) t(v)", NotImplementedError),
+    ("SELECT " + "NOT " * 129 + "TRUE", ValueError),
+    ("SELECT " + " OR ".join(["TRUE"] * 1002), ValueError),
+    ("SELECT k FROM o WHERE EXISTS (SELECT count(*) FROM i WHERE i.k = o.k AND missing_column)", ValueError),
+    ("SELECT k, (SELECT val FROM i WHERE i.k = o.k HAVING TRUE) AS r FROM o", ValueError),
+    ("SELECT c.k FROM (VALUES (1)) a(k) LEFT JOIN (VALUES (1)) b(k) ON a.k = b.k CROSS JOIN (VALUES (2)) c(k) "
+     "WHERE k = 2", ValueError),
+    ("SELECT k FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.k = o.k ORDER BY sum(missing))", ValueError),
+    ("SELECT k FROM o WHERE EXISTS (SELECT val, count(*) FROM i WHERE i.k = o.k)", ValueError),
+    ("SELECT o.k, (SELECT val FROM i a CROSS JOIN i b WHERE a.k = o.k HAVING TRUE) AS r FROM o", ValueError),
+    ("SELECT p FROM t WHERE EXISTS (SELECT count(*) FROM si WHERE si.k = p ORDER BY missing)", ValueError),
+    ("SELECT p FROM t WHERE EXISTS (SELECT missing FROM si WHERE si.k = p)", ValueError),
+    ("SELECT k FROM o WHERE 1 IN (SELECT count(*) FROM i WHERE i.k = o.k ORDER BY missing)", ValueError),
+    ("SELECT k FROM o WHERE EXISTS (SELECT i.k FROM i WHERE i.k = o.k ORDER BY 2)", ValueError),
+    ("SELECT k FROM o WHERE k NOT IN (SELECT count(*) FROM i WHERE i.k = o.k HAVING FALSE)", NotImplementedError),
+], ids=["unknown-column", "nonliteral-like", "first", "not-depth", "or-chain", "exists-binds",
+        "having-ungrouped-inner", "ambiguous-after-pushdown", "exists-order-binds", "exists-ungrouped",
+        "inner-ambiguity-not-outer", "exists-aggregate-order", "exists-select-list", "in-aggregate-order",
+        "exists-ordinal", "not-in-aggregate-having"])
+def test_rejected(session, sql, error):
+    with pytest.raises(error):
+        session.sql(sql)
+
+
+def test_ddl_rejects_unknown_catalog_and_schema_without_changes(session):
+    session.execute("CREATE TABLE ddl_t AS SELECT 1 AS x")
+    for statement in ["DROP TABLE absent.main.ddl_t", "DROP TABLE absent_schema.ddl_t", "CREATE TABLE absent.main.u AS SELECT 1"]:
+        with pytest.raises(ValueError, match="unknown"):
+            session.execute(statement)
+    assert rows(session, "SELECT * FROM ddl_t") == [{"x": 1}]
+    session.execute("DROP TABLE quixote.main.ddl_t")
+    assert "ddl_t" not in session.tables()
+
+
+def test_view_ignores_caller_ctes(session):
+    session.register("base", pa.table({"x": [1]}))
+    session.execute("CREATE VIEW v AS SELECT * FROM base")
+    assert rows(session, "WITH base AS (SELECT 2 AS x) SELECT * FROM v") == [{"x": 1}]
+
+
+def test_drop_reads_the_visible_object(session):
+    session.execute("CREATE VIEW v AS SELECT 1 AS x; CREATE TEMP TABLE v AS SELECT 2 AS x")
+    with pytest.raises(ValueError, match="not a view"):
+        session.execute("DROP VIEW v")
+    assert rows(session, "SELECT x FROM main.v") == [{"x": 1}]
+    assert rows(session, "SELECT x FROM v") == [{"x": 2}]
+
+
+def test_temporary_ddl_replaces_registered_query(session):
+    session.register("r", session.from_arrow(pa.record_batch({"x": [11]})))
+    with pytest.raises(ValueError, match="already exists"):
+        session.execute("CREATE TEMP TABLE r AS SELECT 22 AS x")
+    session.execute("CREATE OR REPLACE TEMP TABLE r AS SELECT 33 AS x")
+    assert rows(session, "SELECT x FROM temp.r") == [{"x": 33}]
+    session.execute("DROP TABLE r")
+    assert "r" not in session.tables()
+
+
+def test_register_replaces_visible_name_across_kinds(session):
+    session.register("r", session.from_arrow(pa.record_batch({"x": [1]})))
+    session.register("r", pa.table({"x": [2]}))
+    assert [n for n in session.tables() if n == "r"] == ["r"]
+    assert rows(session, "SELECT x FROM r") == [{"x": 2}]
+    session.register("r", session.from_arrow(pa.record_batch({"x": [3]})))
+    assert [n for n in session.tables() if n == "r"] == ["r"]
+    assert rows(session, "SELECT x FROM r") == [{"x": 3}]
+    session.register("q", session.from_arrow(pa.record_batch({"x": [3]})))
+    assert rows(session, "SELECT x FROM temp.q") == [{"x": 3}]
+    session.execute("DROP TABLE q")
+    assert "q" not in session.tables()
+
+
+def test_close_rejects_registration_and_releases_entries():
+    class Producer:
+        def __init__(self, table):
+            self.table = table
+
+        def __arrow_c_array__(self, requested_schema=None):
+            return self.table.to_batches()[0].__arrow_c_array__(requested_schema)
+
+    producer = Producer(pa.table({"x": [1]}))
+    alive = weakref.ref(producer)
+    with make_runtime() as runtime:
+        s = qe.Session(runtime)
+        bound = s.from_arrow(pa.record_batch({"x": [1]}))
+        s.register("p", producer)
+        del producer
+        s.close()
+        gc.collect()
+        assert alive() is None
+        with pytest.raises(ValueError, match="closed"):
+            s.register("new", bound)
+        assert s.tables() == []
+
+
+def test_release_that_closes_the_session_during_register():
+    with make_runtime() as runtime:
+        s = qe.Session(runtime)
+
+        class ClosesOnRelease:
+            def __arrow_c_array__(self, requested_schema=None):
+                return pa.record_batch({"x": [1]}).__arrow_c_array__(requested_schema)
+
+            def __del__(self):
+                s.close()
+
+        s.register("p", s.from_arrow(ClosesOnRelease()))
+        gc.collect()
+        # Replacing "p" releases the old producer outside the catalog lock; it closes the session.
+        s.register("p", pa.table({"x": [2]}))
+        gc.collect()
+        assert s.tables() == []
+        with pytest.raises(ValueError, match="closed"):
+            s.register("q", pa.table({"x": [3]}))
+
+
+def test_review_sql_semantics_regressions():
+    with make_runtime() as runtime:
+        s = qe.Session(runtime)
+        # H1: checked interval overflow
+        with pytest.raises(ValueError, match="overflow"):
+            s.sql("SELECT TIMESTAMP '2000-01-01 00:00:00' + INTERVAL '9223372036854775807' SECOND")
+
+        # H2: explicit CAST after window SUM(Float32) and YEAR()
+        wsum = pa.table(
+            s.sql(
+                "SELECT CAST(SUM(x) OVER () AS REAL) AS s "
+                "FROM (VALUES (CAST(16777216 AS REAL)), (CAST(1 AS REAL))) t(x)"
+            ).collect()
+        )
+        assert wsum.schema.field("s").type == pa.float32()
+        assert wsum["s"].to_pylist() == [16777216.0, 16777216.0]
+
+        yr = pa.table(s.sql("SELECT CAST(YEAR(DATE '2024-05-01') AS INT) AS y").collect())
+        assert yr.schema.field("y").type == pa.int32()
+        assert yr["y"].to_pylist() == [2024]
+
+        # H3: Unicode ILIKE consistency with and without ESCAPE
+        il = pa.table(s.sql("SELECT '\u212a' ILIKE 'k' AS a, '\u212a' ILIKE 'k' ESCAPE '!' AS b").collect())
+        assert il.to_pydict() == {"a": [True], "b": [True]}
+
+        # M1: global COUNT(DISTINCT)
+        cd = pa.table(s.sql("SELECT COUNT(DISTINCT x) AS n FROM (VALUES (1), (1), (2)) t(x)").collect())
+        assert cd.to_pydict() == {"n": [2]}
+
+        # M2: BETWEEN masks operand error when probe is NULL
+        btw = pa.table(
+            s.sql("SELECT CAST(NULL AS BIGINT) BETWEEN CAST(s AS BIGINT) AND 1 AS b FROM (VALUES ('bad')) t(s)").collect()
+        )
+        assert btw.to_pydict() == {"b": [None]}
+
+        # M3: ROUND rejects out-of-range digits
+        with pytest.raises(ValueError, match="out of range"):
+            s.sql("SELECT ROUND(1.25e0, 4294967296)")
+
+        # M4 & M5: single-arg COALESCE and 25-arg CONCAT_WS
+        c1 = pa.table(s.sql("SELECT COALESCE(42) AS c").collect())
+        assert c1.to_pydict() == {"c": [42]}
+        args = ", ".join(f"'a{i}'" for i in range(25))
+        ws = pa.table(s.sql(f"SELECT CONCAT_WS(',', {args}) AS s").collect())
+        assert ws["s"].to_pylist() == [",".join(f"a{i}" for i in range(25))]
+
+        # M6 & M7: struct-field fallback in join WHERE and __ord alias collision
+        s.execute("CREATE TABLE sa AS SELECT 1 AS k")
+        s.execute("CREATE TABLE sb AS SELECT struct_pack(v := 9) AS payload")
+        sj = pa.table(s.sql("SELECT sb.payload.v AS v FROM sa CROSS JOIN sb WHERE payload.v > 0").collect())
+        assert sj.to_pydict() == {"v": [9]}
+        ord_res = pa.table(s.sql("SELECT 1 AS __ord1 ORDER BY 2 + 0").collect())
+        assert ord_res.to_pydict() == {"__ord1": [1]}
+
+        # Round-2 review regressions (9b6d0eb):
+        # Order-independent IN with quoted literal probe and preceding NULL
+        in_res = pa.table(
+            s.sql(
+                "SELECT '2024-01-01' IN (NULL, DATE '2024-01-01') AS a, "
+                "'2024-01-01' IN (DATE '2024-01-01', NULL) AS b, "
+                "'2024-01-02' IN (NULL, DATE '2024-01-01') AS c, "
+                "'1.50' IN (NULL, DECIMAL '1.5') AS d"
+            ).collect()
+        )
+        assert in_res.to_pydict() == {"a": [True], "b": [True], "c": [None], "d": [True]}
+
+        # 3-argument LAG / LEAD over INT column with constant and NULL defaults
+        nav_res = pa.table(
+            s.sql(
+                "SELECT LAG(x, 1, 0) OVER (ORDER BY x) AS l0, "
+                "LEAD(x, 1, -1) OVER (ORDER BY x) AS r1, "
+                "LAG(x, 1, NULL) OVER (ORDER BY x) AS ln "
+                "FROM (VALUES (CAST(10 AS INT)), (CAST(20 AS INT))) t(x) ORDER BY x"
+            ).collect()
+        )
+        assert nav_res.schema.field("l0").type == pa.int32()
+        assert nav_res.to_pydict() == {"l0": [0, 10], "r1": [20, -1], "ln": [None, 10]}
+
+        # Deeply nested IS DISTINCT FROM and simple CASE plan/run linearly
+        d_expr = "TRUE"
+        for _ in range(24):
+            d_expr = f"({d_expr} IS DISTINCT FROM FALSE)"
+        c_expr = "1"
+        for _ in range(24):
+            c_expr = f"CASE {c_expr} WHEN 0 THEN 2 WHEN 1 THEN 1 ELSE 3 END"
+        lin = pa.table(s.sql(f"SELECT {d_expr} AS d, {c_expr} AS c").collect())
+        assert lin.to_pydict() == {"d": [True], "c": [1]}
+
+        # Composed parenthesized OR chains exceed effective AST depth cleanly
+        deep = "TRUE"
+        for _ in range(5):
+            deep = "(" + deep + (" OR TRUE" * 300) + ")"
+        with pytest.raises(ValueError, match="depth limit"):
+            s.sql(f"SELECT {deep}")
