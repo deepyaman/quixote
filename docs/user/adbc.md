@@ -53,10 +53,15 @@ that returns no rows reports a `Count` column with its affected row count.
   finishes.
 - Bulk ingest (`adbc_ingest`) supports the `create`, `append`, `replace` and
   `create_append` modes.
-- Parameters use `?` or `$1`. A query that returns rows accepts one row of
-  parameters; statements without results accept many.
+- Parameters use `?` or `$1` and are positional: bind exactly one value per
+  placeholder (`None` is a typed null). A query that returns rows accepts one
+  row of parameters; statements without results accept many, and zero rows run
+  nothing. Scripts of several statements and view definitions cannot use
+  parameters.
 - Running a statement again, or cancelling or closing it, ends the stream from
-  its previous run. Batches you already received stay valid.
+  its previous run. Batches you already received stay valid. Cancelling a
+  statement stops only its own query, except during DDL such as
+  `CREATE TABLE AS`, which cancels the connection's running queries.
 - Partitioned results, Substrait plans and statistics are not supported.
 
 ## C and C++

@@ -98,3 +98,72 @@ def test_module_cli_prints_paths(capsys, tmp_path):
     assert capsys.readouterr().out.strip() == str(qadbc.driver_path())
     assert qadbc._main(["install", "--dir", str(tmp_path)]) == 0
     assert (tmp_path / "quixote.toml").is_file()
+
+
+def test_parameters_are_positional_and_exact(conn):
+    with conn.cursor() as cur:
+        # Python None binds as an Arrow null column and takes the placeholder's type.
+        cur.execute("SELECT CAST(? AS BIGINT) AS a, CAST(? AS BIGINT) AS b", (None, 5))
+        assert cur.fetchall() == [(None, 5)]
+        # The driver's own parameter schema has anonymous fields; binding a batch with it works.
+        schema = cur.adbc_prepare("SELECT CAST(? AS BIGINT) AS a, CAST(? AS BIGINT) AS b")
+        assert [f.name for f in schema] == ["", ""]
+        cur.execute("SELECT CAST(? AS BIGINT) AS a, CAST(? AS BIGINT) AS b",
+                    pa.record_batch([pa.array([1]), pa.array([2])], schema=schema))
+        assert cur.fetchall() == [(1, 2)]
+        with pytest.raises(adbc_dbapi.ProgrammingError):
+            cur.execute("SELECT ? AS v", (45, 70))
+        # Rows from executemany do not leak into the next query on the cursor.
+        cur.executemany("CREATE OR REPLACE TABLE many AS SELECT CAST(? AS BIGINT) AS v", [(1,), (2,)])
+        cur.execute("SELECT v FROM many")
+        assert cur.fetchall() == [(2,)]
+        with pytest.raises(adbc_dbapi.ProgrammingError, match="view definition cannot use parameters"):
+            cur.execute("CREATE VIEW pv AS SELECT ? AS id", (73,))
+        with pytest.raises(adbc_dbapi.NotSupportedError):
+            cur.execute("CREATE TABLE b AS SELECT ? AS x; SELECT x, ? FROM b", (10, 20))
+
+
+def test_streams_ingest_across_connections():
+    import adbc_driver_manager
+
+    with adbc_driver_manager.AdbcDatabase(driver=str(qadbc.driver_path()), entrypoint="AdbcDriverInit") as db:
+        with adbc_driver_manager.AdbcConnection(db) as a, adbc_driver_manager.AdbcConnection(db) as b:
+            with adbc_driver_manager.AdbcStatement(a) as source:
+                source.set_sql_query("SELECT 5 AS v")
+                handle, _ = source.execute_query()
+                with adbc_driver_manager.AdbcStatement(b) as sink:
+                    sink.set_options(**{"adbc.ingest.target_table": "copied"})
+                    sink.bind_stream(handle)
+                    assert sink.execute_update() == 1
+            with adbc_driver_manager.AdbcStatement(b) as check:
+                check.set_sql_query("SELECT v FROM copied")
+                handle, _ = check.execute_query()
+                assert pa.RecordBatchReader._import_from_c(handle.address).read_all().to_pydict() == {"v": [5]}
+
+
+def test_metadata_follows_sql_visibility(conn):
+    with conn.cursor() as cur:
+        cur.execute("CREATE TABLE shadow AS SELECT 1 AS main_id")
+        cur.execute("CREATE TEMP TABLE shadow AS SELECT 2 AS tmp")
+        assert conn.adbc_get_table_schema("shadow").names == ["tmp"]
+        cur.execute("CREATE TABLE \"é\" AS SELECT 1 AS x")
+        cur.execute("CREATE TABLE \"%abc\" AS SELECT 1 AS x")
+        cur.execute("CREATE TABLE abc AS SELECT 1 AS x")
+
+    def tables(pattern):
+        objects = conn.adbc_get_objects(depth="tables", table_name_filter=pattern).read_all().to_pylist()
+        return sorted(t["table_name"] for c in objects for s in c["catalog_db_schemas"] for t in (s["db_schema_tables"] or []))
+
+    assert tables("_") == ["é"]
+    assert tables("%abc") == ["%abc", "abc"]
+    with conn.cursor() as cur:
+        assert cur.adbc_execute_schema("EXPLAIN ANALYZE SELECT 1").names == ["plan"]
+
+
+def test_append_with_nullable_data_reports_schema_mismatch(conn):
+    with conn.cursor() as cur:
+        strict = pa.schema([pa.field("v", pa.int64(), nullable=False)])
+        cur.adbc_ingest("strict", pa.table({"v": [1]}, schema=strict), mode="create")
+        with pytest.raises(adbc_dbapi.Error) as raised:
+            cur.adbc_ingest("strict", pa.table({"v": [2]}), mode="append")
+        assert raised.value.status_code.name == "ALREADY_EXISTS"

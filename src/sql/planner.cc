@@ -1669,6 +1669,8 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
   cat->CheckOpen();
 
   if (const auto* cv = std::get_if<CreateViewAst>(&stmt.body)) {
+    // A view stores its SQL text: a placeholder would read whatever its future reader binds.
+    if (stmt.param_count > 0) Fail(cv->pos, "a view definition cannot use parameters");
     const auto target = ResolveDdlTarget(*cat, cv->catalog, cv->schema, cv->temporary, cv->pos);
     const auto& target_db = target.db;
     const std::string& schema = target.schema;

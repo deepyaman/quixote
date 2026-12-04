@@ -228,16 +228,34 @@ void AppendTable(ArrowArray* table, const CatalogEntry& entry, const ObjectFilte
 
 }  // namespace
 
-bool MatchPattern(std::string_view pattern, std::string_view value) {
-  // Iterative LIKE matching with backtracking on the last %.
+namespace {
+// Splits UTF-8 text into characters so that _ matches one character, not one byte.
+std::vector<std::string_view> Characters(std::string_view text) {
+  std::vector<std::string_view> out;
+  for (size_t i = 0; i < text.size();) {
+    const auto lead = static_cast<unsigned char>(text[i]);
+    const size_t width = lead < 0x80 ? 1 : lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : lead >= 0xC0 ? 2 : 1;
+    const size_t n = std::min(width, text.size() - i);
+    out.push_back(text.substr(i, n));
+    i += n;
+  }
+  return out;
+}
+}  // namespace
+
+bool MatchPattern(std::string_view pattern_text, std::string_view value_text) {
+  // LIKE matching with backtracking on the last %. Wildcards are tested before
+  // literal equality, so a pattern % also matches a literal % in the value.
+  const auto pattern = Characters(pattern_text);
+  const auto value = Characters(value_text);
   size_t p = 0, v = 0, star = std::string_view::npos, mark = 0;
   while (v < value.size()) {
-    if (p < pattern.size() && (pattern[p] == '_' || pattern[p] == value[v])) {
-      ++p;
-      ++v;
-    } else if (p < pattern.size() && pattern[p] == '%') {
+    if (p < pattern.size() && pattern[p] == "%") {
       star = p++;
       mark = v;
+    } else if (p < pattern.size() && (pattern[p] == "_" || pattern[p] == value[v])) {
+      ++p;
+      ++v;
     } else if (star != std::string_view::npos) {
       p = star + 1;
       v = ++mark;
@@ -245,7 +263,7 @@ bool MatchPattern(std::string_view pattern, std::string_view value) {
       return false;
     }
   }
-  while (p < pattern.size() && pattern[p] == '%') ++p;
+  while (p < pattern.size() && pattern[p] == "%") ++p;
   return p == pattern.size();
 }
 

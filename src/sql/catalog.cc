@@ -146,9 +146,10 @@ DatabaseCatalog::IngestStatus DatabaseCatalog::IngestTable(std::string schema, s
   if (lhs.fields.size() != rhs.fields.size()) return IngestStatus::SchemaMismatch;
   Schema merged = lhs;
   for (size_t i = 0; i < lhs.fields.size(); ++i) {
-    if (lhs.fields[i].name != rhs.fields[i].name || lhs.fields[i].type != rhs.fields[i].type)
+    // The stored batches keep their schema, so nullable data cannot join a non-null column.
+    if (lhs.fields[i].name != rhs.fields[i].name || lhs.fields[i].type != rhs.fields[i].type ||
+        (rhs.fields[i].nullable && !lhs.fields[i].nullable))
       return IngestStatus::SchemaMismatch;
-    merged.fields[i].nullable = lhs.fields[i].nullable || rhs.fields[i].nullable;
   }
   std::vector<Batch> combined;
   combined.reserve(existing->table.batches().size() + data.batches().size());

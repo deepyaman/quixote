@@ -8,6 +8,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -30,8 +31,32 @@ struct DriverError {
 AdbcStatusCode StatusFromEngine(ErrorCode code) noexcept;
 // Writes message and status into a caller-owned AdbcError. Accepts null.
 void SetError(AdbcError* error, AdbcStatusCode code, std::string_view message) noexcept;
-// Runs fn, converting every exception into an ADBC status and error message.
-AdbcStatusCode Guard(AdbcError* error, const std::function<void()>& fn) noexcept;
+// Runs fn, converting every exception into an ADBC status and error message. A
+// template, so nothing that can throw (such as building a std::function) happens
+// outside the try block.
+template <class F>
+AdbcStatusCode Guard(AdbcError* error, F&& fn) noexcept {
+  try {
+    fn();
+    return ADBC_STATUS_OK;
+  } catch (const DriverError& e) {
+    SetError(error, e.code, e.message);
+    return e.code;
+  } catch (const EngineError& e) {
+    const auto code = StatusFromEngine(e.code());
+    SetError(error, code, e.what());
+    return code;
+  } catch (const std::bad_alloc&) {
+    SetError(error, ADBC_STATUS_INTERNAL, "out of memory");
+    return ADBC_STATUS_INTERNAL;
+  } catch (const std::exception& e) {
+    SetError(error, ADBC_STATUS_INTERNAL, e.what());
+    return ADBC_STATUS_INTERNAL;
+  } catch (...) {
+    SetError(error, ADBC_STATUS_INTERNAL, "unknown native exception");
+    return ADBC_STATUS_INTERNAL;
+  }
+}
 
 // Single-batch stream that owns an exported schema and array (metadata results).
 void ExportSingleBatch(ArrowSchema* schema, ArrowArray* array, ArrowArrayStream* out);

@@ -306,7 +306,120 @@ static void ReExecuteInvalidatesOnlyTheOldStream(struct AdbcConnection* conn) {
   first.release(&first);
   int64_t sum = 0;
   CHECK(ReadInt64Sum(&second, &sum) == 3 && sum == 6);
-  OK(driver.StatementCancel(&stmt, &ok_error));  /* idle cancel is OK */
+  /* With nothing left to cancel, cancel reports INVALID_STATE (adbc.h). */
+  struct AdbcError cancel_error = ADBC_ERROR_INIT;
+  CHECK(driver.StatementCancel(&stmt, &cancel_error) == ADBC_STATUS_INVALID_STATE);
+  cancel_error.release(&cancel_error);
+  CHECK(driver.ConnectionCancel(conn, &cancel_error) == ADBC_STATUS_INVALID_STATE);
+  cancel_error.release(&cancel_error);
+  OK(driver.StatementRelease(&stmt, &ok_error));
+}
+
+/* Cancelling one statement leaves another statement's stream running. */
+static void CancelIsOwnedByOneStatement(struct AdbcConnection* conn) {
+  struct AdbcStatement a = {0}, b = {0};
+  OK(driver.StatementNew(conn, &a, &ok_error));
+  OK(driver.StatementNew(conn, &b, &ok_error));
+  OK(driver.StatementSetSqlQuery(&a, "SELECT x FROM base", &ok_error));
+  OK(driver.StatementSetSqlQuery(&b, "SELECT x FROM base", &ok_error));
+  struct ArrowArrayStream sa, sb;
+  OK(driver.StatementExecuteQuery(&a, &sa, NULL, &ok_error));
+  OK(driver.StatementExecuteQuery(&b, &sb, NULL, &ok_error));
+  OK(driver.StatementCancel(&b, &ok_error));
+  struct ArrowArray array;
+  CHECK(sb.get_next(&sb, &array) == ECANCELED);
+  sb.release(&sb);
+  int64_t sum = 0;
+  CHECK(ReadInt64Sum(&sa, &sum) == 3 && sum == 6);
+  OK(driver.StatementRelease(&a, &ok_error));
+  OK(driver.StatementRelease(&b, &ok_error));
+}
+
+/* A producer that cancels the binding statement from inside get_next. */
+static struct AdbcStatement* cancel_target;
+static int cancel_calls;
+static int CancellingSchema(struct ArrowArrayStream* s, struct ArrowSchema* out) {
+  (void)s;
+  struct ArrowArray array;
+  const int64_t one = 1;
+  MakeInt64Batch("v", &one, 1, out, &array);
+  array.release(&array);
+  return 0;
+}
+static int CancellingNext(struct ArrowArrayStream* s, struct ArrowArray* out) {
+  (void)s;
+  if (cancel_calls++ > 0) {
+    out->release = NULL;
+    return 0;
+  }
+  struct AdbcError error = ADBC_ERROR_INIT;
+  CHECK(driver.StatementCancel(cancel_target, &error) == ADBC_STATUS_OK);
+  struct ArrowSchema schema;
+  const int64_t one = 1;
+  MakeInt64Batch("v", &one, 1, &schema, out);
+  schema.release(&schema);
+  return 0;
+}
+static const char* CancellingError(struct ArrowArrayStream* s) { (void)s; return NULL; }
+static void CancellingRelease(struct ArrowArrayStream* s) { s->release = NULL; }
+
+static void BindingAndIngestRules(struct AdbcConnection* conn) {
+  struct AdbcStatement stmt = {0};
+  struct AdbcError error = ADBC_ERROR_INIT;
+  struct ArrowSchema schema;
+  struct ArrowArray array;
+  struct ArrowArrayStream stream;
+  int64_t affected = -1, sum = 0;
+
+  /* A cancel during BindStream stops the ingest before it publishes anything. */
+  OK(driver.StatementNew(conn, &stmt, &ok_error));
+  OK(driver.StatementSetOption(&stmt, ADBC_INGEST_OPTION_TARGET_TABLE, "never", &ok_error));
+  cancel_target = &stmt;
+  struct ArrowArrayStream producer = {CancellingSchema, CancellingNext, CancellingError, CancellingRelease, NULL};
+  CHECK(driver.StatementBindStream(&stmt, &producer, &error) == ADBC_STATUS_CANCELLED);
+  error.release(&error);
+  CHECK(driver.StatementExecuteQuery(&stmt, NULL, &affected, &error) == ADBC_STATUS_INVALID_STATE);
+  error.release(&error);
+  OK(driver.StatementRelease(&stmt, &ok_error));
+
+  /* Ingest into schema temp lands where SQL reads temp. */
+  OK(driver.StatementNew(conn, &stmt, &ok_error));
+  OK(driver.StatementSetOption(&stmt, ADBC_INGEST_OPTION_TARGET_TABLE, "hidden", &ok_error));
+  OK(driver.StatementSetOption(&stmt, ADBC_INGEST_OPTION_TARGET_DB_SCHEMA, "temp", &ok_error));
+  const int64_t seven = 7;
+  MakeInt64Batch("v", &seven, 1, &schema, &array);
+  OK(driver.StatementBind(&stmt, &array, &schema, &ok_error));
+  OK(driver.StatementExecuteQuery(&stmt, NULL, &affected, &ok_error));
+  CHECK(affected == 1);
+  OK(driver.StatementRelease(&stmt, &ok_error));
+  CHECK(QueryInt64Sum(conn, "SELECT v FROM temp.hidden", &sum) == 1 && sum == 7);
+
+  /* A result set takes at most one row of bound values, and new SQL drops old bindings. */
+  OK(driver.StatementNew(conn, &stmt, &ok_error));
+  OK(driver.StatementSetSqlQuery(&stmt, "SELECT ? AS v", &ok_error));
+  const int64_t pair[2] = {45, 70};
+  MakeInt64Batch("p", pair, 2, &schema, &array);
+  OK(driver.StatementBind(&stmt, &array, &schema, &ok_error));
+  CHECK(driver.StatementExecuteQuery(&stmt, &stream, NULL, &error) == ADBC_STATUS_NOT_IMPLEMENTED);
+  error.release(&error);
+  OK(driver.StatementSetSqlQuery(&stmt, "SELECT x FROM base", &ok_error));
+  OK(driver.StatementExecuteQuery(&stmt, &stream, NULL, &ok_error));
+  CHECK(ReadInt64Sum(&stream, &sum) == 3);
+
+  /* Zero bound rows run nothing. */
+  OK(driver.StatementSetSqlQuery(&stmt, "CREATE TABLE zero_rows AS SELECT CAST(? AS BIGINT) AS v", &ok_error));
+  MakeInt64Batch("p", pair, 0, &schema, &array);
+  OK(driver.StatementBind(&stmt, &array, &schema, &ok_error));
+  OK(driver.StatementExecuteQuery(&stmt, NULL, &affected, &ok_error));
+  CHECK(affected == 0);
+  OK(driver.StatementRelease(&stmt, &ok_error));
+  CHECK(Update(conn, "SELECT * FROM zero_rows", &affected) == ADBC_STATUS_INVALID_ARGUMENT);
+
+  /* Parameterized scripts are rejected before any statement runs. */
+  OK(driver.StatementNew(conn, &stmt, &ok_error));
+  OK(driver.StatementSetSqlQuery(&stmt, "CREATE TABLE script_t AS SELECT ? AS x; SELECT x FROM script_t", &ok_error));
+  CHECK(driver.StatementPrepare(&stmt, &error) == ADBC_STATUS_NOT_IMPLEMENTED);
+  error.release(&error);
   OK(driver.StatementRelease(&stmt, &ok_error));
 }
 
@@ -367,6 +480,8 @@ int main(void) {
   BulkIngest(&conn);
   Metadata(&conn);
   ReExecuteInvalidatesOnlyTheOldStream(&conn);
+  CancelIsOwnedByOneStatement(&conn);
+  BindingAndIngestRules(&conn);
   SharedDatabaseCatalog(&db);
   ReleaseOrder(&db, &conn);
 

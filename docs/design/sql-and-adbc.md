@@ -382,8 +382,10 @@ a top-level conjunct) fail cleanly with `ErrorCode::NotImplemented`.
       delivered `ArrowArray` batches (which stay independently releasable).
     - Releasing a stale `ArrowArrayStream` never cancels a newer replacement
       execution on the same statement.
-    - `StatementCancel` cancels only this statement's active execution (returning
-      `ADBC_STATUS_OK` when cancelling or when idle, per spec).
+    - `StatementCancel` cancels only this statement's active execution and returns
+      `ADBC_STATUS_INVALID_STATE` when there is nothing to cancel (as does
+      `ConnectionCancel`), per `adbc.h`. Synchronous DDL is cancelled through the
+      connection's session.
     - `ConnectionCancel` calls `Session::Cancel()` and marks connection-level
       cancel flag checked by ingest/metadata loops.
 
