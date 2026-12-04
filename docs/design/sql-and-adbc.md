@@ -166,7 +166,7 @@ Parquet helpers in `include/quixote/parquet.h`:
 - `void RegisterParquet(Session& session, std::string name, const std::string& path);`
 - `void RegisterParquet(Session& session, std::string name, const std::vector<std::string>& paths);`
 
-### 2.3 Public Python API and GC cycle safety
+### 2.3 Public Python API and ownership
 
 - Methods on `quixote.Session`:
   - `session.register(name, source)` (accepts `Query`, `Result`, `Batch`, Arrow
@@ -175,22 +175,18 @@ Parquet helpers in `include/quixote/parquet.h`:
   - `session.tables() -> list[str]`
   - `session.sql(statement, *, tables=None) -> Query`
   - `session.execute(statement, *, tables=None, memory_limit=None, max_contexts=None, profile=False) -> Result | None`
-- **GC-visible ownership** (using the proven `ProducerEdge` + `Sources` design):
-  - Every `FromArrow` import creates one `_ArrowProducer` Python GC object
-    (`ProducerEdge { std::weak_ptr<PythonOwner> owner; }`) whose `tp_traverse`
-    visits the exact `PyObject*` held by `PythonOwner` once.
-  - `PyQuery`, `PyGroupedQuery`, `PyStream`, `PyResult`, `PyBatch`, and
-    `PyBatchIterator` inherit `Sources` (`nb::object sources` with `tp_traverse`
-    and `tp_clear`), propagating source edges through every derived query
-    (`filter`, `select`, `join`, `union_all`, `sql`, etc.) and retaining them
-    across Arrow C Data/C Stream exports via `RetainedStream` and
-    `RetainExportSources`.
-  - `PySession` stores Python-registered `Query` entries in `nb::dict tables`
-    (traversed and cleared by `PySession`'s `tp_traverse`/`tp_clear`), passing
-    them into `Session::Sql`/`Execute` without storing `PyQuery`-backed cycles
-    inside native `SessionState`.
-  - Foreign release callbacks run outside catalog locks with proper GIL
-    handling (`WithoutGil` during native drains).
+- Ownership:
+  - A registered `Query` goes into the native session-local catalog through
+    `Session::RegisterQuery`, so TEMP views and later statements resolve it.
+    Persistent views reject it with a message that names `CREATE TEMP VIEW`.
+  - `Result`, `Batch` and Arrow producers become immutable `Table` entries.
+    Arrow streams are drained once at registration because a stream admits one read.
+  - `Session::Close()` and `~Session()` clear session-local queries, which breaks
+    the native `SessionState -> Query -> SessionState` cycle. A registered Arrow
+    producer is released when its session closes.
+  - A Python producer object that itself references the owning session is not
+    visible to the Python GC through native storage; this matches the existing
+    `from_arrow` ownership and is not addressed here.
 
 ## Part 3: SQL frontend (`src/sql/`)
 
