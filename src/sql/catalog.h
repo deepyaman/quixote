@@ -84,19 +84,34 @@ class DatabaseCatalog {
 };
 
 // Per-session catalog container stored on SessionState.
-struct SessionCatalog {
-  SessionCatalog();
+class SessionCatalog {
+ public:
+  // A null shared database gives the session its own, cleared on Close().
+  explicit SessionCatalog(std::shared_ptr<DatabaseCatalog> shared_database = {});
   std::shared_ptr<DatabaseCatalog> database;
   std::shared_ptr<DatabaseCatalog> temp;
-  std::mutex queries_mutex;
-  std::map<std::string, std::pair<std::string, Query>> session_queries;  // folded -> (display_name, Query)
-  std::mutex hooks_mutex;
-  ParquetSqlHooks parquet_hooks;
 
-  // Release session-bound Query entries outside locks to prevent SessionState cycles.
-  void ClearSessionQueries() noexcept;
+  // Session-registered queries are temporary tables that hold this session alive.
+  std::optional<Query> FindSessionQuery(std::string_view name) const;
+  bool EraseSessionQuery(std::string_view name);
+  void PutSessionQuery(std::string name, Query query);
+  std::vector<std::pair<std::string, Schema>> ListSessionQueries() const;
+  // Throws Invalid once the session is closed.
+  void CheckOpen() const;
+  // Refuses new entries and releases session-owned entries outside locks. A shared
+  // database keeps its entries for other sessions.
+  void Close() noexcept;
+
   ParquetSqlHooks GetParquetHooks();
   void SetParquetHooks(ParquetSqlHooks hooks);
+
+ private:
+  bool owns_database_;
+  mutable std::mutex queries_mutex_;
+  bool closed_ = false;
+  std::map<std::string, std::pair<std::string, Query>> session_queries_;  // folded -> (display, Query)
+  std::mutex hooks_mutex_;
+  ParquetSqlHooks parquet_hooks_;
 };
 
 // Internal access for Parquet hooks, ADBC shared catalogs, and SQL planner.

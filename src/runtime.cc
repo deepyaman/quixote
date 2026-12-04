@@ -22,9 +22,7 @@ struct SessionState {
   SessionState(const std::shared_ptr<MemoryLedger>& ledger, uint64_t limit,
                std::shared_ptr<DatabaseCatalog> shared_db = {})
       : limit(limit), metadata(ledger, sizeof(SessionState)),
-        catalog(std::make_shared<SessionCatalog>()) {
-    if (shared_db) catalog->database = std::move(shared_db);
-  }
+        catalog(std::make_shared<SessionCatalog>(std::move(shared_db))) {}
   uint64_t limit;
   bool closed = false;
   MetadataCharge metadata;
@@ -944,71 +942,54 @@ Session::Session(std::shared_ptr<Runtime> runtime, std::shared_ptr<detail::Sessi
 Session::~Session() { Close(); }
 void Session::Cancel() noexcept { runtime_->state_->CancelSession(state_, false); }
 void Session::Close() {
-  if (state_ && state_->catalog) state_->catalog->ClearSessionQueries();
+  // Release session-bound queries first: they hold this SessionState alive.
+  if (state_ && state_->catalog) state_->catalog->Close();
   runtime_->state_->CloseSession(state_);
 }
 
 void Session::RegisterTable(std::string name, Table table) {
-  state_->catalog->database->Put("main", std::move(name), detail::TableCatalogEntry{std::move(table)}, true);
+  auto& catalog = *state_->catalog;
+  catalog.CheckOpen();
+  // Registering a name replaces the visible object, including a temporary one.
+  catalog.EraseSessionQuery(name);
+  (void)catalog.temp->Drop("temp", name);
+  catalog.database->Put(catalog.database->default_schema(), std::move(name),
+                        detail::TableCatalogEntry{std::move(table)}, true);
 }
 
 void Session::RegisterQuery(std::string name, Query query) {
   if (name.empty()) throw EngineError(ErrorCode::Invalid, "table name must be nonempty");
   if (!detail::QueryAccess::BelongsTo(*this, query))
     throw EngineError(ErrorCode::Invalid, "registered query must belong to the same session");
-  const auto key = detail::FoldAscii(name);
-  std::optional<Query> evicted;
-  {
-    std::lock_guard lock(state_->catalog->queries_mutex);
-    auto it = state_->catalog->session_queries.find(key);
-    if (it != state_->catalog->session_queries.end()) {
-      evicted.emplace(std::move(it->second.second));
-      it->second = {std::move(name), std::move(query)};
-    } else {
-      state_->catalog->session_queries.emplace(key, std::pair<std::string, Query>{std::move(name), std::move(query)});
-    }
-  }
+  auto& catalog = *state_->catalog;
+  (void)catalog.temp->Drop("temp", name);
+  catalog.PutSessionQuery(std::move(name), std::move(query));
 }
 
 bool Session::Unregister(std::string_view name) {
-  bool removed = false;
-  const auto key = detail::FoldAscii(name);
-  std::optional<Query> evicted;
-  {
-    std::lock_guard lock(state_->catalog->queries_mutex);
-    auto it = state_->catalog->session_queries.find(key);
-    if (it != state_->catalog->session_queries.end()) {
-      evicted.emplace(std::move(it->second.second));
-      state_->catalog->session_queries.erase(it);
-      removed = true;
-    }
-  }
-  evicted.reset();
-  removed |= state_->catalog->temp->Drop("temp", name);
-  removed |= state_->catalog->database->Drop("main", name);
+  auto& catalog = *state_->catalog;
+  bool removed = catalog.EraseSessionQuery(name);
+  removed |= catalog.temp->Drop("temp", name);
+  removed |= catalog.database->Drop(catalog.database->default_schema(), name);
   return removed;
 }
 
 std::vector<CatalogEntry> Session::ListTables() const {
-  std::vector<CatalogEntry> out = state_->catalog->database->List();
-  auto temps = state_->catalog->temp->List();
+  auto& catalog = *state_->catalog;
+  std::vector<CatalogEntry> out = catalog.database->List();
+  auto temps = catalog.temp->List();
   out.insert(out.end(), std::make_move_iterator(temps.begin()), std::make_move_iterator(temps.end()));
-  std::lock_guard lock(state_->catalog->queries_mutex);
-  for (const auto& [_, pair] : state_->catalog->session_queries) {
-    out.push_back({"quixote", "temp", pair.first, CatalogObjectKind::Table, pair.second.schema()});
+  for (auto& [name, schema] : catalog.ListSessionQueries()) {
+    out.push_back({"quixote", "temp", std::move(name), CatalogObjectKind::Table, std::move(schema)});
   }
   return out;
 }
 
 Schema Session::GetTableSchema(std::string_view name) const {
-  const auto key = detail::FoldAscii(name);
-  {
-    std::lock_guard lock(state_->catalog->queries_mutex);
-    auto it = state_->catalog->session_queries.find(key);
-    if (it != state_->catalog->session_queries.end()) return it->second.second.schema();
-  }
-  if (auto temp = state_->catalog->temp->Lookup("temp", name)) return temp->table_schema();
-  if (auto main = state_->catalog->database->Lookup("main", name)) return main->table_schema();
+  auto& catalog = *state_->catalog;
+  if (auto query = catalog.FindSessionQuery(name)) return query->schema();
+  if (auto temp = catalog.temp->Lookup("temp", name)) return temp->table_schema();
+  if (auto main = catalog.database->Lookup(catalog.database->default_schema(), name)) return main->table_schema();
   throw EngineError(ErrorCode::Invalid, "unknown table or view: " + std::string(name));
 }
 
@@ -1032,6 +1013,11 @@ void CatalogAccess::SetParquetHooks(Session& session, ParquetSqlHooks hooks) {
 }
 void CatalogAccess::RegisterParquetEntry(Session& session, std::string name, std::vector<std::string> paths,
                                          Schema schema, bool temporary) {
+  session.state_->catalog->CheckOpen();
+  if (!temporary) {
+    session.state_->catalog->EraseSessionQuery(name);
+    (void)session.state_->catalog->temp->Drop("temp", name);
+  }
   auto& target = temporary ? *session.state_->catalog->temp : *session.state_->catalog->database;
   target.Put(temporary ? "temp" : "main", std::move(name),
              ParquetCatalogEntry{std::move(paths), std::move(schema)}, true);

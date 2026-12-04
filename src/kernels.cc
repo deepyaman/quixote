@@ -105,17 +105,20 @@ Vector Evaluate(KernelScratch& scratch, const BoundExpr& expr, std::span<const C
       bool failed = HasError(left, row);
       const bool p_valid = IsValid(left, row);
       bool matched = false, has_null = false;
-      for (size_t k = 0; k < candidates.size(); ++k) {
+      // Same result as (p = c1) OR (p = c2) ...: a NULL probe masks candidate errors as it
+      // does for `=`, and a match does not hide a later candidate's error, as with OR.
+      for (size_t k = 0; k < candidates.size() && p_valid && !failed; ++k) {
         const auto& c = candidates[k];
         if (HasError(c, row)) { failed = true; break; }
-        if (!p_valid || !IsValid(c, row)) { has_null = true; continue; }
+        if (!IsValid(c, row)) { has_null = true; continue; }
+        if (matched) continue;
         bool eq = false;
         if (nested) eq = CellsEqual(lhs_type, CellAt(lhs_type, left, row), CellAt(expr.fields[k]->type, c, row));
         else if (text) eq = *ReadString(left, row) == *ReadString(c, row);
         else if (floating) eq = FloatCompare(FloatValue(ReadLane(left, row), lhs_type), FloatValue(ReadLane(c, row), expr.fields[k]->type)) == 0;
         else if (decimal) eq = CompareDecimal(ReadLane(left, row), lhs_type.scale(), ReadLane(c, row), expr.fields[k]->type.scale()) == 0;
         else eq = ReadLane(left, row) == ReadLane(c, row);
-        if (eq) { matched = true; break; }
+        matched = eq;
       }
       if (failed) {
         bits::SetBitTo(out.errors.data(), row, true);

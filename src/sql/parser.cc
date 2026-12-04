@@ -13,6 +13,9 @@ namespace quixote::sql {
 namespace {
 
 constexpr size_t kMaxParseDepth = 128;
+// Left-deep operator chains (a OR b OR ...) build ASTs as deep as the chain, which the
+// binder walks recursively. Matches DuckDB's default max_expression_depth.
+constexpr size_t kMaxChainLength = 1000;
 
 enum class TokKind : uint8_t {
   Eof,
@@ -248,6 +251,10 @@ class Parser {
     }
     ~DepthGuard() { --d; }
   };
+
+  void CountChain(size_t& links, Position p) {
+    if (++links > kMaxChainLength) Fail(p, "SQL expression chain exceeds the depth limit");
+  }
 
   void ResetParams() {
     param_count_ = 0;
@@ -516,7 +523,9 @@ class Parser {
 
   QueryAst ParseSetUnion() {
     QueryAst left = ParseSetIntersect();
+    size_t links = 0;
     while (AtKw("union") || AtKw("except")) {
+      CountChain(links, Peek().pos);
       const Position p = Peek().pos;
       const bool is_union = MatchKw("union");
       if (!is_union) ExpectKw("except");
@@ -539,7 +548,9 @@ class Parser {
 
   QueryAst ParseSetIntersect() {
     QueryAst left = ParseQueryTerm();
+    size_t links = 0;
     while (MatchKw("intersect")) {
+      CountChain(links, Peek().pos);
       const Position p = Peek().pos;
       bool all = MatchKw("all");
       if (!all) MatchKw("distinct");
@@ -559,9 +570,28 @@ class Parser {
 
   QueryAst ParseQueryTerm() {
     if (MatchSym("(")) {
+      const Position p = Peek().pos;
       QueryAst inner = ParseQuery();
       ExpectSym(")");
-      return inner;
+      if (inner.ctes.empty() && inner.order_by.empty() && !inner.limit && inner.offset == 0) return inner;
+      // Keep the inner CTEs, ORDER BY, LIMIT and OFFSET as their own query level:
+      // an enclosing clause must not replace them.
+      auto from = std::make_shared<TableRefAst>();
+      from->kind = TableRefKind::Subquery;
+      from->pos = p;
+      from->alias = "__paren";
+      from->subquery = std::make_shared<QueryAst>(std::move(inner));
+      SelectAst sel;
+      sel.pos = p;
+      SelectItemAst star;
+      star.expr.kind = ExprKind::Star;
+      star.expr.pos = p;
+      sel.items.push_back(std::move(star));
+      sel.from = std::move(from);
+      QueryAst wrapped;
+      wrapped.pos = p;
+      wrapped.body = std::move(sel);
+      return wrapped;
     }
     if (AtKw("values")) return ParseValues();
     return ParseSelect();
@@ -690,7 +720,9 @@ class Parser {
 
   std::shared_ptr<TableRefAst> ParseJoinedTable() {
     auto left = ParseTablePrimary();
+    size_t links = 0;
     for (;;) {
+      CountChain(links, Peek().pos);
       const Position p = Peek().pos;
       std::optional<JoinType> jt;
       if (MatchKw("natural")) Fail(p, "NATURAL JOIN is not supported", ErrorCode::NotImplemented);
@@ -804,7 +836,9 @@ class Parser {
 
   ExprAst ParseOr() {
     auto left = ParseAnd();
+    size_t links = 0;
     while (MatchKw("or")) {
+      CountChain(links, Peek().pos);
       const Position p = Peek().pos;
       ExprAst e;
       e.kind = ExprKind::Binary;
@@ -818,7 +852,9 @@ class Parser {
 
   ExprAst ParseAnd() {
     auto left = ParseNot();
+    size_t links = 0;
     while (MatchKw("and")) {
+      CountChain(links, Peek().pos);
       const Position p = Peek().pos;
       ExprAst e;
       e.kind = ExprKind::Binary;
@@ -839,6 +875,7 @@ class Parser {
         ex.flag = !ex.flag;
         return ex;
       }
+      DepthGuard guard(depth_, p);
       ExprAst e;
       e.kind = ExprKind::Unary;
       e.pos = p;
@@ -851,7 +888,9 @@ class Parser {
 
   ExprAst ParseComparison() {
     auto left = ParseConcat();
+    size_t links = 0;
     for (;;) {
+      CountChain(links, Peek().pos);
       const Position p = Peek().pos;
       if (MatchKw("is")) {
         const bool neg = MatchKw("not");
@@ -968,7 +1007,9 @@ class Parser {
 
   ExprAst ParseConcat() {
     auto left = ParseAdd();
+    size_t links = 0;
     while (MatchSym("||")) {
+      CountChain(links, Peek().pos);
       const Position p = Peek().pos;
       ExprAst e;
       e.kind = ExprKind::Binary;
@@ -982,7 +1023,9 @@ class Parser {
 
   ExprAst ParseAdd() {
     auto left = ParseMul();
+    size_t links = 0;
     while (AtSym("+") || AtSym("-")) {
+      CountChain(links, Peek().pos);
       const Position p = Peek().pos;
       std::string op = Advance().text;
       ExprAst e;
@@ -997,7 +1040,9 @@ class Parser {
 
   ExprAst ParseMul() {
     auto left = ParseUnary();
+    size_t links = 0;
     while (AtSym("*") || AtSym("/") || AtSym("%")) {
+      CountChain(links, Peek().pos);
       const Position p = Peek().pos;
       std::string op = Advance().text;
       ExprAst e;
@@ -1014,6 +1059,7 @@ class Parser {
     if (AtSym("+") || AtSym("-")) {
       const Position p = Peek().pos;
       std::string op = Advance().text;
+      DepthGuard guard(depth_, p);
       auto arg = ParseUnary();
       if (op == "+") return arg;
       ExprAst e;
@@ -1053,7 +1099,9 @@ class Parser {
 
   ExprAst ParsePostfix() {
     auto expr = ParsePrimary();
+    size_t links = 0;
     for (;;) {
+      CountChain(links, Peek().pos);
       if (MatchSym("::")) {
         expr = ParseTypeRef(Peek().pos, std::move(expr));
       } else if (MatchSym("[")) {

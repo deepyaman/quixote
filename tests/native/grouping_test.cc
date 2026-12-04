@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include <map>
 #include "array_fixture.h"
 #include "runtime_factory.h"
 #include "quixote/query.h"
@@ -611,12 +612,15 @@ void SpillWideNestedWinners(const std::filesystem::path& path) {
   CHECK(std::filesystem::is_empty(path));
 }
 
+void Decimal128GroupingKeysAndAggregates(const std::filesystem::path& spill);
+
 void SpilledCountsAndCancellation() {
   char name[] = "/tmp/quixote-grouping-XXXXXX";
   CHECK(mkdtemp(name));
   const auto path = std::filesystem::canonical(name);
   SpillWideNestedWinners(path);
   SharedInputReleasedBeforeGroupedOutput(path);
+  Decimal128GroupingKeysAndAggregates(path);
   const Schema schema{{{"k", Type::Int64, true, {}}}, {}};
   std::vector<Cell> keys(48001);
   for (size_t i = 1; i < keys.size(); ++i) keys[i] = static_cast<int64_t>(i) << 20;
@@ -728,45 +732,93 @@ void SpilledCountsAndCancellation() {
   CHECK(std::filesystem::remove(path));
 }
 
-void Decimal128GroupingKeysAndAggregates() {
+std::vector<std::optional<__int128_t>> DecimalKeys(const Table& table, std::size_t column) {
+  std::vector<std::optional<__int128_t>> out;
+  for (const auto& batch : table.batches()) {
+    const auto& data = detail::Columns(batch)[column];
+    for (uint64_t r = 0; r < batch.num_rows(); ++r) {
+      const auto i = data.offset + r;
+      if (data.validity.size() && !(std::to_integer<unsigned>(data.validity.data()[i / 8]) & (1U << (i % 8)))) {
+        out.push_back(std::nullopt);
+        continue;
+      }
+      __int128_t value;
+      std::memcpy(&value, data.values.data() + i * 16, 16);
+      out.push_back(value);
+    }
+  }
+  return out;
+}
+
+void Decimal128GroupingKeysAndAggregates(const std::filesystem::path& spill) {
   using namespace quixote::detail;
-  auto runtime = MakeTestRuntime({4, 1, 32 << 20});
-  Session session(runtime, 16 << 20);
-  const Schema schema{{{"id", Type::Int64, true, {}},
-                       {"label", Type::Utf8, true, {}},
-                       {"v", Type::Int64, true, {}}}, {}};
-  // Project Decimal128(38, 2) keys including negative, zero, NULL, and >64-bit values,
-  // mixed with a UTF-8 key, and group with SUM, COUNT, COUNT(DISTINCT).
-  std::vector<Cell> ids, labels, vals;
-  for (int i = 0; i < 60; ++i) {
-    ids.push_back(i % 4 == 0 ? Cell{} : Cell{(i % 4) - 2});  // NULL, -1, 0, 1
-    labels.push_back(i % 2 == 0 ? Cell{0} : Cell{1});
-    vals.push_back(i % 5);
+  // Keys k * 1e19 (scale 2, so stored values reach 1e21) need the high 64 bits.
+  const __int128_t big = static_cast<__int128_t>(10000000000000000000ULL) * 100;
+  {
+    auto runtime = MakeTestRuntime({4, 1, 32 << 20});
+    Session session(runtime, 16 << 20);
+    std::vector<Cell> ids, labels, vals;
+    std::map<std::pair<std::optional<int64_t>, int64_t>, int64_t> expected_sum;
+    for (int i = 0; i < 60; ++i) {
+      const auto id = i % 4 == 0 ? Cell{} : Cell{(i % 4) - 2};  // NULL, -1, 0, 1
+      ids.push_back(id);
+      labels.push_back(i % 2);
+      vals.push_back(i % 5);
+      expected_sum[{id, i % 2}] += i % 5;
+    }
+    const Schema base_schema{{{"k", Type::Int64, true, {}}, {"lbl", Type::Int64, true, {}},
+                              {"v", Type::Int64, true, {}}}, {}};
+    auto base = session.FromTable(Table::FromBatches(base_schema, {FixtureBatch(base_schema, {ids, labels, vals})}));
+    auto dec_key = Col("k").Cast(Type::Decimal128(38, 2))
+        .Multiply(LitDecimal("10000000000000000000.00"))
+        .Cast(Type::Decimal128(38, 2)).Alias("dk");
+    auto q = base.Select({dec_key, Col("lbl").Cast(Type::Utf8).Alias("tag"), Col("lbl"), Col("v")});
+    for (size_t ctx : {1u, 4u}) {
+      auto grouped = q.GroupBy({Col("dk"), Col("tag")},
+          {Col("lbl").AnyValue().Alias("l"), Col("v").Sum().Alias("s"), CountRows().Alias("c"),
+           Col("v").CountDistinct().Alias("cd")})
+          .Collect({.max_contexts = ctx});
+      CHECK(grouped.schema().fields[0].type == Type::Decimal128(38, 2));
+      CHECK(grouped.schema().fields[1].type == Type::Utf8);
+      CHECK(grouped.num_rows() == expected_sum.size());
+      const auto keys = DecimalKeys(grouped, 0);
+      const auto tags = Values(grouped, 2);
+      const auto sums = Values(grouped, 3);
+      const auto counts = Values(grouped, 4);
+      for (size_t r = 0; r < keys.size(); ++r) {
+        std::optional<int64_t> id;
+        if (keys[r]) {
+          CHECK(*keys[r] % big == 0);
+          id = static_cast<int64_t>(*keys[r] / big);
+        }
+        const auto it = expected_sum.find({id, *tags[r]});
+        CHECK(it != expected_sum.end());
+        CHECK(sums[r] == Cell{it->second});
+        CHECK(counts[r] == Cell{15});
+      }
+    }
   }
-  // Build table via Int64 + Utf8 helper from array_fixture? Check label type: use Int64 then Cast to Utf8!
-  const Schema base_schema{{{"k", Type::Int64, true, {}}, {"lbl", Type::Int64, true, {}}, {"v", Type::Int64, true, {}}}, {}};
-  auto base = session.FromTable(Table::FromBatches(base_schema, {FixtureBatch(base_schema, {ids, labels, vals})}));
-  auto dec_key = Col("k").Cast(Type::Decimal128(38, 2))
-      .Multiply(LitDecimal("10000000000000000000.00"))
-      .Cast(Type::Decimal128(38, 2)).Alias("dk");
-  auto q = base.Select({dec_key, Col("lbl").Cast(Type::Utf8).Alias("tag"), Col("v")});
-  for (size_t ctx : {1u, 4u}) {
-    auto grouped = q.GroupBy({Col("dk"), Col("tag")},
-        {Col("v").Sum().Alias("s"), CountRows().Alias("c"), Col("v").CountDistinct().Alias("cd")})
-        .Collect({.max_contexts = ctx});
-    CHECK(grouped.schema().fields[0].type == Type::Decimal128(38, 2));
-    CHECK(grouped.schema().fields[1].type == Type::Utf8);
-    // 4 distinct dk values (NULL, -1e19, 0, +1e19) x parity-correlated tags:
-    // i%4==0 (NULL) -> i%2==0 ("0") -> 15 rows
-    // i%4==1 (-1)   -> i%2==1 ("1") -> 15 rows
-    // i%4==2 (0)    -> i%2==0 ("0") -> 15 rows
-    // i%4==3 (+1)   -> i%2==1 ("1") -> 15 rows
-    CHECK(grouped.num_rows() == 4);
-    auto counts = Values(grouped, 3);
-    CHECK(counts == (std::vector<Cell>{15, 15, 15, 15}));
-    auto distincts = Values(grouped, 4);
-    CHECK(distincts == (std::vector<Cell>{5, 5, 5, 5}));
+  // Many distinct wide keys under a small query budget must spill and restore every key.
+  const Schema schema{{{"k", Type::Int64, true, {}}}, {}};
+  std::vector<Cell> raw(48000);
+  for (size_t i = 0; i < raw.size(); ++i) raw[i] = static_cast<int64_t>(i) - 24000;
+  auto batch = FixtureBatch(schema, {raw});
+  auto runtime = MakeTestRuntime({4, 1, 32 << 20, spill});
+  Session session(runtime, 2 << 20);
+  auto source = session.FromTable(Table::FromBatches(schema, {batch, batch}));
+  auto keyed = source.Select({Col("k").Cast(Type::Decimal128(38, 2)).Multiply(LitDecimal("10000000000000000000.00"))
+                                  .Cast(Type::Decimal128(38, 2)).Alias("dk")});
+  auto stream = keyed.GroupBy({Col("dk")}, {CountRows().Alias("c")}).Stream({.max_contexts = 4});
+  std::vector<__int128_t> seen;
+  while (auto out = stream.Next()) {
+    auto table = Table::FromBatches(stream.schema(), {*out});
+    for (const auto& key : DecimalKeys(table, 0)) seen.push_back(*key);
+    for (auto count : Values(table, 1)) CHECK(count == Cell{2});
   }
+  std::sort(seen.begin(), seen.end());
+  CHECK(seen.size() == raw.size());
+  for (size_t i = 0; i < raw.size(); ++i) CHECK(seen[i] == static_cast<__int128_t>(*raw[i]) * big);
+  CHECK(runtime->stats().total_spilled_bytes > 0);
 }
 
 int main() {
@@ -786,6 +838,5 @@ int main() {
     MergeYieldsAndCancels(false); MergeYieldsAndCancels(true);
     IdleMergeContextSleeps();
     FinalGroupWakeCanRunCancellationHook();
-    Decimal128GroupingKeysAndAggregates();
   } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

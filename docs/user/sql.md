@@ -27,7 +27,10 @@ Names match without regard to ASCII case and keep the spelling you gave them.
 
 `session.execute(script)` runs one or more statements separated by semicolons
 and returns the last statement's `Result`, or `None` when it returns no rows.
-Each statement takes effect when it finishes; a later failure does not undo it.
+The whole script is parsed first, so a syntax error runs none of it. After that,
+each statement takes effect when it finishes; a later failure does not undo it.
+`execute()` responds to Ctrl+C only after the running statement finishes; use
+`sql(...).collect()` for long queries you may need to interrupt.
 
 - `CREATE [OR REPLACE] [TEMP] VIEW name AS query` and `DROP VIEW [IF EXISTS] name`
 - `CREATE [OR REPLACE] [TEMP] TABLE name AS query` and `DROP TABLE [IF EXISTS] name`
@@ -50,8 +53,10 @@ DuckDB's TPC-H queries Q01–Q22 unchanged. Where the two differ, Quixote uses:
 - `concat(...)` skips nulls; `a || b` returns null when either side is null.
 
 These forms are not supported yet: `WITH RECURSIVE`, `NATURAL JOIN`, outer joins
-without an equality condition, custom window frames, and subqueries inside `OR`,
-`NOT` or `CASE`. They raise `NotImplementedError`.
+without an equality condition, custom window frames, window functions over
+aggregates such as `rank() OVER (ORDER BY sum(x))`, `first()` (use `any_value()`),
+non-literal `LIKE` patterns, and subqueries inside `OR`, `NOT` or `CASE`. They
+raise `NotImplementedError` or `ValueError`.
 
 ## C++
 

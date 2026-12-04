@@ -26,6 +26,7 @@ struct ColumnRef {
   Type type = Type::Int64;
   bool nullable = true;
   bool hidden = false;           // hidden from SELECT * (e.g. synthetic dummy col or USING duplicate)
+  bool untyped_null = false;     // bare NULL select item; set operations give it the other arm's type
 };
 
 struct Relation {

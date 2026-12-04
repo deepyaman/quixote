@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "bindings.h"
 #include "quixote/error.h"
+#include "quixote/sql.h"
 #ifdef QUIXOTE_WITH_PARQUET
 #include "quixote/parquet.h"
-#include "quixote/sql.h"
-#include "sql/catalog.h"
 #include "parquet/write.h"
 #endif
 #ifdef QUIXOTE_WITH_TBB

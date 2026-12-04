@@ -231,7 +231,10 @@ Type CommonSqlType(Type a, Type b, Position pos) {
     const int bs = b.id() == TypeId::Decimal128 ? b.scale() : 0;
     const int scale = std::max(as, bs);
     const int digits = std::max(ap - as, bp - bs) + scale;
-    if (digits > 38) return Type::Float64;
+    if (digits > 38) {
+      Fail(pos, "no exact common type for " + a.ToString() + " and " + b.ToString() +
+                    "; it would need more than 38 decimal digits", ErrorCode::Type);
+    }
     return Type::Decimal128(digits, scale);
   }
   // Both integers

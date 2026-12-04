@@ -140,27 +140,82 @@ void DatabaseCatalog::Clear() {
   }
 }
 
-SessionCatalog::SessionCatalog()
-    : database(std::make_shared<DatabaseCatalog>("quixote", "main")),
-      temp(std::make_shared<DatabaseCatalog>("quixote", "temp")) {}
+SessionCatalog::SessionCatalog(std::shared_ptr<DatabaseCatalog> shared_database)
+    : database(std::move(shared_database)),
+      temp(std::make_shared<DatabaseCatalog>("quixote", "temp")),
+      owns_database_(!database) {
+  if (owns_database_) database = std::make_shared<DatabaseCatalog>("quixote", "main");
+}
 
-void SessionCatalog::ClearSessionQueries() noexcept {
+std::optional<Query> SessionCatalog::FindSessionQuery(std::string_view name) const {
+  std::lock_guard lock(queries_mutex_);
+  auto it = session_queries_.find(FoldAscii(name));
+  if (it == session_queries_.end()) return std::nullopt;
+  return it->second.second;
+}
+
+bool SessionCatalog::EraseSessionQuery(std::string_view name) {
+  std::optional<Query> removed;
+  {
+    std::lock_guard lock(queries_mutex_);
+    auto it = session_queries_.find(FoldAscii(name));
+    if (it == session_queries_.end()) return false;
+    removed.emplace(std::move(it->second.second));
+    session_queries_.erase(it);
+  }
+  return true;
+}
+
+void SessionCatalog::PutSessionQuery(std::string name, Query query) {
+  std::optional<Query> replaced;
+  {
+    std::lock_guard lock(queries_mutex_);
+    if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
+    auto key = FoldAscii(name);
+    auto it = session_queries_.find(key);
+    if (it != session_queries_.end()) {
+      replaced.emplace(std::move(it->second.second));
+      it->second = {std::move(name), std::move(query)};
+    } else {
+      session_queries_.emplace(std::move(key), std::pair<std::string, Query>{std::move(name), std::move(query)});
+    }
+  }
+}
+
+std::vector<std::pair<std::string, Schema>> SessionCatalog::ListSessionQueries() const {
+  std::vector<std::pair<std::string, Schema>> out;
+  std::lock_guard lock(queries_mutex_);
+  for (const auto& [_, entry] : session_queries_) out.emplace_back(entry.first, entry.second.schema());
+  return out;
+}
+
+void SessionCatalog::CheckOpen() const {
+  std::lock_guard lock(queries_mutex_);
+  if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
+}
+
+void SessionCatalog::Close() noexcept {
   std::map<std::string, std::pair<std::string, Query>> old;
   {
-    std::lock_guard lock(queries_mutex);
-    old.swap(session_queries);
+    std::lock_guard lock(queries_mutex_);
+    closed_ = true;
+    old.swap(session_queries_);
   }
-  try { old.clear(); } catch (...) {}
+  try {
+    old.clear();
+    temp->Clear();
+    if (owns_database_) database->Clear();
+  } catch (...) {}
 }
 
 ParquetSqlHooks SessionCatalog::GetParquetHooks() {
-  std::lock_guard lock(hooks_mutex);
-  return parquet_hooks;
+  std::lock_guard lock(hooks_mutex_);
+  return parquet_hooks_;
 }
 
 void SessionCatalog::SetParquetHooks(ParquetSqlHooks hooks) {
-  std::lock_guard lock(hooks_mutex);
-  parquet_hooks = std::move(hooks);
+  std::lock_guard lock(hooks_mutex_);
+  parquet_hooks_ = std::move(hooks);
 }
 
 std::vector<std::string> CatalogAccess::ExpandParquetPath(const std::string& path) {
