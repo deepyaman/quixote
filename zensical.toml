@@ -2,8 +2,8 @@
 site_name = "Quixote"
 site_description = "Experimental C++20 query engine for Apache Arrow data and local Parquet files, with Python and C++ APIs."
 site_url = "https://quixote.sh/"
-repo_url = "https://github.com/wesm/quixote"
-repo_name = "wesm/quixote"
+repo_url = "https://github.com/kenn-io/quixote"
+repo_name = "kenn-io/quixote"
 docs_dir = "docs/user"
 site_dir = "build/docs/site"
 watch = ["examples"]
@@ -62,7 +62,7 @@ toggle.name = "Switch to system preference"
 
 [[project.extra.social]]
 icon = "fontawesome/brands/github"
-link = "https://github.com/wesm/quixote"
+link = "https://github.com/kenn-io/quixote"
 
 [project.markdown_extensions]
 admonition = {}

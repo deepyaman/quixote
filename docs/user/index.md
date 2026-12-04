@@ -12,7 +12,7 @@ and Quixote runs it on as many threads as you give it.
 <div class="qx-actions" markdown>
 [Install](installation.md){ .md-button .md-button--primary }
 [Benchmarks](benchmarks.md){ .md-button }
-[GitHub](https://github.com/wesm/quixote){ .md-button }
+[GitHub](https://github.com/kenn-io/quixote){ .md-button }
 </div>
 
 </div>

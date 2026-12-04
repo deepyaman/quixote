@@ -53,8 +53,8 @@ of the timed runs: 3 runs at SF 100, 5 at SF 1 and SF 10.
 
 **Who chooses the plan.** Quixote and Acero have no SQL frontend, so we wrote
 each query as a physical plan:
-[Quixote's plans](https://github.com/wesm/quixote/tree/main/benchmarks/tpch) and
-[Acero's plans](https://github.com/wesm/quixote/blob/main/benchmarks/tpch/bench_acero.py).
+[Quixote's plans](https://github.com/kenn-io/quixote/tree/main/benchmarks/tpch) and
+[Acero's plans](https://github.com/kenn-io/quixote/blob/main/benchmarks/tpch/bench_acero.py).
 A hand-written plan fixes the join order and which side of each join is
 hashed. DuckDB and DataFusion have to find those choices with their optimizers,
 so this is not a like-for-like test of SQL engines. Acero's plans follow
@@ -96,7 +96,7 @@ C++20 compiler. Everything else, including Python and each engine at its pinned
 version, comes from uv. From a clone of the repository:
 
 ```sh
-git clone https://github.com/wesm/quixote.git
+git clone https://github.com/kenn-io/quixote.git
 cd quixote
 uv run benchmarks/tpch/run.py --scale 10
 ```
@@ -126,7 +126,7 @@ count is only a request to each engine.
 Each result file holds the per-query times, and `suite.json` records the exact
 command for every run, the source revision and the machine's load average
 before and after. The results behind this page are in
-[`benchmarks/tpch/results/`](https://github.com/wesm/quixote/tree/main/benchmarks/tpch/results),
+[`benchmarks/tpch/results/`](https://github.com/kenn-io/quixote/tree/main/benchmarks/tpch/results),
 and `scripts/render_benchmark_charts.py` redraws the charts from them.
 
 ## Per-query results at SF 100, 8 threads

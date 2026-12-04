@@ -41,7 +41,7 @@ All 343 packaged source members remain unchanged from C72.
 
 PR #2 is merged as `d971117`. Its reviewed `07c1e81` head passed hosted
 Linux/Apple SDK, eight-wheel, source-bound guide and candidate assembly checks
-in [run 43276561396](https://github.com/wesm/quixote/actions/runs/43276561396).
+in [run 43276561396](https://github.com/kenn-io/quixote/actions/runs/43276561396).
 The retained candidate's 252 files verify, including both 31-file SDK inventories.
 Its source archive SHA256 is
 `b0be74fad6a5228e1d49545e7cd1161cd77bc2c2017884fcc7ea478adf2598ef`.

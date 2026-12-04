@@ -31,8 +31,8 @@ classifiers = [
 [project.urls]
 Homepage = "https://quixote.sh/"
 Documentation = "https://quixote.sh/"
-Repository = "https://github.com/wesm/quixote"
-Issues = "https://github.com/wesm/quixote/issues"
+Repository = "https://github.com/kenn-io/quixote"
+Issues = "https://github.com/kenn-io/quixote/issues"
 
 [dependency-groups]
 dev = [
