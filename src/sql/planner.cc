@@ -1648,7 +1648,8 @@ detail::SessionCatalog::Existing PutMode(bool or_replace, bool if_not_exists) {
 // Drops the visible object named by a DDL target. Session-registered queries are
 // temporary tables, so they are checked before stored temporary objects.
 bool DropObject(detail::SessionCatalog& cat, const std::string& catalog, const std::string& schema,
-                const std::string& name, CatalogObjectKind kind, Position pos) {
+                const std::string& name, CatalogObjectKind kind, Position pos,
+                const std::function<bool()>& cancelled = {}) {
   const auto folded_catalog = detail::FoldAscii(catalog);
   if (!catalog.empty() && folded_catalog != detail::FoldAscii(cat.database->default_catalog())) {
     Fail(pos, "unknown catalog: " + catalog);
@@ -1659,7 +1660,7 @@ bool DropObject(detail::SessionCatalog& cat, const std::string& catalog, const s
   if (main_only && folded_schema != detail::FoldAscii(cat.database->default_schema())) {
     Fail(pos, "unknown schema: " + schema);
   }
-  return cat.DropVisible(temp_only ? "temp" : main_only ? cat.database->default_schema() : "", name, kind);
+  return cat.DropVisible(temp_only ? "temp" : main_only ? cat.database->default_schema() : "", name, kind, cancelled);
 }
 
 Query PlanExplained(const Session& session, const StatementAst& stmt,
@@ -1678,15 +1679,22 @@ Table ExplainAnalyzeResult(const Query& planned, const std::optional<QueryProfil
 SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
                                     const std::map<std::string, Query>& tables,
                                     ExecutionOptions options,
-                                    const std::vector<BoundParam>& params) {
+                                    const std::vector<BoundParam>& params,
+                                    const std::function<bool()>& cancelled) {
+  auto check_cancelled = [&] {
+    if (cancelled && cancelled()) throw EngineError(ErrorCode::Cancelled, "statement was cancelled");
+  };
+  check_cancelled();
   if (std::holds_alternative<QueryAst>(stmt.body) ||
       std::holds_alternative<ShowTablesAst>(stmt.body) ||
       std::holds_alternative<DescribeAst>(stmt.body)) {
     Query q = PlanStatement(session, stmt, tables, params);
+    check_cancelled();
     return {q.Collect(options), -1};
   }
   if (const auto* ex = std::get_if<ExplainAst>(&stmt.body)) {
     Query planned = PlanExplained(session, stmt, tables, params);
+    check_cancelled();
     if (!ex->analyze) return {MakeUtf8Table({"plan"}, {{planned.Explain()}}), -1};
     ExecutionOptions prof_opts = options;
     prof_opts.profile = true;
@@ -1704,6 +1712,7 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
     const auto& target_db = target.db;
     const std::string& schema = target.schema;
     if (cv->if_not_exists && target_db->Lookup(schema, cv->name)) {
+      check_cancelled();
       return {std::nullopt, 0};
     }
     // Validate view query against catalog (without per-call tables shadowing persistent views).
@@ -1721,12 +1730,12 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
     }
     (void)cat->PutObject(target.temporary, cv->name,
                          detail::ViewCatalogEntry{cv->query_sql, cv->columns, std::move(view_schema)},
-                         PutMode(cv->or_replace, cv->if_not_exists));
+                         PutMode(cv->or_replace, cv->if_not_exists), cancelled);
     return {std::nullopt, 0};
   }
 
   if (const auto* dv = std::get_if<DropViewAst>(&stmt.body)) {
-    const bool dropped = DropObject(*cat, dv->catalog, dv->schema, dv->name, CatalogObjectKind::View, dv->pos);
+    const bool dropped = DropObject(*cat, dv->catalog, dv->schema, dv->name, CatalogObjectKind::View, dv->pos, cancelled);
     if (!dropped && !dv->if_exists) Fail(dv->pos, "view does not exist: " + dv->name);
     return {std::nullopt, 0};
   }
@@ -1736,21 +1745,23 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
     const auto& target_db = target.db;
     const std::string& schema = target.schema;
     if (ct->if_not_exists && target_db->Lookup(schema, ct->name)) {
+      check_cancelled();
       return {std::nullopt, 0};
     }
     PlannerState st{session, tables, params};
     Query planned = PlanQuery(st, *ct->query).query;
+    check_cancelled();
     Table materialized = planned.Collect(options);
     const int64_t nrows = static_cast<int64_t>(materialized.num_rows());
     // IF NOT EXISTS is decided again at publication: another session may have created
-    // the name while this statement ran.
+    // the name while this statement ran. Cancelled is also re-checked under the lock.
     const bool created = cat->PutObject(target.temporary, ct->name, detail::TableCatalogEntry{std::move(materialized)},
-                                        PutMode(ct->or_replace, ct->if_not_exists));
+                                        PutMode(ct->or_replace, ct->if_not_exists), cancelled);
     return {std::nullopt, created ? nrows : 0};
   }
 
   if (const auto* dt = std::get_if<DropTableAst>(&stmt.body)) {
-    const bool dropped = DropObject(*cat, dt->catalog, dt->schema, dt->name, CatalogObjectKind::Table, dt->pos);
+    const bool dropped = DropObject(*cat, dt->catalog, dt->schema, dt->name, CatalogObjectKind::Table, dt->pos, cancelled);
     if (!dropped && !dt->if_exists) Fail(dt->pos, "table does not exist: " + dt->name);
     return {std::nullopt, 0};
   }
@@ -1765,6 +1776,7 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
     }
     PlannerState st{session, tables, params};
     Query planned = PlanQuery(st, *cp->query).query;
+    check_cancelled();
     hooks.write(planned, cp->path, cp->compression, cp->overwrite, options);
     return {std::nullopt, -1};
   }

@@ -631,6 +631,96 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
   return {Col(phys), result_type, false, nullptr};
 }
 
+bool ContainsColumnRef(const detail::ExprNode& node) {
+  if (node.op == detail::Op::Column) return true;
+  if (node.left && ContainsColumnRef(*node.left)) return true;
+  if (node.right && ContainsColumnRef(*node.right)) return true;
+  if (node.otherwise && ContainsColumnRef(*node.otherwise)) return true;
+  for (const auto& f : node.fields) {
+    if (ContainsColumnRef(detail::ExprAccess::Get(f.second))) return true;
+  }
+  return false;
+}
+
+bool IsQuotedStringLiteral(const BoundVal& v) {
+  return v.literal_ast && v.literal_ast->kind == ExprKind::String && v.type.is_text();
+}
+
+bool QuotedStringCoercesTo(const Type& t) {
+  return t.is_date() || t.id() == TypeId::Timestamp || t.id() == TypeId::Decimal128 || t == Type::Boolean;
+}
+
+// Infers a comparison type across a probe and candidate list independently of candidate order,
+// so preceding NULLs or quoted literals do not block a later typed DATE/TIMESTAMP/DECIMAL/BOOL.
+// Returns nullopt when exact mixed-scale Decimal128 comparison is needed (no 38-digit common decimal).
+std::optional<Type> UnifyComparisonList(PlannerState& st, BoundVal& probe, std::vector<BoundVal>& items, Position pos) {
+  std::optional<Type> typed;
+  bool exact_decimals = false;
+  bool any_float = false;
+  auto consider = [&](const BoundVal& v, Position vpos) {
+    if (v.is_untyped_null || IsQuotedStringLiteral(v)) return;
+    any_float = any_float || v.type.is_floating();
+    if (!typed) {
+      typed = v.type;
+    } else if (*typed != v.type) {
+      if (!DecimalCommonFits(*typed, v.type)) {
+        exact_decimals = true;
+      } else if (!exact_decimals) {
+        typed = CommonSqlType(*typed, v.type, vpos);
+      }
+    }
+  };
+  consider(probe, pos);
+  for (const auto& it : items) consider(it, pos);
+  if (exact_decimals && any_float) {
+    exact_decimals = false;
+    typed = Type::Float64;
+  }
+  if (!typed) {
+    // Only quoted string literals and/or bare NULLs appeared.
+    if (!probe.is_untyped_null) typed = probe.type;
+    else {
+      for (const auto& it : items) {
+        if (!it.is_untyped_null) { typed = it.type; break; }
+      }
+    }
+    typed = typed.value_or(Type::Int32);
+  }
+  // Quoted strings coerce only to DATE/TIMESTAMP/DECIMAL/BOOLEAN/text; mixing them with other
+  // non-text types (e.g. INT) still fails type checking via CommonSqlType.
+  auto check_quoted = [&](const BoundVal& v) {
+    if (!IsQuotedStringLiteral(v)) return;
+    if (exact_decimals) return;  // parsed as Decimal128 below
+    if (typed->is_text() || QuotedStringCoercesTo(*typed)) return;
+    (void)CommonSqlType(*typed, v.type, pos);
+  };
+  check_quoted(probe);
+  for (const auto& it : items) check_quoted(it);
+
+  if (exact_decimals) {
+    auto as_decimal = [&](BoundVal v) -> BoundVal {
+      if (v.is_untyped_null || v.type.id() == TypeId::Decimal128) return v;
+      if (IsQuotedStringLiteral(v)) {
+        auto lit = LitDecimal(v.literal_ast->text);
+        const Type t = detail::ExprAccess::Get(lit).type;
+        return {std::move(lit), t, false, nullptr};
+      }
+      if (auto dt = IntegerAsDecimal(v.type)) return CoerceTo(st, std::move(v), *dt, pos);
+      Fail(pos, "comparison mixes decimals with " + v.type.ToString(), ErrorCode::Type);
+    };
+    probe = as_decimal(std::move(probe));
+    if (probe.is_untyped_null) probe = CoerceTo(st, std::move(probe), Type::Decimal128(38, 0), pos);
+    for (auto& it : items) {
+      it = as_decimal(std::move(it));
+      if (it.is_untyped_null) it = CoerceTo(st, std::move(it), probe.type, pos);
+    }
+    return std::nullopt;
+  }
+  probe = CoerceTo(st, std::move(probe), *typed, pos);
+  for (auto& it : items) it = CoerceTo(st, std::move(it), *typed, pos);
+  return *typed;
+}
+
 BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols,
                         GroupEnv* group_env, std::vector<WindowBinding>& windows) {
   const std::string fn = detail::FoldAscii(ast.text);
@@ -656,7 +746,14 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
     if (ast.args.size() == 3) {
       auto fb = BindExpr(st, ast.args[2], cols, group_env, nullptr, val.type);
       fb = CoerceTo(st, std::move(fb), val.type, ast.args[2].pos);
-      fallback = std::move(fb.expr);
+      const auto& fb_node = detail::ExprAccess::Get(fb.expr);
+      if (fb_node.op == detail::Op::TypedNull) {
+        fallback = std::nullopt;
+      } else if (!ContainsColumnRef(fb_node) && !val.type.is_nested()) {
+        fallback = FoldConstant(st.session, std::move(fb.expr), val.type);
+      } else {
+        fallback = std::move(fb.expr);
+      }
     }
     raw_win = (fn == "lag") ? val.expr.Lag(offset, fallback) : val.expr.Lead(offset, fallback);
     result_type = val.type;
@@ -893,9 +990,9 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
       auto r = BindExpr(st, ast.args[1], cols, group_env, windows);
       if (op == "is_distinct_from" || op == "is_not_distinct_from") {
         auto [lu, ru] = UnifyForCompare(st, std::move(l), std::move(r), ast.pos);
-        Expr eq = IfElse(lu.expr.IsNull().And(ru.expr.IsNull()), Lit(true),
-                         IfElse(lu.expr.IsNull().Or(ru.expr.IsNull()), Lit(false), lu.expr.Equal(ru.expr)));
-        return {op == "is_not_distinct_from" ? eq : eq.Not(), Type::Boolean, false, nullptr};
+        return {detail::ExprAccess::IsDistinctFrom(std::move(lu.expr), std::move(ru.expr),
+                                                   op == "is_not_distinct_from"),
+                Type::Boolean, false, nullptr};
       }
       // Arithmetic on decimals: avoid pre-widening both to identical scale if multiplication would overflow scale,
       // and keep exact decimal precision/scale rules from Quixote's Bind().
@@ -1061,69 +1158,30 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
     case ExprKind::InList: {
       if (ast.args.size() == 1) return {Lit(ast.flag), Type::Boolean, false, nullptr};
       auto probe = BindExpr(st, ast.args[0], cols, group_env, windows);
-      std::vector<BoundVal> items;
-      items.reserve(ast.args.size() - 1);
-      std::optional<Type> unified;
-      bool exact_decimals = false;
-      if (!probe.is_untyped_null) unified = probe.type;
-      for (size_t i = 1; i < ast.args.size(); ++i) {
-        auto it = BindExpr(st, ast.args[i], cols, group_env, windows, unified);
-        if (!it.is_untyped_null) {
-          if (!unified) {
-            unified = it.type;
-          } else if (*unified != it.type) {
-            if (it.literal_ast && it.literal_ast->kind == ExprKind::String &&
-                (unified->is_date() || unified->id() == TypeId::Timestamp || unified->id() == TypeId::Decimal128)) {
-              // Keep target type
-            } else if (probe.literal_ast && probe.literal_ast->kind == ExprKind::String && i == 1 &&
-                       (it.type.is_date() || it.type.id() == TypeId::Timestamp || it.type.id() == TypeId::Decimal128)) {
-              unified = it.type;
-            } else if (!DecimalCommonFits(*unified, it.type)) {
-              exact_decimals = true;
-            } else if (!exact_decimals) {
-              unified = CommonSqlType(*unified, it.type, ast.args[i].pos);
-            }
-          }
-        }
-        items.push_back(std::move(it));
-      }
-      // Choose the comparison type from the whole list: any floating operand means Float64.
-      bool any_float = !probe.is_untyped_null && probe.type.is_floating();
       bool all_null = true;
-      for (const auto& it : items) any_float = any_float || (!it.is_untyped_null && it.type.is_floating());
-      // Items bind with the probe's type, so a bare NULL is recognized from the syntax.
       for (size_t i = 1; i < ast.args.size(); ++i) all_null = all_null && ast.args[i].kind == ExprKind::Null;
       if (all_null) {
         // Every comparison with a bare NULL is NULL, which also masks probe errors (as = does).
         return {LitNull(Type::Boolean), Type::Boolean, false, nullptr};
       }
-      if (exact_decimals && any_float) {
-        exact_decimals = false;
-        unified = Type::Float64;
+      // Do not lock bare NULLs or quoted literals to a quoted string probe's Utf8 before seeing all items.
+      const std::optional<Type> hint =
+          (!probe.is_untyped_null && !IsQuotedStringLiteral(probe)) ? std::optional<Type>(probe.type) : std::nullopt;
+      std::vector<BoundVal> items;
+      items.reserve(ast.args.size() - 1);
+      for (size_t i = 1; i < ast.args.size(); ++i) {
+        items.push_back(BindExpr(st, ast.args[i], cols, group_env, windows, hint));
       }
-      if (exact_decimals) {
-        // No common decimal type fits in 38 digits: compare each candidate at its own
-        // scale (InExprs compares mixed-scale decimals exactly).
-        auto as_decimal = [&](BoundVal v) {
-          if (v.is_untyped_null || v.type.id() == TypeId::Decimal128) return v;
-          if (auto dt = IntegerAsDecimal(v.type)) return CoerceTo(st, std::move(v), *dt, ast.pos);
-          Fail(ast.pos, "IN mixes decimals with " + v.type.ToString(), ErrorCode::Type);
-        };
-        probe = as_decimal(std::move(probe));
-        if (probe.is_untyped_null) probe = CoerceTo(st, std::move(probe), Type::Decimal128(38, 0), ast.pos);
+      const std::optional<Type> unified = UnifyComparisonList(st, probe, items, ast.pos);
+      if (!unified) {
         std::vector<Expr> exprs;
-        for (auto& it : items) {
-          it = as_decimal(std::move(it));
-          if (it.is_untyped_null) it = CoerceTo(st, std::move(it), probe.type, ast.pos);
-          exprs.push_back(std::move(it.expr));
-        }
+        exprs.reserve(items.size());
+        for (auto& it : items) exprs.push_back(std::move(it.expr));
         Expr res = detail::ExprAccess::InExprs(std::move(probe.expr), std::move(exprs));
         if (ast.flag) res = res.Not();
         return {std::move(res), Type::Boolean, false, nullptr};
       }
-      const Type target = unified.value_or(Type::Int32);
-      probe = CoerceTo(st, std::move(probe), target, ast.pos);
-      for (auto& it : items) it = CoerceTo(st, std::move(it), target, ast.pos);
+      const Type target = *unified;
 
       // Prefer fast Expr::IsIn when all items are literals of a supported type.
       bool can_use_isin = IsIsInSupportedType(target);
@@ -1152,25 +1210,52 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
     case ExprKind::Case: {
       const bool simple = ast.flag;
       size_t idx = 0;
-      std::optional<BoundVal> operand;
-      if (simple) operand = BindExpr(st, ast.args[idx++], cols, group_env, windows);
+      if (simple) {
+        auto operand = BindExpr(st, ast.args[idx++], cols, group_env, windows);
+        const std::optional<Type> when_hint =
+            (!operand.is_untyped_null && !IsQuotedStringLiteral(operand))
+                ? std::optional<Type>(operand.type) : std::nullopt;
+        std::vector<BoundVal> when_vals, then_vals;
+        std::vector<Position> then_pos;
+        while (idx + 1 < ast.args.size()) {
+          const auto& w_ast = ast.args[idx++];
+          const auto& t_ast = ast.args[idx++];
+          when_vals.push_back(BindExpr(st, w_ast, cols, group_env, windows, when_hint));
+          then_vals.push_back(BindExpr(st, t_ast, cols, group_env, windows, expected_type));
+          then_pos.push_back(t_ast.pos);
+        }
+        auto else_val = BindExpr(st, ast.args.back(), cols, group_env, windows, expected_type);
+        (void)UnifyComparisonList(st, operand, when_vals, ast.pos);
+
+        std::optional<Type> result_type;
+        for (size_t i = 0; i < then_vals.size(); ++i) {
+          if (!then_vals[i].is_untyped_null) {
+            result_type = result_type ? CommonSqlType(*result_type, then_vals[i].type, then_pos[i]) : then_vals[i].type;
+          }
+        }
+        if (!else_val.is_untyped_null) {
+          result_type = result_type ? CommonSqlType(*result_type, else_val.type, ast.args.back().pos) : else_val.type;
+        }
+        const Type target = result_type.value_or(expected_type.value_or(Type::Int32));
+        std::vector<Expr> when_then;
+        when_then.reserve(when_vals.size() * 2);
+        for (size_t i = 0; i < when_vals.size(); ++i) {
+          auto tv = CoerceTo(st, std::move(then_vals[i]), target, then_pos[i]);
+          when_then.push_back(std::move(when_vals[i].expr));
+          when_then.push_back(std::move(tv.expr));
+        }
+        Expr else_expr = CoerceTo(st, std::move(else_val), target, ast.pos).expr;
+        return {detail::ExprAccess::SimpleCase(std::move(operand.expr), std::move(when_then), std::move(else_expr)),
+                target, false, nullptr};
+      }
 
       struct Arm { Expr cond; BoundVal then_val; Position pos; };
       std::vector<Arm> arms;
       while (idx + 1 < ast.args.size()) {
         const auto& w_ast = ast.args[idx++];
         const auto& t_ast = ast.args[idx++];
-        Expr cond = Lit(false);
-        if (simple) {
-          auto wv = BindExpr(st, w_ast, cols, group_env, windows,
-                             operand->is_untyped_null ? std::nullopt : std::optional<Type>(operand->type));
-          auto [ou, wu] = UnifyPair(st, *operand, std::move(wv), w_ast.pos);
-          cond = ou.expr.Equal(wu.expr);
-        } else {
-          auto cv = CoerceTo(st, BindExpr(st, w_ast, cols, group_env, windows, Type::Boolean), Type::Boolean, w_ast.pos);
-          cond = std::move(cv.expr);
-        }
-        arms.push_back({std::move(cond), BindExpr(st, t_ast, cols, group_env, windows, expected_type), t_ast.pos});
+        auto cv = CoerceTo(st, BindExpr(st, w_ast, cols, group_env, windows, Type::Boolean), Type::Boolean, w_ast.pos);
+        arms.push_back({std::move(cv.expr), BindExpr(st, t_ast, cols, group_env, windows, expected_type), t_ast.pos});
       }
       auto else_val = BindExpr(st, ast.args.back(), cols, group_env, windows, expected_type);
 

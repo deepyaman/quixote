@@ -2,6 +2,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -69,6 +70,8 @@ struct ExprAst {
   std::shared_ptr<QueryAst> subquery;
   // Internal physical column binding set during star expansion or decorrelation.
   std::string physical;
+  // Subtree height tracked during parsing to bound recursive traversals and destruction.
+  uint32_t ast_depth = 1;
 };
 
 struct OrderAst {
@@ -107,6 +110,7 @@ struct TableRefAst {
   bool comma_join = false;
   std::optional<ExprAst> on;
   std::vector<std::string> using_cols;
+  uint32_t ast_depth = 1;
 };
 
 struct CteAst {
@@ -147,6 +151,7 @@ struct QueryAst {
   std::vector<OrderAst> order_by;
   std::optional<uint64_t> limit;
   uint64_t offset = 0;
+  uint32_t ast_depth = 1;
 };
 
 struct ExplainAst {
@@ -247,7 +252,8 @@ Query PlanStatement(const Session& session, const StatementAst& stmt,
 SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
                                     const std::map<std::string, Query>& tables,
                                     ExecutionOptions options,
-                                    const std::vector<BoundParam>& params = {});
+                                    const std::vector<BoundParam>& params = {},
+                                    const std::function<bool()>& cancelled = {});
 
 // EXPLAIN ANALYZE in two parts, for callers that run the profiled query as their
 // own stream: the query an EXPLAIN statement describes, and the one-row "plan"

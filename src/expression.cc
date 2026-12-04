@@ -104,6 +104,16 @@ Expr detail::ExprAccess::ConcatWs(Expr separator, std::vector<Expr> values) {
   for (auto& v : values) node.fields.emplace_back("", std::move(v));
   return Make(std::move(node));
 }
+Expr detail::ExprAccess::IsDistinctFrom(Expr left, Expr right, bool negated) {
+  return Make({Op::IsDistinctFrom, {}, negated ? 1 : 0, Type::Boolean, left.node_, right.node_});
+}
+Expr detail::ExprAccess::SimpleCase(Expr operand, std::vector<Expr> when_then, Expr else_expr) {
+  ExprNode node{Op::SimpleCase, {}, 0, Type::Int64, operand.node_};
+  node.otherwise = else_expr.node_;
+  node.fields.reserve(when_then.size());
+  for (auto& e : when_then) node.fields.emplace_back("", std::move(e));
+  return Make(std::move(node));
+}
 Expr Expr::Add(Expr other) const {
   return detail::ExprAccess::Make({detail::Op::Add, {}, 0, Type::Int64, node_, other.node_});
 }
@@ -722,6 +732,119 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     result->type = out_type;
     result->nullable = left.field.nullable;
     return {result, {"concat_ws(" + left.field.name + ")", out_type, left.field.nullable}};
+  }
+  if (node.op == Op::IsDistinctFrom) {
+    auto right = Bind(*node.right, input, false, extract);
+    Promote(left, right, true);
+    if (left.field.type != right.field.type &&
+        (left.field.type.id() == TypeId::Decimal128 || right.field.type.id() == TypeId::Decimal128)) {
+      auto to_decimal = [](Binding& x) {
+        if (x.field.type.id() == TypeId::Decimal128) return;
+        if (!x.field.type.integer_bits()) return;
+        if (x.expr->op == Op::Literal) {
+          auto lit = ParseDecimal(DecimalString(LiteralNumber(*x.expr), 0));
+          auto bound = std::make_shared<BoundExpr>(BoundExpr{Op::Literal, lit.type, false});
+          bound->decimal = lit.value;
+          x.expr = std::move(bound);
+          x.field.type = lit.type;
+          return;
+        }
+        const int digits = x.field.type.is_unsigned_integer() && x.field.type.integer_bits() == 64 ? 20
+            : x.field.type.integer_bits() == 64 ? 19 : x.field.type.integer_bits() == 32 ? 10 : 5;
+        Widen(x, Type::Decimal128(digits, 0));
+      };
+      to_decimal(left);
+      to_decimal(right);
+    }
+    const bool decimals = left.field.type.id() == TypeId::Decimal128 && right.field.type.id() == TypeId::Decimal128;
+    bool ok = decimals || left.field.type == right.field.type;
+    if (!ok && left.field.type.is_nested()) { NestedCommonType(left.field.type, right.field.type); ok = true; }
+    if (!ok) throw EngineError(ErrorCode::Type, "is_distinct_from operand types do not match");
+    result->left = left.expr;
+    result->right = right.expr;
+    result->value = node.value;
+    result->type = Type::Boolean;
+    result->nullable = false;
+    return {result, {(node.value ? "is_not_distinct_from(" : "is_distinct_from(") +
+                     left.field.name + ", " + right.field.name + ")", Type::Boolean, false}};
+  }
+  if (node.op == Op::SimpleCase) {
+    if (node.fields.size() < 2 || node.fields.size() % 2 != 0 || !node.otherwise)
+      throw EngineError(ErrorCode::Invalid, "simple_case requires at least one when/then pair and an else branch");
+    const size_t arms = node.fields.size() / 2;
+    std::vector<Binding> whens, thens;
+    whens.reserve(arms);
+    thens.reserve(arms);
+    for (size_t k = 0; k < arms; ++k) {
+      whens.push_back(Bind(ExprAccess::Get(node.fields[2 * k].second), input, false, extract));
+      thens.push_back(Bind(ExprAccess::Get(node.fields[2 * k + 1].second), input, false, extract));
+    }
+    auto else_b = Bind(*node.otherwise, input, false, extract);
+    auto unify_cmp = [](Binding& a, Binding& b) {
+      Promote(a, b, true);
+      if (a.field.type != b.field.type &&
+          (a.field.type.id() == TypeId::Decimal128 || b.field.type.id() == TypeId::Decimal128)) {
+        auto to_decimal = [](Binding& x) {
+          if (x.field.type.id() == TypeId::Decimal128) return;
+          if (!x.field.type.integer_bits()) return;
+          if (x.expr->op == Op::Literal) {
+            auto lit = ParseDecimal(DecimalString(LiteralNumber(*x.expr), 0));
+            auto bound = std::make_shared<BoundExpr>(BoundExpr{Op::Literal, lit.type, false});
+            bound->decimal = lit.value;
+            x.expr = std::move(bound);
+            x.field.type = lit.type;
+            return;
+          }
+          const int digits = x.field.type.is_unsigned_integer() && x.field.type.integer_bits() == 64 ? 20
+              : x.field.type.integer_bits() == 64 ? 19 : x.field.type.integer_bits() == 32 ? 10 : 5;
+          Widen(x, Type::Decimal128(digits, 0));
+        };
+        to_decimal(a);
+        to_decimal(b);
+      }
+    };
+    for (auto& w : whens) unify_cmp(left, w);
+    for (auto& w : whens) unify_cmp(left, w);
+    for (const auto& w : whens) {
+      const bool decimals = left.field.type.id() == TypeId::Decimal128 && w.field.type.id() == TypeId::Decimal128;
+      bool ok = decimals || left.field.type == w.field.type;
+      if (!ok && left.field.type.is_nested()) { NestedCommonType(left.field.type, w.field.type); ok = true; }
+      if (!ok) throw EngineError(ErrorCode::Type, "case operand and when types do not match");
+    }
+    Type out_type = else_b.field.type;
+    if (out_type.is_nested()) {
+      for (const auto& t : thens) out_type = NestedCommonType(out_type, t.field.type);
+    } else {
+      bool any_decimal = out_type.id() == TypeId::Decimal128;
+      for (auto& t : thens) {
+        if (t.field.type.id() == TypeId::Decimal128) any_decimal = true;
+        out_type = ConditionalType(t, else_b);
+      }
+      if (any_decimal && else_b.field.type.id() == TypeId::Decimal128) {
+        int max_int = else_b.field.type.precision() - else_b.field.type.scale();
+        int max_scale = else_b.field.type.scale();
+        for (auto& t : thens) {
+          const Type dt = ConditionalType(t, else_b);
+          max_int = std::max(max_int, dt.precision() - dt.scale());
+          max_scale = std::max(max_scale, dt.scale());
+        }
+        out_type = Type::Decimal128(std::min(38, max_int + max_scale), max_scale);
+      } else {
+        for (auto& t : thens) out_type = ConditionalType(t, else_b);
+      }
+    }
+    bool nullable = else_b.field.nullable;
+    result->fields.reserve(node.fields.size());
+    for (size_t k = 0; k < arms; ++k) {
+      nullable |= thens[k].field.nullable;
+      result->fields.push_back(whens[k].expr);
+      result->fields.push_back(thens[k].expr);
+    }
+    result->left = left.expr;
+    result->otherwise = else_b.expr;
+    result->type = out_type;
+    result->nullable = nullable;
+    return {result, {"case(" + left.field.name + ")", out_type, nullable}};
   }
   if (node.op >= Op::Year) {
     result->left = left.expr;

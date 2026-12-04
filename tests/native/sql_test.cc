@@ -5,6 +5,7 @@
 #include "quixote/error.h"
 #include "quixote/query.h"
 #include "quixote/sql.h"
+#include "sql/ast.h"
 #include "sql/catalog.h"
 #ifdef QUIXOTE_TEST_PARQUET
 #include "quixote/parquet.h"
@@ -757,6 +758,141 @@ void ReviewRegressionTests() {
       }
     }
     CHECK(found_view);
+  }
+
+  // Round-2 review regressions (9b6d0eb):
+  // 1. Effective AST depth across composed parenthesized chains (OR, comma-FROM, UNION ALL)
+  {
+    std::string composed = "TRUE";
+    for (int wrap = 0; wrap < 5; ++wrap) {
+      std::string next = "(" + composed;
+      for (int i = 0; i < 300; ++i) next += " OR TRUE";
+      next += ")";
+      composed = std::move(next);
+    }
+    ExpectThrows([&] { (void)s.Sql("SELECT " + composed); }, ErrorCode::Invalid, "depth limit");
+
+    std::string from_composed = "t a0";
+    for (int wrap = 0; wrap < 3; ++wrap) {
+      std::string next = "(" + from_composed;
+      for (int i = 0; i < 450; ++i) next += ", t a_" + std::to_string(wrap) + "_" + std::to_string(i);
+      next += ")";
+      from_composed = std::move(next);
+    }
+    ExpectThrows([&] { (void)s.Sql("SELECT 1 FROM " + from_composed); }, ErrorCode::Invalid, "depth limit");
+
+    std::string union_composed = "SELECT 1";
+    for (int wrap = 0; wrap < 3; ++wrap) {
+      std::string next = "(" + union_composed;
+      for (int i = 0; i < 450; ++i) next += " UNION ALL SELECT 1";
+      next += ")";
+      union_composed = std::move(next);
+    }
+    ExpectThrows([&] { (void)s.Sql(union_composed); }, ErrorCode::Invalid, "depth limit");
+  }
+
+  // 2. Order-independent IN type inference when probe is a quoted literal
+  {
+    auto in1 = s.Sql(
+        "SELECT '2024-01-01' IN (NULL, DATE '2024-01-01') AS a, "
+        "'2024-01-01' IN (DATE '2024-01-01', NULL) AS b, "
+        "'2024-01-02' IN (NULL, DATE '2024-01-01') AS c, "
+        "'1.50' IN (NULL, DECIMAL '1.5') AS d, "
+        "'2024-01-01 00:00:00' IN (NULL, TIMESTAMP '2024-01-01 00:00:00') AS e, "
+        "'abc' IN (NULL, 'abc') AS f").Collect();
+    CHECK(BoolValues(in1, 0) == (std::vector<std::optional<bool>>{true}));
+    CHECK(BoolValues(in1, 1) == (std::vector<std::optional<bool>>{true}));
+    CHECK(BoolValues(in1, 2) == (std::vector<std::optional<bool>>{std::nullopt}));
+    CHECK(BoolValues(in1, 3) == (std::vector<std::optional<bool>>{true}));
+    CHECK(BoolValues(in1, 4) == (std::vector<std::optional<bool>>{true}));
+    CHECK(BoolValues(in1, 5) == (std::vector<std::optional<bool>>{true}));
+    ExpectThrows([&] { (void)s.Sql("SELECT 1 IN (NULL, 'abc')"); }, ErrorCode::Type);
+  }
+
+  // 3. LAG / LEAD 3-argument constant defaults (including Int64->Int32 narrowing and NULL)
+  {
+    auto nav = s.Sql(
+        "SELECT LAG(x, 1, 0) OVER (ORDER BY x) AS l0, "
+        "LEAD(x, 1, -1) OVER (ORDER BY x) AS r1, "
+        "LAG(x, 1, NULL) OVER (ORDER BY x) AS ln, "
+        "LEAD(x, 1, CAST(NULL AS INT)) OVER (ORDER BY x) AS rn "
+        "FROM (VALUES (CAST(10 AS INT)), (CAST(20 AS INT))) t(x) ORDER BY x").Collect();
+    CHECK(nav.schema().fields[0].type == Type::Int32);
+    CHECK(nav.schema().fields[1].type == Type::Int32);
+    CHECK(nav.schema().fields[2].type == Type::Int32);
+    CHECK(nav.schema().fields[3].type == Type::Int32);
+    CHECK(IntValues(nav, 0) == (std::vector<std::optional<int64_t>>{0, 10}));
+    CHECK(IntValues(nav, 1) == (std::vector<std::optional<int64_t>>{20, -1}));
+    CHECK(IntValues(nav, 2) == (std::vector<std::optional<int64_t>>{std::nullopt, 10}));
+    CHECK(IntValues(nav, 3) == (std::vector<std::optional<int64_t>>{20, std::nullopt}));
+    ExpectThrows([&] {
+      (void)s.Sql("SELECT LAG(x, 1, 999999999999) OVER (ORDER BY x) FROM (VALUES (CAST(1 AS INT))) t(x)");
+    }, ErrorCode::Invalid);
+    ExpectThrows([&] {
+      (void)s.Sql("SELECT LAG(x, 1, x) OVER (ORDER BY x) FROM (VALUES (CAST(1 AS INT))) t(x)");
+    }, ErrorCode::Type, "literal");
+  }
+
+  // 4. Nested IS [NOT] DISTINCT FROM and simple CASE plan and evaluate linearly (no 3^N / 2^N blowup)
+  {
+    std::string distinct_expr = "TRUE";
+    for (int i = 0; i < 24; ++i) {
+      distinct_expr = "(" + distinct_expr + " IS DISTINCT FROM FALSE)";
+    }
+    auto dr = s.Sql("SELECT " + distinct_expr + " AS d, "
+                    "(NULL IS DISTINCT FROM NULL) AS nn, "
+                    "(NULL IS NOT DISTINCT FROM NULL) AS nnd, "
+                    "(1 IS DISTINCT FROM NULL) AS vn").Collect();
+    CHECK(BoolValues(dr, 0) == (std::vector<std::optional<bool>>{true}));
+    CHECK(BoolValues(dr, 1) == (std::vector<std::optional<bool>>{false}));
+    CHECK(BoolValues(dr, 2) == (std::vector<std::optional<bool>>{true}));
+    CHECK(BoolValues(dr, 3) == (std::vector<std::optional<bool>>{true}));
+
+    std::string case_expr = "1";
+    for (int i = 0; i < 24; ++i) {
+      case_expr = "CASE " + case_expr + " WHEN 0 THEN 2 WHEN 1 THEN 1 ELSE 3 END";
+    }
+    auto cr = s.Sql("SELECT " + case_expr + " AS c, "
+                    "CASE 1 WHEN 1 THEN 42 WHEN 2 THEN CAST('bad' AS INT) ELSE 0 END AS sc, "
+                    "CASE CAST(NULL AS INT) WHEN CAST('bad' AS INT) THEN 1 ELSE 9 END AS null_mask, "
+                    "CASE '2024-01-01' WHEN NULL THEN 1 WHEN DATE '2024-01-01' THEN 7 ELSE 0 END AS ord_case").Collect();
+    CHECK(IntValues(cr, 0) == (std::vector<std::optional<int64_t>>{1}));
+    CHECK(IntValues(cr, 1) == (std::vector<std::optional<int64_t>>{42}));
+    CHECK(IntValues(cr, 2) == (std::vector<std::optional<int64_t>>{9}));
+    CHECK(IntValues(cr, 3) == (std::vector<std::optional<int64_t>>{7}));
+
+    // Nested struct output through simple CASE
+    auto ncase = s.Sql(
+        "SELECT struct_field(CASE x WHEN 1 THEN struct_pack(v := 10) WHEN 2 THEN struct_pack(v := 20) "
+        "ELSE struct_pack(v := 30) END, 'v') AS v FROM (VALUES (1), (2), (NULL)) t(x)").Collect();
+    CHECK(IntValues(ncase, 0) == (std::vector<std::optional<int64_t>>{10, 20, 30}));
+  }
+
+  // 5. DDL cancellation token checked before planning, after planning, and under catalog lock before publish
+  {
+    auto stmt_ctas = sql::ParseStatement("CREATE TABLE ctas_cancelled AS SELECT 1 AS x");
+    // Cancel after planning (2nd check: entry=false, post-plan=true)
+    int calls = 0;
+    ExpectThrows([&] {
+      (void)sql::ExecuteStatement(s, stmt_ctas, {}, {}, {}, [&] { return ++calls >= 2; });
+    }, ErrorCode::Cancelled);
+    ExpectThrows([&] { (void)s.Sql("SELECT * FROM ctas_cancelled"); }, ErrorCode::Invalid, "unknown table");
+
+    // Cancel after Collect, under catalog lock inside PutObject (3rd check)
+    calls = 0;
+    ExpectThrows([&] {
+      (void)sql::ExecuteStatement(s, stmt_ctas, {}, {}, {}, [&] { return ++calls >= 3; });
+    }, ErrorCode::Cancelled);
+    ExpectThrows([&] { (void)s.Sql("SELECT * FROM ctas_cancelled"); }, ErrorCode::Invalid, "unknown table");
+
+    // Cancel DROP TABLE under catalog lock without dropping the existing table
+    s.Execute("CREATE TABLE drop_kept AS SELECT 7 AS x");
+    auto stmt_drop = sql::ParseStatement("DROP TABLE drop_kept");
+    calls = 0;
+    ExpectThrows([&] {
+      (void)sql::ExecuteStatement(s, stmt_drop, {}, {}, {}, [&] { return ++calls >= 2; });
+    }, ErrorCode::Cancelled);
+    CHECK(IntValues(s.Sql("SELECT x FROM drop_kept").Collect(), 0) == (std::vector<std::optional<int64_t>>{7}));
   }
 }
 

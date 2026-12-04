@@ -227,3 +227,13 @@ def test_adbc_rejects_extension_parameters(conn):
     with conn.cursor() as cur:
         with pytest.raises(adbc_dbapi.NotSupportedError, match="extension"):
             cur.execute("SELECT ? AS x", batch)
+
+
+def test_adbc_materialized_streams_invalidate_on_prepare(conn):
+    with conn.cursor() as cur:
+        cur.execute("CREATE TABLE inv_src AS SELECT 1 AS x")
+        cur.execute("EXPLAIN ANALYZE SELECT sum(x) AS s FROM inv_src")
+        # Preparing the same statement invalidates the unread EXPLAIN ANALYZE stream.
+        cur._stmt.prepare()
+        with pytest.raises(adbc_dbapi.OperationalError):
+            cur.fetch_arrow_table()

@@ -213,12 +213,14 @@ void SessionCatalog::CheckOpen() const {
 // Both catalogs are locked together so new versions are built from the current ones
 // and published with non-throwing pointer swaps.
 
-bool SessionCatalog::PutObject(bool temporary, std::string name, SharedCatalogPayload payload, Existing existing) {
+bool SessionCatalog::PutObject(bool temporary, std::string name, SharedCatalogPayload payload, Existing existing,
+                               const std::function<bool()>& cancelled) {
   DatabaseCatalog::Version previous;
   std::lock_guard admission(admission_);
   if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
   auto& target = temporary ? *temp : *database;
   std::lock_guard lock(target.mutex_);
+  if (cancelled && cancelled()) throw EngineError(ErrorCode::Cancelled, "statement was cancelled");
   if (existing != Existing::Replace && target.entries_->count(target.MakeKey(target.default_schema(), name))) {
     if (existing == Existing::Skip) return false;
     throw EngineError(ErrorCode::Invalid, "catalog object already exists: " + name);
@@ -246,10 +248,12 @@ void SessionCatalog::Register(bool temporary, std::string name, SharedCatalogPay
   previous_main = std::exchange(database->entries_, std::move(next_main));
 }
 
-bool SessionCatalog::DropVisible(std::string_view schema, std::string_view name, CatalogObjectKind kind) {
+bool SessionCatalog::DropVisible(std::string_view schema, std::string_view name, CatalogObjectKind kind,
+                                 const std::function<bool()>& cancelled) {
   DatabaseCatalog::Version previous;
   std::lock_guard admission(admission_);
   if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
+  if (cancelled && cancelled()) throw EngineError(ErrorCode::Cancelled, "statement was cancelled");
   const auto folded = FoldAscii(schema);
   const bool use_temp = folded == "temp" || (folded.empty() && temp->Lookup(temp->default_schema(), name));
   previous = use_temp ? temp->Remove(temp->default_schema(), name, kind)

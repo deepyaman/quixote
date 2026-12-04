@@ -187,11 +187,12 @@ struct ConnectionState {
   std::shared_ptr<std::atomic<int64_t>> busy = std::make_shared<std::atomic<int64_t>>(0);
 };
 
-// One query execution exported as a stream. Shared by the statement (to cancel
-// or invalidate it) and the stream (to pull batches).
+// One query execution or materialized statement result exported as a stream. Shared
+// by the statement (to cancel or invalidate it) and the stream (to pull batches).
 struct Execution {
   std::mutex mutex;  // serializes the consumer's stream callbacks
   std::optional<ResultStream> stream;
+  ArrowArrayStream inner{};  // non-null for materialized Count / EXPLAIN ANALYZE streams
   std::function<void()> cancel;
   std::atomic<bool> invalidated{false};
   std::atomic<bool> done{false};
@@ -200,6 +201,7 @@ struct Execution {
   AdbcStatusCode last_status = ADBC_STATUS_OK;
   AdbcError last_error = ADBC_ERROR_INIT;
   ~Execution() {
+    if (inner.release) inner.release(&inner);
     Finish();
     if (last_error.release) last_error.release(&last_error);
   }
@@ -370,6 +372,22 @@ int StreamGetNext(ArrowArrayStream* stream, ArrowArray* out) {
   std::lock_guard lock(e.mutex);
   return StreamCall(e, [&] {
     if (e.invalidated) Fail(ADBC_STATUS_CANCELLED, "statement was re-executed, cancelled or released");
+    if (e.inner.release) {
+      ArrowArray batch{};
+      const int rc = e.inner.get_next(&e.inner, &batch);
+      if (rc != 0) {
+        const char* message = e.inner.get_last_error ? e.inner.get_last_error(&e.inner) : nullptr;
+        Fail(ADBC_STATUS_INTERNAL, message ? message : std::strerror(rc));
+      }
+      if (!batch.release) {
+        e.inner.release(&e.inner);
+        e.Finish();
+        out->release = nullptr;
+        return 0;
+      }
+      *out = batch;
+      return 0;
+    }
     std::optional<Batch> batch;
     if (e.stream) batch = e.stream->Next();
     if (e.invalidated) Fail(ADBC_STATUS_CANCELLED, "statement was re-executed, cancelled or released");
@@ -398,6 +416,7 @@ void StreamRelease(ArrowArrayStream* stream) {
       // Wait for any in-flight callback, then drop this execution's stream only.
       std::lock_guard lock(state->execution->mutex);
       try { state->execution->stream.reset(); } catch (...) {}
+      if (state->execution->inner.release) state->execution->inner.release(&state->execution->inner);
     }
     state->execution->Finish();  // nothing is left for ConnectionCancel to stop
     delete state;
@@ -409,6 +428,28 @@ void StreamRelease(ArrowArrayStream* stream) {
 void ExportExecution(std::shared_ptr<Execution> execution, ArrowArrayStream* out) {
   auto state = std::make_unique<StreamPrivate>();
   state->execution = std::move(execution);
+  out->get_schema = StreamGetSchema;
+  out->get_next = StreamGetNext;
+  out->get_last_error = StreamGetLastError;
+  out->release = StreamRelease;
+  out->private_data = state.release();
+}
+
+void ExportMaterialized(ArrowArrayStream inner, Schema schema, StatementState& st, ArrowArrayStream* out) {
+  struct OwnedStream {
+    ArrowArrayStream value;
+    ~OwnedStream() { if (value.release) value.release(&value); }
+  } owned{inner};
+  auto execution = std::make_shared<Execution>();
+  execution->schema = std::move(schema);
+  execution->inner = owned.value;
+  owned.value.release = nullptr;
+  execution->busy = st.connection->busy;
+  auto state = std::make_unique<StreamPrivate>();
+  state->execution = execution;
+  // Nothing below can throw, so busy and st.active stay consistent with the exported stream.
+  ++*execution->busy;
+  st.SetActive(std::move(execution));
   out->get_schema = StreamGetSchema;
   out->get_next = StreamGetNext;
   out->get_last_error = StreamGetLastError;
@@ -579,20 +620,92 @@ void ValidateParamChild(const ArrowSchemaView& schema_view, const ArrowArray& ch
   }
 }
 
+// Recursively validates Arrow schema structure before accessing children or calling nanoarrow.
+void PreflightSchema(const ArrowSchema* schema, size_t depth = 0) {
+  if (depth > 64) Fail(ADBC_STATUS_INVALID_ARGUMENT, "Arrow schema nesting depth exceeds limit");
+  if (!schema || !schema->release || !schema->format)
+    Fail(ADBC_STATUS_INVALID_ARGUMENT, "invalid or released Arrow schema");
+  if (schema->n_children < 0 || (schema->n_children > 0 && !schema->children))
+    Fail(ADBC_STATUS_INVALID_ARGUMENT, "invalid Arrow schema children");
+  for (int64_t i = 0; i < schema->n_children; ++i) PreflightSchema(schema->children[i], depth + 1);
+  if (schema->dictionary) PreflightSchema(schema->dictionary, depth + 1);
+}
+
+// Recursively validates Arrow array structure, buffer counts/pointers, children and extent
+// arithmetic before calling nanoarrow (which dereferences buffers/children before checking counts).
+void PreflightArray(const ArrowArrayView& view, const ArrowArray* array, size_t depth = 0) {
+  if (depth > 64) Fail(ADBC_STATUS_INVALID_ARGUMENT, "Arrow array nesting depth exceeds limit");
+  if (!array || !array->release) Fail(ADBC_STATUS_INVALID_ARGUMENT, "invalid or released Arrow array");
+  if (array->length < 0 || array->offset < 0 || array->length > INT64_MAX - array->offset)
+    Fail(ADBC_STATUS_INVALID_ARGUMENT, "invalid Arrow array range");
+  if (array->null_count < -1 || array->null_count > array->length)
+    Fail(ADBC_STATUS_INVALID_ARGUMENT, "invalid Arrow array null count");
+
+  const bool is_view = view.storage_type == NANOARROW_TYPE_STRING_VIEW || view.storage_type == NANOARROW_TYPE_BINARY_VIEW;
+  const int max_fixed = is_view ? NANOARROW_BINARY_VIEW_FIXED_BUFFERS : NANOARROW_MAX_FIXED_BUFFERS;
+  int64_t fixed_buffers = 0;
+  for (int i = 0; i < max_fixed; ++i) {
+    if (view.layout.buffer_type[i] == NANOARROW_BUFFER_TYPE_NONE) break;
+    ++fixed_buffers;
+  }
+  if (is_view) {
+    if (array->n_buffers < fixed_buffers + 1 || array->n_buffers - fixed_buffers - 1 > INT32_MAX || !array->buffers)
+      Fail(ADBC_STATUS_INVALID_ARGUMENT, "invalid Arrow view array buffers");
+  } else {
+    if (array->n_buffers != fixed_buffers || (fixed_buffers > 0 && !array->buffers))
+      Fail(ADBC_STATUS_INVALID_ARGUMENT, "invalid Arrow array buffers");
+  }
+
+  // Guard nanoarrow's intermediate bit/byte extent arithmetic before ValidateMinimal runs.
+  const int64_t extent = array->offset + array->length;
+  for (int i = 0; i < fixed_buffers; ++i) {
+    const int64_t bits = view.layout.element_size_bits[i];
+    switch (view.layout.buffer_type[i]) {
+      case NANOARROW_BUFFER_TYPE_VALIDITY:
+        if (extent > INT64_MAX - 7) Fail(ADBC_STATUS_INVALID_ARGUMENT, "Arrow array validity extent overflows");
+        if (array->null_count > 0 && !array->buffers[i])
+          Fail(ADBC_STATUS_INVALID_ARGUMENT, "Arrow array nulls require a validity buffer");
+        break;
+      case NANOARROW_BUFFER_TYPE_DATA_OFFSET: {
+        const int64_t elem_bytes = bits > 0 ? bits / 8 : 1;
+        if (extent == INT64_MAX || (extent + 1) > INT64_MAX / elem_bytes)
+          Fail(ADBC_STATUS_INVALID_ARGUMENT, "Arrow array offset extent overflows");
+        break;
+      }
+      case NANOARROW_BUFFER_TYPE_SIZE:
+      case NANOARROW_BUFFER_TYPE_VIEW_OFFSET: {
+        const int64_t elem_bytes = bits > 0 ? bits / 8 : 1;
+        if (extent > INT64_MAX / elem_bytes) Fail(ADBC_STATUS_INVALID_ARGUMENT, "Arrow array buffer extent overflows");
+        break;
+      }
+      case NANOARROW_BUFFER_TYPE_DATA:
+        if (bits > 0 && extent > (INT64_MAX - 7) / bits)
+          Fail(ADBC_STATUS_INVALID_ARGUMENT, "Arrow array bit extent overflows");
+        break;
+      default:
+        break;
+    }
+  }
+
+  if (array->n_children != view.n_children || (view.n_children > 0 && !array->children))
+    Fail(ADBC_STATUS_INVALID_ARGUMENT, "invalid Arrow array children");
+  for (int64_t i = 0; i < view.n_children; ++i) PreflightArray(*view.children[i], array->children[i], depth + 1);
+  if ((array->dictionary != nullptr) != (view.dictionary != nullptr))
+    Fail(ADBC_STATUS_INVALID_ARGUMENT, "mismatched Arrow dictionary array");
+  if (array->dictionary) PreflightArray(*view.dictionary, array->dictionary, depth + 1);
+}
+
 // One row of parameters per bound row. Columns are positional: their names are ignored.
 std::vector<std::vector<sql::BoundParam>> ParamRows(const BoundData& bound,
                                                     const std::vector<std::optional<Type>>& inferred) {
   ArrowError error;
-  if (bound.schema.n_children < 0 || (bound.schema.n_children > 0 && !bound.schema.children))
-    Fail(ADBC_STATUS_INVALID_ARGUMENT, "invalid parameter schema");
+  PreflightSchema(&bound.schema);
   const auto columns = static_cast<size_t>(bound.schema.n_children);
   std::vector<ArrowSchemaView> views(columns);
   std::vector<Type> types;
   types.reserve(columns);
   for (size_t c = 0; c < columns; ++c) {
     const ArrowSchema* child_schema = bound.schema.children[c];
-    if (!child_schema || !child_schema->release)
-      Fail(ADBC_STATUS_INVALID_ARGUMENT, "missing or released parameter child schema");
     if (child_schema->dictionary)
       Fail(ADBC_STATUS_NOT_IMPLEMENTED, "dictionary parameter types are unsupported");
     if (ArrowSchemaViewInit(&views[c], child_schema, &error) != NANOARROW_OK)
@@ -610,15 +723,11 @@ std::vector<std::vector<sql::BoundParam>> ParamRows(const BoundData& bound,
     Fail(ADBC_STATUS_INVALID_ARGUMENT, std::string("invalid parameter schema: ") + error.message);
   std::vector<std::vector<sql::BoundParam>> rows;
   for (const auto& batch : bound.batches) {
+    PreflightArray(view.value, &batch);
     // Use minimal validation so foreign unaligned buffers never trigger UB inside nanoarrow.
     if (ArrowArrayViewSetArrayMinimal(&view.value, &batch, &error) != NANOARROW_OK)
       Fail(ADBC_STATUS_INVALID_ARGUMENT, std::string("invalid parameter array: ") + error.message);
-    if (batch.null_count < -1 || batch.null_count > batch.length ||
-        (batch.null_count > 0 && (!batch.buffers || batch.n_buffers < 1 || !batch.buffers[0])))
-      Fail(ADBC_STATUS_INVALID_ARGUMENT, "invalid parameter batch validity buffer");
     for (size_t c = 0; c < columns; ++c) {
-      if (!batch.children || !batch.children[c])
-        Fail(ADBC_STATUS_INVALID_ARGUMENT, "missing parameter child array");
       ValidateParamChild(views[c], *batch.children[c], batch.offset, batch.length);
     }
     for (int64_t row_index = 0; row_index < batch.length; ++row_index) {
@@ -844,6 +953,7 @@ std::vector<std::vector<sql::BoundParam>> BoundParamRows(StatementState& st, con
       Fail(ADBC_STATUS_INVALID_STATE, "statement has " + std::to_string(stmt.param_count) + " parameters but none are bound");
     return {{}};
   }
+  PreflightSchema(&st.bound->schema);
   const auto columns = static_cast<size_t>(st.bound->schema.n_children);
   if (columns != stmt.param_count)
     Fail(ADBC_STATUS_INVALID_ARGUMENT, "statement has " + std::to_string(stmt.param_count) + " parameters but " +
@@ -916,9 +1026,12 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
       }
       SqlExecutionResult result;
       {
-        // DDL collects inside the SQL layer; StatementCancel reaches it through the session.
+        // DDL collects inside the SQL layer; StatementCancel reaches it via both the
+        // session and the operation cancellation token checked during planning and publication.
         Operation operation(st, st.ddl_running);
-        result = sql::ExecuteStatement(session, stmt, no_tables, {}, params);
+        result = sql::ExecuteStatement(session, stmt, no_tables, {}, params,
+                                       [&] { return operation.Cancelled(); });
+        if (!last && operation.Cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
       }
       if (result.rows_affected >= 0) {
         affected += result.rows_affected;
@@ -931,12 +1044,13 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
   }
   if (out) {
     if (plan) {
-      st.SetActive(nullptr);
-      *out = {};  // ADBC callers do not have to zero-initialize output streams.
-      ExportTable(*plan, out);
+      ArrowArrayStream inner{};
+      ExportTable(*plan, &inner);
+      ExportMaterialized(inner, plan->schema(), st, out);
     } else if (count) {
-      st.SetActive(nullptr);
-      ExportCount(*count, out);
+      ArrowArrayStream inner{};
+      ExportCount(*count, &inner);
+      ExportMaterialized(inner, Schema{{{"Count", Type::Int64, false, {}}}, {}}, st, out);
     } else {
       ExportExecution(st.LoadActive(), out);
     }
@@ -1360,6 +1474,7 @@ AdbcStatusCode QxStatementBindStream(AdbcStatement* statement, ArrowArrayStream*
            std::string("bound stream failed: ") + (message ? message : std::strerror(code)));
     };
     check(stream->get_schema(stream, &data->schema));
+    PreflightSchema(&data->schema);
     if (!IsStruct(data->schema)) Fail(ADBC_STATUS_INVALID_ARGUMENT, "bound stream must produce struct arrays");
     if (ArrowArrayViewInitFromSchema(&view.value, &data->schema, &view_error) != NANOARROW_OK)
       Fail(ADBC_STATUS_INVALID_ARGUMENT, std::string("invalid bound schema: ") + view_error.message);
@@ -1374,6 +1489,8 @@ AdbcStatusCode QxStatementBindStream(AdbcStatement* statement, ArrowArrayStream*
         batch.release(&batch);
         throw;
       }
+      // Preflight structure before nanoarrow dereferences buffer or child pointers.
+      PreflightArray(view.value, &data->batches.back());
       // Buffered input counts against the query memory limit, as a query's would.
       if (ArrowArrayViewSetArrayMinimal(&view.value, &data->batches.back(), &view_error) != NANOARROW_OK)
         Fail(ADBC_STATUS_INVALID_ARGUMENT, std::string("invalid bound array: ") + view_error.message);

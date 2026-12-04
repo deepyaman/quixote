@@ -140,15 +140,18 @@ class SessionCatalog {
   // (their release can run foreign code that re-enters the session).
 
   // Creates one object in the temporary or main schema (DDL). Returns false when the
-  // name exists and `existing` is Skip; throws when it exists and `existing` is Fail.
+  // name exists and `existing` is Skip; throws when it exists and `existing` is Fail,
+  // or throws Cancelled when `cancelled()` is true under the catalog lock.
   enum class Existing : uint8_t { Replace, Fail, Skip };
-  bool PutObject(bool temporary, std::string name, SharedCatalogPayload payload, Existing existing);
+  bool PutObject(bool temporary, std::string name, SharedCatalogPayload payload, Existing existing,
+                 const std::function<bool()>& cancelled = {});
   // Registers a name so that it reads `payload`: a temporary registration also removes
   // the name from a session-owned main schema; a main one removes the temporary object.
   void Register(bool temporary, std::string name, SharedCatalogPayload payload);
   // Drops the object a statement would read: schema "" checks temp first, then main.
   // A visible object of another kind fails without removing anything.
-  bool DropVisible(std::string_view schema, std::string_view name, CatalogObjectKind kind);
+  bool DropVisible(std::string_view schema, std::string_view name, CatalogObjectKind kind,
+                   const std::function<bool()>& cancelled = {});
   // Removes the visible object: the temporary one if present, otherwise the main one.
   bool Unregister(std::string_view name);
   CatalogSnapshot Snapshot() const;

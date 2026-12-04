@@ -9,7 +9,7 @@
 namespace quixote::detail {
 enum class Op { Column, Literal, TypedNull, Add, Multiply, Less, Equal, Sum, Count, CountRows, Alias, LessEqual,
                 Divide, Modulo, Negate, Cast, Avg, Min, Max, Subtract, NotEqual, And, Or, Not, IsNull, IsNotNull,
-                IfElse, NullIf, Between, InExprs, Assert, ConcatWs, Year, Month, Day, DateAddDays, DateDiffDays, IsIn, StartsWith, EndsWith, Contains, Like, Substr,
+                IfElse, NullIf, Between, InExprs, Assert, ConcatWs, IsDistinctFrom, SimpleCase, Year, Month, Day, DateAddDays, DateDiffDays, IsIn, StartsWith, EndsWith, Contains, Like, Substr,
                 Length, ByteLength, Lower, Upper, Trim, LTrim, RTrim, Replace, RegexpLike, RegexpExtract, RegexpReplace, SplitPart, Concat, Coalesce, Abs, Floor, Ceil, Round, Hour, Minute, Second, DateTrunc,
                 ParseFloat32, FormatFloat32, ParseInteger, FormatInteger, CountDistinct, StddevSamp, StddevPop, VarSamp, VarPop, AnyValue, RowNumber, Rank, DenseRank, Lag, Lead, StructPack, StructField, ListLength, ListElement, ListContains, MapKeys, MapValues, MapGet };
 
@@ -45,6 +45,8 @@ struct ExprAccess {
   static Expr InExprs(Expr probe, std::vector<Expr> values);
   static Expr Assert(Expr condition, std::string message);
   static Expr ConcatWs(Expr separator, std::vector<Expr> values);
+  static Expr IsDistinctFrom(Expr left, Expr right, bool negated = false);
+  static Expr SimpleCase(Expr operand, std::vector<Expr> when_then, Expr else_expr);
 };
 struct RegexProgram;
 struct BoundExpr {

@@ -325,3 +325,44 @@ def test_review_sql_semantics_regressions():
         assert sj.to_pydict() == {"v": [9]}
         ord_res = pa.table(s.sql("SELECT 1 AS __ord1 ORDER BY 2 + 0").collect())
         assert ord_res.to_pydict() == {"__ord1": [1]}
+
+        # Round-2 review regressions (9b6d0eb):
+        # Order-independent IN with quoted literal probe and preceding NULL
+        in_res = pa.table(
+            s.sql(
+                "SELECT '2024-01-01' IN (NULL, DATE '2024-01-01') AS a, "
+                "'2024-01-01' IN (DATE '2024-01-01', NULL) AS b, "
+                "'2024-01-02' IN (NULL, DATE '2024-01-01') AS c, "
+                "'1.50' IN (NULL, DECIMAL '1.5') AS d"
+            ).collect()
+        )
+        assert in_res.to_pydict() == {"a": [True], "b": [True], "c": [None], "d": [True]}
+
+        # 3-argument LAG / LEAD over INT column with constant and NULL defaults
+        nav_res = pa.table(
+            s.sql(
+                "SELECT LAG(x, 1, 0) OVER (ORDER BY x) AS l0, "
+                "LEAD(x, 1, -1) OVER (ORDER BY x) AS r1, "
+                "LAG(x, 1, NULL) OVER (ORDER BY x) AS ln "
+                "FROM (VALUES (CAST(10 AS INT)), (CAST(20 AS INT))) t(x) ORDER BY x"
+            ).collect()
+        )
+        assert nav_res.schema.field("l0").type == pa.int32()
+        assert nav_res.to_pydict() == {"l0": [0, 10], "r1": [20, -1], "ln": [None, 10]}
+
+        # Deeply nested IS DISTINCT FROM and simple CASE plan/run linearly
+        d_expr = "TRUE"
+        for _ in range(24):
+            d_expr = f"({d_expr} IS DISTINCT FROM FALSE)"
+        c_expr = "1"
+        for _ in range(24):
+            c_expr = f"CASE {c_expr} WHEN 0 THEN 2 WHEN 1 THEN 1 ELSE 3 END"
+        lin = pa.table(s.sql(f"SELECT {d_expr} AS d, {c_expr} AS c").collect())
+        assert lin.to_pydict() == {"d": [True], "c": [1]}
+
+        # Composed parenthesized OR chains exceed effective AST depth cleanly
+        deep = "TRUE"
+        for _ in range(5):
+            deep = "(" + deep + (" OR TRUE" * 300) + ")"
+        with pytest.raises(ValueError, match="depth limit"):
+            s.sql(f"SELECT {deep}")

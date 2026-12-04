@@ -660,6 +660,25 @@ static int UnalignedGetNext(struct ArrowArrayStream* s, struct ArrowArray* out) 
 static const char* UnalignedError(struct ArrowArrayStream* s) { (void)s; return NULL; }
 static void UnalignedRelease(struct ArrowArrayStream* s) { s->release = NULL; }
 
+struct BadStreamState {
+  int sent;
+  struct ArrowSchema child_schema;
+  struct ArrowSchema* child_schemas[1];
+};
+static int BadStreamGetSchema(struct ArrowArrayStream* s, struct ArrowSchema* out) {
+  struct BadStreamState* st = (struct BadStreamState*)s->private_data;
+  *out = (struct ArrowSchema){"+s", "", NULL, 0, 1, st->child_schemas, NULL, ReleaseChildSchema, NULL};
+  return 0;
+}
+static int BadStreamGetNext(struct ArrowArrayStream* s, struct ArrowArray* out) {
+  struct BadStreamState* st = (struct BadStreamState*)s->private_data;
+  if (st->sent) { out->release = NULL; return 0; }
+  st->sent = 1;
+  /* Struct with valid release callback, n_buffers=1, but buffers=NULL (would crash nanoarrow without preflight). */
+  *out = (struct ArrowArray){1, 0, 0, 1, 1, NULL, NULL, NULL, ReleaseChildArray, NULL};
+  return 0;
+}
+
 static void InvalidUnalignedAndExtensionParams(struct AdbcConnection* conn) {
   /* H5: two-row UTF-8 parameter batch with non-monotonic offsets [0, 100, 1] and 1-byte buffer
      must be rejected with INVALID_ARGUMENT before copying bytes. */
@@ -781,6 +800,155 @@ static void InvalidUnalignedAndExtensionParams(struct AdbcConnection* conn) {
     CHECK(error.message && strstr(error.message, "extension"));
     error.release(&error);
     OK(driver.StatementRelease(&stmt, &ok_error));
+  }
+
+  /* Round-2 review (9b6d0eb): malformed bound schemas/arrays must be rejected before nanoarrow touches them. */
+  {
+    /* 1. Struct array with valid release callback, n_buffers=1, buffers=NULL. */
+    int64_t val = 1;
+    const void* c_bufs[2] = {NULL, &val};
+    struct ArrowArray c0 = {1, 0, 0, 2, 0, c_bufs, NULL, NULL, ReleaseChildArray, NULL};
+    struct ArrowArray* children[1] = {&c0};
+    struct ArrowArray batch = {1, 0, 0, 1, 1, NULL, children, NULL, ReleaseChildArray, NULL};
+    struct ArrowSchema s0 = {"l", "x", NULL, 0, 0, NULL, NULL, ReleaseChildSchema, NULL};
+    struct ArrowSchema* child_schemas[1] = {&s0};
+    struct ArrowSchema schema = {"+s", "", NULL, 0, 1, child_schemas, NULL, ReleaseChildSchema, NULL};
+    struct AdbcStatement stmt = {0};
+    struct AdbcError error = ADBC_ERROR_INIT;
+    OK(driver.StatementNew(conn, &stmt, &ok_error));
+    OK(driver.StatementSetSqlQuery(&stmt, "SELECT ? AS x", &ok_error));
+    OK(driver.StatementBind(&stmt, &batch, &schema, &ok_error));
+    struct ArrowArrayStream out;
+    CHECK(driver.StatementExecuteQuery(&stmt, &out, NULL, &error) == ADBC_STATUS_INVALID_ARGUMENT);
+    error.release(&error);
+    OK(driver.StatementRelease(&stmt, &ok_error));
+  }
+  {
+    /* 2. Int64 child array with valid release callback, n_buffers=2, buffers=NULL. */
+    struct ArrowArray c0 = {1, 0, 0, 2, 0, NULL, NULL, NULL, ReleaseChildArray, NULL};
+    struct ArrowArray* children[1] = {&c0};
+    const void* struct_bufs[1] = {NULL};
+    struct ArrowArray batch = {1, 0, 0, 1, 1, struct_bufs, children, NULL, ReleaseChildArray, NULL};
+    struct ArrowSchema s0 = {"l", "x", NULL, 0, 0, NULL, NULL, ReleaseChildSchema, NULL};
+    struct ArrowSchema* child_schemas[1] = {&s0};
+    struct ArrowSchema schema = {"+s", "", NULL, 0, 1, child_schemas, NULL, ReleaseChildSchema, NULL};
+    struct AdbcStatement stmt = {0};
+    struct AdbcError error = ADBC_ERROR_INIT;
+    OK(driver.StatementNew(conn, &stmt, &ok_error));
+    OK(driver.StatementSetSqlQuery(&stmt, "SELECT ? AS x", &ok_error));
+    OK(driver.StatementBind(&stmt, &batch, &schema, &ok_error));
+    struct ArrowArrayStream out;
+    CHECK(driver.StatementExecuteQuery(&stmt, &out, NULL, &error) == ADBC_STATUS_INVALID_ARGUMENT);
+    error.release(&error);
+    OK(driver.StatementRelease(&stmt, &ok_error));
+  }
+  {
+    /* 3. Struct schema with n_children=1, children=NULL (reached BoundParamRows before ParamRows). */
+    const void* struct_bufs[1] = {NULL};
+    struct ArrowArray batch = {1, 0, 0, 1, 1, struct_bufs, NULL, NULL, ReleaseChildArray, NULL};
+    struct ArrowSchema schema = {"+s", "", NULL, 0, 1, NULL, NULL, ReleaseChildSchema, NULL};
+    struct AdbcStatement stmt = {0};
+    struct AdbcError error = ADBC_ERROR_INIT;
+    OK(driver.StatementNew(conn, &stmt, &ok_error));
+    OK(driver.StatementSetSqlQuery(&stmt, "SELECT ? AS x", &ok_error));
+    OK(driver.StatementBind(&stmt, &batch, &schema, &ok_error));
+    struct ArrowArrayStream out;
+    CHECK(driver.StatementExecuteQuery(&stmt, &out, NULL, &error) == ADBC_STATUS_INVALID_ARGUMENT);
+    error.release(&error);
+    OK(driver.StatementRelease(&stmt, &ok_error));
+  }
+  {
+    /* 4. StatementBindStream with malformed struct array (buffers=NULL). */
+    struct BadStreamState bs;
+    memset(&bs, 0, sizeof(bs));
+    bs.child_schema = (struct ArrowSchema){"l", "x", NULL, 0, 0, NULL, NULL, ReleaseChildSchema, NULL};
+    bs.child_schemas[0] = &bs.child_schema;
+    struct ArrowArrayStream bad_stream = {BadStreamGetSchema, BadStreamGetNext, UnalignedError, UnalignedRelease, &bs};
+    struct AdbcStatement stmt = {0};
+    struct AdbcError error = ADBC_ERROR_INIT;
+    OK(driver.StatementNew(conn, &stmt, &ok_error));
+    OK(driver.StatementSetSqlQuery(&stmt, "SELECT ? AS x", &ok_error));
+    CHECK(driver.StatementBindStream(&stmt, &bad_stream, &error) == ADBC_STATUS_INVALID_ARGUMENT);
+    error.release(&error);
+    OK(driver.StatementRelease(&stmt, &ok_error));
+  }
+
+  /* Round-2 review (9b6d0eb): Count and EXPLAIN ANALYZE streams must be invalidated on prepare/re-execute. */
+  {
+    struct AdbcStatement stmt = {0};
+    OK(driver.StatementNew(conn, &stmt, &ok_error));
+    OK(driver.StatementSetSqlQuery(&stmt, "EXPLAIN ANALYZE SELECT sum(x) AS s FROM base", &ok_error));
+    struct ArrowArrayStream explain_stream;
+    OK(driver.StatementExecuteQuery(&stmt, &explain_stream, NULL, &ok_error));
+    /* Preparing invalidates the unread EXPLAIN ANALYZE stream. */
+    OK(driver.StatementPrepare(&stmt, &ok_error));
+    struct ArrowArray array;
+    CHECK(explain_stream.get_next(&explain_stream, &array) == ECANCELED);
+    AdbcStatusCode st_code = ADBC_STATUS_OK;
+    const struct AdbcError* detail = driver.ErrorFromArrayStream(&explain_stream, &st_code);
+    CHECK(detail && detail->message && st_code == ADBC_STATUS_CANCELLED);
+    explain_stream.release(&explain_stream);
+
+    /* Count stream from CREATE TABLE AS is invalidated by re-executing, without re-running DDL. */
+    OK(driver.StatementSetSqlQuery(&stmt, "CREATE TABLE cnt_inv AS SELECT 1 AS x", &ok_error));
+    struct ArrowArrayStream count_stream;
+    OK(driver.StatementExecuteQuery(&stmt, &count_stream, NULL, &ok_error));
+    OK(driver.StatementSetSqlQuery(&stmt, "SELECT x FROM cnt_inv", &ok_error));
+    struct ArrowArrayStream query_stream;
+    OK(driver.StatementExecuteQuery(&stmt, &query_stream, NULL, &ok_error));
+    CHECK(count_stream.get_next(&count_stream, &array) == ECANCELED);
+    st_code = ADBC_STATUS_OK;
+    detail = driver.ErrorFromArrayStream(&count_stream, &st_code);
+    CHECK(detail && detail->message && st_code == ADBC_STATUS_CANCELLED);
+    count_stream.release(&count_stream);
+    int64_t sum = 0;
+    CHECK(ReadInt64Sum(&query_stream, &sum) == 1 && sum == 1);
+
+    /* An already-delivered batch from EXPLAIN ANALYZE stays valid after re-execution invalidates the stream. */
+    OK(driver.StatementSetSqlQuery(&stmt, "EXPLAIN ANALYZE SELECT sum(x) AS s FROM base", &ok_error));
+    OK(driver.StatementExecuteQuery(&stmt, &explain_stream, NULL, &ok_error));
+    struct ArrowArray kept_batch;
+    CHECK(explain_stream.get_next(&explain_stream, &kept_batch) == 0 && kept_batch.length == 1);
+    OK(driver.StatementPrepare(&stmt, &ok_error));
+    CHECK(explain_stream.get_next(&explain_stream, &array) == ECANCELED);
+    explain_stream.release(&explain_stream);
+    CHECK(kept_batch.children[0]->length == 1);
+    kept_batch.release(&kept_batch);
+    OK(driver.StatementRelease(&stmt, &ok_error));
+    CHECK(Update(conn, "DROP TABLE cnt_inv", NULL) == ADBC_STATUS_OK);
+  }
+
+  /* Round-2 review (9b6d0eb): cancelling CREATE TABLE AS preserves earlier script statements
+     and never publishes the cancelled target table. */
+  {
+    struct AdbcStatement stmt = {0};
+    OK(driver.StatementNew(conn, &stmt, &ok_error));
+    OK(driver.StatementSetSqlQuery(
+        &stmt,
+        "CREATE TABLE kept_ddl AS SELECT 1 AS x; "
+        "CREATE TABLE cancelled_ddl AS SELECT count(*) AS n FROM wide a, wide b, wide c",
+        &ok_error));
+    struct ExplainRun run = {&stmt, ADBC_STATUS_OK, 0};
+    pthread_t thread;
+    CHECK(pthread_create(&thread, NULL, RunExplain, &run) == 0);
+    /* Let the fast first statement commit before cancelling the slow second statement. */
+    const struct timespec settle = {0, 50000000};
+    nanosleep(&settle, NULL);
+    int cancelled = 0;
+    for (int i = 0; i < 60000 && !cancelled && !__atomic_load_n(&run.finished, __ATOMIC_ACQUIRE); ++i) {
+      struct AdbcError error = ADBC_ERROR_INIT;
+      cancelled = driver.StatementCancel(&stmt, &error) == ADBC_STATUS_OK;
+      if (error.release) error.release(&error);
+      const struct timespec pause = {0, 1000000};
+      nanosleep(&pause, NULL);
+    }
+    CHECK(pthread_join(thread, NULL) == 0);
+    CHECK(cancelled && run.status == ADBC_STATUS_CANCELLED);
+    int64_t sum = 0;
+    CHECK(QueryInt64Sum(conn, "SELECT x FROM kept_ddl", &sum) == 1 && sum == 1);
+    CHECK(Update(conn, "SELECT * FROM cancelled_ddl", NULL) == ADBC_STATUS_INVALID_ARGUMENT);
+    OK(driver.StatementRelease(&stmt, &ok_error));
+    CHECK(Update(conn, "DROP TABLE kept_ddl", NULL) == ADBC_STATUS_OK);
   }
 }
 

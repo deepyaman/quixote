@@ -16,6 +16,9 @@ constexpr size_t kMaxParseDepth = 128;
 // Left-deep operator chains (a OR b OR ...) build ASTs as deep as the chain, which the
 // binder walks recursively. Matches DuckDB's default max_expression_depth.
 constexpr size_t kMaxChainLength = 1000;
+// Effective AST height cap (1000 chained links produce height 1001). Prevents composed
+// parenthesized chains from multiplying depth past stack limits during copy/bind/destroy.
+constexpr uint32_t kMaxAstDepth = static_cast<uint32_t>(kMaxChainLength + 1);
 
 enum class TokKind : uint8_t {
   Eof,
@@ -254,6 +257,34 @@ class Parser {
 
   void CountChain(size_t& links, Position p) {
     if (++links > kMaxChainLength) Fail(p, "SQL expression chain exceeds the depth limit");
+  }
+
+  void FinalizeExpr(ExprAst& e, uint32_t extra = 0) {
+    uint32_t child = 0;
+    for (const auto& a : e.args) child = std::max(child, a.ast_depth);
+    if (e.filter) child = std::max(child, e.filter->ast_depth);
+    if (e.window) {
+      for (const auto& p : e.window->partition_by) child = std::max(child, p.ast_depth);
+      for (const auto& o : e.window->order_by) child = std::max(child, o.expr.ast_depth);
+    }
+    const uint64_t next = static_cast<uint64_t>(child) + 1 + extra;
+    if (next > kMaxAstDepth) Fail(e.pos, "SQL expression exceeds the depth limit");
+    e.ast_depth = static_cast<uint32_t>(next);
+  }
+
+  void FinalizeJoin(TableRefAst& j) {
+    uint32_t child = 0;
+    if (j.left) child = std::max(child, j.left->ast_depth);
+    if (j.right) child = std::max(child, j.right->ast_depth);
+    const uint64_t next = static_cast<uint64_t>(child) + 1;
+    if (next > kMaxAstDepth) Fail(j.pos, "SQL join chain exceeds the depth limit");
+    j.ast_depth = static_cast<uint32_t>(next);
+  }
+
+  void FinalizeQuery(QueryAst& q, uint32_t left_depth, uint32_t right_depth) {
+    const uint64_t next = static_cast<uint64_t>(std::max(left_depth, right_depth)) + 1;
+    if (next > kMaxAstDepth) Fail(q.pos, "SQL set operation chain exceeds the depth limit");
+    q.ast_depth = static_cast<uint32_t>(next);
   }
 
   void ResetParams() {
@@ -532,6 +563,8 @@ class Parser {
       bool all = MatchKw("all");
       if (!all) MatchKw("distinct");
       QueryAst right = ParseSetIntersect();
+      const uint32_t ld = left.ast_depth;
+      const uint32_t rd = right.ast_depth;
       QueryAst combined;
       combined.pos = p;
       combined.body = SetOpAst{
@@ -541,6 +574,7 @@ class Parser {
           std::make_shared<QueryAst>(std::move(right)),
           p,
       };
+      FinalizeQuery(combined, ld, rd);
       left = std::move(combined);
     }
     return left;
@@ -555,6 +589,8 @@ class Parser {
       bool all = MatchKw("all");
       if (!all) MatchKw("distinct");
       QueryAst right = ParseQueryTerm();
+      const uint32_t ld = left.ast_depth;
+      const uint32_t rd = right.ast_depth;
       QueryAst combined;
       combined.pos = p;
       combined.body = SetOpAst{
@@ -563,6 +599,7 @@ class Parser {
           std::make_shared<QueryAst>(std::move(right)),
           p,
       };
+      FinalizeQuery(combined, ld, rd);
       left = std::move(combined);
     }
     return left;
@@ -574,6 +611,7 @@ class Parser {
       QueryAst inner = ParseQuery();
       ExpectSym(")");
       if (inner.ctes.empty() && inner.order_by.empty() && !inner.limit && inner.offset == 0) return inner;
+      const uint32_t inner_depth = inner.ast_depth;
       // Keep the inner CTEs, ORDER BY, LIMIT and OFFSET as their own query level:
       // an enclosing clause must not replace them.
       auto from = std::make_shared<TableRefAst>();
@@ -591,6 +629,7 @@ class Parser {
       QueryAst wrapped;
       wrapped.pos = p;
       wrapped.body = std::move(sel);
+      FinalizeQuery(wrapped, inner_depth, 0);
       return wrapped;
     }
     if (AtKw("values")) return ParseValues();
@@ -715,6 +754,7 @@ class Parser {
       j->comma_join = true;
       j->left = std::move(left);
       j->right = std::move(right);
+      FinalizeJoin(*j);
       left = std::move(j);
     }
     return left;
@@ -764,6 +804,7 @@ class Parser {
       j->join_type = *jt;
       j->left = std::move(left);
       j->right = std::move(right);
+      FinalizeJoin(*j);
       if (*jt != JoinType::Cross) {
         if (MatchKw("on")) {
           j->on = ParseExpr();
@@ -847,6 +888,7 @@ class Parser {
       e.pos = p;
       e.text = "or";
       e.args = {std::move(left), ParseAnd()};
+      FinalizeExpr(e);
       left = std::move(e);
     }
     return left;
@@ -863,6 +905,7 @@ class Parser {
       e.pos = p;
       e.text = "and";
       e.args = {std::move(left), ParseNot()};
+      FinalizeExpr(e);
       left = std::move(e);
     }
     return left;
@@ -883,6 +926,7 @@ class Parser {
       e.pos = p;
       e.text = "not";
       e.args = {ParseNot()};
+      FinalizeExpr(e);
       return e;
     }
     return ParseComparison();
@@ -902,6 +946,7 @@ class Parser {
           e.pos = p;
           e.flag = neg;
           e.args = {std::move(left)};
+          FinalizeExpr(e);
           left = std::move(e);
           continue;
         }
@@ -913,6 +958,7 @@ class Parser {
           e.flag = neg;
           e.flag2 = expected;
           e.args = {std::move(left)};
+          FinalizeExpr(e);
           left = std::move(e);
           continue;
         }
@@ -923,6 +969,7 @@ class Parser {
           e.pos = p;
           e.text = neg ? "is_not_distinct_from" : "is_distinct_from";
           e.args = {std::move(left), ParseConcat()};
+          FinalizeExpr(e);
           left = std::move(e);
           continue;
         }
@@ -944,6 +991,7 @@ class Parser {
         e.flag = negated;
         e.flag2 = sym;
         e.args = {std::move(left), std::move(low), std::move(high)};
+        FinalizeExpr(e);
         left = std::move(e);
         continue;
       }
@@ -962,6 +1010,7 @@ class Parser {
         e.flag2 = ilike;
         e.extra = std::move(esc);
         e.args = {std::move(left), std::move(pat)};
+        FinalizeExpr(e);
         left = std::move(e);
         continue;
       }
@@ -976,6 +1025,7 @@ class Parser {
           e.flag = negated;
           e.args = {std::move(left)};
           e.subquery = std::move(sub);
+          FinalizeExpr(e);
           left = std::move(e);
         } else {
           ExprAst e;
@@ -987,6 +1037,7 @@ class Parser {
             do { e.args.push_back(ParseExpr()); } while (MatchSym(","));
           }
           ExpectSym(")");
+          FinalizeExpr(e);
           left = std::move(e);
         }
         continue;
@@ -999,6 +1050,7 @@ class Parser {
         e.pos = p;
         e.text = std::move(op);
         e.args = {std::move(left), ParseConcat()};
+        FinalizeExpr(e);
         left = std::move(e);
         continue;
       }
@@ -1018,6 +1070,7 @@ class Parser {
       e.pos = p;
       e.text = "||";
       e.args = {std::move(left), ParseAdd()};
+      FinalizeExpr(e);
       left = std::move(e);
     }
     return left;
@@ -1035,6 +1088,7 @@ class Parser {
       e.pos = p;
       e.text = std::move(op);
       e.args = {std::move(left), ParseMul()};
+      FinalizeExpr(e);
       left = std::move(e);
     }
     return left;
@@ -1052,6 +1106,7 @@ class Parser {
       e.pos = p;
       e.text = std::move(op);
       e.args = {std::move(left), ParseUnary()};
+      FinalizeExpr(e);
       left = std::move(e);
     }
     return left;
@@ -1069,6 +1124,7 @@ class Parser {
       e.pos = p;
       e.text = "-";
       e.args = {std::move(arg)};
+      FinalizeExpr(e);
       return e;
     }
     return ParsePostfix();
@@ -1096,6 +1152,7 @@ class Parser {
       do { cast.args.push_back(ParseExpr()); } while (MatchSym(","));
       ExpectSym(")");
     }
+    FinalizeExpr(cast);
     return cast;
   }
 
@@ -1114,6 +1171,7 @@ class Parser {
         sub.kind = ExprKind::Subscript;
         sub.pos = p;
         sub.args = {std::move(expr), std::move(idx)};
+        FinalizeExpr(sub);
         expr = std::move(sub);
       } else {
         break;
@@ -1251,7 +1309,9 @@ class Parser {
         e.args.push_back(ParseExpr());
       }
       if (!AtKw("when")) Fail(Peek().pos, "CASE requires at least one WHEN branch");
+      size_t arms = 0;
       while (MatchKw("when")) {
+        CountChain(arms, Peek().pos);
         e.args.push_back(ParseExpr());
         ExpectKw("then");
         e.args.push_back(ParseExpr());
@@ -1265,6 +1325,8 @@ class Parser {
         e.args.push_back(std::move(n));
       }
       ExpectKw("end");
+      // Searched CASE lowers into one nested IfElse per WHEN branch.
+      FinalizeExpr(e, !e.flag ? static_cast<uint32_t>(arms) : 0);
       return e;
     }
     if (MatchKw("cast")) {
@@ -1286,6 +1348,7 @@ class Parser {
       call.pos = p;
       call.text = field;  // year, month, day, hour, minute, second
       call.args = {std::move(arg)};
+      FinalizeExpr(call);
       return call;
     }
     if (MatchKw("interval")) return ParseInterval(p);
@@ -1325,6 +1388,7 @@ class Parser {
         do { arr.args.push_back(ParseExpr()); } while (MatchSym(","));
       }
       ExpectSym("]");
+      FinalizeExpr(arr);
       return arr;
     }
 
@@ -1365,6 +1429,7 @@ class Parser {
           fname.pos = p;
           fname.text = std::move(field);
           access.args = {std::move(col), std::move(fname)};
+          FinalizeExpr(access);
           col = std::move(access);
         }
         return col;
@@ -1467,6 +1532,7 @@ class Parser {
       ExpectSym(")");
       call.window = std::move(win);
     }
+    FinalizeExpr(call);
     return call;
   }
 

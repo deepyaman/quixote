@@ -90,6 +90,7 @@ uint64_t ScratchSlots(const BoundExpr& expr, uint64_t cap) {
   if (expr.left) count.Add(ScratchSlots(*expr.left, cap - count.bytes()));
   if (expr.right) count.Add(ScratchSlots(*expr.right, cap - count.bytes()));
   if (expr.otherwise) count.Add(ScratchSlots(*expr.otherwise, cap - count.bytes()));
+  for (const auto& field : expr.fields) count.Add(ScratchSlots(*field, cap - count.bytes()));
   return count.bytes();
 }
 
