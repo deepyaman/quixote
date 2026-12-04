@@ -222,19 +222,81 @@ bool IsStrictNullRejectingConjunct(const ExprAst& conjunct, const ExprAst* sq_pt
   return false;
 }
 
-// Rewrite a column reference inside an inner AST to point to a physical column if it resolves to outer.
+// True when a reference names something in `cols`: any column with that name (even an
+// ambiguous one) or, for qualifier.name, a struct column named by the qualifier. Such a
+// reference belongs to that scope; an ambiguous one is reported when it is bound there.
+bool ScopeHas(const std::vector<ColumnRef>& cols, const ExprAst& ast) {
+  const auto fq = detail::FoldAscii(ast.qualifier);
+  const auto fn = detail::FoldAscii(ast.text);
+  for (const auto& c : cols) {
+    if (c.folded_name == fn && (fq.empty() || c.folded_qualifier == fq)) return true;
+  }
+  if (!fq.empty()) {
+    for (const auto& c : cols) {
+      if (c.folded_name == fq && c.type.id() == TypeId::kStruct) return true;
+    }
+  }
+  return false;
+}
+
+// Binds the outer references of a correlated subquery expression to physical outer
+// columns. SQL scoping: a name with any match in the inner scope is inner (bound later
+// by name there); otherwise it must resolve unambiguously in the outer scope. An outer
+// struct field access (col.field) becomes struct_field on the physical column. Nested
+// subqueries keep their own scopes and are not entered.
 void BindOuterRefsToPhysical(ExprAst& ast, const std::vector<ColumnRef>& inner_cols,
                              const std::vector<ColumnRef>& outer_cols) {
+  if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists || ast.kind == ExprKind::InSubquery) {
+    for (auto& a : ast.args) BindOuterRefsToPhysical(a, inner_cols, outer_cols);
+    return;
+  }
   if (ast.kind == ExprKind::Column && ast.physical.empty()) {
-    if (!ResolveColumn(inner_cols, ast.qualifier, ast.text, ast.pos, true)) {
-      if (const auto* oc = ResolveColumn(outer_cols, ast.qualifier, ast.text, ast.pos, true)) {
-        ast.physical = oc->physical;
+    if (ScopeHas(inner_cols, ast) || !ScopeHas(outer_cols, ast)) return;
+    if (const auto* oc = ResolveColumn(outer_cols, ast.qualifier, ast.text, ast.pos, true)) {
+      ast.physical = oc->physical;
+      return;
+    }
+    if (!ast.qualifier.empty()) {
+      if (const auto* sc = ResolveColumn(outer_cols, "", ast.qualifier, ast.pos, true);
+          sc && sc->type.id() == TypeId::kStruct) {
+        ExprAst column;
+        column.kind = ExprKind::Column;
+        column.pos = ast.pos;
+        column.text = sc->name;
+        column.physical = sc->physical;
+        ExprAst field;
+        field.kind = ExprKind::String;
+        field.pos = ast.pos;
+        field.text = ast.text;
+        ExprAst access;
+        access.kind = ExprKind::Call;
+        access.pos = ast.pos;
+        access.text = "struct_field";
+        access.args = {std::move(column), std::move(field)};
+        ast = std::move(access);
+        return;
       }
     }
+    (void)ResolveColumn(outer_cols, ast.qualifier, ast.text, ast.pos, false);  // ambiguous in the outer scope
     return;
   }
   for (auto& a : ast.args) BindOuterRefsToPhysical(a, inner_cols, outer_cols);
   if (ast.filter) BindOuterRefsToPhysical(*ast.filter, inner_cols, outer_cols);
+  if (ast.window) {
+    for (auto& e : ast.window->partition_by) BindOuterRefsToPhysical(e, inner_cols, outer_cols);
+    for (auto& o : ast.window->order_by) BindOuterRefsToPhysical(o.expr, inner_cols, outer_cols);
+  }
+}
+
+// A correlated subquery's clauses with every outer reference bound once, up front.
+SelectAst AnnotateSelect(const SelectAst& sel, const std::vector<ColumnRef>& inner_cols,
+                         const std::vector<ColumnRef>& outer_cols) {
+  SelectAst out = sel;
+  for (auto& it : out.items) BindOuterRefsToPhysical(it.expr, inner_cols, outer_cols);
+  if (out.where) BindOuterRefsToPhysical(*out.where, inner_cols, outer_cols);
+  for (auto& g : out.group_by) BindOuterRefsToPhysical(g, inner_cols, outer_cols);
+  if (out.having) BindOuterRefsToPhysical(*out.having, inner_cols, outer_cols);
+  return out;
 }
 
 // Check if an expression references only columns in `allowed_cols` (either by physical name or resolution).
@@ -267,10 +329,8 @@ bool ReferencesAny(const ExprAst& ast, const std::vector<ColumnRef>& target_cols
       for (const auto& c : target_cols) if (c.physical == ast.physical) return true;
       return false;
     }
-    if (!shadowed_cols.empty() && ResolveColumn(shadowed_cols, ast.qualifier, ast.text, ast.pos, true)) {
-      return false;
-    }
-    return ResolveColumn(target_cols, ast.qualifier, ast.text, ast.pos, true) != nullptr;
+    if (!shadowed_cols.empty() && ScopeHas(shadowed_cols, ast)) return false;
+    return ScopeHas(target_cols, ast);
   }
   for (const auto& a : ast.args) {
     if (ReferencesAny(a, target_cols, shadowed_cols)) return true;
@@ -406,6 +466,17 @@ std::pair<BoundVal, BoundVal> UnifyPair(PlannerState& st, BoundVal a, BoundVal b
 // precision and scale, because the engine compares mixed-scale decimals exactly and a
 // shared type may need more than 38 digits.
 std::pair<BoundVal, BoundVal> UnifyForCompare(PlannerState& st, BoundVal a, BoundVal b, Position pos) {
+  // A quoted number compared with a decimal keeps its own scale: '-0.1' must not
+  // become the other operand's DECIMAL(4,0).
+  auto literal_decimal = [](BoundVal& v) {
+    if (v.literal_ast && v.literal_ast->kind == ExprKind::String && v.type.is_text()) {
+      auto expr = LitDecimal(v.literal_ast->text);
+      const Type type = detail::ExprAccess::Get(expr).type;
+      v = {std::move(expr), type, false, nullptr};
+    }
+  };
+  if (a.type.id() == TypeId::Decimal128 && !b.is_untyped_null) literal_decimal(b);
+  if (b.type.id() == TypeId::Decimal128 && !a.is_untyped_null) literal_decimal(a);
   if (!a.is_untyped_null && !b.is_untyped_null &&
       (a.type.id() == TypeId::Decimal128 || b.type.id() == TypeId::Decimal128)) {
     if (a.type.id() != TypeId::Decimal128) {
@@ -945,6 +1016,20 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
           }
         }
         items.push_back(std::move(it));
+      }
+      // Choose the comparison type from the whole list: any floating operand means Float64.
+      bool any_float = !probe.is_untyped_null && probe.type.is_floating();
+      bool all_null = true;
+      for (const auto& it : items) any_float = any_float || (!it.is_untyped_null && it.type.is_floating());
+      // Items bind with the probe's type, so a bare NULL is recognized from the syntax.
+      for (size_t i = 1; i < ast.args.size(); ++i) all_null = all_null && ast.args[i].kind == ExprKind::Null;
+      if (all_null) {
+        // Every comparison with a bare NULL is NULL, which also masks probe errors (as = does).
+        return {LitNull(Type::Boolean), Type::Boolean, false, nullptr};
+      }
+      if (exact_decimals && any_float) {
+        exact_decimals = false;
+        unified = Type::Float64;
       }
       if (exact_decimals) {
         // No common decimal type fits in 38 digits: compare each candidate at its own
@@ -1534,7 +1619,8 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
   if (sub.limit || sub.offset > 0) {
     Fail(sq_ast.pos, "correlated scalar subquery with LIMIT/OFFSET is not supported", ErrorCode::NotImplemented);
   }
-  const auto& sel = std::get<SelectAst>(sub.body);
+  // Outer references are bound once, here; every later step binds them by physical name.
+  const SelectAst sel = AnnotateSelect(std::get<SelectAst>(sub.body), inner_from->columns, rel.columns);
   if (sel.items.size() != 1 || sel.items[0].expr.kind == ExprKind::Star) {
     Fail(sq_ast.pos, "scalar subquery must return exactly 1 column");
   }
@@ -1692,6 +1778,10 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
   if (!sel.group_by.empty()) {
     Fail(sq_ast.pos, "correlated scalar subquery with GROUP BY is not supported", ErrorCode::NotImplemented);
   }
+  if (ReferencesOuter(sel.items[0].expr, inner.columns, rel.columns)) {
+    Fail(sq_ast.pos, "a correlated scalar subquery without aggregates cannot use outer columns in its select list",
+         ErrorCode::NotImplemented);
+  }
   auto val_bv = BindExpr(st, sel.items[0].expr, inner.columns);
   if (val_bv.is_untyped_null) val_bv = CoerceTo(st, std::move(val_bv), Type::Int32, sel.items[0].expr.pos);
   const std::string val_phys = st.FreshCol("__sv");
@@ -1756,7 +1846,8 @@ std::optional<ExprAst> DecorrelateExists(PlannerState& st, Relation& rel, const 
   if (sub.limit || sub.offset > 0) {
     Fail(ex_ast.pos, "correlated EXISTS with LIMIT/OFFSET is not supported", ErrorCode::NotImplemented);
   }
-  const auto& sel = std::get<SelectAst>(sub.body);
+  // Outer references are bound once, here; every later step binds them by physical name.
+  const SelectAst sel = AnnotateSelect(std::get<SelectAst>(sub.body), inner_from->columns, rel.columns);
   if (!sel.group_by.empty() || sel.having) {
     Fail(ex_ast.pos, "correlated EXISTS with GROUP BY/HAVING is not supported", ErrorCode::NotImplemented);
   }
@@ -1815,12 +1906,14 @@ std::optional<ExprAst> DecorrelateExists(PlannerState& st, Relation& rel, const 
       oc.hidden = true;
       scope.push_back(std::move(oc));
     }
+    // As in an ordinary ungrouped aggregate, inner columns must be aggregated.
     GroupEnv genv;
     genv.active = true;
     genv.collect_aggs = true;
-    genv.allow_bare_cols = true;
-    for (const auto& it : sel.items) {
-      ExprAst item = it.expr;
+    for (const auto& it : sel.items) (void)BindExpr(st, it.expr, scope, &genv);
+    for (const auto& o : sub.order_by) {
+      if (!ContainsAggregate(o.expr)) continue;  // other ORDER BY items may name select aliases
+      ExprAst item = o.expr;
       BindOuterRefsToPhysical(item, inner.columns, rel.columns);
       (void)BindExpr(st, item, scope, &genv);
     }
@@ -1880,7 +1973,8 @@ std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, co
   if (sub.limit || sub.offset > 0) {
     Fail(in_ast.pos, "correlated IN subquery with LIMIT/OFFSET is not supported", ErrorCode::NotImplemented);
   }
-  const auto& sel = std::get<SelectAst>(sub.body);
+  // Outer references are bound once, here; every later step binds them by physical name.
+  const SelectAst sel = AnnotateSelect(std::get<SelectAst>(sub.body), inner_from->columns, rel.columns);
   if (!sel.group_by.empty() || sel.having || sel.items.size() != 1 || sel.items[0].expr.kind == ExprKind::Star) {
     Fail(in_ast.pos, "correlated IN subquery must select 1 column without GROUP BY/HAVING", ErrorCode::NotImplemented);
   }
@@ -1914,6 +2008,9 @@ std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, co
     inner_corr_exprs.emplace_back(std::move(iu.expr), iu.type);
   }
   auto pb = BindExpr(st, probe_ast, rel.columns);
+  if (ReferencesOuter(sel.items[0].expr, inner.columns, rel.columns)) {
+    Fail(in_ast.pos, "a correlated IN subquery cannot use outer columns in its select list", ErrorCode::NotImplemented);
+  }
   auto yb = BindExpr(st, sel.items[0].expr, inner.columns);
   auto [pu, yu] = UnifyPair(st, std::move(pb), std::move(yb), in_ast.pos);
 

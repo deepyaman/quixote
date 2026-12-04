@@ -118,6 +118,12 @@ Therefore a database-wide catalog MUST NEVER store `Query` objects.
   - Registering a one-shot `BatchSource` query exposes a one-shot relation (first
     execution claims it; subsequent execution fails with `Invalid`). Materialize
     into a `Table` (as ADBC bulk ingest does) for reusable catalog tables.
+- **Versions and snapshots**: each catalog stores immutable versions of its
+  entries; a writer publishes a modified copy. Session-local writes hold one
+  admission lock, fail after `Close()`, and release replaced versions after
+  unlocking. Every SQL statement plans against one snapshot of the temporary and
+  main schemas taken under that lock, so all of its table and view references
+  read the same versions. Registered `Query` objects are temporary entries.
 - **Name resolution order** for an unqualified table `t`:
   1. Statement-local CTEs (innermost scope first).
   2. Per-call `tables` map passed to `Session::Sql` / `Session::Execute` (only
@@ -243,6 +249,12 @@ Parquet helpers in `include/quixote/parquet.h`:
     places `USING` keys first in `*` expansion.
 
 ### 3.3 Exact subquery decorrelation (`src/sql/decorrelate.cc`)
+
+Scoping: before any rewrite, each correlated subquery binds its outer references
+once. A name with any match in the inner scope (even an ambiguous one) is inner;
+otherwise it must resolve unambiguously in the outer scope, and it is bound to
+the outer physical column (an outer `struct.field` becomes `struct_field` on it).
+Later steps bind outer references by physical name only.
 
 All subqueries are decorrelated only in top-level `WHERE` / `HAVING` conjunct
 positions (scalar subqueries also in `SELECT` expressions and comparison arms);

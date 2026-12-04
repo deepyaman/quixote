@@ -15,6 +15,7 @@ def session():
         s.register("o", pa.table({"k": [1, 2], "val": [10, 20]}))
         s.register("i", pa.table({"k": [1], "j": [1], "v": [7], "val": [5]}))
         s.register("dup", pa.table({"k": [1, 1], "v": [7, 7]}))
+        s.register("objs", pa.table({"k": [1, 2], "payload": [{"v": 3}, {"v": 5}]}))
         s.register("dec", pa.table({
             "a": pa.array([Decimal("9007199254740993")], pa.decimal128(38, 0)),
             "b": pa.array([Decimal("9007199254740992.0")], pa.decimal128(38, 1)),
@@ -80,6 +81,19 @@ CASES = [
     # IN matches the equivalent = / OR chain: a NULL probe masks candidate errors.
     ("SELECT NULL::BIGINT IN (CAST(x AS BIGINT), 0) AS r FROM (VALUES ('bad')) t(x)", [{"r": None}]),
     ("SELECT 'Ä' ILIKE 'ä' AS u, 'abc' ILIKE 'A_C' AS a, 'abc' ILIKE 'a.c' AS dot", [{"u": True, "a": True, "dot": False}]),
+    # A quoted bound compared with a decimal keeps its own scale.
+    ("SELECT 0::DECIMAL(4,0) BETWEEN -1.1 AND '-0.1' AS r", [{"r": False}]),
+    # The IN comparison type comes from the whole list.
+    ("SELECT 1::DECIMAL(38,0) IN (1::DECIMAL(38,1), 2::DOUBLE) AS a, 1::DECIMAL(38,0) IN (2::DOUBLE, 1::DECIMAL(38,1)) AS b",
+     [{"a": True, "b": True}]),
+    # A bare NULL keeps taking its type through derived tables and VALUES.
+    ("SELECT DATE '2024-01-01' AS d UNION ALL (SELECT NULL LIMIT 1)",
+     [{"d": __import__("datetime").date(2024, 1, 1)}, {"d": None}]),
+    ("SELECT DATE '2024-01-01' AS d UNION ALL VALUES (NULL)",
+     [{"d": __import__("datetime").date(2024, 1, 1)}, {"d": None}]),
+    # Outer struct fields bind inside a correlated aggregate.
+    ("SELECT k, (SELECT count(*) + payload.v FROM i WHERE i.k = objs.k) AS r FROM objs ORDER BY k",
+     [{"k": 1, "r": 4}, {"k": 2, "r": 5}]),
 ]
 
 
@@ -97,6 +111,8 @@ def test_in_matches_equality_or_chain(session):
     in_form = rows(session, "SELECT CAST(x AS INT) IN (a, b) AS r FROM n")
     or_form = rows(session, "SELECT CAST(x AS INT) = a OR CAST(x AS INT) = b AS r FROM n")
     assert in_form == or_form == [{"r": None}]
+    literal = rows(session, "SELECT CAST(x AS INT) IN (NULL, NULL) AS r, CAST(x AS INT) NOT IN (NULL) AS s FROM n")
+    assert literal == [{"r": None, "s": None}]
 
 
 def test_scalar_subquery_sees_only_rows_that_pass_other_conjuncts(session):
@@ -123,8 +139,12 @@ def test_output_names_keep_explicit_names(session):
     ("SELECT k, (SELECT val FROM i WHERE i.k = o.k HAVING TRUE) AS r FROM o", ValueError),
     ("SELECT c.k FROM (VALUES (1)) a(k) LEFT JOIN (VALUES (1)) b(k) ON a.k = b.k CROSS JOIN (VALUES (2)) c(k) "
      "WHERE k = 2", ValueError),
+    ("SELECT k FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.k = o.k ORDER BY sum(missing))", ValueError),
+    ("SELECT k FROM o WHERE EXISTS (SELECT val, count(*) FROM i WHERE i.k = o.k)", ValueError),
+    ("SELECT o.k, (SELECT val FROM i a CROSS JOIN i b WHERE a.k = o.k HAVING TRUE) AS r FROM o", ValueError),
 ], ids=["unknown-column", "nonliteral-like", "first", "not-depth", "or-chain", "exists-binds",
-        "having-ungrouped-inner", "ambiguous-after-pushdown"])
+        "having-ungrouped-inner", "ambiguous-after-pushdown", "exists-order-binds", "exists-ungrouped",
+        "inner-ambiguity-not-outer"])
 def test_rejected(session, sql, error):
     with pytest.raises(error):
         session.sql(sql)

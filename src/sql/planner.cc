@@ -218,7 +218,8 @@ Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& r
                            : ("col" + std::to_string(c + 1));
     std::string phys = st.FreshCol("__c");
     phys_names.push_back(phys);
-    out_cols.push_back({qualifier, fq, disp, detail::FoldAscii(disp), phys, t, true, false});
+    // A column of only bare NULLs takes its type from the other arm of a set operation.
+    out_cols.push_back({qualifier, fq, disp, detail::FoldAscii(disp), phys, t, true, false, !unified[c]});
   }
 
   std::optional<Query> acc;
@@ -835,6 +836,7 @@ Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
       std::vector<ColumnRef> cols;
       const auto* aliases = ref.column_aliases.empty() ? nullptr : &ref.column_aliases;
       Query q = RenameToFresh(st, sub.query, ref.alias, cols, aliases);
+      for (size_t i = 0; i < cols.size() && i < sub.columns.size(); ++i) cols[i].untyped_null = sub.columns[i].untyped_null;
       return {std::move(q), std::move(cols)};
     }
     case TableRefKind::Values: {
@@ -1291,7 +1293,18 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
   std::vector<bool> untyped_items;
   for (const auto& it : items) {
     auto bv = BindExpr(st, it.expr, rel.columns, nullptr, &windows);
-    untyped_items.push_back(bv.is_untyped_null);
+    // A column that passes through a bare NULL from a derived table or VALUES stays untyped.
+    bool untyped = bv.is_untyped_null;
+    if (it.expr.kind == ExprKind::Column) {
+      for (const auto& c : rel.columns) {
+        if (c.untyped_null && ((!it.expr.physical.empty() && c.physical == it.expr.physical) ||
+                               (it.expr.physical.empty() &&
+                                &c == ResolveColumn(rel.columns, it.expr.qualifier, it.expr.text, it.expr.pos, true)))) {
+          untyped = true;
+        }
+      }
+    }
+    untyped_items.push_back(untyped);
     if (bv.is_untyped_null) bv = CoerceTo(st, std::move(bv), Type::Int32, it.expr.pos);
     bound_items.push_back(std::move(bv));
   }
