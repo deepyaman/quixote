@@ -1650,6 +1650,13 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         }
         return InvokeResult::Ready;
       }
+      if (!collect_) {
+        // A published batch stays on the working budget until its consumer
+        // takes it. Reading the next frame on top of it can exceed a budget
+        // that fits one partition, so wait for the output slot first.
+        std::lock_guard lock(output_->mutex);
+        if (output_->batch) return output_->BlockProducer();
+      }
       if (!group.state && !spill.splitting && !spill.frame) {
         const auto width = ReplayWidth();
         if (width > 1) {
