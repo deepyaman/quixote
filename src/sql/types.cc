@@ -1,0 +1,374 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "sql/types.h"
+#include "sql/catalog.h"
+#include "expression.h"
+#include "kernels.h"
+#include "kernels_ext.h"
+#include "runtime.h"
+#include "quixote/error.h"
+#include <algorithm>
+#include <cerrno>
+#include <charconv>
+#include <cmath>
+#include <cstdlib>
+#include <limits>
+#include <locale.h>
+#include <new>
+#ifdef __APPLE__
+#include <xlocale.h>
+#endif
+
+namespace quixote::sql {
+
+[[noreturn]] void Fail(Position pos, std::string message, ErrorCode code) {
+  throw EngineError(code, "SQL error at line " + std::to_string(pos.line) +
+                              ", column " + std::to_string(pos.column) + ": " + std::move(message));
+}
+
+int64_t ParseSqlInt64(std::string_view text, Position pos) {
+  int64_t value = 0;
+  auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
+  if (ec != std::errc{} || end != text.data() + text.size())
+    Fail(pos, "invalid integer literal: " + std::string(text));
+  return value;
+}
+
+double ParseSqlDouble(const std::string& text, Position pos) {
+  struct CLocale {
+    locale_t loc = newlocale(LC_NUMERIC_MASK, "C", nullptr);
+    ~CLocale() { if (loc) freelocale(loc); }
+  };
+  static const CLocale c_loc;
+  if (!c_loc.loc) throw std::bad_alloc();
+  char* end = nullptr;
+  errno = 0;
+  const double value = strtod_l(text.c_str(), &end, c_loc.loc);
+  const bool range_error = errno == ERANGE;
+  if (end == text.c_str() || end != text.c_str() + text.size() || !std::isfinite(value) ||
+      (range_error && (value == 0.0 || std::abs(value) == std::numeric_limits<double>::max()))) {
+    Fail(pos, "invalid floating-point literal: " + text);
+  }
+  return value;
+}
+
+std::chrono::sys_days ParseIsoDate(std::string_view text, Position pos) {
+  using namespace std::chrono;
+  while (!text.empty() && text.front() == ' ') text.remove_prefix(1);
+  while (!text.empty() && text.back() == ' ') text.remove_suffix(1);
+  if (text.size() != 10 || text[4] != '-' || text[7] != '-')
+    Fail(pos, "expected ISO date YYYY-MM-DD, got: " + std::string(text));
+  auto parse_num = [&](std::string_view s) {
+    int v = 0;
+    auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+    if (ec != std::errc{} || end != s.data() + s.size())
+      Fail(pos, "invalid date literal: " + std::string(text));
+    return v;
+  };
+  const auto y = parse_num(text.substr(0, 4));
+  const auto m = parse_num(text.substr(5, 2));
+  const auto d = parse_num(text.substr(8, 2));
+  const auto ymd = year{y} / month{static_cast<unsigned>(m)} / day{static_cast<unsigned>(d)};
+  if (!ymd.ok()) Fail(pos, "invalid calendar date: " + std::string(text));
+  return sys_days{ymd};
+}
+
+TimestampValue ParseIsoTimestamp(std::string_view text, Position pos) {
+  while (!text.empty() && text.front() == ' ') text.remove_prefix(1);
+  while (!text.empty() && text.back() == ' ') text.remove_suffix(1);
+  if (text.size() < 10) Fail(pos, "invalid timestamp literal: " + std::string(text));
+  const auto days = ParseIsoDate(text.substr(0, 10), pos).time_since_epoch().count();
+  int64_t hour = 0, minute = 0, second = 0, micros = 0;
+  bool utc = false;
+  if (text.size() > 10) {
+    if (text[10] != ' ' && text[10] != 'T' && text[10] != 't')
+      Fail(pos, "invalid timestamp separator: " + std::string(text));
+    auto rest = text.substr(11);
+    if (!rest.empty() && (rest.back() == 'Z' || rest.back() == 'z')) {
+      utc = true;
+      rest.remove_suffix(1);
+    } else if (rest.size() >= 6 && (rest.substr(rest.size() - 6) == "+00:00" || rest.substr(rest.size() - 6) == "-00:00")) {
+      utc = true;
+      rest.remove_suffix(6);
+    }
+    if (rest.size() < 8 || rest[2] != ':' || rest[5] != ':')
+      Fail(pos, "invalid timestamp time component: " + std::string(text));
+    hour = ParseSqlInt64(rest.substr(0, 2), pos);
+    minute = ParseSqlInt64(rest.substr(3, 2), pos);
+    second = ParseSqlInt64(rest.substr(6, 2), pos);
+    if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59)
+      Fail(pos, "timestamp time component out of range: " + std::string(text));
+    if (rest.size() > 8) {
+      if (rest[8] != '.') Fail(pos, "invalid timestamp fractional seconds: " + std::string(text));
+      auto frac = rest.substr(9);
+      if (frac.empty() || frac.size() > 6) Fail(pos, "timestamp supports up to microsecond precision: " + std::string(text));
+      micros = ParseSqlInt64(frac, pos);
+      for (size_t i = frac.size(); i < 6; ++i) micros *= 10;
+    }
+  }
+  const int64_t total_sec = days * 86400LL + hour * 3600LL + minute * 60LL + second;
+  return TimestampValue{total_sec * 1000000LL + micros, utc};
+}
+
+namespace {
+int64_t CheckedAdd(int64_t a, int64_t b, Position pos) {
+  int64_t out = 0;
+  if (__builtin_add_overflow(a, b, &out)) Fail(pos, "interval arithmetic overflow");
+  return out;
+}
+int64_t CheckedMul(int64_t a, int64_t b, Position pos) {
+  int64_t out = 0;
+  if (__builtin_mul_overflow(a, b, &out)) Fail(pos, "interval arithmetic overflow");
+  return out;
+}
+}  // namespace
+
+std::chrono::sys_days AddIntervalToDate(std::chrono::sys_days d, int64_t value, std::string_view unit, Position pos) {
+  using namespace std::chrono;
+  const auto u = detail::FoldAscii(unit);
+  auto check_date32 = [&](int64_t total_days) {
+    if (total_days < std::numeric_limits<int32_t>::min() || total_days > std::numeric_limits<int32_t>::max())
+      Fail(pos, "date interval result is outside the Date32 range");
+    return sys_days{days{static_cast<int32_t>(total_days)}};
+  };
+  if (u == "day" || u == "days") return check_date32(CheckedAdd(d.time_since_epoch().count(), value, pos));
+  if (u == "week" || u == "weeks") return check_date32(CheckedAdd(d.time_since_epoch().count(), CheckedMul(value, 7, pos), pos));
+  if (u == "month" || u == "months" || u == "year" || u == "years") {
+    constexpr int64_t kMinYearDays = sys_days{year::min() / January / 1}.time_since_epoch().count();
+    constexpr int64_t kMaxYearDays = sys_days{year::max() / December / 31}.time_since_epoch().count();
+    const int64_t cur_days = d.time_since_epoch().count();
+    if (cur_days < kMinYearDays || cur_days > kMaxYearDays)
+      Fail(pos, "date interval result year is out of range");
+    const year_month_day ymd{d};
+    const int64_t base_months = static_cast<int64_t>(int{ymd.year()}) * 12 +
+                                static_cast<int64_t>(unsigned{ymd.month()}) - 1;
+    const int64_t delta_months = (u[0] == 'y') ? CheckedMul(value, 12, pos) : value;
+    const int64_t total_months = CheckedAdd(base_months, delta_months, pos);
+    int64_t ny = total_months / 12;
+    int64_t nm = total_months % 12;
+    if (nm < 0) { nm += 12; --ny; }
+    if (ny < int{year::min()} || ny > int{year::max()})
+      Fail(pos, "date interval result year is out of range");
+    const year_month_day_last last_day{year{static_cast<int>(ny)} / month{static_cast<unsigned>(nm + 1)} / last};
+    const unsigned clamped = std::min(unsigned{ymd.day()}, unsigned{last_day.day()});
+    const auto shifted = sys_days{year{static_cast<int>(ny)} / month{static_cast<unsigned>(nm + 1)} / day{clamped}};
+    return check_date32(shifted.time_since_epoch().count());
+  }
+  Fail(pos, "unsupported date interval unit: " + std::string(unit));
+}
+
+TimestampValue AddIntervalToTimestamp(TimestampValue ts, int64_t value, std::string_view unit, Position pos) {
+  const auto u = detail::FoldAscii(unit);
+  constexpr int64_t kSec = 1000000LL;
+  if (u == "second" || u == "seconds") return {CheckedAdd(ts.micros, CheckedMul(value, kSec, pos), pos), ts.utc};
+  if (u == "minute" || u == "minutes") return {CheckedAdd(ts.micros, CheckedMul(value, 60LL * kSec, pos), pos), ts.utc};
+  if (u == "hour" || u == "hours") return {CheckedAdd(ts.micros, CheckedMul(value, 3600LL * kSec, pos), pos), ts.utc};
+  if (u == "day" || u == "days") return {CheckedAdd(ts.micros, CheckedMul(value, 86400LL * kSec, pos), pos), ts.utc};
+  if (u == "week" || u == "weeks") return {CheckedAdd(ts.micros, CheckedMul(value, 7LL * 86400LL * kSec, pos), pos), ts.utc};
+  if (u == "month" || u == "months" || u == "year" || u == "years") {
+    constexpr int64_t kDayUs = 86400LL * kSec;
+    int64_t days = ts.micros / kDayUs;
+    int64_t rem = ts.micros % kDayUs;
+    if (rem < 0) { rem += kDayUs; --days; }
+    if (days < std::numeric_limits<int32_t>::min() || days > std::numeric_limits<int32_t>::max())
+      Fail(pos, "date interval result year is out of range");
+    const auto shifted = AddIntervalToDate(std::chrono::sys_days{std::chrono::days{static_cast<int32_t>(days)}},
+                                           value, unit, pos);
+    const int64_t shifted_us = CheckedMul(shifted.time_since_epoch().count(), kDayUs, pos);
+    return {CheckedAdd(shifted_us, rem, pos), ts.utc};
+  }
+  Fail(pos, "unsupported timestamp interval unit: " + std::string(unit));
+}
+
+Type ParseSqlType(const ExprAst& cast_node) {
+  const auto name = detail::FoldAscii(cast_node.text);
+  auto int_arg = [&](size_t idx) -> int64_t {
+    const auto& a = cast_node.args[idx];
+    if (a.kind == ExprKind::Unary && a.text == "-" && a.args.size() == 1 && a.args[0].kind == ExprKind::Number)
+      return ParseSqlInt64("-" + a.args[0].text, a.pos);
+    if (a.kind != ExprKind::Number || a.flag) Fail(a.pos, "expected integer type parameter");
+    return ParseSqlInt64(a.text, a.pos);
+  };
+  if (name == "decimal" || name == "numeric" || name == "dec") {
+    if (cast_node.args.size() > 3) Fail(cast_node.pos, "DECIMAL accepts at most precision and scale");
+    const int64_t p = cast_node.args.size() > 1 ? int_arg(1) : 18;
+    const int64_t s = cast_node.args.size() > 2 ? int_arg(2) : (cast_node.args.size() == 1 ? 3 : 0);
+    if (p < 1 || p > 38 || s < 0 || s > p) Fail(cast_node.pos, "invalid DECIMAL precision or scale");
+    return Type::Decimal128(static_cast<int>(p), static_cast<int>(s));
+  }
+  if (name == "varchar" || name == "char" || name == "character" || name == "character varying" ||
+      name == "text" || name == "string" || name == "utf8") {
+    return Type::Utf8;
+  }
+  if (cast_node.args.size() != 1) Fail(cast_node.pos, "unexpected type parameters for " + cast_node.text);
+  if (name == "tinyint" || name == "int1" || name == "int8") return Type::Int8;
+  if (name == "smallint" || name == "int2" || name == "int16") return Type::Int16;
+  if (name == "int" || name == "integer" || name == "int4" || name == "int32") return Type::Int32;
+  if (name == "bigint" || name == "int8_64" || name == "int64") return Type::Int64;
+  if (name == "utinyint" || name == "uint8") return Type::UInt8;
+  if (name == "usmallint" || name == "uint16") return Type::UInt16;
+  if (name == "uinteger" || name == "uint" || name == "uint32") return Type::UInt32;
+  if (name == "ubigint" || name == "uint64") return Type::UInt64;
+  if (name == "real" || name == "float" || name == "float4" || name == "float32") return Type::Float32;
+  if (name == "double" || name == "double precision" || name == "float8" || name == "float64") return Type::Float64;
+  if (name == "bool" || name == "boolean") return Type::Boolean;
+  if (name == "date" || name == "date32") return Type::Date32;
+  if (name == "date64") return Type::Date64();
+  if (name == "timestamp" || name == "datetime") return Type::TimestampUs();
+  if (name == "timestamptz" || name == "timestamp with time zone") return Type::TimestampUtc();
+  if (name == "large_varchar" || name == "large_utf8") return Type::LargeUtf8();
+  if (name == "blob" || name == "bytea" || name == "varbinary" || name == "binary") return Type::Binary();
+  if (name == "large_binary") return Type::LargeBinary();
+  Fail(cast_node.pos, "unsupported SQL type: " + cast_node.text);
+}
+
+namespace {
+bool IsNumeric(Type t) {
+  return t.integer_bits() || t.is_floating() || t.id() == TypeId::Decimal128;
+}
+int IntegerDecimalDigits(Type t) {
+  switch (t.id()) {
+    case TypeId::Int8: case TypeId::UInt8: return 3;
+    case TypeId::Int16: case TypeId::UInt16: return 5;
+    case TypeId::Int32: case TypeId::UInt32: return 10;
+    case TypeId::Int64: return 19;
+    case TypeId::UInt64: return 20;
+    default: return 0;
+  }
+}
+}  // namespace
+
+std::optional<Type> IntegerAsDecimal(Type t) {
+  const int digits = IntegerDecimalDigits(t);
+  if (digits == 0) return std::nullopt;
+  return Type::Decimal128(digits, 0);
+}
+
+bool DecimalCommonFits(Type a, Type b) {
+  if (a.id() != TypeId::Decimal128 && b.id() != TypeId::Decimal128) return true;
+  const int ap = a.id() == TypeId::Decimal128 ? a.precision() : IntegerDecimalDigits(a);
+  const int as = a.id() == TypeId::Decimal128 ? a.scale() : 0;
+  const int bp = b.id() == TypeId::Decimal128 ? b.precision() : IntegerDecimalDigits(b);
+  const int bs = b.id() == TypeId::Decimal128 ? b.scale() : 0;
+  if (ap == 0 || bp == 0) return true;  // not decimal/integer: CommonSqlType decides
+  return std::max(ap - as, bp - bs) + std::max(as, bs) <= 38;
+}
+
+Type CommonSqlType(Type a, Type b, Position pos) {
+  if (a == b) return a;
+  if (a.is_text() && b.is_text()) return (a.offset_width() == 8 || b.offset_width() == 8) ? Type::LargeUtf8() : Type::Utf8;
+  if (a.is_binary() && b.is_binary()) return (a.offset_width() == 8 || b.offset_width() == 8) ? Type::LargeBinary() : Type::Binary();
+  if (a.is_date() && b.is_date()) return Type::Date64();
+  if (a.id() == TypeId::Timestamp && b.id() == TypeId::Timestamp) return Type::TimestampUtc();
+  if (!IsNumeric(a) || !IsNumeric(b))
+    Fail(pos, "incompatible SQL types: " + a.ToString() + " and " + b.ToString(), ErrorCode::Type);
+  if (a.is_floating() || b.is_floating()) {
+    if (a == Type::Float32 && b == Type::Float32) return Type::Float32;
+    return Type::Float64;
+  }
+  if (a.id() == TypeId::Decimal128 || b.id() == TypeId::Decimal128) {
+    const int ap = a.id() == TypeId::Decimal128 ? a.precision() : IntegerDecimalDigits(a);
+    const int as = a.id() == TypeId::Decimal128 ? a.scale() : 0;
+    const int bp = b.id() == TypeId::Decimal128 ? b.precision() : IntegerDecimalDigits(b);
+    const int bs = b.id() == TypeId::Decimal128 ? b.scale() : 0;
+    const int scale = std::max(as, bs);
+    const int digits = std::max(ap - as, bp - bs) + scale;
+    if (digits > 38) {
+      Fail(pos, "no exact common type for " + a.ToString() + " and " + b.ToString() +
+                    "; it would need more than 38 decimal digits", ErrorCode::Type);
+    }
+    return Type::Decimal128(digits, scale);
+  }
+  // Both integers
+  if (a.is_unsigned_integer() == b.is_unsigned_integer())
+    return a.integer_bits() >= b.integer_bits() ? a : b;
+  if (a.is_unsigned_integer()) std::swap(a, b);
+  // a is signed, b is unsigned
+  for (Type t : {Type::Int8, Type::Int16, Type::Int32, Type::Int64}) {
+    if (t.integer_bits() >= a.integer_bits() && t.integer_bits() > b.integer_bits()) return t;
+  }
+  return Type::Decimal128(20, 0);
+}
+
+Expr SqlCast(Expr expr, Type source_type, Type target_type, Position pos, const ExprAst* literal_ast) {
+  if (source_type == target_type) return expr;
+  if (detail::ExprAccess::Get(expr).op == detail::Op::TypedNull) return LitNull(target_type);
+  if (literal_ast && literal_ast->kind == ExprKind::String) {
+    if (target_type == Type::Date32) return Lit(ParseIsoDate(literal_ast->text, literal_ast->pos));
+    if (target_type == Type::Date64()) {
+      const auto days = ParseIsoDate(literal_ast->text, literal_ast->pos).time_since_epoch().count();
+      return Lit(std::chrono::sys_days{std::chrono::days{days}}).Cast(Type::Date64());
+    }
+    if (target_type.id() == TypeId::Timestamp) {
+      auto ts = ParseIsoTimestamp(literal_ast->text, literal_ast->pos);
+      ts.utc = (target_type == Type::TimestampUtc());
+      return LitTimestamp(ts);
+    }
+    if (target_type.id() == TypeId::Decimal128) {
+      // As in DuckDB, a quoted number rounds half away from zero to the target scale
+      // ('0.9' as DECIMAL(4,0) is 1); a plain Cast would truncate.
+      auto value = LitDecimal(literal_ast->text);
+      if (detail::ExprAccess::Get(value).type.scale() > target_type.scale()) value = value.Round(target_type.scale());
+      return value.Cast(target_type);
+    }
+    if (target_type == Type::Float64) return Lit(ParseSqlDouble(literal_ast->text, literal_ast->pos));
+    if (target_type == Type::Float32) return LitFloat32(static_cast<float>(ParseSqlDouble(literal_ast->text, literal_ast->pos)));
+    if (target_type == Type::Boolean) {
+      const auto f = detail::FoldAscii(literal_ast->text);
+      if (f == "true" || f == "t" || f == "1") return Lit(true);
+      if (f == "false" || f == "f" || f == "0") return Lit(false);
+      Fail(literal_ast->pos, "invalid boolean literal: " + literal_ast->text);
+    }
+  }
+  if (literal_ast && literal_ast->kind == ExprKind::Number && target_type.id() == TypeId::Decimal128 && !literal_ast->flag) {
+    return LitDecimal(literal_ast->text).Cast(target_type);
+  }
+  return expr.Cast(target_type);
+}
+
+std::optional<Expr> FoldConstant(const Session& session, Expr expr, Type target_type) {
+  const auto& node = detail::ExprAccess::Get(expr);
+  if (node.op == detail::Op::TypedNull) return std::nullopt;
+  if (node.op == detail::Op::Literal && node.type == target_type) return expr;
+  auto plan = detail::BindSelect(detail::BindInput({}), {expr.Cast(target_type)});
+  const auto limit = detail::RuntimeAccess::MemoryLimit(detail::RuntimeAccess::Bind(session), {});
+  auto budget = std::make_shared<detail::QueryBudget>(std::make_shared<detail::MemoryLedger>(), limit);
+  detail::BudgetResource resource(budget);
+  detail::KernelScratch scratch(&resource);
+  auto batch = detail::Project(budget, &resource, scratch, plan, {}, 0, 1, {});
+  const auto col = detail::Columns(batch).front();
+  const auto vec = detail::ColumnVector(target_type, col);
+  if (vec.validity && !(vec.validity[0] & 1)) return std::nullopt;
+  detail::ExprNode lit{detail::Op::Literal, {}, 0, target_type};
+  if (target_type.has_byte_offsets()) lit.name = std::string(*detail::ReadString(vec, 0));
+  else if (target_type.id() == TypeId::Decimal128) lit.decimal = detail::ReadLane(vec, 0);
+  else lit.value = static_cast<int64_t>(detail::ReadLane(vec, 0));
+  return detail::ExprAccess::Make(std::move(lit));
+}
+
+Expr ParamToExpr(const BoundParam& p) {
+  if (p.is_null) return LitNull(p.type);
+  switch (p.type.id()) {
+    case TypeId::Boolean: return Lit(p.bool_val);
+    case TypeId::Int8: return LitInt8(static_cast<int8_t>(p.int_val));
+    case TypeId::Int16: return LitInt16(static_cast<int16_t>(p.int_val));
+    case TypeId::Int32: return detail::ExprAccess::Make({detail::Op::Literal, {}, p.int_val, Type::Int32});
+    case TypeId::Int64: return Lit(p.int_val);
+    case TypeId::UInt8: return LitUInt8(static_cast<uint8_t>(p.uint_val));
+    case TypeId::UInt16: return LitUInt16(static_cast<uint16_t>(p.uint_val));
+    case TypeId::UInt32: return LitUInt32(static_cast<uint32_t>(p.uint_val));
+    case TypeId::UInt64: return LitUInt64(p.uint_val);
+    case TypeId::Float32: return LitFloat32(p.float32_val);
+    case TypeId::Float64: return Lit(p.float_val);
+    case TypeId::Utf8: return LitUtf8(p.text_val);
+    case TypeId::kLargeUtf8: return LitUtf8(p.text_val).Cast(Type::LargeUtf8());
+    case TypeId::Binary: return LitBinary(p.text_val);
+    case TypeId::kLargeBinary: return LitBinary(p.text_val).Cast(Type::LargeBinary());
+    case TypeId::Date32: return Lit(std::chrono::sys_days{std::chrono::days{p.int_val}});
+    case TypeId::kDate64: return detail::ExprAccess::Make({detail::Op::Literal, {}, p.int_val, Type::Date64()});
+    case TypeId::Timestamp: return LitTimestamp({p.int_val, p.type == Type::TimestampUtc()});
+    case TypeId::Decimal128: return LitDecimal(p.decimal_str).Cast(p.type);
+    default: throw EngineError(ErrorCode::NotImplemented, "unsupported parameter type: " + p.type.ToString());
+  }
+}
+
+}  // namespace quixote::sql

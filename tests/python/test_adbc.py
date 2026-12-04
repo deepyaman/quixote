@@ -1,0 +1,239 @@
+"""The bundled ADBC driver through adbc_driver_manager's DB-API layer."""
+import pyarrow as pa
+import pytest
+
+adbc_dbapi = pytest.importorskip("adbc_driver_manager.dbapi")
+import quixote.adbc as qadbc  # noqa: E402
+
+
+@pytest.fixture
+def conn():
+    with qadbc.connect(db_kwargs={"quixote.cpu_threads": "2"}) as c:
+        yield c
+
+
+def test_driver_exports_only_adbc_entry_points():
+    import ctypes
+
+    library = ctypes.CDLL(str(qadbc.driver_path()))
+    assert hasattr(library, "AdbcDriverInit") and hasattr(library, "QuixoteAdbcDriverInit")
+    # Driver-manager names must not be exported, or loading beside a manager could interpose them.
+    assert not hasattr(library, "AdbcDatabaseNew") and not hasattr(library, "AdbcStatementExecuteQuery")
+
+
+def test_query_returns_arrow(conn):
+    with conn.cursor() as cur:
+        cur.execute("SELECT x, x * 2 AS y FROM (VALUES (1), (2)) t(x) ORDER BY x")
+        assert cur.fetch_arrow_table().to_pydict() == {"x": [1, 2], "y": [2, 4]}
+
+
+def test_parameters_and_ddl(conn):
+    with conn.cursor() as cur:
+        cur.execute("CREATE TABLE base AS SELECT x FROM (VALUES (1), (2), (3)) t(x)")
+        cur.execute("SELECT sum(x) AS s FROM base WHERE x >= ?", (2,))
+        assert cur.fetchall() == [(5,)]
+
+
+def test_ingest_and_metadata(conn):
+    data = pa.table({"k": [1, 2, 3], "name": ["a", "b", "c"]})
+    with conn.cursor() as cur:
+        assert cur.adbc_ingest("people", data, mode="create") == 3
+        cur.execute("SELECT name FROM people WHERE k > 1 ORDER BY k")
+        assert cur.fetchall() == [("b",), ("c",)]
+    assert conn.adbc_get_table_schema("people") == data.schema
+    objects = conn.adbc_get_objects(depth="tables").read_all().to_pylist()
+    tables = [t["table_name"] for c in objects for s in c["catalog_db_schemas"] for t in (s["db_schema_tables"] or [])]
+    assert "people" in tables
+    info = conn.adbc_get_info()
+    assert info["vendor_name"] == "Quixote"
+
+
+def test_errors_map_to_dbapi(conn):
+    with conn.cursor() as cur:
+        with pytest.raises(adbc_dbapi.ProgrammingError):
+            cur.execute("SELECT * FROM missing")
+        with pytest.raises(adbc_dbapi.NotSupportedError):
+            cur.execute("WITH RECURSIVE r AS (SELECT 1) SELECT * FROM r")
+
+
+def test_connections_share_the_database():
+    import adbc_driver_manager
+
+    with adbc_driver_manager.AdbcDatabase(driver=str(qadbc.driver_path()), entrypoint="AdbcDriverInit") as db:
+        with adbc_driver_manager.AdbcConnection(db) as first, adbc_driver_manager.AdbcConnection(db) as second:
+            with adbc_driver_manager.AdbcStatement(first) as stmt:
+                stmt.set_sql_query("CREATE TABLE shared AS SELECT 7 AS v")
+                stmt.execute_update()
+            with adbc_driver_manager.AdbcStatement(second) as stmt:
+                stmt.set_sql_query("SELECT v FROM shared")
+                handle, _ = stmt.execute_query()
+                assert pa.RecordBatchReader._import_from_c(handle.address).read_all().to_pydict() == {"v": [7]}
+
+
+def test_installed_manifest_loads_by_name_and_uri(tmp_path, monkeypatch):
+    import tomllib
+
+    path = qadbc.install_manifest(tmp_path)
+    assert path == tmp_path / "quixote.toml"
+    manifest = tomllib.loads(path.read_text())
+    assert manifest["Driver"]["shared"] == str(qadbc.driver_path())
+    assert manifest["Driver"]["entrypoint"] == "AdbcDriverInit"
+    # ADBC driver managers (and tools such as databow) find quixote.toml by name.
+    monkeypatch.setenv("ADBC_DRIVER_PATH", str(tmp_path))
+    for kwargs in [dict(driver="quixote"), dict(uri="quixote://")]:
+        with adbc_dbapi.connect(autocommit=True, **kwargs) as conn, conn.cursor() as cur:
+            cur.execute("SELECT 42 AS answer")
+            assert cur.fetchall() == [(42,)]
+
+
+def test_statements_without_rows_report_a_count(conn):
+    with conn.cursor() as cur:
+        cur.execute("CREATE TABLE t AS SELECT x FROM (VALUES (1), (2)) v(x)")
+        assert cur.fetch_arrow_table().to_pydict() == {"Count": [2]}
+        assert cur.rowcount == 2
+
+
+def test_module_cli_prints_paths(capsys, tmp_path):
+    assert qadbc._main(["path"]) == 0
+    assert capsys.readouterr().out.strip() == str(qadbc.driver_path())
+    assert qadbc._main(["install", "--dir", str(tmp_path)]) == 0
+    assert (tmp_path / "quixote.toml").is_file()
+
+
+def test_parameters_are_positional_and_exact(conn):
+    with conn.cursor() as cur:
+        # Python None binds as an Arrow null column and takes the placeholder's type.
+        cur.execute("SELECT CAST(? AS BIGINT) AS a, CAST(? AS BIGINT) AS b", (None, 5))
+        assert cur.fetchall() == [(None, 5)]
+        # The driver's own parameter schema has anonymous fields; binding a batch with it works.
+        schema = cur.adbc_prepare("SELECT CAST(? AS BIGINT) AS a, CAST(? AS BIGINT) AS b")
+        assert [f.name for f in schema] == ["", ""]
+        cur.execute("SELECT CAST(? AS BIGINT) AS a, CAST(? AS BIGINT) AS b",
+                    pa.record_batch([pa.array([1]), pa.array([2])], schema=schema))
+        assert cur.fetchall() == [(1, 2)]
+        with pytest.raises(adbc_dbapi.ProgrammingError):
+            cur.execute("SELECT ? AS v", (45, 70))
+        # Rows from executemany do not leak into the next query on the cursor.
+        cur.executemany("CREATE OR REPLACE TABLE many AS SELECT CAST(? AS BIGINT) AS v", [(1,), (2,)])
+        cur.execute("SELECT v FROM many")
+        assert cur.fetchall() == [(2,)]
+        with pytest.raises(adbc_dbapi.ProgrammingError, match="view definition cannot use parameters"):
+            cur.execute("CREATE VIEW pv AS SELECT ? AS id", (73,))
+        with pytest.raises(adbc_dbapi.NotSupportedError):
+            cur.execute("CREATE TABLE b AS SELECT ? AS x; SELECT x, ? FROM b", (10, 20))
+
+
+def test_streams_ingest_across_connections():
+    import adbc_driver_manager
+
+    with adbc_driver_manager.AdbcDatabase(driver=str(qadbc.driver_path()), entrypoint="AdbcDriverInit") as db:
+        with adbc_driver_manager.AdbcConnection(db) as a, adbc_driver_manager.AdbcConnection(db) as b:
+            with adbc_driver_manager.AdbcStatement(a) as source:
+                source.set_sql_query("SELECT 5 AS v")
+                handle, _ = source.execute_query()
+                with adbc_driver_manager.AdbcStatement(b) as sink:
+                    sink.set_options(**{"adbc.ingest.target_table": "copied"})
+                    sink.bind_stream(handle)
+                    assert sink.execute_update() == 1
+            with adbc_driver_manager.AdbcStatement(b) as check:
+                check.set_sql_query("SELECT v FROM copied")
+                handle, _ = check.execute_query()
+                assert pa.RecordBatchReader._import_from_c(handle.address).read_all().to_pydict() == {"v": [5]}
+
+
+def test_metadata_follows_sql_visibility(conn):
+    with conn.cursor() as cur:
+        cur.execute("CREATE TABLE shadow AS SELECT 1 AS main_id")
+        cur.execute("CREATE TEMP TABLE shadow AS SELECT 2 AS tmp")
+        assert conn.adbc_get_table_schema("shadow").names == ["tmp"]
+        cur.execute("CREATE TABLE \"é\" AS SELECT 1 AS x")
+        cur.execute("CREATE TABLE \"%abc\" AS SELECT 1 AS x")
+        cur.execute("CREATE TABLE abc AS SELECT 1 AS x")
+
+    def tables(pattern):
+        objects = conn.adbc_get_objects(depth="tables", table_name_filter=pattern).read_all().to_pylist()
+        return sorted(t["table_name"] for c in objects for s in c["catalog_db_schemas"] for t in (s["db_schema_tables"] or []))
+
+    assert tables("_") == ["é"]
+    assert tables("%abc") == ["%abc", "abc"]
+    with conn.cursor() as cur:
+        assert cur.adbc_execute_schema("EXPLAIN ANALYZE SELECT 1").names == ["plan"]
+
+
+def test_append_with_nullable_data_reports_schema_mismatch(conn):
+    with conn.cursor() as cur:
+        strict = pa.schema([pa.field("v", pa.int64(), nullable=False)])
+        cur.adbc_ingest("strict", pa.table({"v": [1]}, schema=strict), mode="create")
+        with pytest.raises(adbc_dbapi.Error) as raised:
+            cur.adbc_ingest("strict", pa.table({"v": [2]}), mode="append")
+        assert raised.value.status_code.name == "ALREADY_EXISTS"
+
+
+def test_typed_parameters_need_no_inference(conn):
+    import datetime
+
+    with conn.cursor() as cur:
+        # The placeholder's type comes from the bound date, not from the expression.
+        cur.execute("SELECT ? + INTERVAL '1' DAY AS d", (datetime.date(2024, 1, 31),))
+        assert cur.fetchall() == [(datetime.date(2024, 2, 1),)]
+        huge = pa.record_batch([pa.array([2**62], pa.timestamp("s"))], names=["t"])
+        with pytest.raises(adbc_dbapi.ProgrammingError, match="out of range"):
+            cur.execute("SELECT ? AS t", huge)
+
+
+def test_manifest_keeps_non_bmp_paths(tmp_path, monkeypatch):
+    import tomllib
+
+    driver = tmp_path / "drivers \U0001F600" / "libquixote_adbc.so"
+    monkeypatch.setattr(qadbc, "driver_path", lambda: driver)
+    path = qadbc.install_manifest(tmp_path)
+    assert tomllib.loads(path.read_text(encoding="utf-8"))["Driver"]["shared"] == str(driver)
+
+
+def test_adbc_view_metadata_tracks_replaced_base_table(conn):
+    with conn.cursor() as cur:
+        cur.execute("CREATE TABLE vt AS SELECT 1 AS a")
+        cur.execute("CREATE VIEW vv AS SELECT * FROM vt")
+        assert [(f.name, f.type) for f in conn.adbc_get_table_schema("vv")] == [("a", pa.int64())]
+        cur.execute("CREATE OR REPLACE TABLE vt AS SELECT 'hi' AS a, 2.5e0 AS b")
+        expected = [("a", pa.string()), ("b", pa.float64())]
+        assert [(f.name, f.type) for f in conn.adbc_get_table_schema("vv")] == expected
+        assert [(f.name, f.type) for f in conn.adbc_get_table_schema("vv", db_schema_filter="main")] == expected
+        objects = conn.adbc_get_objects(depth="all", table_name_filter="vv").read_all().to_pylist()
+        cols = [
+            (col["column_name"], col["xdbc_type_name"])
+            for c in objects
+            for s in c["catalog_db_schemas"]
+            for t in (s["db_schema_tables"] or [])
+            for col in (t["table_columns"] or [])
+        ]
+        assert cols == [("a", "utf8"), ("b", "float64")]
+
+
+def test_adbc_rejects_extension_parameters(conn):
+    class UuidLike(pa.ExtensionType):
+        def __init__(self):
+            super().__init__(pa.int64(), "quixote.test.ext")
+
+        def __arrow_ext_serialize__(self):
+            return b""
+
+        @classmethod
+        def __arrow_ext_deserialize__(cls, storage_type, serialized):
+            return cls()
+
+    arr = pa.ExtensionArray.from_storage(UuidLike(), pa.array([7], type=pa.int64()))
+    batch = pa.record_batch([arr], names=["p"])
+    with conn.cursor() as cur:
+        with pytest.raises(adbc_dbapi.NotSupportedError, match="extension"):
+            cur.execute("SELECT ? AS x", batch)
+
+
+def test_adbc_materialized_streams_invalidate_on_prepare(conn):
+    with conn.cursor() as cur:
+        cur.execute("CREATE TABLE inv_src AS SELECT 1 AS x")
+        cur.execute("EXPLAIN ANALYZE SELECT sum(x) AS s FROM inv_src")
+        # Preparing the same statement invalidates the unread EXPLAIN ANALYZE stream.
+        cur._stmt.prepare()
+        with pytest.raises(adbc_dbapi.OperationalError):
+            cur.fetch_arrow_table()

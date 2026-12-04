@@ -160,7 +160,10 @@ def candidates(tmp_path, request):
                 archive.writestr("quixote/_native.so", payload)
                 archive.writestr("quixote/__init__.pyi", "class Query: ...")
                 archive.writestr("quixote/py.typed", "")
-                for name in ["arrow-NOTICE.txt", "nanoarrow-LICENSE.txt", "nanoarrow-NOTICE.txt",
+                driver = "libquixote_adbc.dylib" if platform.startswith("macosx") else "libquixote_adbc.so"
+                archive.writestr("quixote/" + driver, "fixture driver")
+                for name in ["adbc-LICENSE.txt", "adbc-NOTICE.txt", "arrow-NOTICE.txt", "nanoarrow-LICENSE.txt",
+                             "nanoarrow-NOTICE.txt",
                              "nanobind.txt", "thrift-LICENSE.txt", "thrift-NOTICE.txt", "zstd-LICENSE.txt",
                              "unicode-LICENSE.txt"]:
                     if name == getattr(request, "param", None) and minor == 11 and platform.startswith("macosx"):
@@ -211,7 +214,7 @@ def test_manifest_connects_all_cells_to_source_and_tested_bytes(candidates, tmp_
     assert result["source"]["sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
 
 
-@pytest.mark.parametrize("candidates", ["unicode-LICENSE.txt"], indirect=True)
+@pytest.mark.parametrize("candidates", ["unicode-LICENSE.txt", "adbc-NOTICE.txt"], indirect=True)
 def test_manifest_rejects_wheel_missing_unicode_license(candidates, manifest_tool, tmp_path):
     source, wheels = candidates
     with pytest.raises(ValueError, match="wheel is missing stubs/notices"):

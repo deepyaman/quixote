@@ -67,6 +67,28 @@ spends about 1.2 s finishing a 10-million-group aggregation, and raising the
 8-partition cap on the group merge did not help. Q09 (1.7 s) and Q21 (1.8 s)
 are next: their scans still run at about half the cores.
 
+## SQL frontend (in progress on `feature/sql-and-adbc`)
+
+- `Session::Sql`/`Execute` and Python `session.sql`/`execute`/`register` lower
+  PostgreSQL-style SQL with DuckDB analytical conventions into `Query` plans.
+  Design: [docs/design/sql-and-adbc.md](design/sql-and-adbc.md).
+- DuckDB's unmodified TPC-H Q01–Q22 SQL matches DuckDB 2.0.1 names, Arrow types,
+  decimal scales, rows and order at SF 0.01 (`tests/tools/test_tpch_sql.py`)
+  and was checked once at SF 1 on Linux x86-64. The only type difference is
+  `SUM(int)`: `int64` instead of `decimal(38, 0)` (Q12).
+- Limitation: SQL plans are correct but slower than the hand-written TPC-H plans.
+  Warm SF 1 medians on Linux x86-64 with 8 CPU threads: Q01 84 ms (hand-written
+  29 ms), Q03 183 ms (37 ms), Q07 860 ms (39 ms), Q18 869 ms (21 ms), Q19 860 ms
+  (32 ms). Likely causes: wider decimal arithmetic, no column pruning through
+  joins and first-table join order. Published benchmarks still use the
+  hand-written plans.
+- ADBC 1.1 driver: `Quixote::adbc` (static) and `libquixote_adbc` (exports only
+  `AdbcDriverInit` and `QuixoteAdbcDriverInit`; links no Arrow, Python or Parquet
+  shared library), bundled in the Python package as `quixote.adbc`. Checked by C11
+  tests (static and `dlopen`), `adbc_driver_manager` tests, and a manual build of a
+  C consumer against a relocated installed SDK on Linux x86-64. Not yet part of
+  `scripts/qualify_install.py` or verified on macOS.
+
 See [docs/user/benchmarks.md](user/benchmarks.md) for current TPC-H reference
 numbers and reproduction steps, [docs/design/engine.md](design/engine.md) for
 architecture contracts, and [docs/releases/0.1.0a1.md](releases/0.1.0a1.md) for

@@ -664,5 +664,25 @@
     "edits": [
       "No upstream source edits; select common/compress/decompress and omit multithreading implementation sources. Build integration is owned in cmake/Zstd.cmake."
     ]
+  },
+  {
+    "component": "Apache Arrow ADBC C API header",
+    "version": "ADBC API 1.1.0 (apache-arrow-adbc-25)",
+    "commit": "1f9f5540dbcb695c540dfcdafeea421c7d94adb1",
+    "source": "c/include/arrow-adbc/adbc.h",
+    "copy": "third_party/adbc/include/arrow-adbc/adbc.h",
+    "sha256": "b6ce3eb8394d4877af1693654d34bc11648a2dfb1f0eacc0c47d062ca69feb71",
+    "license": "Apache-2.0; upstream header retained",
+    "edits": ["No upstream edits."],
+    "license_file": {
+      "source": "LICENSE.txt",
+      "copy": "third_party/adbc/LICENSE.txt",
+      "sha256": "dc5cebbee29b59a9ac7939feeb810ed88d5c299d964f4941497c1b56c24dac62"
+    },
+    "notice": {
+      "source": "NOTICE.txt",
+      "copy": "third_party/adbc/NOTICE.txt",
+      "sha256": "59d7cc401deb7b8ca6c6463848a9d6a302b18d83c2a3f75136bfead3c5c5f9bb"
+    }
   }
 ]

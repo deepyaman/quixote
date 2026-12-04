@@ -84,7 +84,7 @@ time rather than linking the entire sanitizer suite:
 
 ```sh
 uv run --no-sync python scripts/workspace.py check
-cmake --preset asan -DQUIXOTE_BUILD_PARQUET=ON \
+cmake --preset asan -DQUIXOTE_BUILD_PARQUET=ON -DQUIXOTE_CONSUMER_PARQUET=ON \
   -DQUIXOTE_BUILD_TBB=OFF -DQUIXOTE_BUILD_ARROW_ADAPTER=OFF \
   -DQUIXOTE_TEST_ARROW_REFERENCE=OFF
 mkdir -p build/qualification

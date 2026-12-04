@@ -1,0 +1,942 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "runtime_factory.h"
+#include "array_fixture.h"
+#include "utf8.h"
+#include "quixote/error.h"
+#include "quixote/query.h"
+#include "quixote/sql.h"
+#include "sql/ast.h"
+#include "sql/catalog.h"
+#ifdef QUIXOTE_TEST_PARQUET
+#include "quixote/parquet.h"
+#endif
+
+#include <cmath>
+#include <filesystem>
+#include <iostream>
+#include <optional>
+#include <string>
+#include <vector>
+#include <atomic>
+#include <thread>
+#include "failing_new.h"
+
+using namespace quixote;
+
+namespace {
+
+Table IntTable(const std::string& c0, std::vector<std::optional<int64_t>> v0) {
+  Schema s{{{c0, Type::Int64, true, {}}}, {}};
+  return Table::FromBatches(s, {FixtureBatch(s, {std::move(v0)})});
+}
+
+Table TwoIntTable(const std::string& c0, const std::string& c1,
+                  std::vector<std::optional<int64_t>> v0,
+                  std::vector<std::optional<int64_t>> v1) {
+  Schema s{{{c0, Type::Int64, true, {}}, {c1, Type::Int64, true, {}}}, {}};
+  return Table::FromBatches(s, {FixtureBatch(s, {std::move(v0), std::move(v1)})});
+}
+
+Table IntUtf8Table(const std::string& c0, const std::string& c1,
+                   std::vector<std::optional<int64_t>> v0,
+                   std::vector<std::optional<std::string>> v1) {
+  using namespace quixote::detail;
+  Schema ints{{{c0, Type::Int64, true, {}}}, {}};
+  auto int_batch = FixtureBatch(ints, {std::move(v0)});
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, 1024 * 1024);
+  Schema s{{{c0, Type::Int64, true, {}}, {c1, Type::Utf8, true, {}}}, {}};
+  std::vector<Column> columns{Columns(int_batch)[0],
+      MakeStrings(budget, v1.size(), 4, [&](size_t i) -> StringValue {
+        if (!v1[i]) return std::nullopt;
+        return std::string_view(*v1[i]);
+      })};
+  return Table::FromBatches(s, {MakeBatch(budget, s, v1.size(), columns)});
+}
+
+bool IsValid(const detail::Column& data, uint64_t index) {
+  return !data.validity.size() ||
+         (std::to_integer<unsigned>(data.validity.data()[index / 8]) & (1U << (index % 8))) != 0;
+}
+
+template <class T>
+T Load(const detail::Column& data, uint64_t index) {
+  T value;
+  std::memcpy(&value, data.values.data() + index * sizeof(T), sizeof(T));
+  return value;
+}
+
+std::vector<std::optional<int64_t>> IntValues(const Table& table, std::size_t column) {
+  std::vector<std::optional<int64_t>> out;
+  const auto id = table.schema().fields[column].type.id();
+  for (const auto& batch : table.batches()) {
+    const auto& data = detail::Columns(batch)[column];
+    for (uint64_t r = 0; r < batch.num_rows(); ++r) {
+      const auto i = data.offset + r;
+      if (!IsValid(data, i)) {
+        out.push_back(std::nullopt);
+        continue;
+      }
+      switch (id) {
+        case TypeId::Int8: out.push_back(Load<int8_t>(data, i)); break;
+        case TypeId::Int16: out.push_back(Load<int16_t>(data, i)); break;
+        case TypeId::Int32: case TypeId::Date32: out.push_back(Load<int32_t>(data, i)); break;
+        case TypeId::Int64: case TypeId::Timestamp: out.push_back(Load<int64_t>(data, i)); break;
+        case TypeId::UInt8: out.push_back(Load<uint8_t>(data, i)); break;
+        case TypeId::UInt16: out.push_back(Load<uint16_t>(data, i)); break;
+        case TypeId::UInt32: out.push_back(Load<uint32_t>(data, i)); break;
+        case TypeId::UInt64: out.push_back(static_cast<int64_t>(Load<uint64_t>(data, i))); break;
+        case TypeId::Decimal128: {
+          const auto value = Load<__int128_t>(data, i);
+          CHECK(value >= INT64_MIN && value <= INT64_MAX);
+          out.push_back(static_cast<int64_t>(value));
+          break;
+        }
+        default: CHECK(false);
+      }
+    }
+  }
+  return out;
+}
+
+std::vector<std::optional<bool>> BoolValues(const Table& table, std::size_t column) {
+  CHECK(table.schema().fields[column].type == Type::Boolean);
+  std::vector<std::optional<bool>> out;
+  for (const auto& batch : table.batches()) {
+    const auto& data = detail::Columns(batch)[column];
+    for (uint64_t r = 0; r < batch.num_rows(); ++r) {
+      const auto i = data.offset + r;
+      if (!IsValid(data, i)) out.push_back(std::nullopt);
+      else out.push_back(((std::to_integer<unsigned>(data.values.data()[i / 8]) >> (i % 8)) & 1) != 0);
+    }
+  }
+  return out;
+}
+
+std::vector<std::optional<std::string>> StringValues(const Table& table, std::size_t column) {
+  const auto id = table.schema().fields[column].type.id();
+  CHECK(id == TypeId::Utf8 || id == TypeId::kLargeUtf8);
+  std::vector<std::optional<std::string>> out;
+  for (const auto& batch : table.batches()) {
+    const auto& data = detail::Columns(batch)[column];
+    for (uint64_t r = 0; r < batch.num_rows(); ++r) {
+      auto value = detail::StringAt(data, r);
+      if (value) out.emplace_back(std::string(*value));
+      else out.push_back(std::nullopt);
+    }
+  }
+  return out;
+}
+
+template <class Fn>
+void ExpectThrows(Fn&& fn, ErrorCode expected, std::string_view substr = "") {
+  try {
+    fn();
+    CHECK(false);
+  } catch (const EngineError& e) {
+    CHECK(e.code() == expected);
+    if (!substr.empty()) {
+      CHECK(std::string_view(e.what()).find(substr) != std::string_view::npos);
+    }
+  }
+}
+
+
+// A source whose destructor calls back into the session that owned it.
+struct ReentrantSource : BatchSource {
+  ReentrantSource(Session* owner, Schema s) : owner(owner), s(std::move(s)) {}
+  ~ReentrantSource() override {
+    try { (void)owner->Unregister("anything"); } catch (const EngineError&) { reentered_after_close = true; }
+  }
+  const Schema& schema() const override { return s; }
+  std::optional<Batch> Next() override { return std::nullopt; }
+  void RequestCancel() noexcept override {}
+  Session* owner;
+  Schema s;
+  static inline bool reentered_after_close = false;
+};
+
+// A source whose destructor lists the session's tables (re-entering the catalog).
+struct ListingSource : BatchSource {
+  ListingSource(Session* owner, Schema s) : owner(owner), s(std::move(s)) {}
+  ~ListingSource() override {
+    FailNewAfter(-1);
+    (void)owner->ListTables();
+    released = true;
+  }
+  const Schema& schema() const override { return s; }
+  std::optional<Batch> Next() override { return std::nullopt; }
+  void RequestCancel() noexcept override {}
+  Session* owner;
+  Schema s;
+  static inline bool released = false;
+};
+
+void FailedRegistrationTests() {
+  auto rt = MakeTestRuntime({1, 1, 16 << 20});
+  Session s(rt, 4 << 20);
+  // A registration that fails at any allocation leaves the previous object readable.
+  s.RegisterTable("r", IntTable("k", {1}));
+  for (int n = 0; n < 12; ++n) {
+    auto replacement = s.FromTable(IntTable("k", {2}));
+    bool failed = false;
+    FailNewAfter(n);
+    try { s.RegisterQuery("r", std::move(replacement)); } catch (const std::bad_alloc&) { failed = true; }
+    FailNewAfter(-1);
+    size_t listed = 0;
+    for (const auto& e : s.ListTables()) listed += e.name == "r";
+    CHECK(listed == 1);
+    const auto value = IntValues(s.Sql("SELECT k FROM r").Collect(), 0);
+    CHECK(value == (std::vector<std::optional<int64_t>>{failed ? 1 : 2}));
+    if (!failed) break;
+    s.RegisterTable("r", IntTable("k", {1}));
+  }
+  // A rejected registration releases its object after the catalog lock, so a
+  // destructor that re-enters the catalog cannot deadlock.
+  Schema schema{{{"x", Type::Int64, true, {}}}, {}};
+  auto query = s.FromSource(std::make_shared<ListingSource>(&s, schema));
+  bool failed = false;
+  FailNewAfter(0);
+  try { s.RegisterQuery("listing", std::move(query)); } catch (const std::bad_alloc&) { failed = true; }
+  FailNewAfter(-1);
+  CHECK(failed && ListingSource::released);
+
+  // IF NOT EXISTS is decided at publication: a name created meanwhile is kept.
+  s.RegisterTable("r", IntTable("k", {1}));
+  auto catalog = detail::CatalogAccess::Get(s);
+  CHECK(!catalog->PutObject(false, "r", detail::TableCatalogEntry{IntTable("k", {9})},
+                            detail::SessionCatalog::Existing::Skip));
+  CHECK(IntValues(s.Sql("SELECT k FROM r").Collect(), 0) == (std::vector<std::optional<int64_t>>{1}));
+  s.Close();
+}
+
+void CatalogConsistencyTests() {
+  auto rt = MakeTestRuntime({2, 1, 16 << 20});
+  auto shared_db = std::make_shared<detail::DatabaseCatalog>();
+  auto a = detail::CatalogAccess::MakeSession(rt, 4 << 20, shared_db);
+  auto b = detail::CatalogAccess::MakeSession(rt, 4 << 20, shared_db);
+
+  // Readers never see a name vanish or appear twice while a writer replaces it with
+  // another kind (a session-owned database, where registration replaces both schemas).
+  {
+    Session own(rt, 4 << 20);
+    own.RegisterTable("r", IntTable("k", {1}));
+    std::atomic<bool> done{false};
+    std::thread writer([&] {
+      for (int i = 0; i < 200; ++i) {
+        if (i % 2) own.RegisterTable("r", IntTable("k", {1}));
+        else own.RegisterQuery("r", own.FromTable(IntTable("k", {1})));
+      }
+      done = true;
+    });
+    int reads = 0;
+    while (!done || reads < 50) {
+      (void)own.Sql("SELECT k FROM r");
+      size_t listed = 0;
+      for (const auto& e : own.ListTables()) listed += e.name == "r";
+      CHECK(listed == 1);
+      ++reads;
+    }
+    writer.join();
+    own.Close();
+  }
+
+  // One statement reads one version of a shared table.
+  {
+    a.RegisterTable("r", IntTable("k", {1}));
+    std::atomic<bool> done{false};
+    std::thread writer([&] {
+      for (int i = 0; i < 200; ++i) a.RegisterTable("r", IntTable("k", {i % 2 + 1}));
+      done = true;
+    });
+    int reads = 0;
+    while (!done || reads < 50) {
+      CHECK(b.Sql("SELECT l.k, r.k FROM r AS l CROSS JOIN r WHERE l.k <> r.k").Collect().num_rows() == 0);
+      ++reads;
+    }
+    writer.join();
+    CHECK(a.Unregister("r"));
+  }
+
+  // Unregister removes only the visible temporary name, not the shared object it shadows.
+  b.Execute("CREATE VIEW shadowed AS SELECT 7 AS v");
+  a.RegisterQuery("shadowed", a.FromTable(IntTable("v", {8})));
+  CHECK(IntValues(a.Sql("SELECT v FROM shadowed").Collect(), 0) == (std::vector<std::optional<int64_t>>{8}));
+  CHECK(a.Unregister("shadowed"));
+  CHECK(IntValues(b.Sql("SELECT v FROM shadowed").Collect(), 0) == (std::vector<std::optional<int64_t>>{7}));
+  CHECK(IntValues(a.Sql("SELECT v FROM shadowed").Collect(), 0) == (std::vector<std::optional<int64_t>>{7}));
+
+  // Close detaches every session-owned entry without allocating.
+  {
+    Session owned(rt, 4 << 20);
+    owned.RegisterTable("t", IntTable("x", {1}));
+    owned.RegisterQuery("q", owned.FromTable(IntTable("x", {2})));
+    auto catalog = detail::CatalogAccess::Get(owned);
+    FailNewAfter(0);
+    catalog->Close();
+    FailNewAfter(-1);
+    CHECK(catalog->temp->Current()->empty() && catalog->database->Current()->empty());
+    owned.Close();
+  }
+  // Objects released by Close may call back into the closed session without deadlock.
+  {
+    Session owned(rt, 4 << 20);
+    Schema schema{{{"x", Type::Int64, true, {}}}, {}};
+    owned.RegisterQuery("q", owned.FromSource(std::make_shared<ReentrantSource>(&owned, schema)));
+    owned.Close();
+    CHECK(ReentrantSource::reentered_after_close);
+  }
+}
+
+void ParserAndDepthTests() {
+  auto rt = MakeTestRuntime({1, 1, 8 << 20});
+  Session s(rt, 2 << 20);
+
+  // Line/column error diagnostics
+  ExpectThrows([&] { (void)s.Sql("SELECT\n  FROM t"); }, ErrorCode::Invalid, "line 2");
+  // Unterminated nested block comment
+  ExpectThrows([&] { (void)s.Sql("SELECT /* outer /* inner */ 1"); }, ErrorCode::Invalid, "unterminated block comment");
+  // Nested block comment succeeds
+  auto t = s.Sql("SELECT /* a /* b */ c */ 42 AS v").Collect();
+  CHECK(IntValues(t, 0) == (std::vector<std::optional<int64_t>>{42}));
+
+  // Recursion depth cap (>128 nested parens)
+  std::string deep(150, '(');
+  deep += "1";
+  deep += std::string(150, ')');
+  ExpectThrows([&] { (void)s.Sql("SELECT " + deep); }, ErrorCode::Invalid, "depth");
+
+  // Mixing ? and $1 rejected
+  ExpectThrows([&] { (void)s.Sql("SELECT ? + $1"); }, ErrorCode::Invalid, "cannot mix");
+}
+
+void ExpressionsAndTypedNullTests() {
+  auto rt = MakeTestRuntime({1, 1, 8 << 20});
+  Session s(rt, 2 << 20);
+
+  // SELECT without FROM, VALUES, CAST / ::, CASE, TypedNull
+  auto t1 = s.Sql("SELECT 1 + 2 AS a, 'hi'::varchar AS b, lower(NULL) AS c, coalesce(NULL, 'ok') AS d").Collect();
+  CHECK(t1.num_rows() == 1);
+  CHECK(IntValues(t1, 0) == (std::vector<std::optional<int64_t>>{3}));
+  CHECK(StringValues(t1, 1) == (std::vector<std::optional<std::string>>{"hi"}));
+  CHECK(StringValues(t1, 2) == (std::vector<std::optional<std::string>>{std::nullopt}));
+  CHECK(StringValues(t1, 3) == (std::vector<std::optional<std::string>>{"ok"}));
+
+  // CAST(NULL AS VARCHAR) with GROUP BY NULL
+  auto t2 = s.Sql("SELECT CAST(NULL AS VARCHAR) AS k, COUNT(*) AS n FROM (VALUES (1), (2)) AS v(x) GROUP BY NULL").Collect();
+  CHECK(t2.num_rows() == 1);
+  CHECK(StringValues(t2, 0) == (std::vector<std::optional<std::string>>{std::nullopt}));
+  CHECK(IntValues(t2, 1) == (std::vector<std::optional<int64_t>>{2}));
+
+  // Implicit global grouping with HAVING and no aggregates on empty input
+  s.RegisterTable("empty_t", IntTable("x", {}));
+  auto t3 = s.Sql("SELECT 1 AS a FROM empty_t HAVING 1 = 1").Collect();
+  CHECK(IntValues(t3, 0) == (std::vector<std::optional<int64_t>>{1}));
+  auto t4 = s.Sql("SELECT 1 AS a FROM empty_t HAVING 1 = 2").Collect();
+  CHECK(t4.num_rows() == 0);
+
+  // BETWEEN (normal, SYMMETRIC, NOT, 3VL) and IN (list & expressions)
+  s.RegisterTable("nums", IntTable("x", {1, 5, 10, std::nullopt}));
+  auto tb = s.Sql(
+      "SELECT x, x BETWEEN 1 AND 5 AS b1, x BETWEEN SYMMETRIC 5 AND 1 AS b2, "
+      "x BETWEEN NULL AND 5 AS b3, x IN (1, x + 4) AS i1, x NOT IN (1, NULL) AS i2 "
+      "FROM nums ORDER BY x").Collect();
+  CHECK(IntValues(tb, 0) == (std::vector<std::optional<int64_t>>{1, 5, 10, std::nullopt}));
+  CHECK(BoolValues(tb, 1) == (std::vector<std::optional<bool>>{true, true, false, std::nullopt}));
+  CHECK(BoolValues(tb, 2) == (std::vector<std::optional<bool>>{true, true, false, std::nullopt}));
+  // 10 BETWEEN NULL AND 5 -> NULL AND FALSE -> FALSE! 1 BETWEEN NULL AND 5 -> NULL AND TRUE -> NULL!
+  CHECK(BoolValues(tb, 3) == (std::vector<std::optional<bool>>{std::nullopt, std::nullopt, false, std::nullopt}));
+  // x IN (1, x + 4): for 1 -> true, 5 -> false, 10 -> false, NULL -> NULL
+  CHECK(BoolValues(tb, 4) == (std::vector<std::optional<bool>>{true, false, false, std::nullopt}));
+  // x NOT IN (1, NULL): for 1 -> false, 5 -> NULL, 10 -> NULL, NULL -> NULL
+  CHECK(BoolValues(tb, 5) == (std::vector<std::optional<bool>>{false, std::nullopt, std::nullopt, std::nullopt}));
+
+  // 28x nested CASE + BETWEEN does not blow up AST/expression tree size!
+  std::string expr = "x";
+  for (int i = 0; i < 28; ++i) {
+    expr = "CASE WHEN (" + expr + ") BETWEEN 0 AND 100 THEN 1 ELSE 0 END";
+  }
+  auto t_deep = s.Sql("SELECT " + expr + " AS v FROM nums WHERE x = 5").Collect();
+  CHECK(IntValues(t_deep, 0) == (std::vector<std::optional<int64_t>>{1}));
+
+  // CONCAT ignores NULL while || propagates NULL
+  auto tc = s.Sql("SELECT concat('a', NULL, 'b') AS c1, 'a' || NULL || 'b' AS c2").Collect();
+  CHECK(StringValues(tc, 0) == (std::vector<std::optional<std::string>>{"ab"}));
+  CHECK(StringValues(tc, 1) == (std::vector<std::optional<std::string>>{std::nullopt}));
+
+  // LIKE with ESCAPE and ILIKE
+  s.RegisterTable("strs", IntUtf8Table("id", "s", {1, 2, 3}, {"100%", "1000", "AbC"}));
+  auto tl = s.Sql("SELECT id FROM strs WHERE s LIKE '100!%' ESCAPE '!' OR s ILIKE 'abc' ORDER BY id").Collect();
+  CHECK(IntValues(tl, 0) == (std::vector<std::optional<int64_t>>{1, 3}));
+
+  // Case-colliding columns A and a rejected as ambiguous unqualified
+  Schema collide{{{"A", Type::Int64, true, {}}, {"a", Type::Int64, true, {}}}, {}};
+  s.RegisterTable("col_t", Table::FromBatches(collide, {FixtureBatch(collide, {{1}, {2}})}));
+  ExpectThrows([&] { (void)s.Sql("SELECT a FROM col_t"); }, ErrorCode::Invalid, "ambiguous");
+}
+
+void DecorrelationEdgeCaseTests() {
+  auto rt = MakeTestRuntime({2, 1, 16 << 20});
+  Session s(rt, 4 << 20);
+
+  s.RegisterTable("users", IntTable("id", {1, 2, 3, std::nullopt}));
+  s.RegisterTable("items", TwoIntTable("uid", "val", {1, 1, 2}, {10, 20, 5}));
+  s.RegisterTable("empty_sub", IntTable("y", {}));
+  s.RegisterTable("null_sub", IntTable("y", {1, std::nullopt}));
+  s.RegisterTable("clean_sub", IntTable("y", {1, 2}));
+
+  // 1. Uncorrelated NOT IN:
+  // (a) Empty inner: NULL NOT IN (empty) MUST be TRUE (all 4 rows survive!)
+  auto ni_empty = s.Sql("SELECT id FROM users WHERE id NOT IN (SELECT y FROM empty_sub) ORDER BY id").Collect();
+  CHECK(IntValues(ni_empty, 0) == (std::vector<std::optional<int64_t>>{1, 2, 3, std::nullopt}));
+
+  // (b) Inner containing NULL: 0 rows survive!
+  auto ni_null = s.Sql("SELECT id FROM users WHERE id NOT IN (SELECT y FROM null_sub)").Collect();
+  CHECK(ni_null.num_rows() == 0);
+
+  // (c) Clean non-empty inner {1, 2}: only 3 survives (NULL probe dropped!)
+  auto ni_clean = s.Sql("SELECT id FROM users WHERE id NOT IN (SELECT y FROM clean_sub) ORDER BY id").Collect();
+  CHECK(IntValues(ni_clean, 0) == (std::vector<std::optional<int64_t>>{3}));
+
+  // 2. Correlated NOT IN with empty group, NULL-bearing group, and normal group!
+  // outer: (g=1, x=NULL), (g=2, x=9), (g=3, x=9), (g=3, x=1), (g=3, x=NULL)
+  // inner: (g=2, y=NULL), (g=3, y=1)
+  // Expected:
+  //   g=1: group is empty -> (1, NULL) SURVIVES!
+  //   g=2: group has NULL -> (2, 9) DROPPED!
+  //   g=3: group is {1} -> (3, 9) SURVIVES, (3, 1) DROPPED, (3, NULL) DROPPED!
+  s.RegisterTable("c_outer", TwoIntTable("g", "x", {1, 2, 3, 3, 3}, {std::nullopt, 9, 9, 1, std::nullopt}));
+  s.RegisterTable("c_inner", TwoIntTable("g", "y", {2, 3}, {std::nullopt, 1}));
+  auto cni = s.Sql(
+      "SELECT g, x FROM c_outer o WHERE o.x NOT IN (SELECT i.y FROM c_inner i WHERE i.g = o.g) ORDER BY g, x").Collect();
+  CHECK(IntValues(cni, 0) == (std::vector<std::optional<int64_t>>{1, 3}));
+  CHECK(IntValues(cni, 1) == (std::vector<std::optional<int64_t>>{std::nullopt, 9}));
+
+  // 3. Correlated scalar aggregate COUNT bug:
+  // COUNT(*) + 1 for absent user 3 & NULL user MUST be 1; COALESCE(SUM(val), 7) MUST be 7!
+  auto cagg = s.Sql(
+      "SELECT id, "
+      "  (SELECT COUNT(*) + 1 FROM items WHERE items.uid = users.id) AS c1, "
+      "  (SELECT COALESCE(SUM(val), 7) FROM items WHERE items.uid = users.id) AS s1 "
+      "FROM users ORDER BY id").Collect();
+  CHECK(IntValues(cagg, 0) == (std::vector<std::optional<int64_t>>{1, 2, 3, std::nullopt}));
+  CHECK(IntValues(cagg, 1) == (std::vector<std::optional<int64_t>>{3, 2, 1, 1}));
+  CHECK(IntValues(cagg, 2) == (std::vector<std::optional<int64_t>>{30, 5, 7, 7}));
+
+  // 4. Correlated scalar aggregate with HAVING:
+  // HAVING COUNT(*) > 1 -> uid=1 has 2 rows (30), uid=2 has 1 row (NULL), uid=3 absent (NULL)
+  auto chav = s.Sql(
+      "SELECT id, (SELECT SUM(val) FROM items WHERE items.uid = users.id HAVING COUNT(*) > 1) AS s "
+      "FROM users ORDER BY id").Collect();
+  CHECK(IntValues(chav, 1) == (std::vector<std::optional<int64_t>>{30, std::nullopt, std::nullopt, std::nullopt}));
+
+  // 5. Correlated non-aggregate scalar subquery:
+  // items has duplicate uid=1 (2 rows), unique uid=2 (1 row), missing uid=3 (0 rows).
+  // Querying only users with id >= 2 MUST SUCCEED (unrequested uid=1 duplicate does not throw!).
+  auto cscalar_ok = s.Sql(
+      "SELECT id, (SELECT val FROM items WHERE items.uid = users.id) AS v "
+      "FROM users WHERE id >= 2 ORDER BY id").Collect();
+  CHECK(IntValues(cscalar_ok, 0) == (std::vector<std::optional<int64_t>>{2, 3}));
+  CHECK(IntValues(cscalar_ok, 1) == (std::vector<std::optional<int64_t>>{5, std::nullopt}));
+
+  // Querying uid=1 (which has 2 matching rows) MUST throw runtime error!
+  ExpectThrows([&] {
+    (void)s.Sql("SELECT id, (SELECT val FROM items WHERE items.uid = users.id) AS v FROM users WHERE id = 1").Collect();
+  }, ErrorCode::Invalid, "more than one row");
+
+  // 6. Uncorrelated scalar subquery: 0 rows -> NULL, 2 rows -> runtime error
+  auto usq0 = s.Sql("SELECT (SELECT y FROM empty_sub) AS v").Collect();
+  CHECK(IntValues(usq0, 0) == (std::vector<std::optional<int64_t>>{std::nullopt}));
+  ExpectThrows([&] {
+    (void)s.Sql("SELECT (SELECT y FROM clean_sub) AS v").Collect();
+  }, ErrorCode::Invalid, "more than one row");
+
+  // 7. Subquery inside OR / CASE rejected cleanly with NotImplemented
+  ExpectThrows([&] {
+    (void)s.Sql("SELECT id FROM users WHERE id = 1 OR EXISTS (SELECT 1 FROM items WHERE items.uid = users.id)");
+  }, ErrorCode::NotImplemented);
+}
+
+void JoinsPushdownAndCteTests() {
+  auto rt = MakeTestRuntime({2, 1, 16 << 20});
+  Session s(rt, 4 << 20);
+
+  s.RegisterTable("a", TwoIntTable("k", "av", {1, 2, 3}, {10, 20, 30}));
+  s.RegisterTable("b", TwoIntTable("k", "bv", {1, 2, 4}, {100, -5, 400}));
+
+  // LEFT JOIN with RHS-only ON predicate (TPC-H Q13 pattern): k=2 has bv=-5 so filtered out of RHS, k=2 preserved with NULL!
+  auto lj = s.Sql("SELECT a.k, b.bv FROM a LEFT JOIN b ON a.k = b.k AND b.bv > 0 ORDER BY a.k").Collect();
+  CHECK(IntValues(lj, 0) == (std::vector<std::optional<int64_t>>{1, 2, 3}));
+  CHECK(IntValues(lj, 1) == (std::vector<std::optional<int64_t>>{100, std::nullopt, std::nullopt}));
+
+  // LEFT JOIN with WHERE b.k IS NULL MUST NOT push WHERE below LEFT JOIN!
+  auto lanti = s.Sql("SELECT a.k FROM a LEFT JOIN b ON a.k = b.k WHERE b.k IS NULL ORDER BY a.k").Collect();
+  CHECK(IntValues(lanti, 0) == (std::vector<std::optional<int64_t>>{3}));
+
+  // FULL OUTER JOIN USING (k): coalesces k and returns (k, av, bv) for SELECT *
+  auto fj = s.Sql("SELECT * FROM a FULL OUTER JOIN b USING (k) ORDER BY k").Collect();
+  CHECK(fj.schema().fields.size() == 3);
+  CHECK(fj.schema().fields[0].name == "k");
+  CHECK(IntValues(fj, 0) == (std::vector<std::optional<int64_t>>{1, 2, 3, 4}));
+  CHECK(IntValues(fj, 1) == (std::vector<std::optional<int64_t>>{10, 20, 30, std::nullopt}));
+  CHECK(IntValues(fj, 2) == (std::vector<std::optional<int64_t>>{100, -5, std::nullopt, 400}));
+
+  // Q19 common-equality extraction across OR arms: plan MUST use keyed Inner join, NOT Cross!
+  auto q19_like = s.Sql(
+      "SELECT a.k, b.bv FROM a, b "
+      "WHERE (a.k = b.k AND a.av = 10) OR (a.k = b.k AND a.av = 20) ORDER BY a.k");
+  const std::string plan_text = q19_like.Explain();
+  CHECK(plan_text.find("cross join") == std::string::npos);
+  CHECK(plan_text.find("inner join") != std::string::npos);
+  auto q19_res = q19_like.Collect();
+  CHECK(IntValues(q19_res, 0) == (std::vector<std::optional<int64_t>>{1, 2}));
+
+  // Q15 CTE sharing + GROUP BY SELECT alias
+  auto q15_like = s.Sql(
+      "WITH rev AS (SELECT k AS grp, SUM(av) AS total FROM a GROUP BY grp) "
+      "SELECT grp, total FROM rev WHERE total = (SELECT MAX(total) FROM rev)").Collect();
+  CHECK(IntValues(q15_like, 0) == (std::vector<std::optional<int64_t>>{3}));
+  CHECK(IntValues(q15_like, 1) == (std::vector<std::optional<int64_t>>{30}));
+
+  // ORDER BY NULLS LAST default for both ASC and DESC, explicit NULLS FIRST overrides
+  s.RegisterTable("ord_t", IntTable("x", {2, std::nullopt, 1}));
+  CHECK(IntValues(s.Sql("SELECT x FROM ord_t ORDER BY x ASC").Collect(), 0) ==
+        (std::vector<std::optional<int64_t>>{1, 2, std::nullopt}));
+  CHECK(IntValues(s.Sql("SELECT x FROM ord_t ORDER BY x DESC").Collect(), 0) ==
+        (std::vector<std::optional<int64_t>>{2, 1, std::nullopt}));
+  CHECK(IntValues(s.Sql("SELECT x FROM ord_t ORDER BY x DESC NULLS FIRST").Collect(), 0) ==
+        (std::vector<std::optional<int64_t>>{std::nullopt, 2, 1}));
+
+  // Window functions + FILTER (WHERE ...) + Set operations
+  auto win = s.Sql(
+      "SELECT k, av, ROW_NUMBER() OVER (ORDER BY av DESC) AS rn, "
+      "LAG(av, 1, 0) OVER (ORDER BY k) AS prev_av FROM a ORDER BY k").Collect();
+  CHECK(IntValues(win, 2) == (std::vector<std::optional<int64_t>>{3, 2, 1}));
+  CHECK(IntValues(win, 3) == (std::vector<std::optional<int64_t>>{0, 10, 20}));
+
+  auto flt = s.Sql(
+      "SELECT COUNT(*) FILTER (WHERE av >= 20) AS hi, SUM(av) FILTER (WHERE av < 30) AS lo FROM a").Collect();
+  CHECK(IntValues(flt, 0) == (std::vector<std::optional<int64_t>>{2}));
+  CHECK(IntValues(flt, 1) == (std::vector<std::optional<int64_t>>{30}));
+
+  auto uni = s.Sql("SELECT k FROM a UNION SELECT k FROM b ORDER BY k").Collect();
+  CHECK(IntValues(uni, 0) == (std::vector<std::optional<int64_t>>{1, 2, 3, 4}));
+  auto inter = s.Sql("SELECT k FROM a INTERSECT SELECT k FROM b ORDER BY k").Collect();
+  CHECK(IntValues(inter, 0) == (std::vector<std::optional<int64_t>>{1, 2}));
+  auto exc = s.Sql("SELECT k FROM a EXCEPT SELECT k FROM b ORDER BY k").Collect();
+  CHECK(IntValues(exc, 0) == (std::vector<std::optional<int64_t>>{3}));
+}
+
+void SharedCatalogAndDdlTests() {
+  auto rt = MakeTestRuntime({2, 1, 16 << 20});
+  auto shared_db = std::make_shared<detail::DatabaseCatalog>();
+
+  // Session 1 creates persistent table + view, registers a session-local Query, then closes and dies.
+  {
+    auto s1 = detail::CatalogAccess::MakeSession(rt, 4 << 20, shared_db);
+    s1.RegisterTable("base", TwoIntTable("id", "v", {1, 2, 3}, {10, 20, 30}));
+    s1.RegisterQuery("local_only", s1.Sql("SELECT id FROM base WHERE id > 1"));
+    CHECK(s1.Sql("SELECT COUNT(*) FROM local_only").Collect().num_rows() == 1);
+    auto r1 = s1.Execute("CREATE VIEW doubled AS SELECT id, v * 2 AS dv FROM base");
+    CHECK(!r1.table.has_value() && r1.rows_affected == 0);
+    auto r2 = s1.Execute("CREATE TABLE mat AS SELECT id, dv FROM doubled WHERE id >= 2");
+    CHECK(r2.rows_affected == 2);
+    s1.Close();
+  }
+
+  // A closed session cannot change the shared catalog that other sessions still use.
+  {
+    auto closed = detail::CatalogAccess::MakeSession(rt, 4 << 20, shared_db);
+    auto live = detail::CatalogAccess::MakeSession(rt, 4 << 20, shared_db);
+    closed.Close();
+    live.Execute("CREATE TABLE live_t AS SELECT 1 AS x");
+    ExpectThrows([&] { (void)closed.Unregister("live_t"); }, ErrorCode::Invalid, "closed");
+    ExpectThrows([&] { closed.RegisterTable("other", IntTable("x", {1})); }, ErrorCode::Invalid, "closed");
+    CHECK(live.Sql("SELECT x FROM live_t").Collect().num_rows() == 1);
+    live.Execute("DROP TABLE live_t");
+  }
+
+  // Session 2 shares the same DatabaseCatalog: sees base, doubled, mat, NOT local_only!
+  auto s2 = detail::CatalogAccess::MakeSession(rt, 4 << 20, shared_db);
+  ExpectThrows([&] { (void)s2.Sql("SELECT * FROM local_only"); }, ErrorCode::Invalid, "unknown table");
+  auto vres = s2.Sql("SELECT id, dv FROM doubled ORDER BY id").Collect();
+  CHECK(IntValues(vres, 1) == (std::vector<std::optional<int64_t>>{20, 40, 60}));
+
+  // Per-call table override CANNOT hijack persistent view expansion!
+  auto poisoned = s2.FromTable(TwoIntTable("id", "v", {99}, {999}));
+  auto safe_res = s2.Sql("SELECT id, dv FROM doubled ORDER BY id", {{"base", poisoned}}).Collect();
+  CHECK(IntValues(safe_res, 0) == (std::vector<std::optional<int64_t>>{1, 2, 3}));
+
+  // Cyclic view detection
+  s2.Execute("CREATE VIEW v1 AS SELECT id FROM base");
+  s2.Execute("CREATE VIEW v2 AS SELECT id FROM v1");
+  s2.Execute("CREATE OR REPLACE VIEW v1 AS SELECT id FROM v2");
+  ExpectThrows([&] { (void)s2.Sql("SELECT * FROM v1"); }, ErrorCode::Invalid, "cyclic view");
+
+  // SHOW TABLES, DESCRIBE, EXPLAIN, EXPLAIN ANALYZE, DROP VIEW/TABLE
+  auto shown = s2.Sql("SHOW TABLES").Collect();
+  CHECK(shown.num_rows() >= 3);
+  auto desc = s2.Sql("DESCRIBE mat").Collect();
+  CHECK(StringValues(desc, 0) == (std::vector<std::optional<std::string>>{"id", "dv"}));
+  auto exp = s2.Sql("EXPLAIN SELECT * FROM mat").Collect();
+  CHECK(!StringValues(exp, 0)[0]->empty());
+  auto expa = s2.Execute("EXPLAIN ANALYZE SELECT * FROM mat");
+  CHECK(expa.table.has_value());
+  CHECK(StringValues(*expa.table, 0)[0]->find("Execution Profile") != std::string::npos);
+
+  s2.Execute("DROP VIEW v1; DROP VIEW v2; DROP VIEW doubled; DROP TABLE mat");
+  ExpectThrows([&] { (void)s2.Sql("SELECT * FROM mat"); }, ErrorCode::Invalid, "unknown table");
+}
+
+void ReviewRegressionTests() {
+  auto rt = MakeTestRuntime({2, 1, 16 << 20});
+  Session s(rt, 4 << 20);
+
+  // H1: interval overflow & range errors (no UB under fatal UBSan)
+  ExpectThrows([&] {
+    (void)s.Sql("SELECT TIMESTAMP '2000-01-01 00:00:00' + INTERVAL '9223372036854775807' SECOND");
+  }, ErrorCode::Invalid, "overflow");
+  ExpectThrows([&] {
+    (void)s.Sql("SELECT DATE '2000-01-01' - INTERVAL '-9223372036854775808' DAY");
+  }, ErrorCode::Invalid, "overflow");
+  ExpectThrows([&] {
+    (void)s.Sql("SELECT DATE '2000-01-01' + INTERVAL '100000' YEAR");
+  }, ErrorCode::Invalid, "out of range");
+  ExpectThrows([&] {
+    (void)s.Sql("SELECT d + INTERVAL '9223372036854775807' WEEK FROM (VALUES (DATE '2000-01-01')) t(d)");
+  }, ErrorCode::Invalid, "overflow");
+
+  // H2: window SUM(Float32) and YEAR() report exact native types so explicit casts stay effective
+  auto wsum = s.Sql(
+      "SELECT CAST(SUM(x) OVER () AS REAL) AS s FROM (VALUES (CAST(16777216 AS REAL)), (CAST(1 AS REAL))) t(x)")
+      .Collect();
+  CHECK(wsum.schema().fields[0].type == Type::Float32);
+  auto yr_cast = s.Sql("SELECT CAST(YEAR(DATE '2024-05-01') AS INT) AS y, YEAR(DATE '2024-05-01') AS y64").Collect();
+  CHECK(yr_cast.schema().fields[0].type == Type::Int32);
+  CHECK(yr_cast.schema().fields[1].type == Type::Int64);
+
+  // H3: ILIKE uses consistent Unicode folding with or without ESCAPE
+  auto ilike = s.Sql("SELECT '\xE2\x84\xAA' ILIKE 'k' AS a, '\xE2\x84\xAA' ILIKE 'k' ESCAPE '!' AS b").Collect();
+  CHECK(BoolValues(ilike, 0) == (std::vector<std::optional<bool>>{true}));
+  CHECK(BoolValues(ilike, 1) == (std::vector<std::optional<bool>>{true}));
+
+  // H4: comma-FROM and deeper dot chains enforce depth limits cleanly
+  {
+    std::string from_sql = "SELECT 1 FROM t a0";
+    for (int i = 1; i <= 1005; ++i) from_sql += ", t a" + std::to_string(i);
+    ExpectThrows([&] { (void)s.Sql(from_sql); }, ErrorCode::Invalid, "depth limit");
+
+    std::string dot_sql = "SELECT a";
+    for (int i = 0; i <= 1005; ++i) dot_sql += ".f" + std::to_string(i);
+    ExpectThrows([&] { (void)s.Sql(dot_sql); }, ErrorCode::Invalid, "depth limit");
+  }
+
+  // H6: DatabaseCatalog::IngestTable checks cancellation under catalog lock before replacing
+  {
+    auto db = std::make_shared<detail::DatabaseCatalog>();
+    CHECK(db->IngestTable("main", "t", IntTable("x", {1, 2}), detail::DatabaseCatalog::IngestMode::Create) ==
+          detail::DatabaseCatalog::IngestStatus::Ok);
+    CHECK(db->IngestTable("main", "t", IntTable("x", {99}), detail::DatabaseCatalog::IngestMode::Replace,
+                          [] { return true; }) == detail::DatabaseCatalog::IngestStatus::Cancelled);
+    auto kept = db->Lookup("main", "t");
+    CHECK(kept.has_value());
+    CHECK(std::get<detail::TableCatalogEntry>(kept->payload).table.num_rows() == 2);
+  }
+
+  // M1: global COUNT(DISTINCT ...) works on non-empty, mixed, and empty inputs
+  auto cd1 = s.Sql("SELECT COUNT(DISTINCT x) AS n, SUM(x) AS s FROM (VALUES (1), (1), (2), (NULL)) t(x)").Collect();
+  CHECK(IntValues(cd1, 0) == (std::vector<std::optional<int64_t>>{2}));
+  CHECK(IntValues(cd1, 1) == (std::vector<std::optional<int64_t>>{4}));
+  s.RegisterTable("empty_cd", IntTable("x", {}));
+  auto cd0 = s.Sql("SELECT COUNT(DISTINCT x) AS n, SUM(x) AS s FROM empty_cd").Collect();
+  CHECK(IntValues(cd0, 0) == (std::vector<std::optional<int64_t>>{0}));
+  CHECK(IntValues(cd0, 1) == (std::vector<std::optional<int64_t>>{std::nullopt}));
+
+  // M2: BETWEEN masks operand errors per strict comparison
+  auto btw_null = s.Sql(
+      "SELECT CAST(NULL AS BIGINT) BETWEEN CAST(s AS BIGINT) AND 1 AS a, "
+      "CAST(NULL AS BIGINT) BETWEEN SYMMETRIC CAST(s AS BIGINT) AND 1 AS b, "
+      "CAST(s AS BIGINT) BETWEEN CAST(NULL AS BIGINT) AND CAST(NULL AS BIGINT) AS c "
+      "FROM (VALUES ('bad')) t(s)").Collect();
+  CHECK(BoolValues(btw_null, 0) == (std::vector<std::optional<bool>>{std::nullopt}));
+  CHECK(BoolValues(btw_null, 1) == (std::vector<std::optional<bool>>{std::nullopt}));
+  CHECK(BoolValues(btw_null, 2) == (std::vector<std::optional<bool>>{std::nullopt}));
+  ExpectThrows([&] {
+    (void)s.Sql("SELECT 5 BETWEEN CAST(s AS BIGINT) AND 1 FROM (VALUES ('bad')) t(s)").Collect();
+  }, ErrorCode::Invalid);
+
+  // M3: ROUND rejects digits outside int32 range instead of narrowing
+  ExpectThrows([&] { (void)s.Sql("SELECT ROUND(1.25e0, 4294967296)"); }, ErrorCode::Invalid, "out of range");
+  ExpectThrows([&] { (void)s.Sql("SELECT ROUND(1.25e0, -4294967296)"); }, ErrorCode::Invalid, "out of range");
+
+  // M4: single-argument COALESCE
+  auto coal1 = s.Sql("SELECT COALESCE(42) AS a, COALESCE(NULL) AS b").Collect();
+  CHECK(IntValues(coal1, 0) == (std::vector<std::optional<int64_t>>{42}));
+  CHECK(coal1.num_rows() == 1);
+
+  // M5: CONCAT_WS scales linearly to many arguments and keeps null-skipping semantics
+  {
+    std::string sql = "SELECT CONCAT_WS('-'";
+    std::string expected;
+    for (int i = 0; i < 25; ++i) {
+      if (i % 3 == 1) {
+        sql += ", NULL";
+      } else {
+        sql += ", 'v" + std::to_string(i) + "'";
+        if (!expected.empty()) expected += "-";
+        expected += "v" + std::to_string(i);
+      }
+    }
+    sql += ") AS joined, CONCAT_WS(NULL, 'a', 'b') AS null_sep, CONCAT_WS('-', NULL, '', 'x') AS empty_part";
+    auto ws = s.Sql(sql).Collect();
+    CHECK(StringValues(ws, 0) == (std::vector<std::optional<std::string>>{expected}));
+    CHECK(StringValues(ws, 1) == (std::vector<std::optional<std::string>>{std::nullopt}));
+    CHECK(StringValues(ws, 2) == (std::vector<std::optional<std::string>>{"-x"}));
+  }
+
+  // M6: CollectLeafDeps handles struct-field fallback in multi-table joins
+  s.Execute("CREATE TABLE sa AS SELECT 1 AS k");
+  s.Execute("CREATE TABLE sb AS SELECT struct_pack(v := 7) AS payload");
+  auto st_join = s.Sql("SELECT sb.payload.v AS v FROM sa CROSS JOIN sb WHERE payload.v > 0").Collect();
+  CHECK(IntValues(st_join, 0) == (std::vector<std::optional<int64_t>>{7}));
+
+  // M7: ORDER BY temporary columns do not collide with user aliases like __ord0 / __ord1
+  auto ord_col = s.Sql("SELECT 1 AS __ord0, 2 AS __ord1 ORDER BY 3 + 0").Collect();
+  CHECK(ord_col.schema().fields[0].name == "__ord0");
+  CHECK(ord_col.schema().fields[1].name == "__ord1");
+  CHECK(IntValues(ord_col, 0) == (std::vector<std::optional<int64_t>>{1}));
+
+  // M8: Session::Close rejected on a runtime worker thread must not clear or close the catalog
+  {
+    Session ws(rt, 4 << 20);
+    ws.RegisterTable("kept", IntTable("k", {42}));
+    struct ClosingSource : BatchSource {
+      Session* sess;
+      Schema sc;
+      bool rejected = false;
+      bool emitted = false;
+      ClosingSource(Session* sess, Schema sc) : sess(sess), sc(std::move(sc)) {}
+      const Schema& schema() const override { return sc; }
+      std::optional<Batch> Next() override {
+        if (emitted) return std::nullopt;
+        emitted = true;
+        try {
+          sess->Close();
+        } catch (const EngineError& e) {
+          rejected = (e.code() == ErrorCode::Invalid);
+        }
+        return std::nullopt;
+      }
+      void RequestCancel() noexcept override {}
+    };
+    auto src = std::make_shared<ClosingSource>(&ws, Schema{{{"x", Type::Int64, true, {}}}, {}});
+    CHECK(ws.FromSource(src).Collect().num_rows() == 0);
+    CHECK(src->rejected);
+    CHECK(IntValues(ws.Sql("SELECT k FROM kept").Collect(), 0) == (std::vector<std::optional<int64_t>>{42}));
+    ws.RegisterTable("after", IntTable("k", {9}));
+    CHECK(IntValues(ws.Sql("SELECT k FROM after").Collect(), 0) == (std::vector<std::optional<int64_t>>{9}));
+  }
+
+  // M9: GetTableSchema and ListTables reflect live view schema after base table replacement
+  {
+    s.Execute("CREATE TABLE live_base AS SELECT 1 AS a");
+    s.Execute("CREATE VIEW live_view AS SELECT * FROM live_base");
+    CHECK(s.GetTableSchema("live_view").fields.size() == 1);
+    CHECK(s.GetTableSchema("live_view").fields[0].type == Type::Int64);
+    s.Execute("CREATE OR REPLACE TABLE live_base AS SELECT 'hi' AS a, 2.5e0 AS b");
+    auto vs = s.GetTableSchema("live_view");
+    CHECK(vs.fields.size() == 2);
+    CHECK(vs.fields[0].type == Type::Utf8);
+    CHECK(vs.fields[1].type == Type::Float64);
+    bool found_view = false;
+    for (const auto& e : s.ListTables()) {
+      if (e.name == "live_view") {
+        found_view = true;
+        CHECK(e.table_schema.fields.size() == 2);
+        CHECK(e.table_schema.fields[0].type == Type::Utf8);
+        CHECK(e.table_schema.fields[1].type == Type::Float64);
+      }
+    }
+    CHECK(found_view);
+  }
+
+  // Round-2 review regressions (9b6d0eb):
+  // 1. Effective AST depth across composed parenthesized chains (OR, comma-FROM, UNION ALL)
+  {
+    std::string composed = "TRUE";
+    for (int wrap = 0; wrap < 5; ++wrap) {
+      std::string next = "(" + composed;
+      for (int i = 0; i < 300; ++i) next += " OR TRUE";
+      next += ")";
+      composed = std::move(next);
+    }
+    ExpectThrows([&] { (void)s.Sql("SELECT " + composed); }, ErrorCode::Invalid, "depth limit");
+
+    std::string from_composed = "t a0";
+    for (int wrap = 0; wrap < 3; ++wrap) {
+      std::string next = "(" + from_composed;
+      for (int i = 0; i < 450; ++i) next += ", t a_" + std::to_string(wrap) + "_" + std::to_string(i);
+      next += ")";
+      from_composed = std::move(next);
+    }
+    ExpectThrows([&] { (void)s.Sql("SELECT 1 FROM " + from_composed); }, ErrorCode::Invalid, "depth limit");
+
+    std::string union_composed = "SELECT 1";
+    for (int wrap = 0; wrap < 3; ++wrap) {
+      std::string next = "(" + union_composed;
+      for (int i = 0; i < 450; ++i) next += " UNION ALL SELECT 1";
+      next += ")";
+      union_composed = std::move(next);
+    }
+    ExpectThrows([&] { (void)s.Sql(union_composed); }, ErrorCode::Invalid, "depth limit");
+  }
+
+  // 2. Order-independent IN type inference when probe is a quoted literal
+  {
+    auto in1 = s.Sql(
+        "SELECT '2024-01-01' IN (NULL, DATE '2024-01-01') AS a, "
+        "'2024-01-01' IN (DATE '2024-01-01', NULL) AS b, "
+        "'2024-01-02' IN (NULL, DATE '2024-01-01') AS c, "
+        "'1.50' IN (NULL, DECIMAL '1.5') AS d, "
+        "'2024-01-01 00:00:00' IN (NULL, TIMESTAMP '2024-01-01 00:00:00') AS e, "
+        "'abc' IN (NULL, 'abc') AS f").Collect();
+    CHECK(BoolValues(in1, 0) == (std::vector<std::optional<bool>>{true}));
+    CHECK(BoolValues(in1, 1) == (std::vector<std::optional<bool>>{true}));
+    CHECK(BoolValues(in1, 2) == (std::vector<std::optional<bool>>{std::nullopt}));
+    CHECK(BoolValues(in1, 3) == (std::vector<std::optional<bool>>{true}));
+    CHECK(BoolValues(in1, 4) == (std::vector<std::optional<bool>>{true}));
+    CHECK(BoolValues(in1, 5) == (std::vector<std::optional<bool>>{true}));
+    ExpectThrows([&] { (void)s.Sql("SELECT 1 IN (NULL, 'abc')"); }, ErrorCode::Type);
+  }
+
+  // 3. LAG / LEAD 3-argument constant defaults (including Int64->Int32 narrowing and NULL)
+  {
+    auto nav = s.Sql(
+        "SELECT LAG(x, 1, 0) OVER (ORDER BY x) AS l0, "
+        "LEAD(x, 1, -1) OVER (ORDER BY x) AS r1, "
+        "LAG(x, 1, NULL) OVER (ORDER BY x) AS ln, "
+        "LEAD(x, 1, CAST(NULL AS INT)) OVER (ORDER BY x) AS rn "
+        "FROM (VALUES (CAST(10 AS INT)), (CAST(20 AS INT))) t(x) ORDER BY x").Collect();
+    CHECK(nav.schema().fields[0].type == Type::Int32);
+    CHECK(nav.schema().fields[1].type == Type::Int32);
+    CHECK(nav.schema().fields[2].type == Type::Int32);
+    CHECK(nav.schema().fields[3].type == Type::Int32);
+    CHECK(IntValues(nav, 0) == (std::vector<std::optional<int64_t>>{0, 10}));
+    CHECK(IntValues(nav, 1) == (std::vector<std::optional<int64_t>>{20, -1}));
+    CHECK(IntValues(nav, 2) == (std::vector<std::optional<int64_t>>{std::nullopt, 10}));
+    CHECK(IntValues(nav, 3) == (std::vector<std::optional<int64_t>>{20, std::nullopt}));
+    ExpectThrows([&] {
+      (void)s.Sql("SELECT LAG(x, 1, 999999999999) OVER (ORDER BY x) FROM (VALUES (CAST(1 AS INT))) t(x)");
+    }, ErrorCode::Invalid);
+    ExpectThrows([&] {
+      (void)s.Sql("SELECT LAG(x, 1, x) OVER (ORDER BY x) FROM (VALUES (CAST(1 AS INT))) t(x)");
+    }, ErrorCode::Type, "literal");
+  }
+
+  // 4. Nested IS [NOT] DISTINCT FROM and simple CASE plan and evaluate linearly (no 3^N / 2^N blowup)
+  {
+    std::string distinct_expr = "TRUE";
+    for (int i = 0; i < 24; ++i) {
+      distinct_expr = "(" + distinct_expr + " IS DISTINCT FROM FALSE)";
+    }
+    auto dr = s.Sql("SELECT " + distinct_expr + " AS d, "
+                    "(NULL IS DISTINCT FROM NULL) AS nn, "
+                    "(NULL IS NOT DISTINCT FROM NULL) AS nnd, "
+                    "(1 IS DISTINCT FROM NULL) AS vn").Collect();
+    CHECK(BoolValues(dr, 0) == (std::vector<std::optional<bool>>{true}));
+    CHECK(BoolValues(dr, 1) == (std::vector<std::optional<bool>>{false}));
+    CHECK(BoolValues(dr, 2) == (std::vector<std::optional<bool>>{true}));
+    CHECK(BoolValues(dr, 3) == (std::vector<std::optional<bool>>{true}));
+
+    std::string case_expr = "1";
+    for (int i = 0; i < 24; ++i) {
+      case_expr = "CASE " + case_expr + " WHEN 0 THEN 2 WHEN 1 THEN 1 ELSE 3 END";
+    }
+    auto cr = s.Sql("SELECT " + case_expr + " AS c, "
+                    "CASE 1 WHEN 1 THEN 42 WHEN 2 THEN CAST('bad' AS INT) ELSE 0 END AS sc, "
+                    "CASE CAST(NULL AS INT) WHEN CAST('bad' AS INT) THEN 1 ELSE 9 END AS null_mask, "
+                    "CASE '2024-01-01' WHEN NULL THEN 1 WHEN DATE '2024-01-01' THEN 7 ELSE 0 END AS ord_case").Collect();
+    CHECK(IntValues(cr, 0) == (std::vector<std::optional<int64_t>>{1}));
+    CHECK(IntValues(cr, 1) == (std::vector<std::optional<int64_t>>{42}));
+    CHECK(IntValues(cr, 2) == (std::vector<std::optional<int64_t>>{9}));
+    CHECK(IntValues(cr, 3) == (std::vector<std::optional<int64_t>>{7}));
+
+    // Nested struct output through simple CASE
+    auto ncase = s.Sql(
+        "SELECT struct_field(CASE x WHEN 1 THEN struct_pack(v := 10) WHEN 2 THEN struct_pack(v := 20) "
+        "ELSE struct_pack(v := 30) END, 'v') AS v FROM (VALUES (1), (2), (NULL)) t(x)").Collect();
+    CHECK(IntValues(ncase, 0) == (std::vector<std::optional<int64_t>>{10, 20, 30}));
+  }
+
+  // 5. DDL cancellation token checked before planning, after planning, and under catalog lock before publish
+  {
+    auto stmt_ctas = sql::ParseStatement("CREATE TABLE ctas_cancelled AS SELECT 1 AS x");
+    // Cancel after planning (2nd check: entry=false, post-plan=true)
+    int calls = 0;
+    ExpectThrows([&] {
+      (void)sql::ExecuteStatement(s, stmt_ctas, {}, {}, {}, [&] { return ++calls >= 2; });
+    }, ErrorCode::Cancelled);
+    ExpectThrows([&] { (void)s.Sql("SELECT * FROM ctas_cancelled"); }, ErrorCode::Invalid, "unknown table");
+
+    // Cancel after Collect, under catalog lock inside PutObject (3rd check)
+    calls = 0;
+    ExpectThrows([&] {
+      (void)sql::ExecuteStatement(s, stmt_ctas, {}, {}, {}, [&] { return ++calls >= 3; });
+    }, ErrorCode::Cancelled);
+    ExpectThrows([&] { (void)s.Sql("SELECT * FROM ctas_cancelled"); }, ErrorCode::Invalid, "unknown table");
+
+    // Cancel DROP TABLE under catalog lock without dropping the existing table
+    s.Execute("CREATE TABLE drop_kept AS SELECT 7 AS x");
+    auto stmt_drop = sql::ParseStatement("DROP TABLE drop_kept");
+    calls = 0;
+    ExpectThrows([&] {
+      (void)sql::ExecuteStatement(s, stmt_drop, {}, {}, {}, [&] { return ++calls >= 2; });
+    }, ErrorCode::Cancelled);
+    CHECK(IntValues(s.Sql("SELECT x FROM drop_kept").Collect(), 0) == (std::vector<std::optional<int64_t>>{7}));
+  }
+}
+
+#ifdef QUIXOTE_TEST_PARQUET
+void ParquetSqlTests() {
+  auto rt = MakeTestRuntime({2, 1, 16 << 20});
+  Session s(rt, 4 << 20);
+  const auto tmp = std::filesystem::temp_directory_path() / "quixote_sql_parquet_test.parquet";
+  std::filesystem::remove(tmp);
+
+  // Without EnableParquetSql, read_parquet and COPY fail cleanly with NotImplemented
+  ExpectThrows([&] { (void)s.Sql("SELECT * FROM read_parquet('" + tmp.string() + "')"); }, ErrorCode::NotImplemented);
+
+  EnableParquetSql(s);
+  s.RegisterTable("src", TwoIntTable("id", "v", {1, 2, 3}, {10, 20, 30}));
+  s.Execute("COPY (SELECT id, v FROM src ORDER BY id) TO '" + tmp.string() + "' (FORMAT PARQUET)");
+
+  // read_parquet table function
+  auto r1 = s.Sql("SELECT SUM(v) AS total FROM read_parquet('" + tmp.string() + "')").Collect();
+  CHECK(IntValues(r1, 0) == (std::vector<std::optional<int64_t>>{60}));
+
+  // RegisterParquet catalog entry
+  RegisterParquet(s, "pq_tbl", tmp.string());
+  auto r2 = s.Sql("SELECT id FROM pq_tbl WHERE v >= 20 ORDER BY id").Collect();
+  CHECK(IntValues(r2, 0) == (std::vector<std::optional<int64_t>>{2, 3}));
+
+  std::filesystem::remove(tmp);
+}
+#endif
+
+}  // namespace
+
+int main() {
+  ParserAndDepthTests();
+  ExpressionsAndTypedNullTests();
+  DecorrelationEdgeCaseTests();
+  JoinsPushdownAndCteTests();
+  SharedCatalogAndDdlTests();
+  CatalogConsistencyTests();
+  FailedRegistrationTests();
+  ReviewRegressionTests();
+#ifdef QUIXOTE_TEST_PARQUET
+  ParquetSqlTests();
+#endif
+  std::cout << "sql_test passed\n";
+  return 0;
+}

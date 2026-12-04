@@ -34,6 +34,14 @@ namespace {
 bool HasError(const Vector& value, uint64_t row) noexcept {
   return value.errors && bits::GetBit(value.errors, row);
 }
+bool ValuesEqual(const Type& lt, const Vector& lv, const Type& rt, const Vector& rv, uint64_t row) {
+  if (lt.is_nested()) return CellsEqual(lt, CellAt(lt, lv, row), CellAt(rt, rv, row));
+  if (lt.has_byte_offsets()) return *ReadString(lv, row) == *ReadString(rv, row);
+  if (lt.is_floating()) return FloatCompare(FloatValue(ReadLane(lv, row), lt), FloatValue(ReadLane(rv, row), rt)) == 0;
+  if (lt.id() == TypeId::Decimal128)
+    return CompareDecimal(ReadLane(lv, row), lt.scale(), ReadLane(rv, row), rt.scale()) == 0;
+  return ReadLane(lv, row) == ReadLane(rv, row);
+}
 }  // namespace
 
 bool AnyErrors(const Vector& left, const Vector& right, uint64_t count,
@@ -61,6 +69,259 @@ Vector Evaluate(KernelScratch& scratch, const BoundExpr& expr, std::span<const C
   if (expr.op == Op::Column) return ColumnVector(expr.type, batch[expr.column], begin);
   const auto slot = scratch.next++;
   if (slot == scratch.slots.size()) scratch.slots.emplace_back(scratch.slots.get_allocator().resource());
+  if (expr.op == Op::TypedNull) {
+    auto& out = scratch.slots[slot];
+    out.validity.assign((count + 7) / 8, 0);
+    Vector result;
+    result.validity = out.validity.data();
+    if (expr.type.is_nested()) {
+      if (!out.nested)
+        out.nested = std::allocate_shared<NestedScratch>(
+            std::pmr::polymorphic_allocator<NestedScratch>(scratch.slots.get_allocator().resource()),
+            scratch.slots.get_allocator().resource());
+      out.nested->rows.assign(count, {});
+      result.nested_rows = out.nested->rows.data();
+    } else if (expr.type.has_byte_offsets()) {
+      out.strings.assign(count, {});
+      result.strings = out.strings.data();
+    } else if (expr.type.id() == TypeId::Decimal128) {
+      result.kind = Vector::DecimalScalar;
+    } else if (expr.type == Type::UInt64) {
+      result.kind = Vector::DecimalScalar;
+    }
+    return result;
+  }
+  if (expr.op == Op::InExprs) {
+    const auto left = Evaluate(scratch, *expr.left, batch, begin, count, selection, narrow_decimals);
+    std::pmr::vector<Vector> candidates(scratch.slots.get_allocator().resource());
+    candidates.reserve(expr.fields.size());
+    for (const auto& field : expr.fields)
+      candidates.push_back(Evaluate(scratch, *field, batch, begin, count, selection, narrow_decimals));
+    auto& out = scratch.slots[slot];
+    out.values.assign(count, 0);
+    out.validity.assign((count + 7) / 8, 0);
+    out.errors.assign((count + 7) / 8, 0);
+    Vector result{Vector::Integers, reinterpret_cast<const std::byte*>(out.values.data()), out.validity.data()};
+    const auto lhs_type = expr.left->type;
+    const bool nested = lhs_type.is_nested();
+    const bool text = lhs_type.has_byte_offsets();
+    const bool floating = lhs_type.is_floating();
+    const bool decimal = lhs_type.id() == TypeId::Decimal128;
+    const auto rows = selection ? selection->size() : count;
+    for (size_t j = 0; j < rows; ++j) {
+      const auto row = selection ? (*selection)[j] : j;
+      // Same result as (p = c1) OR (p = c2) ...: in each comparison a NULL operand (without
+      // an error) gives NULL and masks the other side's error; otherwise an error on either
+      // side is an error. OR then reports any error, else TRUE, else NULL, else FALSE.
+      const bool p_error = HasError(left, row);
+      const bool p_null = !p_error && !IsValid(left, row);
+      bool failed = false, matched = false, has_null = false;
+      for (size_t k = 0; k < candidates.size(); ++k) {
+        const auto& c = candidates[k];
+        const bool c_error = HasError(c, row);
+        if (p_null || (!c_error && !IsValid(c, row))) { has_null = true; continue; }
+        if (p_error || c_error) { failed = true; break; }
+        if (matched) continue;
+        bool eq = false;
+        if (nested) eq = CellsEqual(lhs_type, CellAt(lhs_type, left, row), CellAt(expr.fields[k]->type, c, row));
+        else if (text) eq = *ReadString(left, row) == *ReadString(c, row);
+        else if (floating) eq = FloatCompare(FloatValue(ReadLane(left, row), lhs_type), FloatValue(ReadLane(c, row), expr.fields[k]->type)) == 0;
+        else if (decimal) eq = CompareDecimal(ReadLane(left, row), lhs_type.scale(), ReadLane(c, row), expr.fields[k]->type.scale()) == 0;
+        else eq = ReadLane(left, row) == ReadLane(c, row);
+        matched = eq;
+      }
+      const bool p_valid = !p_null;
+      if (failed) {
+        bits::SetBitTo(out.errors.data(), row, true);
+        result.errors = out.errors.data();
+        bits::SetBitTo(out.validity.data(), row, true);
+      } else if (!p_valid) {
+        bits::SetBitTo(out.validity.data(), row, false);
+      } else if (matched) {
+        out.values[row] = 1;
+        bits::SetBitTo(out.validity.data(), row, true);
+      } else {
+        out.values[row] = 0;
+        bits::SetBitTo(out.validity.data(), row, !has_null);
+      }
+    }
+    scratch.next = slot + 1;
+    return result;
+  }
+  if (expr.op == Op::Assert) {
+    const auto left = Evaluate(scratch, *expr.left, batch, begin, count, selection, narrow_decimals);
+    auto& out = scratch.slots[slot];
+    out.values.assign(count, 1);
+    out.errors.assign((count + 7) / 8, 0);
+    Vector result{Vector::Integers, reinterpret_cast<const std::byte*>(out.values.data())};
+    const auto rows = selection ? selection->size() : count;
+    for (size_t j = 0; j < rows; ++j) {
+      const auto row = selection ? (*selection)[j] : j;
+      if (HasError(left, row) || !IsValid(left, row) || !ReadLane(left, row)) {
+        bits::SetBitTo(out.errors.data(), row, true);
+        result.errors = out.errors.data();
+        if (!HasError(left, row) && scratch.error_message.empty()) scratch.error_message = expr.text;
+      }
+    }
+    scratch.next = slot + 1;
+    return result;
+  }
+  if (expr.op == Op::ConcatWs) {
+    const auto sep = Evaluate(scratch, *expr.left, batch, begin, count, selection, narrow_decimals);
+    std::pmr::vector<Vector> parts(scratch.slots.get_allocator().resource());
+    parts.reserve(expr.fields.size());
+    for (const auto& field : expr.fields)
+      parts.push_back(Evaluate(scratch, *field, batch, begin, count, selection, narrow_decimals));
+    auto& out = scratch.slots[slot];
+    const auto rows = selection ? selection->size() : count;
+    out.strings.assign(count, std::string_view{});
+    out.owned_strings.clear();
+    out.owned_strings.resize(rows);
+    if (expr.nullable) out.validity.assign((count + 7) / 8, 0);
+    out.errors.assign((count + 7) / 8, 0);
+    Vector result;
+    result.strings = out.strings.data();
+    if (expr.nullable) result.validity = out.validity.data();
+    const size_t max_bytes = expr.type.offset_width() == 8 ? INT64_MAX : INT32_MAX;
+    for (size_t j = 0; j < rows; ++j) {
+      const auto row = selection ? (*selection)[j] : j;
+      bool failed = HasError(sep, row);
+      bool valid = !failed && IsValid(sep, row);
+      if (valid) {
+        const auto sep_sv = *ReadString(sep, row);
+        auto& buf = out.owned_strings[j];
+        bool written = false;
+        for (const auto& p : parts) {
+          if (HasError(p, row)) { failed = true; break; }
+          if (!IsValid(p, row)) continue;
+          const auto part_sv = *ReadString(p, row);
+          const size_t extra = (written ? sep_sv.size() : 0) + part_sv.size();
+          if (extra > max_bytes - buf.size()) { failed = true; break; }
+          if (written) buf.append(sep_sv.data(), sep_sv.size());
+          buf.append(part_sv.data(), part_sv.size());
+          written = true;
+        }
+        if (!failed) out.strings[row] = buf;
+      }
+      if (failed) {
+        bits::SetBitTo(out.errors.data(), row, true);
+        result.errors = out.errors.data();
+      }
+      if (result.validity) bits::SetBitTo(out.validity.data(), row, valid || failed);
+    }
+    scratch.next = slot + 1;
+    return result;
+  }
+  if (expr.op == Op::IsDistinctFrom) {
+    const auto left = Evaluate(scratch, *expr.left, batch, begin, count, selection, narrow_decimals);
+    const auto right = Evaluate(scratch, *expr.right, batch, begin, count, selection, narrow_decimals);
+    auto& out = scratch.slots[slot];
+    out.values.assign(count, 0);
+    if (left.errors || right.errors) out.errors.assign((count + 7) / 8, 0);
+    Vector result{Vector::Integers, reinterpret_cast<const std::byte*>(out.values.data())};
+    const auto rows = selection ? selection->size() : count;
+    const bool negated = expr.value != 0;
+    for (size_t j = 0; j < rows; ++j) {
+      const auto row = selection ? (*selection)[j] : j;
+      const bool l_err = HasError(left, row);
+      const bool r_err = HasError(right, row);
+      if (l_err || r_err) {
+        bits::SetBitTo(out.errors.data(), row, true);
+        result.errors = out.errors.data();
+        continue;
+      }
+      const bool l_valid = IsValid(left, row);
+      const bool r_valid = IsValid(right, row);
+      bool eq = false;
+      if (!l_valid && !r_valid) eq = true;
+      else if (l_valid && r_valid) eq = ValuesEqual(expr.left->type, left, expr.right->type, right, row);
+      out.values[row] = negated ? (eq ? 1 : 0) : (eq ? 0 : 1);
+    }
+    scratch.next = slot + 1;
+    return result;
+  }
+  if (expr.op == Op::SimpleCase && !expr.type.is_nested()) {
+    const auto op_vec = Evaluate(scratch, *expr.left, batch, begin, count, selection, narrow_decimals);
+    const auto else_vec = Evaluate(scratch, *expr.otherwise, batch, begin, count, selection, narrow_decimals);
+    std::pmr::vector<Vector> vecs(scratch.slots.get_allocator().resource());
+    vecs.reserve(expr.fields.size());
+    bool any_errors = op_vec.errors || else_vec.errors;
+    for (const auto& field : expr.fields) {
+      vecs.push_back(Evaluate(scratch, *field, batch, begin, count, selection, narrow_decimals));
+      any_errors = any_errors || vecs.back().errors;
+    }
+    auto& out = scratch.slots[slot];
+    const bool string = expr.type.has_byte_offsets();
+    const bool decimal = expr.type.id() == TypeId::Decimal128;
+    Vector result;
+    if (string) {
+      out.strings.assign(count, std::string_view{});
+      result.strings = out.strings.data();
+    } else if (decimal) {
+      out.decimals.resize(count);
+      result.kind = Vector::Decimal128;
+      result.values = reinterpret_cast<const std::byte*>(out.decimals.data());
+    } else {
+      out.values.resize(count);
+      result.kind = expr.type == Type::UInt64 ? Vector::UInt64 : Vector::Integers;
+      result.values = reinterpret_cast<const std::byte*>(out.values.data());
+    }
+    if (expr.nullable) {
+      out.validity.assign((count + 7) / 8, 0);
+      result.validity = out.validity.data();
+    }
+    if (decimal || any_errors) out.errors.assign((count + 7) / 8, 0);
+    const size_t arms = vecs.size() / 2;
+    const auto rows = selection ? selection->size() : count;
+    for (size_t j = 0; j < rows; ++j) {
+      const auto row = selection ? (*selection)[j] : j;
+      const bool op_err = HasError(op_vec, row);
+      const bool op_null = !op_err && !IsValid(op_vec, row);
+      bool failed = false;
+      const Vector* winner = nullptr;
+      const Type* winner_type = nullptr;
+      for (size_t k = 0; k < arms; ++k) {
+        const auto& w = vecs[2 * k];
+        const bool w_err = HasError(w, row);
+        const bool w_null = !w_err && !IsValid(w, row);
+        if (op_null || w_null) continue;
+        if (op_err || w_err) { failed = true; break; }
+        if (ValuesEqual(expr.left->type, op_vec, expr.fields[2 * k]->type, w, row)) {
+          winner = &vecs[2 * k + 1];
+          winner_type = &expr.fields[2 * k + 1]->type;
+          break;
+        }
+      }
+      if (!failed && !winner) {
+        winner = &else_vec;
+        winner_type = &expr.otherwise->type;
+      }
+      bool valid = false;
+      if (!failed) {
+        if (HasError(*winner, row)) {
+          failed = true;
+        } else if (IsValid(*winner, row)) {
+          valid = true;
+          if (string) {
+            out.strings[row] = *ReadString(*winner, row);
+          } else if (decimal) {
+            const auto value = ReadLane(*winner, row);
+            if (value == 0 || winner_type->scale() == expr.type.scale()) out.decimals[row] = value;
+            else failed = !ConvertNumeric(value, *winner_type, expr.type, out.decimals[row]);
+          } else {
+            out.values[row] = static_cast<int64_t>(ReadLane(*winner, row));
+          }
+        }
+      }
+      if (failed) {
+        bits::SetBitTo(out.errors.data(), row, true);
+        result.errors = out.errors.data();
+      }
+      if (result.validity) bits::SetBitTo(out.validity.data(), row, valid || failed);
+    }
+    if (!string) scratch.next = slot + 1;
+    return result;
+  }
   if (expr.op >= Op::StructPack || expr.type.is_nested() ||
       ((expr.op == Op::Equal || expr.op == Op::NotEqual) && expr.left->type.is_nested()))
     return EvaluateNested(scratch, slot, expr, batch, begin, count, selection);

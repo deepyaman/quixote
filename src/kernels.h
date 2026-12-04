@@ -59,6 +59,7 @@ struct KernelScratch {
   std::pmr::vector<Slot> slots;
   AggregateStorage aggregate_storage;
   std::size_t next = 0;
+  std::string_view error_message;
 };
 struct Accumulator { uint64_t sum = 0, count = 0; };
 class GroupState;

@@ -123,6 +123,7 @@ QUIXOTE_EXPORT Expr LitUtf8(std::string_view value);
 QUIXOTE_EXPORT Expr Lit(bool value);
 QUIXOTE_EXPORT Expr Lit(std::chrono::sys_days value);
 QUIXOTE_EXPORT Expr LitDecimal(std::string_view value);
+QUIXOTE_EXPORT Expr LitNull(Type type);
 QUIXOTE_EXPORT Expr IfElse(Expr condition, Expr then_expr, Expr else_expr);
 QUIXOTE_EXPORT Expr NullIf(Expr a, Expr b);
 QUIXOTE_EXPORT Expr CountRows();

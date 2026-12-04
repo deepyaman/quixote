@@ -1,0 +1,1560 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "sql/ast.h"
+#include "sql/catalog.h"
+#include "sql/types.h"
+#include "quixote/error.h"
+#include <algorithm>
+#include <cctype>
+#include <charconv>
+#include <limits>
+#include <unordered_set>
+
+namespace quixote::sql {
+namespace {
+
+constexpr size_t kMaxParseDepth = 128;
+// Left-deep operator chains (a OR b OR ...) build ASTs as deep as the chain, which the
+// binder walks recursively. Matches DuckDB's default max_expression_depth.
+constexpr size_t kMaxChainLength = 1000;
+// Effective AST height cap (1000 chained links produce height 1001). Prevents composed
+// parenthesized chains from multiplying depth past stack limits during copy/bind/destroy.
+constexpr uint32_t kMaxAstDepth = static_cast<uint32_t>(kMaxChainLength + 1);
+
+enum class TokKind : uint8_t {
+  Eof,
+  Ident,
+  QuotedIdent,
+  Number,
+  String,
+  Param,
+  Symbol,
+};
+
+struct Token {
+  TokKind kind = TokKind::Eof;
+  std::string text;       // unescaped/raw text (folded only when checking keywords)
+  std::string folded;     // ASCII lowercase for unquoted Ident
+  Position pos{};
+  size_t begin = 0;
+  size_t end = 0;
+  bool is_float = false;
+  int64_t param_num = 0;  // 0 for '?', >=1 for $N
+};
+
+bool IsIdentStart(unsigned char c) {
+  return std::isalpha(c) || c == '_';
+}
+bool IsIdentChar(unsigned char c) {
+  return std::isalnum(c) || c == '_' || c == '$';
+}
+
+std::vector<Token> Tokenize(std::string_view input) {
+  std::vector<Token> tokens;
+  size_t i = 0;
+  size_t line = 1, col = 1;
+  auto advance = [&]() {
+    if (input[i] == '\n') { ++line; col = 1; } else { ++col; }
+    ++i;
+  };
+  while (i < input.size()) {
+    const unsigned char c = static_cast<unsigned char>(input[i]);
+    if (std::isspace(c)) { advance(); continue; }
+    if (c == '-' && i + 1 < input.size() && input[i + 1] == '-') {
+      while (i < input.size() && input[i] != '\n') advance();
+      continue;
+    }
+    if (c == '/' && i + 1 < input.size() && input[i + 1] == '*') {
+      const Position start{line, col};
+      int depth = 1;
+      advance(); advance();
+      while (i < input.size() && depth > 0) {
+        if (input[i] == '/' && i + 1 < input.size() && input[i + 1] == '*') {
+          ++depth; advance(); advance();
+        } else if (input[i] == '*' && i + 1 < input.size() && input[i + 1] == '/') {
+          --depth; advance(); advance();
+        } else {
+          advance();
+        }
+      }
+      if (depth > 0) Fail(start, "unterminated block comment");
+      continue;
+    }
+    const Position pos{line, col};
+    const size_t start = i;
+    if (c == '\'') {
+      advance();
+      std::string value;
+      bool closed = false;
+      while (i < input.size()) {
+        if (input[i] == '\'') {
+          advance();
+          if (i < input.size() && input[i] == '\'') {
+            value.push_back('\'');
+            advance();
+          } else {
+            closed = true;
+            break;
+          }
+        } else {
+          value.push_back(input[i]);
+          advance();
+        }
+      }
+      if (!closed) Fail(pos, "unterminated string literal");
+      tokens.push_back({TokKind::String, std::move(value), {}, pos, start, i});
+      continue;
+    }
+    if (c == '"') {
+      advance();
+      std::string value;
+      bool closed = false;
+      while (i < input.size()) {
+        if (input[i] == '"') {
+          advance();
+          if (i < input.size() && input[i] == '"') {
+            value.push_back('"');
+            advance();
+          } else {
+            closed = true;
+            break;
+          }
+        } else {
+          value.push_back(input[i]);
+          advance();
+        }
+      }
+      if (!closed) Fail(pos, "unterminated quoted identifier");
+      if (value.empty()) Fail(pos, "empty quoted identifier");
+      tokens.push_back({TokKind::QuotedIdent, value, detail::FoldAscii(value), pos, start, i});
+      continue;
+    }
+    if (std::isdigit(c) || (c == '.' && i + 1 < input.size() && std::isdigit(static_cast<unsigned char>(input[i + 1])))) {
+      bool has_dot = false, has_exp = false;
+      while (i < input.size() && std::isdigit(static_cast<unsigned char>(input[i]))) advance();
+      if (i < input.size() && input[i] == '.') {
+        has_dot = true;
+        advance();
+        while (i < input.size() && std::isdigit(static_cast<unsigned char>(input[i]))) advance();
+      }
+      if (i < input.size() && (input[i] == 'e' || input[i] == 'E')) {
+        has_exp = true;
+        advance();
+        if (i < input.size() && (input[i] == '+' || input[i] == '-')) advance();
+        const size_t digits_start = i;
+        while (i < input.size() && std::isdigit(static_cast<unsigned char>(input[i]))) advance();
+        if (i == digits_start) Fail(pos, "invalid scientific notation literal");
+      }
+      std::string text(input.substr(start, i - start));
+      if (text.front() == '.') text.insert(text.begin(), '0');
+      Token tok{TokKind::Number, std::move(text), {}, pos, start, i};
+      tok.is_float = has_exp;
+      if (has_dot && !has_exp) tok.folded = ".";  // Marker for decimal vs integer
+      tokens.push_back(std::move(tok));
+      continue;
+    }
+    if (IsIdentStart(c)) {
+      while (i < input.size() && IsIdentChar(static_cast<unsigned char>(input[i]))) advance();
+      std::string text(input.substr(start, i - start));
+      std::string folded = detail::FoldAscii(text);
+      tokens.push_back({TokKind::Ident, std::move(text), std::move(folded), pos, start, i});
+      continue;
+    }
+    if (c == '?') {
+      advance();
+      Token tok{TokKind::Param, "?", {}, pos, start, i};
+      tok.param_num = 0;
+      tokens.push_back(std::move(tok));
+      continue;
+    }
+    if (c == '$' && i + 1 < input.size() && std::isdigit(static_cast<unsigned char>(input[i + 1]))) {
+      advance();
+      const size_t num_start = i;
+      while (i < input.size() && std::isdigit(static_cast<unsigned char>(input[i]))) advance();
+      const auto num_sv = input.substr(num_start, i - num_start);
+      int64_t n = 0;
+      auto [end, ec] = std::from_chars(num_sv.data(), num_sv.data() + num_sv.size(), n);
+      if (ec != std::errc{} || end != num_sv.data() + num_sv.size() || n < 1 || n > 65535)
+        Fail(pos, "invalid positional parameter $" + std::string(num_sv));
+      Token tok{TokKind::Param, std::string(input.substr(start, i - start)), {}, pos, start, i};
+      tok.param_num = n;
+      tokens.push_back(std::move(tok));
+      continue;
+    }
+    // Two-character operators
+    if (i + 1 < input.size()) {
+      const std::string_view two = input.substr(i, 2);
+      if (two == "<=" || two == ">=" || two == "<>" || two == "!=" || two == "||" || two == "::" || two == ":=") {
+        advance(); advance();
+        tokens.push_back({TokKind::Symbol, std::string(two), {}, pos, start, i});
+        continue;
+      }
+    }
+    if (std::string_view("+-*/%<>=(),.;[]").find(static_cast<char>(c)) != std::string_view::npos) {
+      advance();
+      tokens.push_back({TokKind::Symbol, std::string(1, static_cast<char>(c)), {}, pos, start, i});
+      continue;
+    }
+    Fail(pos, std::string("unexpected character: '") + static_cast<char>(c) + "'");
+  }
+  tokens.push_back({TokKind::Eof, {}, {}, {line, col}, input.size(), input.size()});
+  return tokens;
+}
+
+class Parser {
+ public:
+  Parser(std::string_view source, std::vector<Token> tokens)
+      : source_(source), tokens_(std::move(tokens)) {}
+
+  std::vector<StatementAst> ParseAll() {
+    std::vector<StatementAst> stmts;
+    while (!AtEof()) {
+      if (MatchSym(";")) continue;
+      const size_t stmt_start = Peek().begin;
+      ResetParams();
+      StatementBody body = ParseStatementBody();
+      const size_t stmt_end = tokens_[pos_ > 0 ? pos_ - 1 : 0].end;
+      StatementAst stmt;
+      stmt.body = std::move(body);
+      stmt.param_count = param_count_;
+      stmt.numbered_params = seen_numbered_;
+      if (stmt_end >= stmt_start && stmt_end <= source_.size())
+        stmt.source_text = std::string(source_.substr(stmt_start, stmt_end - stmt_start));
+      stmts.push_back(std::move(stmt));
+      if (!AtEof() && !MatchSym(";"))
+        Fail(Peek().pos, "unexpected token after statement: " + Describe(Peek()));
+    }
+    if (stmts.empty()) Fail({1, 1}, "empty SQL statement");
+    return stmts;
+  }
+
+  StatementAst ParseSingle() {
+    while (MatchSym(";")) {}
+    if (AtEof()) Fail({1, 1}, "empty SQL statement");
+    const size_t stmt_start = Peek().begin;
+    ResetParams();
+    StatementBody body = ParseStatementBody();
+    const size_t stmt_end = tokens_[pos_ > 0 ? pos_ - 1 : 0].end;
+    while (MatchSym(";")) {}
+    if (!AtEof()) Fail(Peek().pos, "unexpected trailing token: " + Describe(Peek()));
+    StatementAst stmt;
+    stmt.body = std::move(body);
+    stmt.param_count = param_count_;
+    stmt.numbered_params = seen_numbered_;
+    if (stmt_end >= stmt_start && stmt_end <= source_.size())
+      stmt.source_text = std::string(source_.substr(stmt_start, stmt_end - stmt_start));
+    return stmt;
+  }
+
+ private:
+  struct DepthGuard {
+    size_t& d;
+    Position pos;
+    DepthGuard(size_t& depth, Position p) : d(depth), pos(p) {
+      if (++d > kMaxParseDepth) Fail(pos, "SQL nesting depth exceeds limit");
+    }
+    ~DepthGuard() { --d; }
+  };
+
+  void CountChain(size_t& links, Position p) {
+    if (++links > kMaxChainLength) Fail(p, "SQL expression chain exceeds the depth limit");
+  }
+
+  void FinalizeExpr(ExprAst& e, uint32_t extra = 0) {
+    uint32_t child = 0;
+    for (const auto& a : e.args) child = std::max(child, a.ast_depth);
+    if (e.filter) child = std::max(child, e.filter->ast_depth);
+    if (e.window) {
+      for (const auto& p : e.window->partition_by) child = std::max(child, p.ast_depth);
+      for (const auto& o : e.window->order_by) child = std::max(child, o.expr.ast_depth);
+    }
+    const uint64_t next = static_cast<uint64_t>(child) + 1 + extra;
+    if (next > kMaxAstDepth) Fail(e.pos, "SQL expression exceeds the depth limit");
+    e.ast_depth = static_cast<uint32_t>(next);
+  }
+
+  void FinalizeJoin(TableRefAst& j) {
+    uint32_t child = 0;
+    if (j.left) child = std::max(child, j.left->ast_depth);
+    if (j.right) child = std::max(child, j.right->ast_depth);
+    const uint64_t next = static_cast<uint64_t>(child) + 1;
+    if (next > kMaxAstDepth) Fail(j.pos, "SQL join chain exceeds the depth limit");
+    j.ast_depth = static_cast<uint32_t>(next);
+  }
+
+  void FinalizeQuery(QueryAst& q, uint32_t left_depth, uint32_t right_depth) {
+    const uint64_t next = static_cast<uint64_t>(std::max(left_depth, right_depth)) + 1;
+    if (next > kMaxAstDepth) Fail(q.pos, "SQL set operation chain exceeds the depth limit");
+    q.ast_depth = static_cast<uint32_t>(next);
+  }
+
+  void ResetParams() {
+    param_count_ = 0;
+    seen_qmark_ = false;
+    seen_numbered_ = false;
+  }
+
+  const Token& Peek(size_t offset = 0) const {
+    const size_t idx = std::min(pos_ + offset, tokens_.size() - 1);
+    return tokens_[idx];
+  }
+  const Token& Advance() {
+    const Token& tok = Peek();
+    if (pos_ + 1 < tokens_.size()) ++pos_;
+    return tok;
+  }
+  bool AtEof() const { return Peek().kind == TokKind::Eof; }
+  bool AtSym(std::string_view s, size_t offset = 0) const {
+    const auto& t = Peek(offset);
+    return t.kind == TokKind::Symbol && t.text == s;
+  }
+  bool MatchSym(std::string_view s) {
+    if (AtSym(s)) { Advance(); return true; }
+    return false;
+  }
+  void ExpectSym(std::string_view s) {
+    if (!MatchSym(s)) Fail(Peek().pos, "expected '" + std::string(s) + "', got " + Describe(Peek()));
+  }
+  bool AtKw(std::string_view kw, size_t offset = 0) const {
+    const auto& t = Peek(offset);
+    return t.kind == TokKind::Ident && t.folded == kw;
+  }
+  bool MatchKw(std::string_view kw) {
+    if (AtKw(kw)) { Advance(); return true; }
+    return false;
+  }
+  void ExpectKw(std::string_view kw) {
+    if (!MatchKw(kw)) Fail(Peek().pos, "expected keyword " + std::string(kw) + ", got " + Describe(Peek()));
+  }
+  static std::string Describe(const Token& t) {
+    if (t.kind == TokKind::Eof) return "end of input";
+    return "'" + t.text + "'";
+  }
+
+  static bool IsAliasStopKeyword(std::string_view kw) {
+    static const std::unordered_set<std::string_view> stops = {
+        "from", "where", "group", "having", "order", "limit", "offset", "fetch",
+        "union", "intersect", "except", "join", "inner", "left", "right", "full",
+        "cross", "semi", "anti", "natural", "on", "using", "into", "values", "set",
+        "when", "then", "else", "end", "and", "or", "window", "qualify", "as",
+        "asc", "desc", "nulls", "over", "filter", "to", "format",
+    };
+    return stops.count(kw) > 0;
+  }
+
+  std::string ParseIdent() {
+    const auto& t = Peek();
+    if (t.kind == TokKind::Ident || t.kind == TokKind::QuotedIdent) {
+      std::string out = t.text;
+      Advance();
+      return out;
+    }
+    Fail(t.pos, "expected identifier, got " + Describe(t));
+  }
+
+  std::string ParseOptionalAlias() {
+    if (MatchKw("as")) return ParseIdent();
+    const auto& t = Peek();
+    if (t.kind == TokKind::QuotedIdent) { Advance(); return t.text; }
+    if (t.kind == TokKind::Ident && !IsAliasStopKeyword(t.folded)) {
+      Advance();
+      return t.text;
+    }
+    return {};
+  }
+
+  std::vector<std::string> ParseColumnAliasList() {
+    std::vector<std::string> cols;
+    ExpectSym("(");
+    do {
+      cols.push_back(ParseIdent());
+    } while (MatchSym(","));
+    ExpectSym(")");
+    return cols;
+  }
+
+  void ParseQualifiedName(std::string& catalog, std::string& schema, std::string& name) {
+    std::vector<std::string> parts;
+    parts.push_back(ParseIdent());
+    while (MatchSym(".")) parts.push_back(ParseIdent());
+    if (parts.size() == 1) { name = std::move(parts[0]); }
+    else if (parts.size() == 2) { schema = std::move(parts[0]); name = std::move(parts[1]); }
+    else if (parts.size() == 3) {
+      catalog = std::move(parts[0]);
+      schema = std::move(parts[1]);
+      name = std::move(parts[2]);
+    } else {
+      Fail(Peek().pos, "too many qualifiers in object name");
+    }
+  }
+
+  StatementBody ParseStatementBody() {
+    if (AtKw("explain")) return ParseExplain();
+    if (AtKw("create")) return ParseCreate();
+    if (AtKw("drop")) return ParseDrop();
+    if (AtKw("copy")) return ParseCopy();
+    if (AtKw("show")) return ParseShow();
+    if (AtKw("describe") || AtKw("desc")) return ParseDescribe();
+    return ParseQuery();
+  }
+
+  ExplainAst ParseExplain() {
+    const Position p = Peek().pos;
+    ExpectKw("explain");
+    bool analyze = MatchKw("analyze");
+    auto q = std::make_shared<QueryAst>(ParseQuery());
+    return ExplainAst{p, analyze, std::move(q)};
+  }
+
+  StatementBody ParseCreate() {
+    const Position p = Peek().pos;
+    ExpectKw("create");
+    bool or_replace = false;
+    if (MatchKw("or")) { ExpectKw("replace"); or_replace = true; }
+    bool temp = MatchKw("temp") || MatchKw("temporary");
+    if (MatchKw("view")) {
+      CreateViewAst v;
+      v.pos = p;
+      v.or_replace = or_replace;
+      v.temporary = temp;
+      if (MatchKw("if")) { ExpectKw("not"); ExpectKw("exists"); v.if_not_exists = true; }
+      ParseQualifiedName(v.catalog, v.schema, v.name);
+      if (AtSym("(")) v.columns = ParseColumnAliasList();
+      ExpectKw("as");
+      const size_t q_start = Peek().begin;
+      v.query = std::make_shared<QueryAst>(ParseQuery());
+      const size_t q_end = tokens_[pos_ > 0 ? pos_ - 1 : 0].end;
+      if (q_end >= q_start && q_end <= source_.size())
+        v.query_sql = std::string(source_.substr(q_start, q_end - q_start));
+      return v;
+    }
+    if (MatchKw("table")) {
+      CreateTableAsAst t;
+      t.pos = p;
+      t.or_replace = or_replace;
+      t.temporary = temp;
+      if (MatchKw("if")) { ExpectKw("not"); ExpectKw("exists"); t.if_not_exists = true; }
+      ParseQualifiedName(t.catalog, t.schema, t.name);
+      ExpectKw("as");
+      t.query = std::make_shared<QueryAst>(ParseQuery());
+      return t;
+    }
+    Fail(Peek().pos, "expected VIEW or TABLE after CREATE, got " + Describe(Peek()));
+  }
+
+  StatementBody ParseDrop() {
+    const Position p = Peek().pos;
+    ExpectKw("drop");
+    if (MatchKw("view")) {
+      DropViewAst d;
+      d.pos = p;
+      if (MatchKw("if")) { ExpectKw("exists"); d.if_exists = true; }
+      ParseQualifiedName(d.catalog, d.schema, d.name);
+      return d;
+    }
+    if (MatchKw("table")) {
+      DropTableAst d;
+      d.pos = p;
+      if (MatchKw("if")) { ExpectKw("exists"); d.if_exists = true; }
+      ParseQualifiedName(d.catalog, d.schema, d.name);
+      return d;
+    }
+    Fail(Peek().pos, "expected VIEW or TABLE after DROP, got " + Describe(Peek()));
+  }
+
+  CopyAst ParseCopy() {
+    CopyAst c;
+    c.pos = Peek().pos;
+    ExpectKw("copy");
+    if (MatchSym("(")) {
+      c.query = std::make_shared<QueryAst>(ParseQuery());
+      ExpectSym(")");
+    } else {
+      // COPY table_name TO 'path'
+      auto ref = std::make_shared<TableRefAst>();
+      ref->kind = TableRefKind::Table;
+      ref->pos = Peek().pos;
+      ParseQualifiedName(ref->catalog, ref->schema, ref->name);
+      SelectAst sel;
+      sel.pos = ref->pos;
+      SelectItemAst star;
+      star.expr.kind = ExprKind::Star;
+      star.expr.pos = ref->pos;
+      sel.items.push_back(std::move(star));
+      sel.from = std::move(ref);
+      c.query = std::make_shared<QueryAst>();
+      c.query->pos = c.pos;
+      c.query->body = std::move(sel);
+    }
+    ExpectKw("to");
+    if (Peek().kind != TokKind::String) Fail(Peek().pos, "expected destination path string in COPY TO");
+    c.path = Advance().text;
+    if (MatchSym("(")) {
+      if (!AtSym(")")) {
+        do {
+          const auto opt = detail::FoldAscii(ParseIdent());
+          std::string val;
+          if (Peek().kind == TokKind::String || Peek().kind == TokKind::Ident || Peek().kind == TokKind::QuotedIdent) {
+            val = detail::FoldAscii(Advance().text);
+          } else {
+            Fail(Peek().pos, "expected option value in COPY");
+          }
+          if (opt == "format") c.format = val;
+          else if (opt == "compression") c.compression = val;
+          else if (opt == "overwrite") c.overwrite = (val == "true" || val == "1");
+          else Fail(Peek().pos, "unsupported COPY option: " + opt, ErrorCode::NotImplemented);
+        } while (MatchSym(","));
+      }
+      ExpectSym(")");
+    }
+    return c;
+  }
+
+  ShowTablesAst ParseShow() {
+    const Position p = Peek().pos;
+    ExpectKw("show");
+    ExpectKw("tables");
+    return ShowTablesAst{p};
+  }
+
+  DescribeAst ParseDescribe() {
+    DescribeAst d;
+    d.pos = Peek().pos;
+    Advance();  // DESCRIBE or DESC
+    if (AtKw("select") || AtKw("with") || AtKw("values") || AtSym("(")) {
+      d.query = std::make_shared<QueryAst>(ParseQuery());
+    } else {
+      ParseQualifiedName(d.catalog, d.schema, d.name);
+    }
+    return d;
+  }
+
+  QueryAst ParseQuery() {
+    DepthGuard guard(depth_, Peek().pos);
+    std::vector<CteAst> ctes;
+    if (MatchKw("with")) {
+      if (MatchKw("recursive")) Fail(Peek().pos, "WITH RECURSIVE is not supported", ErrorCode::NotImplemented);
+      do {
+        CteAst cte;
+        cte.pos = Peek().pos;
+        cte.name = ParseIdent();
+        if (AtSym("(")) cte.column_aliases = ParseColumnAliasList();
+        ExpectKw("as");
+        if (MatchKw("materialized") || (MatchKw("not") && MatchKw("materialized"))) {}
+        ExpectSym("(");
+        cte.query = std::make_shared<QueryAst>(ParseQuery());
+        ExpectSym(")");
+        ctes.push_back(std::move(cte));
+      } while (MatchSym(","));
+    }
+    QueryAst q = ParseSetUnion();
+    q.ctes = std::move(ctes);
+    ParseOrderLimitOffset(q);
+    return q;
+  }
+
+  QueryAst ParseSetUnion() {
+    QueryAst left = ParseSetIntersect();
+    size_t links = 0;
+    while (AtKw("union") || AtKw("except")) {
+      CountChain(links, Peek().pos);
+      const Position p = Peek().pos;
+      const bool is_union = MatchKw("union");
+      if (!is_union) ExpectKw("except");
+      bool all = MatchKw("all");
+      if (!all) MatchKw("distinct");
+      QueryAst right = ParseSetIntersect();
+      const uint32_t ld = left.ast_depth;
+      const uint32_t rd = right.ast_depth;
+      QueryAst combined;
+      combined.pos = p;
+      combined.body = SetOpAst{
+          is_union ? (all ? SetOpKind::UnionAll : SetOpKind::Union)
+                   : (all ? SetOpKind::ExceptAll : SetOpKind::Except),
+          std::make_shared<QueryAst>(std::move(left)),
+          std::make_shared<QueryAst>(std::move(right)),
+          p,
+      };
+      FinalizeQuery(combined, ld, rd);
+      left = std::move(combined);
+    }
+    return left;
+  }
+
+  QueryAst ParseSetIntersect() {
+    QueryAst left = ParseQueryTerm();
+    size_t links = 0;
+    while (MatchKw("intersect")) {
+      CountChain(links, Peek().pos);
+      const Position p = Peek().pos;
+      bool all = MatchKw("all");
+      if (!all) MatchKw("distinct");
+      QueryAst right = ParseQueryTerm();
+      const uint32_t ld = left.ast_depth;
+      const uint32_t rd = right.ast_depth;
+      QueryAst combined;
+      combined.pos = p;
+      combined.body = SetOpAst{
+          all ? SetOpKind::IntersectAll : SetOpKind::Intersect,
+          std::make_shared<QueryAst>(std::move(left)),
+          std::make_shared<QueryAst>(std::move(right)),
+          p,
+      };
+      FinalizeQuery(combined, ld, rd);
+      left = std::move(combined);
+    }
+    return left;
+  }
+
+  QueryAst ParseQueryTerm() {
+    if (MatchSym("(")) {
+      const Position p = Peek().pos;
+      QueryAst inner = ParseQuery();
+      ExpectSym(")");
+      if (inner.ctes.empty() && inner.order_by.empty() && !inner.limit && inner.offset == 0) return inner;
+      const uint32_t inner_depth = inner.ast_depth;
+      // Keep the inner CTEs, ORDER BY, LIMIT and OFFSET as their own query level:
+      // an enclosing clause must not replace them.
+      auto from = std::make_shared<TableRefAst>();
+      from->kind = TableRefKind::Subquery;
+      from->pos = p;
+      from->alias = "__paren";
+      from->subquery = std::make_shared<QueryAst>(std::move(inner));
+      SelectAst sel;
+      sel.pos = p;
+      SelectItemAst star;
+      star.expr.kind = ExprKind::Star;
+      star.expr.pos = p;
+      sel.items.push_back(std::move(star));
+      sel.from = std::move(from);
+      QueryAst wrapped;
+      wrapped.pos = p;
+      wrapped.body = std::move(sel);
+      FinalizeQuery(wrapped, inner_depth, 0);
+      return wrapped;
+    }
+    if (AtKw("values")) return ParseValues();
+    return ParseSelect();
+  }
+
+  QueryAst ParseValues() {
+    const Position p = Peek().pos;
+    ExpectKw("values");
+    ValuesAst v;
+    v.pos = p;
+    do {
+      ExpectSym("(");
+      std::vector<ExprAst> row;
+      do { row.push_back(ParseExpr()); } while (MatchSym(","));
+      ExpectSym(")");
+      v.rows.push_back(std::move(row));
+    } while (MatchSym(","));
+    QueryAst q;
+    q.pos = p;
+    q.body = std::move(v);
+    return q;
+  }
+
+  QueryAst ParseSelect() {
+    SelectAst sel;
+    sel.pos = Peek().pos;
+    ExpectKw("select");
+    if (MatchKw("distinct")) sel.distinct = true;
+    else MatchKw("all");
+    do {
+      SelectItemAst item;
+      const size_t start = Peek().begin;
+      if (AtSym("*")) {
+        item.expr.kind = ExprKind::Star;
+        item.expr.pos = Advance().pos;
+      } else {
+        item.expr = ParseExpr();
+      }
+      const size_t end = tokens_[pos_ > 0 ? pos_ - 1 : 0].end;
+      if (end >= start && end <= source_.size())
+        item.expr.spelling = source_.substr(start, end - start);
+      if (item.expr.kind != ExprKind::Star) item.alias = ParseOptionalAlias();
+      sel.items.push_back(std::move(item));
+    } while (MatchSym(","));
+
+    if (MatchKw("from")) sel.from = ParseFromClause();
+    if (MatchKw("where")) sel.where = ParseExpr();
+    if (MatchKw("group")) {
+      ExpectKw("by");
+      do { sel.group_by.push_back(ParseExpr()); } while (MatchSym(","));
+    }
+    if (MatchKw("having")) sel.having = ParseExpr();
+    QueryAst q;
+    q.pos = sel.pos;
+    q.body = std::move(sel);
+    return q;
+  }
+
+  void ParseOrderLimitOffset(QueryAst& q) {
+    if (MatchKw("order")) {
+      ExpectKw("by");
+      do {
+        OrderAst ord;
+        ord.expr = ParseExpr();
+        if (MatchKw("desc")) ord.descending = true;
+        else MatchKw("asc");
+        if (MatchKw("nulls")) {
+          if (MatchKw("first")) ord.nulls_first = true;
+          else if (MatchKw("last")) ord.nulls_first = false;
+          else Fail(Peek().pos, "expected FIRST or LAST after NULLS");
+        }
+        q.order_by.push_back(std::move(ord));
+      } while (MatchSym(","));
+    }
+    auto parse_nonneg_u64 = [&]() -> uint64_t {
+      const auto& t = Peek();
+      if (t.kind != TokKind::Number || t.is_float || !t.folded.empty())
+        Fail(t.pos, "expected nonnegative integer for LIMIT/OFFSET");
+      uint64_t v = 0;
+      auto [end, ec] = std::from_chars(t.text.data(), t.text.data() + t.text.size(), v);
+      if (ec != std::errc{} || end != t.text.data() + t.text.size())
+        Fail(t.pos, "invalid LIMIT/OFFSET count: " + t.text);
+      Advance();
+      return v;
+    };
+    bool seen_limit = false, seen_offset = false;
+    for (int i = 0; i < 2; ++i) {
+      if (!seen_limit && MatchKw("limit")) {
+        seen_limit = true;
+        if (MatchKw("all")) { q.limit = std::nullopt; }
+        else { q.limit = parse_nonneg_u64(); }
+      } else if (!seen_offset && MatchKw("offset")) {
+        seen_offset = true;
+        q.offset = parse_nonneg_u64();
+        MatchKw("rows") || MatchKw("row");
+      } else if (!seen_limit && MatchKw("fetch")) {
+        seen_limit = true;
+        if (!MatchKw("first") && !MatchKw("next"))
+          Fail(Peek().pos, "expected FIRST or NEXT after FETCH");
+        q.limit = parse_nonneg_u64();
+        if (!MatchKw("rows") && !MatchKw("row")) Fail(Peek().pos, "expected ROW or ROWS in FETCH");
+        ExpectKw("only");
+      } else {
+        break;
+      }
+    }
+  }
+
+  // Explicit JOIN binds tighter than comma joins (SQL standard).
+  std::shared_ptr<TableRefAst> ParseFromClause() {
+    auto left = ParseJoinedTable();
+    size_t links = 0;
+    while (MatchSym(",")) {
+      CountChain(links, Peek().pos);
+      const Position p = Peek().pos;
+      auto right = ParseJoinedTable();
+      auto j = std::make_shared<TableRefAst>();
+      j->kind = TableRefKind::Join;
+      j->pos = p;
+      j->join_type = JoinType::Cross;
+      j->comma_join = true;
+      j->left = std::move(left);
+      j->right = std::move(right);
+      FinalizeJoin(*j);
+      left = std::move(j);
+    }
+    return left;
+  }
+
+  std::shared_ptr<TableRefAst> ParseJoinedTable() {
+    auto left = ParseTablePrimary();
+    size_t links = 0;
+    for (;;) {
+      CountChain(links, Peek().pos);
+      const Position p = Peek().pos;
+      std::optional<JoinType> jt;
+      if (MatchKw("natural")) Fail(p, "NATURAL JOIN is not supported", ErrorCode::NotImplemented);
+      if (MatchKw("cross")) {
+        ExpectKw("join");
+        jt = JoinType::Cross;
+      } else if (MatchKw("inner")) {
+        ExpectKw("join");
+        jt = JoinType::Inner;
+      } else if (MatchKw("join")) {
+        jt = JoinType::Inner;
+      } else if (MatchKw("left")) {
+        if (MatchKw("semi")) { ExpectKw("join"); jt = JoinType::LeftSemi; }
+        else if (MatchKw("anti")) { ExpectKw("join"); jt = JoinType::LeftAnti; }
+        else { MatchKw("outer"); ExpectKw("join"); jt = JoinType::Left; }
+      } else if (MatchKw("right")) {
+        MatchKw("outer");
+        ExpectKw("join");
+        jt = JoinType::Right;
+      } else if (MatchKw("full")) {
+        MatchKw("outer");
+        ExpectKw("join");
+        jt = JoinType::Full;
+      } else if (MatchKw("semi")) {
+        ExpectKw("join");
+        jt = JoinType::LeftSemi;
+      } else if (MatchKw("anti")) {
+        ExpectKw("join");
+        jt = JoinType::LeftAnti;
+      } else {
+        break;
+      }
+      auto right = ParseTablePrimary();
+      auto j = std::make_shared<TableRefAst>();
+      j->kind = TableRefKind::Join;
+      j->pos = p;
+      j->join_type = *jt;
+      j->left = std::move(left);
+      j->right = std::move(right);
+      FinalizeJoin(*j);
+      if (*jt != JoinType::Cross) {
+        if (MatchKw("on")) {
+          j->on = ParseExpr();
+        } else if (MatchKw("using")) {
+          j->using_cols = ParseColumnAliasList();
+        } else {
+          Fail(Peek().pos, "JOIN requires ON or USING clause");
+        }
+      }
+      left = std::move(j);
+    }
+    return left;
+  }
+
+  std::shared_ptr<TableRefAst> ParseTablePrimary() {
+    DepthGuard guard(depth_, Peek().pos);
+    const Position p = Peek().pos;
+    if (MatchSym("(")) {
+      if (AtKw("select") || AtKw("with") || AtKw("values") ||
+          (AtSym("(") && LookaheadIsQuery())) {
+        auto sub = std::make_shared<QueryAst>(ParseQuery());
+        ExpectSym(")");
+        auto ref = std::make_shared<TableRefAst>();
+        ref->kind = TableRefKind::Subquery;
+        ref->pos = p;
+        ref->subquery = std::move(sub);
+        ref->alias = ParseOptionalAlias();
+        if (AtSym("(")) ref->column_aliases = ParseColumnAliasList();
+        return ref;
+      }
+      // Parenthesized join tree: FROM (a JOIN b ON ...)
+      auto inner = ParseFromClause();
+      ExpectSym(")");
+      return inner;
+    }
+    // Table function or table name
+    std::string c, s, n;
+    ParseQualifiedName(c, s, n);
+    if (AtSym("(") && c.empty() && s.empty()) {
+      auto ref = std::make_shared<TableRefAst>();
+      ref->kind = TableRefKind::TableFunc;
+      ref->pos = p;
+      ref->name = detail::FoldAscii(n);
+      ExpectSym("(");
+      if (!AtSym(")")) {
+        do { ref->func_args.push_back(ParseExpr()); } while (MatchSym(","));
+      }
+      ExpectSym(")");
+      ref->alias = ParseOptionalAlias();
+      if (AtSym("(")) ref->column_aliases = ParseColumnAliasList();
+      return ref;
+    }
+    auto ref = std::make_shared<TableRefAst>();
+    ref->kind = TableRefKind::Table;
+    ref->pos = p;
+    ref->catalog = std::move(c);
+    ref->schema = std::move(s);
+    ref->name = std::move(n);
+    ref->alias = ParseOptionalAlias();
+    if (AtSym("(")) ref->column_aliases = ParseColumnAliasList();
+    return ref;
+  }
+
+  bool LookaheadIsQuery() const {
+    size_t k = 0;
+    while (AtSym("(", k)) ++k;
+    return AtKw("select", k) || AtKw("with", k) || AtKw("values", k);
+  }
+
+  // Expressions (Pratt precedence climbing)
+  ExprAst ParseExpr() { return ParseOr(); }
+
+  ExprAst ParseOr() {
+    auto left = ParseAnd();
+    size_t links = 0;
+    while (MatchKw("or")) {
+      CountChain(links, Peek().pos);
+      const Position p = Peek().pos;
+      ExprAst e;
+      e.kind = ExprKind::Binary;
+      e.pos = p;
+      e.text = "or";
+      e.args = {std::move(left), ParseAnd()};
+      FinalizeExpr(e);
+      left = std::move(e);
+    }
+    return left;
+  }
+
+  ExprAst ParseAnd() {
+    auto left = ParseNot();
+    size_t links = 0;
+    while (MatchKw("and")) {
+      CountChain(links, Peek().pos);
+      const Position p = Peek().pos;
+      ExprAst e;
+      e.kind = ExprKind::Binary;
+      e.pos = p;
+      e.text = "and";
+      e.args = {std::move(left), ParseNot()};
+      FinalizeExpr(e);
+      left = std::move(e);
+    }
+    return left;
+  }
+
+  ExprAst ParseNot() {
+    if (AtKw("not")) {
+      const Position p = Advance().pos;
+      // Handle NOT EXISTS as a single Exists node with flag=true
+      if (AtKw("exists")) {
+        auto ex = ParsePrimary();
+        ex.flag = !ex.flag;
+        return ex;
+      }
+      DepthGuard guard(depth_, p);
+      ExprAst e;
+      e.kind = ExprKind::Unary;
+      e.pos = p;
+      e.text = "not";
+      e.args = {ParseNot()};
+      FinalizeExpr(e);
+      return e;
+    }
+    return ParseComparison();
+  }
+
+  ExprAst ParseComparison() {
+    auto left = ParseConcat();
+    size_t links = 0;
+    for (;;) {
+      CountChain(links, Peek().pos);
+      const Position p = Peek().pos;
+      if (MatchKw("is")) {
+        const bool neg = MatchKw("not");
+        if (MatchKw("null")) {
+          ExprAst e;
+          e.kind = ExprKind::IsNull;
+          e.pos = p;
+          e.flag = neg;
+          e.args = {std::move(left)};
+          FinalizeExpr(e);
+          left = std::move(e);
+          continue;
+        }
+        if (MatchKw("true") || MatchKw("false")) {
+          const bool expected = tokens_[pos_ - 1].folded == "true";
+          ExprAst e;
+          e.kind = ExprKind::IsBool;
+          e.pos = p;
+          e.flag = neg;
+          e.flag2 = expected;
+          e.args = {std::move(left)};
+          FinalizeExpr(e);
+          left = std::move(e);
+          continue;
+        }
+        if (MatchKw("distinct")) {
+          ExpectKw("from");
+          ExprAst e;
+          e.kind = ExprKind::Binary;
+          e.pos = p;
+          e.text = neg ? "is_not_distinct_from" : "is_distinct_from";
+          e.args = {std::move(left), ParseConcat()};
+          FinalizeExpr(e);
+          left = std::move(e);
+          continue;
+        }
+        Fail(Peek().pos, "expected NULL, TRUE, FALSE, or DISTINCT FROM after IS");
+      }
+
+      const bool negated = AtKw("not") &&
+                           (AtKw("in", 1) || AtKw("between", 1) || AtKw("like", 1) || AtKw("ilike", 1));
+      if (negated) Advance();
+
+      if (MatchKw("between")) {
+        const bool sym = MatchKw("symmetric");
+        auto low = ParseConcat();
+        ExpectKw("and");
+        auto high = ParseConcat();
+        ExprAst e;
+        e.kind = ExprKind::Between;
+        e.pos = p;
+        e.flag = negated;
+        e.flag2 = sym;
+        e.args = {std::move(left), std::move(low), std::move(high)};
+        FinalizeExpr(e);
+        left = std::move(e);
+        continue;
+      }
+      if (MatchKw("like") || MatchKw("ilike")) {
+        const bool ilike = tokens_[pos_ - 1].folded == "ilike";
+        auto pat = ParseConcat();
+        std::string esc;
+        if (MatchKw("escape")) {
+          if (Peek().kind != TokKind::String) Fail(Peek().pos, "ESCAPE requires a string literal");
+          esc = Advance().text;
+        }
+        ExprAst e;
+        e.kind = ExprKind::Like;
+        e.pos = p;
+        e.flag = negated;
+        e.flag2 = ilike;
+        e.extra = std::move(esc);
+        e.args = {std::move(left), std::move(pat)};
+        FinalizeExpr(e);
+        left = std::move(e);
+        continue;
+      }
+      if (MatchKw("in")) {
+        ExpectSym("(");
+        if (AtKw("select") || AtKw("with") || AtKw("values") || (AtSym("(") && LookaheadIsQuery())) {
+          auto sub = std::make_shared<QueryAst>(ParseQuery());
+          ExpectSym(")");
+          ExprAst e;
+          e.kind = ExprKind::InSubquery;
+          e.pos = p;
+          e.flag = negated;
+          e.args = {std::move(left)};
+          e.subquery = std::move(sub);
+          FinalizeExpr(e);
+          left = std::move(e);
+        } else {
+          ExprAst e;
+          e.kind = ExprKind::InList;
+          e.pos = p;
+          e.flag = negated;
+          e.args.push_back(std::move(left));
+          if (!AtSym(")")) {
+            do { e.args.push_back(ParseExpr()); } while (MatchSym(","));
+          }
+          ExpectSym(")");
+          FinalizeExpr(e);
+          left = std::move(e);
+        }
+        continue;
+      }
+      if (AtSym("=") || AtSym("!=") || AtSym("<>") || AtSym("<") || AtSym("<=") || AtSym(">") || AtSym(">=")) {
+        std::string op = Advance().text;
+        if (op == "<>") op = "!=";
+        ExprAst e;
+        e.kind = ExprKind::Binary;
+        e.pos = p;
+        e.text = std::move(op);
+        e.args = {std::move(left), ParseConcat()};
+        FinalizeExpr(e);
+        left = std::move(e);
+        continue;
+      }
+      break;
+    }
+    return left;
+  }
+
+  ExprAst ParseConcat() {
+    auto left = ParseAdd();
+    size_t links = 0;
+    while (MatchSym("||")) {
+      CountChain(links, Peek().pos);
+      const Position p = Peek().pos;
+      ExprAst e;
+      e.kind = ExprKind::Binary;
+      e.pos = p;
+      e.text = "||";
+      e.args = {std::move(left), ParseAdd()};
+      FinalizeExpr(e);
+      left = std::move(e);
+    }
+    return left;
+  }
+
+  ExprAst ParseAdd() {
+    auto left = ParseMul();
+    size_t links = 0;
+    while (AtSym("+") || AtSym("-")) {
+      CountChain(links, Peek().pos);
+      const Position p = Peek().pos;
+      std::string op = Advance().text;
+      ExprAst e;
+      e.kind = ExprKind::Binary;
+      e.pos = p;
+      e.text = std::move(op);
+      e.args = {std::move(left), ParseMul()};
+      FinalizeExpr(e);
+      left = std::move(e);
+    }
+    return left;
+  }
+
+  ExprAst ParseMul() {
+    auto left = ParseUnary();
+    size_t links = 0;
+    while (AtSym("*") || AtSym("/") || AtSym("%")) {
+      CountChain(links, Peek().pos);
+      const Position p = Peek().pos;
+      std::string op = Advance().text;
+      ExprAst e;
+      e.kind = ExprKind::Binary;
+      e.pos = p;
+      e.text = std::move(op);
+      e.args = {std::move(left), ParseUnary()};
+      FinalizeExpr(e);
+      left = std::move(e);
+    }
+    return left;
+  }
+
+  ExprAst ParseUnary() {
+    if (AtSym("+") || AtSym("-")) {
+      const Position p = Peek().pos;
+      std::string op = Advance().text;
+      DepthGuard guard(depth_, p);
+      auto arg = ParseUnary();
+      if (op == "+") return arg;
+      ExprAst e;
+      e.kind = ExprKind::Unary;
+      e.pos = p;
+      e.text = "-";
+      e.args = {std::move(arg)};
+      FinalizeExpr(e);
+      return e;
+    }
+    return ParsePostfix();
+  }
+
+  ExprAst ParseTypeRef(Position p, ExprAst value) {
+    ExprAst cast;
+    cast.kind = ExprKind::Cast;
+    cast.pos = p;
+    cast.args.push_back(std::move(value));
+    std::string type_name = detail::FoldAscii(ParseIdent());
+    if (type_name == "double" && MatchKw("precision")) type_name = "double precision";
+    else if (type_name == "character" && MatchKw("varying")) type_name = "character varying";
+    else if (type_name == "timestamp" && MatchKw("with")) {
+      ExpectKw("time");
+      ExpectKw("zone");
+      type_name = "timestamptz";
+    } else if (type_name == "timestamp" && MatchKw("without")) {
+      ExpectKw("time");
+      ExpectKw("zone");
+      type_name = "timestamp";
+    }
+    cast.text = std::move(type_name);
+    if (MatchSym("(")) {
+      do { cast.args.push_back(ParseExpr()); } while (MatchSym(","));
+      ExpectSym(")");
+    }
+    FinalizeExpr(cast);
+    return cast;
+  }
+
+  ExprAst ParsePostfix() {
+    auto expr = ParsePrimary();
+    size_t links = 0;
+    for (;;) {
+      CountChain(links, Peek().pos);
+      if (MatchSym("::")) {
+        expr = ParseTypeRef(Peek().pos, std::move(expr));
+      } else if (MatchSym("[")) {
+        const Position p = Peek().pos;
+        auto idx = ParseExpr();
+        ExpectSym("]");
+        ExprAst sub;
+        sub.kind = ExprKind::Subscript;
+        sub.pos = p;
+        sub.args = {std::move(expr), std::move(idx)};
+        FinalizeExpr(sub);
+        expr = std::move(sub);
+      } else {
+        break;
+      }
+    }
+    return expr;
+  }
+
+  ExprAst ParseInterval(Position p) {
+    // Supports INTERVAL '90' DAY, INTERVAL '90 days', INTERVAL 90 DAY
+    std::string val_text, unit_text;
+    if (Peek().kind == TokKind::String) {
+      std::string raw = Advance().text;
+      // Check if unit is embedded inside string e.g. '90 days' or '-3 months'
+      auto sp = raw.find_first_of(" \t");
+      if (sp != std::string::npos) {
+        val_text = raw.substr(0, sp);
+        auto rest = raw.substr(sp);
+        auto ns = rest.find_first_not_of(" \t");
+        if (ns != std::string::npos) unit_text = rest.substr(ns);
+      } else {
+        val_text = std::move(raw);
+      }
+    } else if (Peek().kind == TokKind::Number) {
+      val_text = Advance().text;
+    } else if (AtSym("-") && Peek(1).kind == TokKind::Number) {
+      Advance();
+      val_text = "-" + Advance().text;
+    } else {
+      Fail(Peek().pos, "expected string or integer after INTERVAL");
+    }
+    if (unit_text.empty()) {
+      if (Peek().kind != TokKind::Ident) Fail(Peek().pos, "expected INTERVAL unit (DAY, MONTH, YEAR, ...)");
+      unit_text = Advance().folded;
+      // Optional ISO INTERVAL '90' DAY (3) precision specifier
+      if (MatchSym("(")) { (void)ParseExpr(); ExpectSym(")"); }
+    } else {
+      unit_text = detail::FoldAscii(unit_text);
+    }
+    // Validate integer count
+    (void)ParseSqlInt64(val_text, p);
+    ExprAst e;
+    e.kind = ExprKind::Interval;
+    e.pos = p;
+    e.text = std::move(unit_text);
+    e.extra = std::move(val_text);
+    return e;
+  }
+
+  ExprAst ParsePrimary() {
+    DepthGuard guard(depth_, Peek().pos);
+    const auto& t = Peek();
+    const Position p = t.pos;
+
+    if (t.kind == TokKind::Number) {
+      ExprAst e;
+      e.kind = ExprKind::Number;
+      e.pos = p;
+      e.text = t.text;
+      e.flag2 = !t.folded.empty();  // decimal point without exponent
+      e.flag = t.is_float || e.flag2;  // any non-integer literal
+      Advance();
+      return e;
+    }
+    if (t.kind == TokKind::String) {
+      ExprAst e;
+      e.kind = ExprKind::String;
+      e.pos = p;
+      e.text = t.text;
+      Advance();
+      return e;
+    }
+    if (t.kind == TokKind::Param) {
+      ExprAst e;
+      e.kind = ExprKind::Param;
+      e.pos = p;
+      e.text = t.text;
+      if (t.param_num == 0) {
+        if (seen_numbered_) Fail(p, "cannot mix '?' and '$N' parameters in one statement");
+        seen_qmark_ = true;
+        e.param_index = static_cast<int64_t>(++param_count_);
+      } else {
+        if (seen_qmark_) Fail(p, "cannot mix '?' and '$N' parameters in one statement");
+        seen_numbered_ = true;
+        e.param_index = t.param_num;
+        param_count_ = std::max(param_count_, static_cast<size_t>(t.param_num));
+      }
+      Advance();
+      return e;
+    }
+    if (MatchSym("(")) {
+      if (AtKw("select") || AtKw("with") || AtKw("values") || (AtSym("(") && LookaheadIsQuery())) {
+        auto sub = std::make_shared<QueryAst>(ParseQuery());
+        ExpectSym(")");
+        ExprAst e;
+        e.kind = ExprKind::ScalarSubquery;
+        e.pos = p;
+        e.subquery = std::move(sub);
+        return e;
+      }
+      auto inner = ParseExpr();
+      ExpectSym(")");
+      return inner;
+    }
+    if (MatchKw("null")) {
+      ExprAst e;
+      e.kind = ExprKind::Null;
+      e.pos = p;
+      return e;
+    }
+    if (MatchKw("true") || MatchKw("false")) {
+      ExprAst e;
+      e.kind = ExprKind::Boolean;
+      e.pos = p;
+      e.flag = tokens_[pos_ - 1].folded == "true";
+      return e;
+    }
+    if (MatchKw("exists")) {
+      ExpectSym("(");
+      auto sub = std::make_shared<QueryAst>(ParseQuery());
+      ExpectSym(")");
+      ExprAst e;
+      e.kind = ExprKind::Exists;
+      e.pos = p;
+      e.flag = false;
+      e.subquery = std::move(sub);
+      return e;
+    }
+    if (MatchKw("case")) {
+      ExprAst e;
+      e.kind = ExprKind::Case;
+      e.pos = p;
+      if (!AtKw("when")) {
+        e.flag = true;  // simple CASE <operand> WHEN ...
+        e.args.push_back(ParseExpr());
+      }
+      if (!AtKw("when")) Fail(Peek().pos, "CASE requires at least one WHEN branch");
+      size_t arms = 0;
+      while (MatchKw("when")) {
+        CountChain(arms, Peek().pos);
+        e.args.push_back(ParseExpr());
+        ExpectKw("then");
+        e.args.push_back(ParseExpr());
+      }
+      if (MatchKw("else")) {
+        e.args.push_back(ParseExpr());
+      } else {
+        ExprAst n;
+        n.kind = ExprKind::Null;
+        n.pos = Peek().pos;
+        e.args.push_back(std::move(n));
+      }
+      ExpectKw("end");
+      // Searched CASE lowers into one nested IfElse per WHEN branch.
+      FinalizeExpr(e, !e.flag ? static_cast<uint32_t>(arms) : 0);
+      return e;
+    }
+    if (MatchKw("cast")) {
+      ExpectSym("(");
+      auto arg = ParseExpr();
+      ExpectKw("as");
+      auto cast = ParseTypeRef(p, std::move(arg));
+      ExpectSym(")");
+      return cast;
+    }
+    if (MatchKw("extract")) {
+      ExpectSym("(");
+      const auto field = detail::FoldAscii(ParseIdent());
+      ExpectKw("from");
+      auto arg = ParseExpr();
+      ExpectSym(")");
+      ExprAst call;
+      call.kind = ExprKind::Call;
+      call.pos = p;
+      call.text = field;  // year, month, day, hour, minute, second
+      call.args = {std::move(arg)};
+      FinalizeExpr(call);
+      return call;
+    }
+    if (MatchKw("interval")) return ParseInterval(p);
+    // Typed literals: DATE '...', TIMESTAMP '...', DECIMAL '...'
+    if (AtKw("date") && Peek(1).kind == TokKind::String) {
+      Advance();
+      ExprAst e;
+      e.kind = ExprKind::Date;
+      e.pos = p;
+      e.text = Advance().text;
+      return e;
+    }
+    if ((AtKw("timestamp") || AtKw("timestamptz")) && Peek(1).kind == TokKind::String) {
+      const bool utc = Advance().folded == "timestamptz";
+      ExprAst e;
+      e.kind = ExprKind::Timestamp;
+      e.pos = p;
+      e.text = Advance().text;
+      e.flag = utc;
+      return e;
+    }
+    if ((AtKw("decimal") || AtKw("numeric")) && Peek(1).kind == TokKind::String) {
+      Advance();
+      ExprAst e;
+      e.kind = ExprKind::Decimal;
+      e.pos = p;
+      e.text = Advance().text;
+      return e;
+    }
+    // Array literal ['a', 'b'] for read_parquet(['a.parquet', 'b.parquet'])
+    if (MatchSym("[")) {
+      ExprAst arr;
+      arr.kind = ExprKind::Call;
+      arr.pos = p;
+      arr.text = "__list_literal";
+      if (!AtSym("]")) {
+        do { arr.args.push_back(ParseExpr()); } while (MatchSym(","));
+      }
+      ExpectSym("]");
+      FinalizeExpr(arr);
+      return arr;
+    }
+
+    if (t.kind == TokKind::Ident || t.kind == TokKind::QuotedIdent) {
+      const bool quoted = t.kind == TokKind::QuotedIdent;
+      const std::string name = Advance().text;
+      const std::string folded = detail::FoldAscii(name);
+      // Function call
+      if (!quoted && MatchSym("(")) {
+        return ParseFunctionCall(p, folded);
+      }
+      // Qualified column or table.* or struct field access (a.b or a.b.c)
+      if (MatchSym(".")) {
+        if (MatchSym("*")) {
+          ExprAst star;
+          star.kind = ExprKind::Star;
+          star.pos = p;
+          star.qualifier = name;
+          return star;
+        }
+        std::string second = ParseIdent();
+        ExprAst col;
+        col.kind = ExprKind::Column;
+        col.pos = p;
+        col.qualifier = name;
+        col.text = std::move(second);
+        // Handle deeper dot chains (e.g. t.struct_col.field) as struct_field calls
+        size_t dot_links = 0;
+        while (MatchSym(".")) {
+          CountChain(dot_links, Peek().pos);
+          std::string field = ParseIdent();
+          ExprAst access;
+          access.kind = ExprKind::Call;
+          access.pos = p;
+          access.text = "struct_field";
+          ExprAst fname;
+          fname.kind = ExprKind::String;
+          fname.pos = p;
+          fname.text = std::move(field);
+          access.args = {std::move(col), std::move(fname)};
+          FinalizeExpr(access);
+          col = std::move(access);
+        }
+        return col;
+      }
+      ExprAst col;
+      col.kind = ExprKind::Column;
+      col.pos = p;
+      col.text = name;
+      return col;
+    }
+    Fail(p, "unexpected token in expression: " + Describe(t));
+  }
+
+  ExprAst ParseFunctionCall(Position p, std::string fn) {
+    ExprAst call;
+    call.kind = ExprKind::Call;
+    call.pos = p;
+    call.text = std::move(fn);
+    if (call.text == "substring" || call.text == "substr") {
+      auto s = ParseExpr();
+      call.args.push_back(std::move(s));
+      if (MatchKw("from")) {
+        call.args.push_back(ParseExpr());
+        if (MatchKw("for")) call.args.push_back(ParseExpr());
+      } else {
+        while (MatchSym(",")) call.args.push_back(ParseExpr());
+      }
+      ExpectSym(")");
+    } else if (call.text == "trim") {
+      if (MatchKw("leading")) call.text = "ltrim";
+      else if (MatchKw("trailing")) call.text = "rtrim";
+      else MatchKw("both");
+      if (MatchKw("from")) {
+        call.args.push_back(ParseExpr());
+      } else {
+        auto first = ParseExpr();
+        if (MatchKw("from")) {
+          Fail(p, "TRIM with custom characters is not supported", ErrorCode::NotImplemented);
+        }
+        call.args.push_back(std::move(first));
+      }
+      ExpectSym(")");
+    } else if (AtSym("*") && call.text == "count") {
+      ExprAst star;
+      star.kind = ExprKind::Star;
+      star.pos = Advance().pos;
+      call.args.push_back(std::move(star));
+      ExpectSym(")");
+    } else {
+      if (MatchKw("distinct")) call.flag = true;
+      else MatchKw("all");
+      if (!AtSym(")")) {
+        do {
+          if (call.text == "struct_pack" &&
+              (Peek().kind == TokKind::Ident || Peek().kind == TokKind::QuotedIdent) &&
+              AtSym(":=", 1)) {
+            std::string field_name = Advance().text;
+            Advance();  // :=
+            auto val = ParseExpr();
+            val.extra = std::move(field_name);
+            call.args.push_back(std::move(val));
+          } else {
+            call.args.push_back(ParseExpr());
+          }
+        } while (MatchSym(","));
+      }
+      ExpectSym(")");
+    }
+    if (MatchKw("filter")) {
+      ExpectSym("(");
+      ExpectKw("where");
+      call.filter = std::make_shared<ExprAst>(ParseExpr());
+      ExpectSym(")");
+    }
+    if (MatchKw("over")) {
+      auto win = std::make_shared<WindowAst>();
+      ExpectSym("(");
+      if (MatchKw("partition")) {
+        ExpectKw("by");
+        do { win->partition_by.push_back(ParseExpr()); } while (MatchSym(","));
+      }
+      if (MatchKw("order")) {
+        ExpectKw("by");
+        do {
+          OrderAst ord;
+          ord.expr = ParseExpr();
+          if (MatchKw("desc")) ord.descending = true;
+          else MatchKw("asc");
+          if (MatchKw("nulls")) {
+            if (MatchKw("first")) ord.nulls_first = true;
+            else if (MatchKw("last")) ord.nulls_first = false;
+            else Fail(Peek().pos, "expected FIRST or LAST after NULLS");
+          }
+          win->order_by.push_back(std::move(ord));
+        } while (MatchSym(","));
+      }
+      if (AtKw("rows") || AtKw("range") || AtKw("groups")) {
+        Fail(Peek().pos, "custom window frame clauses are not supported", ErrorCode::NotImplemented);
+      }
+      ExpectSym(")");
+      call.window = std::move(win);
+    }
+    FinalizeExpr(call);
+    return call;
+  }
+
+  std::string_view source_;
+  std::vector<Token> tokens_;
+  size_t pos_ = 0;
+  size_t depth_ = 0;
+  size_t param_count_ = 0;
+  bool seen_qmark_ = false;
+  bool seen_numbered_ = false;
+};
+
+}  // namespace
+
+StatementAst ParseStatement(std::string_view sql) {
+  Parser parser(sql, Tokenize(sql));
+  return parser.ParseSingle();
+}
+
+std::vector<StatementAst> ParseScript(std::string_view script) {
+  Parser parser(script, Tokenize(script));
+  return parser.ParseAll();
+}
+
+}  // namespace quixote::sql

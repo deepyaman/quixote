@@ -68,6 +68,7 @@ def main():
         run(*python, "-m", "pytest", "tests/python", "-q", "--junitxml=checks.xml")
         run(*python, ROOT / "examples/getting_started.py")
         run(*python, ROOT / "examples/parquet_roundtrip.py")
+        run(*python, ROOT / "examples/sql.py")
         counts = manifest["validate_checks"]("checks.xml", macos=sys.platform == "darwin")
         import pyarrow
         import pyarrow.parquet

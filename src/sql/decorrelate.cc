@@ -1,0 +1,2315 @@
+// SPDX-License-Identifier: Apache-2.0
+#include <array>
+#include "sql/planner_internal.h"
+#include "expression.h"
+#include "query.h"
+#include "quixote/error.h"
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <sstream>
+#include <unordered_set>
+
+namespace quixote::sql {
+
+namespace {
+
+bool IsAggregateName(std::string_view fn) {
+  return fn == "count" || fn == "sum" || fn == "avg" || fn == "min" || fn == "max" ||
+         fn == "stddev" || fn == "stddev_samp" || fn == "stddev_pop" ||
+         fn == "var_samp" || fn == "variance" || fn == "var_pop" ||
+         fn == "any_value" || fn == "first";
+}
+
+bool IsWindowOnlyName(std::string_view fn) {
+  return fn == "row_number" || fn == "rank" || fn == "dense_rank" || fn == "lag" || fn == "lead";
+}
+
+// Convert LIKE pattern with custom ESCAPE character into an anchored RE2 regex.
+std::string LikeToRegex(std::string_view pattern, char esc, bool case_insensitive) {
+  std::string out = case_insensitive ? "(?si)^" : "(?s)^";
+  for (size_t i = 0; i < pattern.size(); ++i) {
+    const char c = pattern[i];
+    if (esc != '\0' && c == esc) {
+      if (i + 1 >= pattern.size()) {
+        throw EngineError(ErrorCode::Invalid, "LIKE pattern ends with incomplete ESCAPE sequence");
+      }
+      const char next = pattern[++i];
+      if (std::string_view(".^$|()[]{}*+?\\").find(next) != std::string_view::npos) out.push_back('\\');
+      out.push_back(next);
+    } else if (c == '%') {
+      out += ".*";
+    } else if (c == '_') {
+      out.push_back('.');
+    } else {
+      if (std::string_view(".^$|()[]{}*+?\\").find(c) != std::string_view::npos) out.push_back('\\');
+      out.push_back(c);
+    }
+  }
+  out.push_back('$');
+  return out;
+}
+
+void RecordParamType(PlannerState& st, const ExprAst* ast, Type target) {
+  if (!st.inferred_params || !ast || ast->kind != ExprKind::Param) return;
+  const size_t idx = static_cast<size_t>(ast->param_index - 1);
+  if (idx >= st.inferred_params->size()) return;
+  auto& slot = (*st.inferred_params)[idx];
+  if (!slot) slot = target;
+}
+
+std::string AstSignature(const ExprAst& a) {
+  std::ostringstream out;
+  out << static_cast<int>(a.kind) << ":" << detail::FoldAscii(a.qualifier) << ":"
+      << (a.kind == ExprKind::String ? a.text : detail::FoldAscii(a.text)) << ":"
+      << a.physical << ":" << a.flag << ":" << a.flag2 << ":" << a.param_index << ":" << a.extra << "(";
+  for (size_t i = 0; i < a.args.size(); ++i) {
+    if (i) out << ",";
+    out << AstSignature(a.args[i]);
+  }
+  if (a.filter) out << "|F:" << AstSignature(*a.filter);
+  if (a.subquery) out << "|Q:" << a.subquery.get();
+  if (a.window) {
+    out << "|W:";
+    for (const auto& p : a.window->partition_by) out << AstSignature(p) << ",";
+    out << ";";
+    for (const auto& o : a.window->order_by) out << AstSignature(o.expr) << o.descending << o.nulls_first << ",";
+  }
+  out << ")";
+  return out.str();
+}
+
+// Evaluate constant integer argument (e.g. SUBSTR start/len, ROUND digits, SPLIT_PART index).
+int64_t RequireConstInt(const ExprAst& ast, std::string_view what) {
+  if (ast.kind == ExprKind::Number && !ast.flag) return ParseSqlInt64(ast.text, ast.pos);
+  if (ast.kind == ExprKind::Unary && ast.text == "-" && ast.args.size() == 1 &&
+      ast.args[0].kind == ExprKind::Number && !ast.args[0].flag) {
+    return ParseSqlInt64("-" + ast.args[0].text, ast.pos);
+  }
+  Fail(ast.pos, std::string(what) + " requires a constant integer");
+}
+
+std::string RequireConstString(const ExprAst& ast, std::string_view what, ErrorCode code = ErrorCode::Invalid) {
+  if (ast.kind == ExprKind::String) return ast.text;
+  Fail(ast.pos, std::string(what) + " requires a constant string literal", code);
+}
+
+int64_t NegateIntervalCount(int64_t cnt, Position pos) {
+  if (cnt == std::numeric_limits<int64_t>::min()) Fail(pos, "interval arithmetic overflow");
+  return -cnt;
+}
+
+bool TryExtractConstDate(const ExprAst& ast, std::chrono::sys_days& out) {
+  if (ast.kind == ExprKind::Date) {
+    out = ParseIsoDate(ast.text, ast.pos);
+    return true;
+  }
+  if (ast.kind == ExprKind::Cast && ast.args.size() == 1) {
+    const auto tn = detail::FoldAscii(ast.text);
+    if ((tn == "date" || tn == "date32") && ast.args[0].kind == ExprKind::String) {
+      out = ParseIsoDate(ast.args[0].text, ast.args[0].pos);
+      return true;
+    }
+  }
+  if (ast.kind == ExprKind::Binary && (ast.text == "+" || ast.text == "-") && ast.args.size() == 2) {
+    std::chrono::sys_days base;
+    if (TryExtractConstDate(ast.args[0], base) && ast.args[1].kind == ExprKind::Interval) {
+      int64_t cnt = ParseSqlInt64(ast.args[1].extra, ast.args[1].pos);
+      if (ast.text == "-") cnt = NegateIntervalCount(cnt, ast.pos);
+      out = AddIntervalToDate(base, cnt, ast.args[1].text, ast.pos);
+      return true;
+    }
+    if (ast.text == "+" && ast.args[0].kind == ExprKind::Interval && TryExtractConstDate(ast.args[1], base)) {
+      const int64_t cnt = ParseSqlInt64(ast.args[0].extra, ast.args[0].pos);
+      out = AddIntervalToDate(base, cnt, ast.args[0].text, ast.pos);
+      return true;
+    }
+  }
+  return false;
+}
+
+bool TryExtractConstTimestamp(const ExprAst& ast, TimestampValue& out) {
+  if (ast.kind == ExprKind::Timestamp) {
+    out = ParseIsoTimestamp(ast.text, ast.pos);
+    if (ast.flag) out.utc = true;
+    return true;
+  }
+  if (ast.kind == ExprKind::Cast && ast.args.size() == 1) {
+    const auto tn = detail::FoldAscii(ast.text);
+    if ((tn == "timestamp" || tn == "timestamptz" || tn == "datetime") && ast.args[0].kind == ExprKind::String) {
+      out = ParseIsoTimestamp(ast.args[0].text, ast.args[0].pos);
+      if (tn == "timestamptz") out.utc = true;
+      return true;
+    }
+  }
+  if (ast.kind == ExprKind::Binary && (ast.text == "+" || ast.text == "-") && ast.args.size() == 2) {
+    TimestampValue base;
+    if (TryExtractConstTimestamp(ast.args[0], base) && ast.args[1].kind == ExprKind::Interval) {
+      int64_t cnt = ParseSqlInt64(ast.args[1].extra, ast.args[1].pos);
+      if (ast.text == "-") cnt = NegateIntervalCount(cnt, ast.pos);
+      out = AddIntervalToTimestamp(base, cnt, ast.args[1].text, ast.pos);
+      return true;
+    }
+    if (ast.text == "+" && ast.args[0].kind == ExprKind::Interval && TryExtractConstTimestamp(ast.args[1], base)) {
+      const int64_t cnt = ParseSqlInt64(ast.args[0].extra, ast.args[0].pos);
+      out = AddIntervalToTimestamp(base, cnt, ast.args[0].text, ast.pos);
+      return true;
+    }
+  }
+  return false;
+}
+
+bool IsIsInSupportedType(Type t) {
+  return t.integer_bits() || t.is_text() || t.is_binary() || t.is_date() || t.id() == TypeId::Timestamp;
+}
+
+std::optional<InValue> TryExprToInValue(const BoundVal& bv, Type target) {
+  const auto& node = detail::ExprAccess::Get(bv.expr);
+  if (node.op == detail::Op::TypedNull) return InValue{std::monostate{}};
+  if (node.op != detail::Op::Literal) return std::nullopt;
+  if (target.integer_bits()) {
+    if (target == Type::UInt64) {
+      const uint64_t u = static_cast<uint64_t>(node.value);
+      if (u > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) return std::nullopt;
+      return InValue{static_cast<int64_t>(u)};
+    }
+    return InValue{node.value};
+  }
+  if (target.is_text()) return InValue{node.name};
+  if (target.is_binary()) return InValue{BinaryValue{node.name}};
+  if (target == Type::Date32) return InValue{DateValue{node.value * 86400000LL}};
+  if (target == Type::Date64()) return InValue{DateValue{node.value}};
+  if (target.id() == TypeId::Timestamp) return InValue{TimestampValue{node.value, target == Type::TimestampUtc()}};
+  return std::nullopt;
+}
+
+// Check if an expression is guaranteed NULL when all inner aggregates are NULL and no COUNT is used.
+bool IsAbsentGroupGuaranteedNull(const ExprAst& expr) {
+  switch (expr.kind) {
+    case ExprKind::Call: {
+      if (expr.window) return false;
+      const auto fn = detail::FoldAscii(expr.text);
+      if (fn == "sum" || fn == "avg" || fn == "min" || fn == "max" ||
+          fn == "stddev" || fn == "stddev_samp" || fn == "stddev_pop" ||
+          fn == "var_samp" || fn == "variance" || fn == "var_pop" ||
+          fn == "any_value" || fn == "first") {
+        return true;
+      }
+      if (fn == "count" || fn == "coalesce") return false;
+      // Strict scalar functions: NULL if any arg is guaranteed NULL.
+      if (fn == "abs" || fn == "floor" || fn == "ceil" || fn == "ceiling" || fn == "round") {
+        return !expr.args.empty() && IsAbsentGroupGuaranteedNull(expr.args[0]);
+      }
+      return false;
+    }
+    case ExprKind::Unary:
+      return !expr.args.empty() && IsAbsentGroupGuaranteedNull(expr.args[0]);
+    case ExprKind::Binary:
+      if (expr.text == "+" || expr.text == "-" || expr.text == "*" || expr.text == "/" || expr.text == "%") {
+        return expr.args.size() == 2 &&
+               (IsAbsentGroupGuaranteedNull(expr.args[0]) || IsAbsentGroupGuaranteedNull(expr.args[1]));
+      }
+      return false;
+    case ExprKind::Cast:
+      return !expr.args.empty() && IsAbsentGroupGuaranteedNull(expr.args[0]);
+    default:
+      return false;
+  }
+}
+
+// True if the outer comparison conjunct directly compares with the scalar subquery using a strict operator.
+bool IsStrictNullRejectingConjunct(const ExprAst& conjunct, const ExprAst* sq_ptr) {
+  if (conjunct.kind == ExprKind::Binary &&
+      (conjunct.text == "=" || conjunct.text == "!=" || conjunct.text == "<" ||
+       conjunct.text == "<=" || conjunct.text == ">" || conjunct.text == ">=") &&
+      conjunct.args.size() == 2) {
+    return (&conjunct.args[0] == sq_ptr || &conjunct.args[1] == sq_ptr);
+  }
+  return false;
+}
+
+// True when a reference names something in `cols`: any column with that name (even an
+// ambiguous one) or, for qualifier.name, a struct column named by the qualifier. Such a
+// reference belongs to that scope; an ambiguous one is reported when it is bound there.
+bool ScopeHas(const std::vector<ColumnRef>& cols, const ExprAst& ast) {
+  const auto fq = detail::FoldAscii(ast.qualifier);
+  const auto fn = detail::FoldAscii(ast.text);
+  for (const auto& c : cols) {
+    if (c.folded_name == fn && (fq.empty() || c.folded_qualifier == fq)) return true;
+  }
+  if (!fq.empty()) {
+    for (const auto& c : cols) {
+      if (c.folded_name == fq && c.type.id() == TypeId::kStruct) return true;
+    }
+  }
+  return false;
+}
+
+// Binds the outer references of a correlated subquery expression to physical outer
+// columns. SQL scoping: a name with any match in the inner scope is inner (bound later
+// by name there); otherwise it must resolve unambiguously in the outer scope. An outer
+// struct field access (col.field) becomes struct_field on the physical column. Nested
+// subqueries keep their own scopes and are not entered.
+void BindOuterRefsToPhysical(ExprAst& ast, const std::vector<ColumnRef>& inner_cols,
+                             const std::vector<ColumnRef>& outer_cols) {
+  if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists || ast.kind == ExprKind::InSubquery) {
+    for (auto& a : ast.args) BindOuterRefsToPhysical(a, inner_cols, outer_cols);
+    return;
+  }
+  if (ast.kind == ExprKind::Column && ast.physical.empty()) {
+    if (ScopeHas(inner_cols, ast) || !ScopeHas(outer_cols, ast)) return;
+    if (const auto* oc = ResolveColumn(outer_cols, ast.qualifier, ast.text, ast.pos, true)) {
+      ast.physical = oc->physical;
+      return;
+    }
+    if (!ast.qualifier.empty()) {
+      if (const auto* sc = ResolveColumn(outer_cols, "", ast.qualifier, ast.pos, true);
+          sc && sc->type.id() == TypeId::kStruct) {
+        ExprAst column;
+        column.kind = ExprKind::Column;
+        column.pos = ast.pos;
+        column.text = sc->name;
+        column.physical = sc->physical;
+        ExprAst field;
+        field.kind = ExprKind::String;
+        field.pos = ast.pos;
+        field.text = ast.text;
+        ExprAst access;
+        access.kind = ExprKind::Call;
+        access.pos = ast.pos;
+        access.text = "struct_field";
+        access.extra = ast.extra;  // e.g. the field name of a struct_pack(name := ...) argument
+        access.args = {std::move(column), std::move(field)};
+        ast = std::move(access);
+        return;
+      }
+    }
+    (void)ResolveColumn(outer_cols, ast.qualifier, ast.text, ast.pos, false);  // ambiguous in the outer scope
+    return;
+  }
+  for (auto& a : ast.args) BindOuterRefsToPhysical(a, inner_cols, outer_cols);
+  if (ast.filter) BindOuterRefsToPhysical(*ast.filter, inner_cols, outer_cols);
+  if (ast.window) {
+    for (auto& e : ast.window->partition_by) BindOuterRefsToPhysical(e, inner_cols, outer_cols);
+    for (auto& o : ast.window->order_by) BindOuterRefsToPhysical(o.expr, inner_cols, outer_cols);
+  }
+}
+
+// The inner scope plus the outer columns, which are reachable only by physical name:
+// outer references were bound physically up front, so an inner name (including a
+// qualified struct field such as t.v) can never resolve to an outer column here.
+std::vector<ColumnRef> CombinedScope(const std::vector<ColumnRef>& inner, const std::vector<ColumnRef>& outer) {
+  std::vector<ColumnRef> combined = inner;
+  for (auto c : outer) {
+    c.folded_name.clear();
+    c.folded_qualifier.clear();
+    c.hidden = true;
+    combined.push_back(std::move(c));
+  }
+  return combined;
+}
+
+// Validates the clauses of a correlated subquery that its rewrite does not evaluate
+// (EXISTS select lists; ORDER BY everywhere): every name must bind, an ordinal must
+// name a select item, and in a global aggregate every column must be aggregated.
+// Window and subquery items are checked where such clauses are evaluated, and ORDER BY
+// items that use select aliases are left to alias resolution.
+void ValidateUnevaluatedClauses(PlannerState& st, const QueryAst& sub, const SelectAst& sel,
+                                const std::vector<ColumnRef>& inner_cols, const std::vector<ColumnRef>& outer_cols,
+                                bool aggregate, bool check_items) {
+  const auto scope = CombinedScope(inner_cols, outer_cols);
+  GroupEnv genv;
+  genv.active = aggregate;
+  genv.collect_aggs = aggregate;
+  GroupEnv* env = aggregate ? &genv : nullptr;
+  std::unordered_set<std::string> aliases;
+  bool star = false;
+  for (const auto& it : sel.items) {
+    if (!it.alias.empty()) aliases.insert(detail::FoldAscii(it.alias));
+    star = star || it.expr.kind == ExprKind::Star;
+    if (!check_items || it.expr.kind == ExprKind::Star || ContainsWindow(it.expr) || ContainsSubquery(it.expr)) continue;
+    (void)BindExpr(st, it.expr, scope, env);
+  }
+  auto uses_alias = [&](auto& self, const ExprAst& a) -> bool {
+    if (a.kind == ExprKind::Column && a.qualifier.empty() && a.physical.empty() &&
+        aliases.count(detail::FoldAscii(a.text)))
+      return true;
+    for (const auto& arg : a.args) if (self(self, arg)) return true;
+    return false;
+  };
+  for (const auto& o : sub.order_by) {
+    if (o.expr.kind == ExprKind::Number && !o.expr.flag) {
+      const int64_t position = ParseSqlInt64(o.expr.text, o.expr.pos);
+      if (!star && (position < 1 || static_cast<size_t>(position) > sel.items.size())) {
+        Fail(o.expr.pos, "ORDER BY position " + std::to_string(position) + " is out of range");
+      }
+      continue;
+    }
+    if (uses_alias(uses_alias, o.expr) || ContainsWindow(o.expr) || ContainsSubquery(o.expr)) continue;
+    ExprAst item = o.expr;
+    BindOuterRefsToPhysical(item, inner_cols, outer_cols);
+    (void)BindExpr(st, item, scope, env);
+  }
+}
+
+// A correlated subquery's clauses with every outer reference bound once, up front.
+SelectAst AnnotateSelect(const SelectAst& sel, const std::vector<ColumnRef>& inner_cols,
+                         const std::vector<ColumnRef>& outer_cols) {
+  SelectAst out = sel;
+  for (auto& it : out.items) BindOuterRefsToPhysical(it.expr, inner_cols, outer_cols);
+  if (out.where) BindOuterRefsToPhysical(*out.where, inner_cols, outer_cols);
+  for (auto& g : out.group_by) BindOuterRefsToPhysical(g, inner_cols, outer_cols);
+  if (out.having) BindOuterRefsToPhysical(*out.having, inner_cols, outer_cols);
+  return out;
+}
+
+// Check if an expression references only columns in `allowed_cols` (either by physical name or resolution).
+bool ReferencesOnly(const ExprAst& ast, const std::vector<ColumnRef>& allowed_cols,
+                    const std::vector<ColumnRef>& forbidden_cols) {
+  if (ast.kind == ExprKind::Column) {
+    if (!ast.physical.empty()) {
+      for (const auto& c : allowed_cols) if (c.physical == ast.physical) return true;
+      for (const auto& c : forbidden_cols) if (c.physical == ast.physical) return false;
+      return true;
+    }
+    if (ResolveColumn(allowed_cols, ast.qualifier, ast.text, ast.pos, true)) return true;
+    if (ResolveColumn(forbidden_cols, ast.qualifier, ast.text, ast.pos, true)) return false;
+    return true;
+  }
+  if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists || ast.kind == ExprKind::InSubquery) {
+    return false;
+  }
+  for (const auto& a : ast.args) {
+    if (!ReferencesOnly(a, allowed_cols, forbidden_cols)) return false;
+  }
+  if (ast.filter && !ReferencesOnly(*ast.filter, allowed_cols, forbidden_cols)) return false;
+  return true;
+}
+
+bool ReferencesAny(const ExprAst& ast, const std::vector<ColumnRef>& target_cols,
+                   const std::vector<ColumnRef>& shadowed_cols) {
+  if (ast.kind == ExprKind::Column) {
+    if (!ast.physical.empty()) {
+      for (const auto& c : target_cols) if (c.physical == ast.physical) return true;
+      return false;
+    }
+    if (!shadowed_cols.empty() && ScopeHas(shadowed_cols, ast)) return false;
+    return ScopeHas(target_cols, ast);
+  }
+  for (const auto& a : ast.args) {
+    if (ReferencesAny(a, target_cols, shadowed_cols)) return true;
+  }
+  if (ast.filter && ReferencesAny(*ast.filter, target_cols, shadowed_cols)) return true;
+  return false;
+}
+
+}  // namespace
+
+bool ContainsAggregate(const ExprAst& ast) {
+  if (ast.kind == ExprKind::Call && !ast.window && IsAggregateName(detail::FoldAscii(ast.text))) return true;
+  if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists || ast.kind == ExprKind::InSubquery) {
+    return false;
+  }
+  for (const auto& a : ast.args) if (ContainsAggregate(a)) return true;
+  return false;
+}
+
+bool ContainsWindow(const ExprAst& ast) {
+  if (ast.kind == ExprKind::Call && ast.window != nullptr) return true;
+  if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists || ast.kind == ExprKind::InSubquery) {
+    return false;
+  }
+  for (const auto& a : ast.args) if (ContainsWindow(a)) return true;
+  return false;
+}
+
+bool ContainsSubquery(const ExprAst& ast) {
+  if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists || ast.kind == ExprKind::InSubquery) {
+    return true;
+  }
+  for (const auto& a : ast.args) if (ContainsSubquery(a)) return true;
+  if (ast.filter && ContainsSubquery(*ast.filter)) return true;
+  return false;
+}
+
+bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b) {
+  if (a.kind != b.kind || a.flag != b.flag || a.flag2 != b.flag2 || a.param_index != b.param_index ||
+      a.args.size() != b.args.size() || a.physical != b.physical || a.extra != b.extra) {
+    return false;
+  }
+  if (a.kind == ExprKind::String) {
+    if (a.text != b.text) return false;
+  } else {
+    if (detail::FoldAscii(a.text) != detail::FoldAscii(b.text)) return false;
+    if (detail::FoldAscii(a.qualifier) != detail::FoldAscii(b.qualifier)) return false;
+  }
+  if (static_cast<bool>(a.filter) != static_cast<bool>(b.filter)) return false;
+  if (a.filter && !AstStructurallyEqual(*a.filter, *b.filter)) return false;
+  // Subqueries are not compared structurally; only the same node is equal.
+  if (a.subquery != b.subquery) return false;
+  if (static_cast<bool>(a.window) != static_cast<bool>(b.window)) return false;
+  if (a.window) {
+    const auto& wa = *a.window;
+    const auto& wb = *b.window;
+    if (wa.partition_by.size() != wb.partition_by.size() || wa.order_by.size() != wb.order_by.size()) return false;
+    for (size_t i = 0; i < wa.partition_by.size(); ++i) {
+      if (!AstStructurallyEqual(wa.partition_by[i], wb.partition_by[i])) return false;
+    }
+    for (size_t i = 0; i < wa.order_by.size(); ++i) {
+      const auto& oa = wa.order_by[i];
+      const auto& ob = wb.order_by[i];
+      if (oa.descending != ob.descending || oa.nulls_first != ob.nulls_first) return false;
+      if (!AstStructurallyEqual(oa.expr, ob.expr)) return false;
+    }
+  }
+  for (size_t i = 0; i < a.args.size(); ++i) {
+    if (!AstStructurallyEqual(a.args[i], b.args[i])) return false;
+  }
+  return true;
+}
+
+void SplitConjuncts(const ExprAst& ast, std::vector<const ExprAst*>& out) {
+  if (ast.kind == ExprKind::Binary && ast.text == "and" && ast.args.size() == 2) {
+    SplitConjuncts(ast.args[0], out);
+    SplitConjuncts(ast.args[1], out);
+    return;
+  }
+  out.push_back(&ast);
+}
+
+bool ReferencesOuter(const ExprAst& ast, const std::vector<ColumnRef>& inner_cols,
+                     const std::vector<ColumnRef>& outer_cols) {
+  return ReferencesAny(ast, outer_cols, inner_cols);
+}
+
+bool ReferencesInner(const ExprAst& ast, const std::vector<ColumnRef>& inner_cols) {
+  return ReferencesAny(ast, inner_cols, {});
+}
+
+Type InferExprType(const std::vector<ColumnRef>& cols, const Expr& expr) {
+  Schema schema;
+  schema.fields.reserve(cols.size());
+  for (const auto& c : cols) schema.fields.push_back({c.physical, c.type, c.nullable, {}});
+  auto plan = detail::BindSelect(detail::BindInput(schema), {expr});
+  return plan.schema.fields.front().type;
+}
+
+BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos) {
+  RecordParamType(st, val.literal_ast, target);
+  if (val.is_untyped_null) {
+    return {LitNull(target), target, false, val.literal_ast};
+  }
+  if (val.type == target) return val;
+  // The converted value no longer equals the source literal (e.g. '1.25' -> DECIMAL(3,0)),
+  // so later casts must start from the converted expression.
+  return {SqlCast(std::move(val.expr), val.type, target, pos, val.literal_ast), target, false, nullptr};
+}
+
+std::pair<BoundVal, BoundVal> UnifyPair(PlannerState& st, BoundVal a, BoundVal b, Position pos) {
+  if (a.is_untyped_null && b.is_untyped_null) {
+    return {{LitNull(Type::Int32), Type::Int32, false, a.literal_ast},
+            {LitNull(Type::Int32), Type::Int32, false, b.literal_ast}};
+  }
+  if (a.is_untyped_null) return {CoerceTo(st, std::move(a), b.type, pos), std::move(b)};
+  if (b.is_untyped_null) return {std::move(a), CoerceTo(st, std::move(b), a.type, pos)};
+  if (a.type == b.type) return {std::move(a), std::move(b)};
+  // SQL string literal compared/unified with Date, Timestamp, Decimal, or Boolean
+  if (a.literal_ast && a.literal_ast->kind == ExprKind::String &&
+      (b.type.is_date() || b.type.id() == TypeId::Timestamp || b.type.id() == TypeId::Decimal128 || b.type == Type::Boolean)) {
+    return {CoerceTo(st, std::move(a), b.type, pos), std::move(b)};
+  }
+  if (b.literal_ast && b.literal_ast->kind == ExprKind::String &&
+      (a.type.is_date() || a.type.id() == TypeId::Timestamp || a.type.id() == TypeId::Decimal128 || a.type == Type::Boolean)) {
+    return {std::move(a), CoerceTo(st, std::move(b), a.type, pos)};
+  }
+  const Type common = CommonSqlType(a.type, b.type, pos);
+  return {CoerceTo(st, std::move(a), common, pos), CoerceTo(st, std::move(b), common, pos)};
+}
+
+// Comparison operands: decimals (and integers compared with decimals) keep their own
+// precision and scale, because the engine compares mixed-scale decimals exactly and a
+// shared type may need more than 38 digits.
+std::pair<BoundVal, BoundVal> UnifyForCompare(PlannerState& st, BoundVal a, BoundVal b, Position pos) {
+  if (!a.is_untyped_null && !b.is_untyped_null &&
+      (a.type.id() == TypeId::Decimal128 || b.type.id() == TypeId::Decimal128)) {
+    if (a.type.id() != TypeId::Decimal128) {
+      if (auto dt = IntegerAsDecimal(a.type)) a = CoerceTo(st, std::move(a), *dt, pos);
+    } else if (b.type.id() != TypeId::Decimal128) {
+      if (auto dt = IntegerAsDecimal(b.type)) b = CoerceTo(st, std::move(b), *dt, pos);
+    }
+    if (a.type.id() == TypeId::Decimal128 && b.type.id() == TypeId::Decimal128) return {std::move(a), std::move(b)};
+  }
+  return UnifyPair(st, std::move(a), std::move(b), pos);
+}
+
+namespace {
+
+BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols,
+                           GroupEnv& group_env) {
+  const std::string fn = detail::FoldAscii(ast.text);
+  const std::string sig = AstSignature(ast);
+  for (const auto& existing : group_env.aggs) {
+    if (existing.key_sig == sig) {
+      return {Col(existing.physical), existing.result_type, false, nullptr};
+    }
+  }
+  // Suspend GroupEnv while binding aggregate arguments (disallow nested aggregates).
+  GroupEnv nested_guard;
+  nested_guard.active = false;
+  auto bind_arg = [&](const ExprAst& a, std::optional<Type> expected = std::nullopt) -> BoundVal {
+    if (ContainsAggregate(a)) Fail(a.pos, "nested aggregate functions are not allowed");
+    return BindExpr(st, a, cols, &nested_guard, nullptr, expected);
+  };
+
+  std::optional<Expr> filter_cond;
+  if (ast.filter) {
+    if (ContainsAggregate(*ast.filter)) Fail(ast.filter->pos, "aggregate function not allowed in FILTER");
+    auto fb = BindExpr(st, *ast.filter, cols, &nested_guard, nullptr, Type::Boolean);
+    fb = CoerceTo(st, std::move(fb), Type::Boolean, ast.filter->pos);
+    filter_cond = std::move(fb.expr);
+  }
+
+  Expr raw_agg = CountRows();
+  Type result_type = Type::Int64;
+  bool is_count = false;
+
+  if (fn == "count") {
+    is_count = true;
+    result_type = Type::Int64;
+    if (ast.args.size() == 1 && ast.args[0].kind == ExprKind::Star) {
+      if (ast.flag) Fail(ast.pos, "COUNT(DISTINCT *) is invalid");
+      if (filter_cond) {
+        raw_agg = IfElse(*filter_cond, Lit(int64_t{1}), LitNull(Type::Int64)).Count();
+      } else {
+        raw_agg = CountRows();
+      }
+    } else if (ast.args.size() == 1) {
+      auto v = bind_arg(ast.args[0]);
+      if (v.is_untyped_null) v = CoerceTo(st, std::move(v), Type::Int64, ast.args[0].pos);
+      Expr inner = filter_cond ? IfElse(*filter_cond, std::move(v.expr), LitNull(v.type)) : std::move(v.expr);
+      raw_agg = ast.flag ? inner.CountDistinct() : inner.Count();
+    } else {
+      Fail(ast.pos, "COUNT requires 1 argument");
+    }
+  } else {
+    if (ast.flag) Fail(ast.pos, fn + "(DISTINCT ...) is not supported", ErrorCode::NotImplemented);
+    if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
+    auto v = bind_arg(ast.args[0]);
+    if (v.is_untyped_null) {
+      v = CoerceTo(st, std::move(v), (fn == "sum" || fn == "avg" || fn == "stddev" || fn == "stddev_samp" ||
+                                      fn == "stddev_pop" || fn == "var_samp" || fn == "variance" || fn == "var_pop")
+                                         ? Type::Float64
+                                         : Type::Int32,
+                   ast.args[0].pos);
+    }
+    Expr inner = filter_cond ? IfElse(*filter_cond, std::move(v.expr), LitNull(v.type)) : std::move(v.expr);
+    if (fn == "sum") raw_agg = inner.Sum();
+    else if (fn == "avg") raw_agg = inner.Avg();
+    else if (fn == "min") raw_agg = inner.Min();
+    else if (fn == "max") raw_agg = inner.Max();
+    else if (fn == "stddev" || fn == "stddev_samp") raw_agg = inner.StddevSamp();
+    else if (fn == "stddev_pop") raw_agg = inner.StddevPop();
+    else if (fn == "var_samp" || fn == "variance") raw_agg = inner.VarSamp();
+    else if (fn == "var_pop") raw_agg = inner.VarPop();
+    else if (fn == "any_value") raw_agg = inner.AnyValue();
+    else if (fn == "first") {
+      // any_value() skips NULLs, so it cannot stand in for null-preserving first().
+      Fail(ast.pos, "first() is not supported; use any_value()", ErrorCode::NotImplemented);
+    }
+    else Fail(ast.pos, "unsupported aggregate function: " + fn, ErrorCode::NotImplemented);
+
+    // Infer exact Quixote reduction output type using BindSelect on input schema.
+    Schema sc;
+    sc.fields.reserve(cols.size());
+    for (const auto& c : cols) sc.fields.push_back({c.physical, c.type, c.nullable, {}});
+    auto plan = detail::BindSelect(detail::BindInput(sc), {raw_agg});
+    result_type = plan.schema.fields.front().type;
+  }
+
+  std::string phys = st.FreshCol("__agg");
+  group_env.aggs.push_back({sig, phys, raw_agg.Alias(phys), result_type, is_count});
+  return {Col(phys), result_type, false, nullptr};
+}
+
+bool ContainsColumnRef(const detail::ExprNode& node) {
+  if (node.op == detail::Op::Column) return true;
+  if (node.left && ContainsColumnRef(*node.left)) return true;
+  if (node.right && ContainsColumnRef(*node.right)) return true;
+  if (node.otherwise && ContainsColumnRef(*node.otherwise)) return true;
+  for (const auto& f : node.fields) {
+    if (ContainsColumnRef(detail::ExprAccess::Get(f.second))) return true;
+  }
+  return false;
+}
+
+bool IsQuotedStringLiteral(const BoundVal& v) {
+  return v.literal_ast && v.literal_ast->kind == ExprKind::String && v.type.is_text();
+}
+
+bool QuotedStringCoercesTo(const Type& t) {
+  return t.is_date() || t.id() == TypeId::Timestamp || t.id() == TypeId::Decimal128 || t == Type::Boolean;
+}
+
+// Infers a comparison type across a probe and candidate list independently of candidate order,
+// so preceding NULLs or quoted literals do not block a later typed DATE/TIMESTAMP/DECIMAL/BOOL.
+// Returns nullopt when exact mixed-scale Decimal128 comparison is needed (no 38-digit common decimal).
+std::optional<Type> UnifyComparisonList(PlannerState& st, BoundVal& probe, std::vector<BoundVal>& items, Position pos) {
+  std::optional<Type> typed;
+  bool exact_decimals = false;
+  bool any_float = false;
+  auto consider = [&](const BoundVal& v, Position vpos) {
+    if (v.is_untyped_null || IsQuotedStringLiteral(v)) return;
+    any_float = any_float || v.type.is_floating();
+    if (!typed) {
+      typed = v.type;
+    } else if (*typed != v.type) {
+      if (!DecimalCommonFits(*typed, v.type)) {
+        exact_decimals = true;
+      } else if (!exact_decimals) {
+        typed = CommonSqlType(*typed, v.type, vpos);
+      }
+    }
+  };
+  consider(probe, pos);
+  for (const auto& it : items) consider(it, pos);
+  if (exact_decimals && any_float) {
+    exact_decimals = false;
+    typed = Type::Float64;
+  }
+  if (!typed) {
+    // Only quoted string literals and/or bare NULLs appeared.
+    if (!probe.is_untyped_null) typed = probe.type;
+    else {
+      for (const auto& it : items) {
+        if (!it.is_untyped_null) { typed = it.type; break; }
+      }
+    }
+    typed = typed.value_or(Type::Int32);
+  }
+  // Quoted strings coerce only to DATE/TIMESTAMP/DECIMAL/BOOLEAN/text; mixing them with other
+  // non-text types (e.g. INT) still fails type checking via CommonSqlType.
+  auto check_quoted = [&](const BoundVal& v) {
+    if (!IsQuotedStringLiteral(v)) return;
+    if (exact_decimals) return;  // parsed as Decimal128 below
+    if (typed->is_text() || QuotedStringCoercesTo(*typed)) return;
+    (void)CommonSqlType(*typed, v.type, pos);
+  };
+  check_quoted(probe);
+  for (const auto& it : items) check_quoted(it);
+
+  if (exact_decimals) {
+    auto as_decimal = [&](BoundVal v) -> BoundVal {
+      if (v.is_untyped_null || v.type.id() == TypeId::Decimal128) return v;
+      if (IsQuotedStringLiteral(v)) {
+        auto lit = LitDecimal(v.literal_ast->text);
+        const Type t = detail::ExprAccess::Get(lit).type;
+        return {std::move(lit), t, false, nullptr};
+      }
+      if (auto dt = IntegerAsDecimal(v.type)) return CoerceTo(st, std::move(v), *dt, pos);
+      Fail(pos, "comparison mixes decimals with " + v.type.ToString(), ErrorCode::Type);
+    };
+    probe = as_decimal(std::move(probe));
+    if (probe.is_untyped_null) probe = CoerceTo(st, std::move(probe), Type::Decimal128(38, 0), pos);
+    for (auto& it : items) {
+      it = as_decimal(std::move(it));
+      if (it.is_untyped_null) it = CoerceTo(st, std::move(it), probe.type, pos);
+    }
+    return std::nullopt;
+  }
+  probe = CoerceTo(st, std::move(probe), *typed, pos);
+  for (auto& it : items) it = CoerceTo(st, std::move(it), *typed, pos);
+  return *typed;
+}
+
+BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols,
+                        GroupEnv* group_env, std::vector<WindowBinding>& windows) {
+  const std::string fn = detail::FoldAscii(ast.text);
+  if (ast.flag) Fail(ast.pos, "DISTINCT inside window function is not supported", ErrorCode::NotImplemented);
+  if (ast.filter) Fail(ast.pos, "FILTER inside window function is not supported", ErrorCode::NotImplemented);
+
+  Expr raw_win = RowNumber();
+  Type result_type = Type::Int64;
+
+  if (fn == "row_number" || fn == "rank" || fn == "dense_rank") {
+    if (!ast.args.empty()) Fail(ast.pos, fn + " takes no arguments");
+    if (fn == "row_number") raw_win = RowNumber();
+    else if (fn == "rank") raw_win = Rank();
+    else raw_win = DenseRank();
+    result_type = Type::Int64;
+  } else if (fn == "lag" || fn == "lead") {
+    if (ast.args.empty() || ast.args.size() > 3) Fail(ast.pos, fn + " requires 1 to 3 arguments");
+    auto val = BindExpr(st, ast.args[0], cols, group_env, nullptr);
+    if (val.is_untyped_null) val = CoerceTo(st, std::move(val), Type::Int32, ast.args[0].pos);
+    int64_t offset = 1;
+    if (ast.args.size() >= 2) offset = RequireConstInt(ast.args[1], fn + " offset");
+    std::optional<Expr> fallback;
+    if (ast.args.size() == 3) {
+      auto fb = BindExpr(st, ast.args[2], cols, group_env, nullptr, val.type);
+      fb = CoerceTo(st, std::move(fb), val.type, ast.args[2].pos);
+      const auto& fb_node = detail::ExprAccess::Get(fb.expr);
+      if (fb_node.op == detail::Op::TypedNull) {
+        fallback = std::nullopt;
+      } else if (!ContainsColumnRef(fb_node) && !val.type.is_nested()) {
+        fallback = FoldConstant(st.session, std::move(fb.expr), val.type);
+      } else {
+        fallback = std::move(fb.expr);
+      }
+    }
+    raw_win = (fn == "lag") ? val.expr.Lag(offset, fallback) : val.expr.Lead(offset, fallback);
+    result_type = val.type;
+  } else if (fn == "count") {
+    if (ast.args.size() == 1 && ast.args[0].kind == ExprKind::Star) {
+      raw_win = CountRows();
+    } else if (ast.args.size() == 1) {
+      auto val = BindExpr(st, ast.args[0], cols, group_env, nullptr);
+      if (val.is_untyped_null) val = CoerceTo(st, std::move(val), Type::Int64, ast.args[0].pos);
+      raw_win = val.expr.Count();
+    } else {
+      Fail(ast.pos, "COUNT requires 1 argument");
+    }
+    result_type = Type::Int64;
+  } else if (fn == "sum" || fn == "avg" || fn == "min" || fn == "max") {
+    if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
+    auto val = BindExpr(st, ast.args[0], cols, group_env, nullptr);
+    if (val.is_untyped_null) val = CoerceTo(st, std::move(val), Type::Float64, ast.args[0].pos);
+    if (fn == "sum") raw_win = val.expr.Sum();
+    else if (fn == "avg") raw_win = val.expr.Avg();
+    else if (fn == "min") raw_win = val.expr.Min();
+    else raw_win = val.expr.Max();
+  } else {
+    Fail(ast.pos, "unsupported window function: " + fn, ErrorCode::NotImplemented);
+  }
+
+  std::string phys = st.FreshCol("__win");
+  Expr aliased = raw_win.Alias(phys);
+  Schema sc;
+  sc.fields.reserve(cols.size());
+  for (const auto& c : cols) sc.fields.push_back({c.physical, c.type, c.nullable, {}});
+  result_type = detail::BindWindow(detail::BindInput(sc), {}, {}, {aliased}).schema.fields.back().type;
+  windows.push_back({phys, std::move(aliased), result_type, ast.window});
+  return {Col(phys), result_type, false, nullptr};
+}
+
+}  // namespace
+
+BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols,
+                  GroupEnv* group_env, std::vector<WindowBinding>* windows,
+                  std::optional<Type> expected_type) {
+  // Check GROUP BY key match first when in post-aggregate scope.
+  if (group_env && group_env->active && ast.physical.empty()) {
+    for (const auto& gk : group_env->keys) {
+      if (gk.ast && AstStructurallyEqual(ast, *gk.ast)) {
+        return {Col(gk.physical), gk.type, false, nullptr};
+      }
+    }
+  }
+
+  switch (ast.kind) {
+    case ExprKind::Column: {
+      if (!ast.physical.empty()) {
+        for (const auto& c : cols) {
+          if (c.physical == ast.physical) return {Col(c.physical), c.type, false, nullptr};
+        }
+        Fail(ast.pos, "internal error: missing physical column " + ast.physical, ErrorCode::Internal);
+      }
+      if (group_env && group_env->active && !group_env->allow_bare_cols) {
+        // Also check matching by resolved physical column in case qualifier differed (e.g. GROUP BY t.a, SELECT a).
+        if (const auto* c = ResolveColumn(cols, ast.qualifier, ast.text, ast.pos, true)) {
+          for (const auto& gk : group_env->keys) {
+            if (gk.ast && gk.ast->kind == ExprKind::Column) {
+              const auto* kc = ResolveColumn(cols, gk.ast->qualifier, gk.ast->text, gk.ast->pos, true);
+              if (kc && kc->physical == c->physical) {
+                return {Col(gk.physical), gk.type, false, nullptr};
+              }
+            }
+          }
+        }
+        Fail(ast.pos, "column '" + (ast.qualifier.empty() ? ast.text : ast.qualifier + "." + ast.text) +
+                          "' must appear in the GROUP BY clause or be used in an aggregate function");
+      }
+      const auto* c = ResolveColumn(cols, ast.qualifier, ast.text, ast.pos, true);
+      if (!c && !ast.qualifier.empty()) {
+        // Fallback: struct_col.field when qualifier matches an unqualified struct column.
+        if (const auto* sc = ResolveColumn(cols, "", ast.qualifier, ast.pos, true)) {
+          if (sc->type.id() == TypeId::kStruct) {
+            const auto target_f = detail::FoldAscii(ast.text);
+            for (const auto& f : sc->type.fields()) {
+              if (detail::FoldAscii(f.name) == target_f) {
+                return {Col(sc->physical).StructField(f.name), f.type, false, nullptr};
+              }
+            }
+            Fail(ast.pos, "struct column '" + sc->name + "' has no field '" + ast.text + "'");
+          }
+        }
+      }
+      if (!c) {
+        // Trigger exact diagnostic (ambiguous vs unknown).
+        (void)ResolveColumn(cols, ast.qualifier, ast.text, ast.pos, false);
+      }
+      return {Col(c->physical), c->type, false, nullptr};
+    }
+
+    case ExprKind::Star:
+      Fail(ast.pos, "'*' is not allowed in this expression");
+
+    case ExprKind::Null: {
+      if (expected_type) return {LitNull(*expected_type), *expected_type, false, &ast};
+      return {LitNull(Type::Int32), Type::Int32, true, &ast};
+    }
+
+    case ExprKind::Boolean:
+      return {Lit(ast.flag), Type::Boolean, false, &ast};
+
+    case ExprKind::Number: {
+      if (!ast.flag) {
+        return {Lit(ParseSqlInt64(ast.text, ast.pos)), Type::Int64, false, &ast};
+      }
+      if (ast.flag2) {
+        // Fixed-point decimal literal (e.g. 0.06, 100.00, 0.0001000000).
+        auto expr = LitDecimal(ast.text);
+        const Type t = detail::ExprAccess::Get(expr).type;
+        return {std::move(expr), t, false, &ast};
+      }
+      return {Lit(ParseSqlDouble(ast.text, ast.pos)), Type::Float64, false, &ast};
+    }
+
+    case ExprKind::String:
+      return {LitUtf8(ast.text), Type::Utf8, false, &ast};
+
+    case ExprKind::Date:
+      return {Lit(ParseIsoDate(ast.text, ast.pos)), Type::Date32, false, &ast};
+
+    case ExprKind::Timestamp: {
+      auto ts = ParseIsoTimestamp(ast.text, ast.pos);
+      if (ast.flag) ts.utc = true;
+      return {LitTimestamp(ts), ts.utc ? Type::TimestampUtc() : Type::TimestampUs(), false, &ast};
+    }
+
+    case ExprKind::Decimal: {
+      auto expr = LitDecimal(ast.text);
+      const Type t = detail::ExprAccess::Get(expr).type;
+      return {std::move(expr), t, false, &ast};
+    }
+
+    case ExprKind::Interval:
+      Fail(ast.pos, "INTERVAL can only be added to or subtracted from a DATE or TIMESTAMP");
+
+    case ExprKind::Param: {
+      const size_t idx = static_cast<size_t>(ast.param_index - 1);
+      if (st.inferred_params && st.params.empty()) {
+        if (expected_type) {
+          RecordParamType(st, &ast, *expected_type);
+          return {LitNull(*expected_type), *expected_type, false, &ast};
+        }
+        return {LitNull(Type::Int32), Type::Int32, true, &ast};
+      }
+      if (idx >= st.params.size()) {
+        Fail(ast.pos, "unbound SQL parameter $" + std::to_string(ast.param_index));
+      }
+      const auto& p = st.params[idx];
+      return {ParamToExpr(p), p.type, false, &ast};
+    }
+
+    case ExprKind::Unary: {
+      if (ast.text == "not") {
+        auto v = BindExpr(st, ast.args[0], cols, group_env, windows, Type::Boolean);
+        v = CoerceTo(st, std::move(v), Type::Boolean, ast.pos);
+        return {v.expr.Not(), Type::Boolean, false, nullptr};
+      }
+      if (ast.text == "-") {
+        // Handle -9223372036854775808 (INT64_MIN) and negative decimal literals directly.
+        if (ast.args[0].kind == ExprKind::Number && !ast.args[0].flag) {
+          return {Lit(ParseSqlInt64("-" + ast.args[0].text, ast.pos)), Type::Int64, false, nullptr};
+        }
+        if (ast.args[0].kind == ExprKind::Number && ast.args[0].flag && ast.args[0].flag2) {
+          auto expr = LitDecimal("-" + ast.args[0].text);
+          const Type t = detail::ExprAccess::Get(expr).type;
+          return {std::move(expr), t, false, nullptr};
+        }
+        auto v = BindExpr(st, ast.args[0], cols, group_env, windows, expected_type);
+        if (v.is_untyped_null) {
+          const Type t = expected_type.value_or(Type::Int64);
+          return {LitNull(t), t, false, nullptr};
+        }
+        if (v.type.is_unsigned_integer()) {
+          v = CoerceTo(st, std::move(v), Type::Int64, ast.pos);
+        }
+        return {v.expr.Negate(), v.type, false, nullptr};
+      }
+      Fail(ast.pos, "unsupported unary operator: " + ast.text);
+    }
+
+    case ExprKind::Binary: {
+      const auto& op = ast.text;
+      if (op == "and" || op == "or") {
+        auto l = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Boolean), Type::Boolean, ast.pos);
+        auto r = CoerceTo(st, BindExpr(st, ast.args[1], cols, group_env, windows, Type::Boolean), Type::Boolean, ast.pos);
+        return {op == "and" ? l.expr.And(r.expr) : l.expr.Or(r.expr), Type::Boolean, false, nullptr};
+      }
+      if (op == "||") {
+        auto l = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.pos);
+        auto r = CoerceTo(st, BindExpr(st, ast.args[1], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.pos);
+        return {l.expr.Concat(r.expr), Type::Utf8, false, nullptr};
+      }
+      // DATE / TIMESTAMP +/- INTERVAL
+      if ((op == "+" || op == "-") &&
+          (ast.args[0].kind == ExprKind::Interval || ast.args[1].kind == ExprKind::Interval)) {
+        std::chrono::sys_days cdate;
+        if (TryExtractConstDate(ast, cdate)) return {Lit(cdate), Type::Date32, false, nullptr};
+        TimestampValue cts;
+        if (TryExtractConstTimestamp(ast, cts)) {
+          return {LitTimestamp(cts), cts.utc ? Type::TimestampUtc() : Type::TimestampUs(), false, nullptr};
+        }
+        const bool lhs_intv = ast.args[0].kind == ExprKind::Interval;
+        if (lhs_intv && op == "-") Fail(ast.pos, "cannot subtract DATE from INTERVAL");
+        const auto& intv = lhs_intv ? ast.args[0] : ast.args[1];
+        const auto& dt_ast = lhs_intv ? ast.args[1] : ast.args[0];
+        auto dt = BindExpr(st, dt_ast, cols, group_env, windows);
+        int64_t cnt = ParseSqlInt64(intv.extra, intv.pos);
+        if (op == "-") cnt = NegateIntervalCount(cnt, ast.pos);
+        const auto u = detail::FoldAscii(intv.text);
+        if (dt.type.is_date() && (u == "day" || u == "days" || u == "week" || u == "weeks")) {
+          int64_t days = cnt;
+          if (u[0] == 'w' && __builtin_mul_overflow(cnt, int64_t{7}, &days))
+            Fail(ast.pos, "interval arithmetic overflow");
+          return {dt.expr.DateAddDays(Lit(days)), dt.type, false, nullptr};
+        }
+        Fail(ast.pos, "runtime INTERVAL arithmetic only supports DAY/WEEK on DATE columns", ErrorCode::NotImplemented);
+      }
+      // Check folded constant DATE/TIMESTAMP +/- INTERVAL even if nested
+      if (op == "+" || op == "-") {
+        std::chrono::sys_days cdate;
+        if (TryExtractConstDate(ast, cdate)) return {Lit(cdate), Type::Date32, false, nullptr};
+        TimestampValue cts;
+        if (TryExtractConstTimestamp(ast, cts)) {
+          return {LitTimestamp(cts), cts.utc ? Type::TimestampUtc() : Type::TimestampUs(), false, nullptr};
+        }
+      }
+
+      auto l = BindExpr(st, ast.args[0], cols, group_env, windows);
+      auto r = BindExpr(st, ast.args[1], cols, group_env, windows);
+      if (op == "is_distinct_from" || op == "is_not_distinct_from") {
+        auto [lu, ru] = UnifyForCompare(st, std::move(l), std::move(r), ast.pos);
+        return {detail::ExprAccess::IsDistinctFrom(std::move(lu.expr), std::move(ru.expr),
+                                                   op == "is_not_distinct_from"),
+                Type::Boolean, false, nullptr};
+      }
+      // Arithmetic on decimals: avoid pre-widening both to identical scale if multiplication would overflow scale,
+      // and keep exact decimal precision/scale rules from Quixote's Bind().
+      if (op == "+" || op == "-" || op == "*" || op == "/" || op == "%") {
+        if (l.is_untyped_null && r.is_untyped_null) {
+          const Type t = expected_type.value_or(Type::Int64);
+          return {LitNull(t), t, false, nullptr};
+        }
+        if (l.is_untyped_null) l = CoerceTo(st, std::move(l), r.type, ast.pos);
+        if (r.is_untyped_null) r = CoerceTo(st, std::move(r), l.type, ast.pos);
+        if (op == "/" && (l.type != Type::Float32 || r.type != Type::Float32)) {
+          // Quixote Divide returns Float64 (except Float32/Float32 -> Float32), and promotes numeric operands.
+          if (l.type.id() == TypeId::Decimal128 || r.type.id() == TypeId::Decimal128) {
+            // Decimal division returns Float64; convert each side directly rather than
+            // through a common decimal type that may not exist.
+            l = CoerceTo(st, std::move(l), Type::Float64, ast.pos);
+            r = CoerceTo(st, std::move(r), Type::Float64, ast.pos);
+          } else if (l.type != r.type) {
+            auto [lu, ru] = UnifyPair(st, std::move(l), std::move(r), ast.pos);
+            l = std::move(lu);
+            r = std::move(ru);
+          }
+          return {l.expr.Divide(r.expr), Type::Float64, false, nullptr};
+        }
+        // Integer operands of decimal arithmetic become Decimal128(p, 0), so decimal(15,2) * int keeps scale 2.
+        if (op == "+" || op == "-" || op == "*") {
+          if (l.type.id() == TypeId::Decimal128 && r.type.id() != TypeId::Decimal128) {
+            if (auto dt = IntegerAsDecimal(r.type)) r = CoerceTo(st, std::move(r), *dt, ast.pos);
+          } else if (r.type.id() == TypeId::Decimal128 && l.type.id() != TypeId::Decimal128) {
+            if (auto dt = IntegerAsDecimal(l.type)) l = CoerceTo(st, std::move(l), *dt, ast.pos);
+          }
+        }
+        if (l.type.id() == TypeId::Decimal128 && r.type.id() == TypeId::Decimal128 && (op == "+" || op == "-" || op == "*")) {
+          // Let Quixote compute exact decimal arithmetic precision/scale natively!
+          Expr res = (op == "+") ? l.expr.Add(r.expr) : (op == "-") ? l.expr.Subtract(r.expr) : l.expr.Multiply(r.expr);
+          const int scale = (op == "*") ? (l.type.scale() + r.type.scale()) : std::max(l.type.scale(), r.type.scale());
+          if (scale > 38) Fail(ast.pos, "decimal result scale exceeds 38", ErrorCode::NotImplemented);
+          const int prec = (op == "*")
+                               ? (l.type.precision() + r.type.precision() + 1)
+                               : (std::max(l.type.precision() - l.type.scale(), r.type.precision() - r.type.scale()) + scale + 1);
+          return {std::move(res), Type::Decimal128(std::min(38, prec), scale), false, nullptr};
+        }
+        auto [lu, ru] = UnifyPair(st, std::move(l), std::move(r), ast.pos);
+        if (op == "+") {
+          Expr res = lu.expr.Add(ru.expr);
+          Type rt = lu.type;
+          if (rt.id() == TypeId::Decimal128) rt = Type::Decimal128(std::min(38, rt.precision() + 1), rt.scale());
+          return {std::move(res), rt, false, nullptr};
+        }
+        if (op == "-") {
+          Expr res = lu.expr.Subtract(ru.expr);
+          Type rt = lu.type;
+          if (rt.id() == TypeId::Decimal128) rt = Type::Decimal128(std::min(38, rt.precision() + 1), rt.scale());
+          return {std::move(res), rt, false, nullptr};
+        }
+        if (op == "*") {
+          Expr res = lu.expr.Multiply(ru.expr);
+          Type rt = lu.type;
+          if (rt.id() == TypeId::Decimal128) {
+            const int sc = rt.scale() * 2;
+            if (sc > 38) Fail(ast.pos, "decimal result scale exceeds 38", ErrorCode::NotImplemented);
+            rt = Type::Decimal128(std::min(38, rt.precision() * 2 + 1), sc);
+          }
+          return {std::move(res), rt, false, nullptr};
+        }
+        if (op == "/") return {lu.expr.Divide(ru.expr), lu.type == Type::Float32 ? Type::Float32 : Type::Float64, false, nullptr};
+        if (op == "%") return {lu.expr.Modulo(ru.expr), lu.type, false, nullptr};
+      }
+      // Comparisons
+      auto [lu, ru] = UnifyForCompare(st, std::move(l), std::move(r), ast.pos);
+      if (op == "=") return {lu.expr.Equal(ru.expr), Type::Boolean, false, nullptr};
+      if (op == "!=") return {lu.expr.NotEqual(ru.expr), Type::Boolean, false, nullptr};
+      if (op == "<") return {lu.expr.Less(ru.expr), Type::Boolean, false, nullptr};
+      if (op == "<=") return {lu.expr.LessEqual(ru.expr), Type::Boolean, false, nullptr};
+      if (op == ">") return {lu.expr.Greater(ru.expr), Type::Boolean, false, nullptr};
+      if (op == ">=") return {lu.expr.GreaterEqual(ru.expr), Type::Boolean, false, nullptr};
+      Fail(ast.pos, "unsupported binary operator: " + op);
+    }
+
+    case ExprKind::IsNull: {
+      auto v = BindExpr(st, ast.args[0], cols, group_env, windows);
+      if (v.is_untyped_null) v = CoerceTo(st, std::move(v), Type::Int32, ast.pos);
+      return {ast.flag ? v.expr.IsNotNull() : v.expr.IsNull(), Type::Boolean, false, nullptr};
+    }
+
+    case ExprKind::IsBool: {
+      auto v = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Boolean), Type::Boolean, ast.pos);
+      Expr res = ast.flag2 ? Coalesce({v.expr, Lit(false)}) : Coalesce({v.expr.Not(), Lit(false)});
+      if (ast.flag) res = res.Not();
+      return {std::move(res), Type::Boolean, false, nullptr};
+    }
+
+    case ExprKind::Between: {
+      std::array<BoundVal, 3> ops{BindExpr(st, ast.args[0], cols, group_env, windows),
+                                  BindExpr(st, ast.args[1], cols, group_env, windows),
+                                  BindExpr(st, ast.args[2], cols, group_env, windows)};
+      // As in DuckDB, a quoted bound takes the common type of the other typed operands:
+      // 0::DECIMAL(4,0) BETWEEN -1.1 AND '-0.1' reads '-0.1' as DECIMAL(5,1).
+      auto quoted = [](const BoundVal& v) {
+        return v.literal_ast && v.literal_ast->kind == ExprKind::String && v.type.is_text();
+      };
+      std::optional<Type> typed;
+      bool exact = true;  // a common type exists (decimals that need over 38 digits have none)
+      for (const auto& op : ops) {
+        if (op.is_untyped_null || quoted(op)) continue;
+        if (typed && !DecimalCommonFits(*typed, op.type)) exact = false;
+        typed = !typed ? op.type : exact ? CommonSqlType(*typed, op.type, ast.pos) : *typed;
+      }
+      for (auto& op : ops) {
+        if (!typed || !quoted(op)) continue;
+        if (exact) {
+          op = CoerceTo(st, std::move(op), *typed, ast.pos);
+        } else {
+          // No common decimal type: read the literal at its own scale; the kernel then
+          // compares mixed-scale decimals exactly.
+          auto value = LitDecimal(op.literal_ast->text);
+          const Type type = detail::ExprAccess::Get(value).type;
+          op = {std::move(value), type, false, nullptr};
+        }
+      }
+      // Unify the typed operands; untyped NULLs then take their common type.
+      BoundVal* anchor = nullptr;
+      for (auto& op : ops) {
+        if (op.is_untyped_null) continue;
+        if (!anchor) {
+          anchor = &op;
+          continue;
+        }
+        auto [a, b] = UnifyForCompare(st, std::move(*anchor), std::move(op), ast.pos);
+        *anchor = std::move(a);
+        op = std::move(b);
+      }
+      // Decimal operands keep their own scale (the kernel compares them exactly); others
+      // and untyped NULLs take the anchor's type.
+      const Type common = anchor ? anchor->type : Type::Int32;
+      for (auto& op : ops) {
+        if (op.is_untyped_null || op.type.id() != TypeId::Decimal128 || common.id() != TypeId::Decimal128)
+          op = CoerceTo(st, std::move(op), common, ast.pos);
+      }
+      Expr res = detail::ExprAccess::Between(std::move(ops[0].expr), std::move(ops[1].expr), std::move(ops[2].expr),
+                                             ast.flag2);
+      if (ast.flag) res = res.Not();
+      return {std::move(res), Type::Boolean, false, nullptr};
+    }
+
+    case ExprKind::Like: {
+      auto lhs = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.pos);
+      const std::string pat = RequireConstString(ast.args[1], ast.flag2 ? "ILIKE pattern" : "LIKE pattern",
+                                                 ErrorCode::NotImplemented);
+      Expr res = Lit(false);
+      // ILIKE always uses the Unicode case-insensitive regex so folding agrees regardless of
+      // whether ESCAPE is specified or whether the input contains non-ASCII fold targets (e.g. 'K').
+      if (!ast.extra.empty() || ast.flag2) {
+        if (ast.extra.size() > 1) Fail(ast.pos, "ESCAPE must be a single ASCII character");
+        res = lhs.expr.RegexpLike(LikeToRegex(pat, ast.extra.empty() ? '\0' : ast.extra[0], ast.flag2));
+      } else {
+        res = lhs.expr.Like(pat);
+      }
+      if (ast.flag) res = res.Not();
+      return {std::move(res), Type::Boolean, false, nullptr};
+    }
+
+    case ExprKind::InList: {
+      if (ast.args.size() == 1) return {Lit(ast.flag), Type::Boolean, false, nullptr};
+      auto probe = BindExpr(st, ast.args[0], cols, group_env, windows);
+      bool all_null = true;
+      for (size_t i = 1; i < ast.args.size(); ++i) all_null = all_null && ast.args[i].kind == ExprKind::Null;
+      if (all_null) {
+        // Every comparison with a bare NULL is NULL, which also masks probe errors (as = does).
+        return {LitNull(Type::Boolean), Type::Boolean, false, nullptr};
+      }
+      // Do not lock bare NULLs or quoted literals to a quoted string probe's Utf8 before seeing all items.
+      const std::optional<Type> hint =
+          (!probe.is_untyped_null && !IsQuotedStringLiteral(probe)) ? std::optional<Type>(probe.type) : std::nullopt;
+      std::vector<BoundVal> items;
+      items.reserve(ast.args.size() - 1);
+      for (size_t i = 1; i < ast.args.size(); ++i) {
+        items.push_back(BindExpr(st, ast.args[i], cols, group_env, windows, hint));
+      }
+      const std::optional<Type> unified = UnifyComparisonList(st, probe, items, ast.pos);
+      if (!unified) {
+        std::vector<Expr> exprs;
+        exprs.reserve(items.size());
+        for (auto& it : items) exprs.push_back(std::move(it.expr));
+        Expr res = detail::ExprAccess::InExprs(std::move(probe.expr), std::move(exprs));
+        if (ast.flag) res = res.Not();
+        return {std::move(res), Type::Boolean, false, nullptr};
+      }
+      const Type target = *unified;
+
+      // Prefer fast Expr::IsIn when all items are literals of a supported type.
+      bool can_use_isin = IsIsInSupportedType(target);
+      std::vector<InValue> in_vals;
+      if (can_use_isin) {
+        in_vals.reserve(items.size());
+        for (const auto& it : items) {
+          auto iv = TryExprToInValue(it, target);
+          if (!iv) { can_use_isin = false; break; }
+          in_vals.push_back(std::move(*iv));
+        }
+      }
+      Expr res = Lit(false);
+      if (can_use_isin) {
+        res = probe.expr.IsIn(std::move(in_vals));
+      } else {
+        std::vector<Expr> exprs;
+        exprs.reserve(items.size());
+        for (auto& it : items) exprs.push_back(std::move(it.expr));
+        res = detail::ExprAccess::InExprs(std::move(probe.expr), std::move(exprs));
+      }
+      if (ast.flag) res = res.Not();
+      return {std::move(res), Type::Boolean, false, nullptr};
+    }
+
+    case ExprKind::Case: {
+      const bool simple = ast.flag;
+      size_t idx = 0;
+      if (simple) {
+        auto operand = BindExpr(st, ast.args[idx++], cols, group_env, windows);
+        const std::optional<Type> when_hint =
+            (!operand.is_untyped_null && !IsQuotedStringLiteral(operand))
+                ? std::optional<Type>(operand.type) : std::nullopt;
+        std::vector<BoundVal> when_vals, then_vals;
+        std::vector<Position> then_pos;
+        while (idx + 1 < ast.args.size()) {
+          const auto& w_ast = ast.args[idx++];
+          const auto& t_ast = ast.args[idx++];
+          when_vals.push_back(BindExpr(st, w_ast, cols, group_env, windows, when_hint));
+          then_vals.push_back(BindExpr(st, t_ast, cols, group_env, windows, expected_type));
+          then_pos.push_back(t_ast.pos);
+        }
+        auto else_val = BindExpr(st, ast.args.back(), cols, group_env, windows, expected_type);
+        (void)UnifyComparisonList(st, operand, when_vals, ast.pos);
+
+        std::optional<Type> result_type;
+        for (size_t i = 0; i < then_vals.size(); ++i) {
+          if (!then_vals[i].is_untyped_null) {
+            result_type = result_type ? CommonSqlType(*result_type, then_vals[i].type, then_pos[i]) : then_vals[i].type;
+          }
+        }
+        if (!else_val.is_untyped_null) {
+          result_type = result_type ? CommonSqlType(*result_type, else_val.type, ast.args.back().pos) : else_val.type;
+        }
+        const Type target = result_type.value_or(expected_type.value_or(Type::Int32));
+        std::vector<Expr> when_then;
+        when_then.reserve(when_vals.size() * 2);
+        for (size_t i = 0; i < when_vals.size(); ++i) {
+          auto tv = CoerceTo(st, std::move(then_vals[i]), target, then_pos[i]);
+          when_then.push_back(std::move(when_vals[i].expr));
+          when_then.push_back(std::move(tv.expr));
+        }
+        Expr else_expr = CoerceTo(st, std::move(else_val), target, ast.pos).expr;
+        return {detail::ExprAccess::SimpleCase(std::move(operand.expr), std::move(when_then), std::move(else_expr)),
+                target, false, nullptr};
+      }
+
+      struct Arm { Expr cond; BoundVal then_val; Position pos; };
+      std::vector<Arm> arms;
+      while (idx + 1 < ast.args.size()) {
+        const auto& w_ast = ast.args[idx++];
+        const auto& t_ast = ast.args[idx++];
+        auto cv = CoerceTo(st, BindExpr(st, w_ast, cols, group_env, windows, Type::Boolean), Type::Boolean, w_ast.pos);
+        arms.push_back({std::move(cv.expr), BindExpr(st, t_ast, cols, group_env, windows, expected_type), t_ast.pos});
+      }
+      auto else_val = BindExpr(st, ast.args.back(), cols, group_env, windows, expected_type);
+
+      std::optional<Type> result_type;
+      for (const auto& a : arms) {
+        if (!a.then_val.is_untyped_null) {
+          result_type = result_type ? CommonSqlType(*result_type, a.then_val.type, a.pos) : a.then_val.type;
+        }
+      }
+      if (!else_val.is_untyped_null) {
+        result_type = result_type ? CommonSqlType(*result_type, else_val.type, ast.args.back().pos) : else_val.type;
+      }
+      const Type target = result_type.value_or(expected_type.value_or(Type::Int32));
+      Expr cur = CoerceTo(st, std::move(else_val), target, ast.pos).expr;
+      for (size_t i = arms.size(); i > 0; --i) {
+        auto tv = CoerceTo(st, std::move(arms[i - 1].then_val), target, arms[i - 1].pos);
+        cur = IfElse(std::move(arms[i - 1].cond), std::move(tv.expr), std::move(cur));
+      }
+      return {std::move(cur), target, false, nullptr};
+    }
+
+    case ExprKind::Cast: {
+      const Type target = ParseSqlType(ast);
+      auto inner = BindExpr(st, ast.args[0], cols, group_env, windows, target);
+      return CoerceTo(st, std::move(inner), target, ast.pos);
+    }
+
+    case ExprKind::Subscript: {
+      auto container = BindExpr(st, ast.args[0], cols, group_env, windows);
+      if (container.type.is_list()) {
+        const int64_t idx = RequireConstInt(ast.args[1], "list subscript");
+        if (idx == 0) return {LitNull(container.type.value_field().type), container.type.value_field().type, false, nullptr};
+        const int64_t zero_based = idx > 0 ? idx - 1 : idx;
+        return {container.expr.ListElement(zero_based), container.type.value_field().type, false, nullptr};
+      }
+      if (container.type.id() == TypeId::kMap) {
+        const Type kt = container.type.key_field().type;
+        auto key = BindExpr(st, ast.args[1], cols, group_env, windows, kt);
+        if (key.is_untyped_null) {
+          return {container.expr.MapGet(std::nullopt), container.type.item_field().type, false, nullptr};
+        }
+        key = CoerceTo(st, std::move(key), kt, ast.args[1].pos);
+        return {container.expr.MapGet(std::move(key.expr)), container.type.item_field().type, false, nullptr};
+      }
+      Fail(ast.pos, "subscript requires a LIST or MAP expression", ErrorCode::Type);
+    }
+
+    case ExprKind::Call: {
+      const std::string fn = detail::FoldAscii(ast.text);
+      if (ast.window) {
+        if (!windows) Fail(ast.pos, "window function is not allowed in this clause");
+        return BindWindowCall(st, ast, cols, group_env, *windows);
+      }
+      if (IsWindowOnlyName(fn)) Fail(ast.pos, "window function '" + fn + "' requires an OVER clause");
+      if (IsAggregateName(fn)) {
+        if (!group_env || !group_env->active) Fail(ast.pos, "aggregate function '" + fn + "' is not allowed here");
+        return BindAggregateCall(st, ast, cols, *group_env);
+      }
+      if (ast.filter) Fail(ast.pos, "FILTER is only valid on aggregate functions");
+
+      // Conditional & null functions
+      if (fn == "coalesce") {
+        if (ast.args.empty()) Fail(ast.pos, "COALESCE requires at least 1 argument");
+        std::vector<BoundVal> vals;
+        std::optional<Type> unified;
+        for (const auto& a : ast.args) {
+          auto bv = BindExpr(st, a, cols, group_env, windows, unified ? unified : expected_type);
+          if (!bv.is_untyped_null) unified = unified ? CommonSqlType(*unified, bv.type, a.pos) : bv.type;
+          vals.push_back(std::move(bv));
+        }
+        const Type target = unified.value_or(expected_type.value_or(Type::Int32));
+        std::vector<Expr> exprs;
+        exprs.reserve(vals.size());
+        for (auto& bv : vals) exprs.push_back(CoerceTo(st, std::move(bv), target, ast.pos).expr);
+        if (exprs.size() == 1) return {std::move(exprs[0]), target, false, nullptr};
+        return {Coalesce(std::move(exprs)), target, false, nullptr};
+      }
+      if (fn == "nullif") {
+        if (ast.args.size() != 2) Fail(ast.pos, "NULLIF requires 2 arguments");
+        auto a = BindExpr(st, ast.args[0], cols, group_env, windows, expected_type);
+        auto b = BindExpr(st, ast.args[1], cols, group_env, windows, a.is_untyped_null ? expected_type : std::optional<Type>(a.type));
+        auto [au, bu] = UnifyPair(st, std::move(a), std::move(b), ast.pos);
+        return {NullIf(std::move(au.expr), std::move(bu.expr)), au.type, false, nullptr};
+      }
+      if (fn == "if") {
+        if (ast.args.size() != 3) Fail(ast.pos, "IF requires 3 arguments");
+        auto c = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Boolean), Type::Boolean, ast.pos);
+        auto t = BindExpr(st, ast.args[1], cols, group_env, windows, expected_type);
+        auto e = BindExpr(st, ast.args[2], cols, group_env, windows, expected_type);
+        auto [tu, eu] = UnifyPair(st, std::move(t), std::move(e), ast.pos);
+        return {IfElse(std::move(c.expr), std::move(tu.expr), std::move(eu.expr)), tu.type, false, nullptr};
+      }
+
+      // Math functions
+      if (fn == "abs" || fn == "floor" || fn == "ceil" || fn == "ceiling") {
+        if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
+        auto v = BindExpr(st, ast.args[0], cols, group_env, windows, expected_type);
+        if (v.is_untyped_null) v = CoerceTo(st, std::move(v), Type::Float64, ast.pos);
+        if (fn == "abs") return {v.expr.Abs(), v.type, false, nullptr};
+        const Type out_t = (v.type.id() == TypeId::Decimal128) ? Type::Decimal128(v.type.precision(), 0) : v.type;
+        if (fn == "floor") return {v.expr.Floor(), out_t, false, nullptr};
+        return {v.expr.Ceil(), out_t, false, nullptr};
+      }
+      if (fn == "round") {
+        if (ast.args.empty() || ast.args.size() > 2) Fail(ast.pos, "ROUND requires 1 or 2 arguments");
+        auto v = BindExpr(st, ast.args[0], cols, group_env, windows, expected_type);
+        if (v.is_untyped_null) v = CoerceTo(st, std::move(v), Type::Float64, ast.pos);
+        int32_t digits = 0;
+        if (ast.args.size() == 2) {
+          const int64_t d64 = RequireConstInt(ast.args[1], "ROUND digits");
+          if (d64 < std::numeric_limits<int32_t>::min() || d64 > std::numeric_limits<int32_t>::max())
+            Fail(ast.args[1].pos, "ROUND digits out of range");
+          digits = static_cast<int32_t>(d64);
+        }
+        if (v.type.integer_bits()) v = CoerceTo(st, std::move(v), Type::Float64, ast.pos);
+        const Type out_t = (v.type.id() == TypeId::Decimal128)
+                               ? Type::Decimal128(v.type.precision(), std::clamp<int>(digits, 0, v.type.scale()))
+                               : v.type;
+        return {v.expr.Round(digits), out_t, false, nullptr};
+      }
+
+      // Date / time functions
+      if (fn == "year" || fn == "month" || fn == "day" || fn == "hour" || fn == "minute" || fn == "second") {
+        if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
+        const Type def_t = (fn == "hour" || fn == "minute" || fn == "second") ? Type::TimestampUs() : Type::Date32;
+        auto v = BindExpr(st, ast.args[0], cols, group_env, windows, def_t);
+        if (v.is_untyped_null) v = CoerceTo(st, std::move(v), def_t, ast.pos);
+        if (v.literal_ast && v.literal_ast->kind == ExprKind::String) v = CoerceTo(st, std::move(v), def_t, ast.pos);
+        if (fn == "year") return {v.expr.Year(), Type::Int64, false, nullptr};
+        if (fn == "month") return {v.expr.Month(), Type::Int32, false, nullptr};
+        if (fn == "day") return {v.expr.Day(), Type::Int32, false, nullptr};
+        if (fn == "hour") return {v.expr.Hour(), Type::Int32, false, nullptr};
+        if (fn == "minute") return {v.expr.Minute(), Type::Int32, false, nullptr};
+        return {v.expr.Second(), Type::Int32, false, nullptr};
+      }
+      if (fn == "date_part") {
+        if (ast.args.size() != 2) Fail(ast.pos, "DATE_PART requires (unit, expr)");
+        ExprAst synthetic = ast;
+        synthetic.text = detail::FoldAscii(RequireConstString(ast.args[0], "DATE_PART unit"));
+        synthetic.args = {ast.args[1]};
+        return BindExpr(st, synthetic, cols, group_env, windows, expected_type);
+      }
+      if (fn == "date_trunc") {
+        if (ast.args.size() != 2) Fail(ast.pos, "DATE_TRUNC requires (unit, expr)");
+        const std::string unit = detail::FoldAscii(RequireConstString(ast.args[0], "DATE_TRUNC unit"));
+        auto v = BindExpr(st, ast.args[1], cols, group_env, windows, Type::TimestampUs());
+        if (v.is_untyped_null) v = CoerceTo(st, std::move(v), Type::Date32, ast.pos);
+        return {v.expr.DateTrunc(unit), v.type, false, nullptr};
+      }
+      if (fn == "date_add_days") {
+        if (ast.args.size() != 2) Fail(ast.pos, "DATE_ADD_DAYS requires (date, days)");
+        auto d = BindExpr(st, ast.args[0], cols, group_env, windows, Type::Date32);
+        if (d.is_untyped_null) d = CoerceTo(st, std::move(d), Type::Date32, ast.pos);
+        auto n = CoerceTo(st, BindExpr(st, ast.args[1], cols, group_env, windows, Type::Int64), Type::Int64, ast.pos);
+        return {d.expr.DateAddDays(n.expr), d.type, false, nullptr};
+      }
+      if (fn == "date_diff_days") {
+        if (ast.args.size() != 2) Fail(ast.pos, "DATE_DIFF_DAYS requires (end_date, start_date)");
+        auto a = BindExpr(st, ast.args[0], cols, group_env, windows, Type::Date32);
+        auto b = BindExpr(st, ast.args[1], cols, group_env, windows, Type::Date32);
+        auto [au, bu] = UnifyPair(st, std::move(a), std::move(b), ast.pos);
+        return {au.expr.DateDiffDays(bu.expr), Type::Int64, false, nullptr};
+      }
+      if (fn == "datediff" || fn == "date_diff") {
+        if (ast.args.size() != 3) Fail(ast.pos, "DATEDIFF requires (unit, start, end)");
+        const auto unit = detail::FoldAscii(RequireConstString(ast.args[0], "DATEDIFF unit"));
+        if (unit != "day" && unit != "days") Fail(ast.pos, "DATEDIFF only supports 'day'", ErrorCode::NotImplemented);
+        auto start = BindExpr(st, ast.args[1], cols, group_env, windows, Type::Date32);
+        auto end = BindExpr(st, ast.args[2], cols, group_env, windows, Type::Date32);
+        auto [eu, su] = UnifyPair(st, std::move(end), std::move(start), ast.pos);
+        return {eu.expr.DateDiffDays(su.expr), Type::Int64, false, nullptr};
+      }
+
+      // String functions
+      if (fn == "length" || fn == "char_length" || fn == "character_length") {
+        if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
+        auto v = BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8);
+        if (v.is_untyped_null) v = CoerceTo(st, std::move(v), Type::Utf8, ast.pos);
+        if (v.type.is_list()) return {v.expr.ListLength(), Type::Int64, false, nullptr};
+        return {v.expr.Length(), Type::Int64, false, nullptr};
+      }
+      if (fn == "octet_length" || fn == "byte_length") {
+        if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
+        auto v = BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8);
+        if (v.is_untyped_null) v = CoerceTo(st, std::move(v), Type::Utf8, ast.pos);
+        return {v.expr.ByteLength(), Type::Int64, false, nullptr};
+      }
+      if (fn == "lower" || fn == "lcase" || fn == "upper" || fn == "ucase" ||
+          fn == "trim" || fn == "btrim" || fn == "ltrim" || fn == "rtrim") {
+        if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
+        auto v = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.pos);
+        if (fn == "lower" || fn == "lcase") return {v.expr.Lower(), v.type, false, nullptr};
+        if (fn == "upper" || fn == "ucase") return {v.expr.Upper(), v.type, false, nullptr};
+        if (fn == "ltrim") return {v.expr.LTrim(), v.type, false, nullptr};
+        if (fn == "rtrim") return {v.expr.RTrim(), v.type, false, nullptr};
+        return {v.expr.Trim(), v.type, false, nullptr};
+      }
+      if (fn == "concat") {
+        // SQL CONCAT ignores NULL arguments (unlike || which propagates NULL).
+        if (ast.args.empty()) return {LitUtf8(""), Type::Utf8, false, nullptr};
+        Expr acc = LitUtf8("");
+        bool first = true;
+        for (const auto& a : ast.args) {
+          auto v = CoerceTo(st, BindExpr(st, a, cols, group_env, windows, Type::Utf8), Type::Utf8, a.pos);
+          Expr non_null = Coalesce({std::move(v.expr), LitUtf8("")});
+          acc = first ? std::move(non_null) : acc.Concat(std::move(non_null));
+          first = false;
+        }
+        return {std::move(acc), Type::Utf8, false, nullptr};
+      }
+      if (fn == "concat_ws") {
+        if (ast.args.size() < 2) Fail(ast.pos, "CONCAT_WS requires separator and at least 1 value");
+        auto sep = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.args[0].pos);
+        std::vector<Expr> parts;
+        parts.reserve(ast.args.size() - 1);
+        for (size_t i = 1; i < ast.args.size(); ++i) {
+          auto v = CoerceTo(st, BindExpr(st, ast.args[i], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.args[i].pos);
+          parts.push_back(std::move(v.expr));
+        }
+        return {detail::ExprAccess::ConcatWs(std::move(sep.expr), std::move(parts)), Type::Utf8, false, nullptr};
+      }
+      if (fn == "substring" || fn == "substr") {
+        if (ast.args.size() != 2 && ast.args.size() != 3) Fail(ast.pos, fn + " requires 2 or 3 arguments");
+        auto s = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.args[0].pos);
+        const int64_t start = RequireConstInt(ast.args[1], "SUBSTRING start");
+        const int64_t len = ast.args.size() == 3 ? RequireConstInt(ast.args[2], "SUBSTRING length")
+                                                 : std::numeric_limits<int64_t>::max();
+        return {s.expr.Substr(start, len), s.type, false, nullptr};
+      }
+      if (fn == "replace") {
+        if (ast.args.size() != 3) Fail(ast.pos, "REPLACE requires 3 arguments");
+        auto s = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.args[0].pos);
+        return {s.expr.Replace(RequireConstString(ast.args[1], "REPLACE from"),
+                               RequireConstString(ast.args[2], "REPLACE to")),
+                s.type, false, nullptr};
+      }
+      if (fn == "starts_with" || fn == "prefix") {
+        if (ast.args.size() != 2) Fail(ast.pos, fn + " requires 2 arguments");
+        auto s = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.args[0].pos);
+        return {s.expr.StartsWith(RequireConstString(ast.args[1], fn + " prefix")), Type::Boolean, false, nullptr};
+      }
+      if (fn == "ends_with" || fn == "suffix") {
+        if (ast.args.size() != 2) Fail(ast.pos, fn + " requires 2 arguments");
+        auto s = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.args[0].pos);
+        return {s.expr.EndsWith(RequireConstString(ast.args[1], fn + " suffix")), Type::Boolean, false, nullptr};
+      }
+      if (fn == "contains") {
+        if (ast.args.size() != 2) Fail(ast.pos, "CONTAINS requires 2 arguments");
+        auto s = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.args[0].pos);
+        return {s.expr.Contains(RequireConstString(ast.args[1], "CONTAINS needle")), Type::Boolean, false, nullptr};
+      }
+      if (fn == "split_part") {
+        if (ast.args.size() != 3) Fail(ast.pos, "SPLIT_PART requires 3 arguments");
+        auto s = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.args[0].pos);
+        return {s.expr.SplitPart(RequireConstString(ast.args[1], "SPLIT_PART delimiter"),
+                                 RequireConstInt(ast.args[2], "SPLIT_PART index")),
+                s.type, false, nullptr};
+      }
+      if (fn == "regexp_matches" || fn == "regexp_like") {
+        if (ast.args.size() != 2) Fail(ast.pos, fn + " requires 2 arguments");
+        auto s = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.args[0].pos);
+        return {s.expr.RegexpLike(RequireConstString(ast.args[1], fn + " pattern")), Type::Boolean, false, nullptr};
+      }
+      if (fn == "regexp_extract") {
+        if (ast.args.size() != 2 && ast.args.size() != 3) Fail(ast.pos, "REGEXP_EXTRACT requires 2 or 3 arguments");
+        auto s = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.args[0].pos);
+        const int64_t grp = ast.args.size() == 3 ? RequireConstInt(ast.args[2], "REGEXP_EXTRACT group") : 0;
+        return {s.expr.RegexpExtract(RequireConstString(ast.args[1], "REGEXP_EXTRACT pattern"), grp), s.type, false, nullptr};
+      }
+      if (fn == "regexp_replace") {
+        if (ast.args.size() != 3 && ast.args.size() != 4) Fail(ast.pos, "REGEXP_REPLACE requires 3 or 4 arguments");
+        auto s = CoerceTo(st, BindExpr(st, ast.args[0], cols, group_env, windows, Type::Utf8), Type::Utf8, ast.args[0].pos);
+        bool all = false;
+        if (ast.args.size() == 4) {
+          if (ast.args[3].kind == ExprKind::Boolean) all = ast.args[3].flag;
+          else if (ast.args[3].kind == ExprKind::String) all = ast.args[3].text.find('g') != std::string::npos;
+          else Fail(ast.args[3].pos, "REGEXP_REPLACE 4th argument must be boolean or flags string");
+        }
+        return {s.expr.RegexpReplace(RequireConstString(ast.args[1], "REGEXP_REPLACE pattern"),
+                                     RequireConstString(ast.args[2], "REGEXP_REPLACE replacement"), all),
+                s.type, false, nullptr};
+      }
+
+      // Nested functions
+      if (fn == "struct_pack") {
+        if (ast.args.empty()) Fail(ast.pos, "STRUCT_PACK requires at least 1 field");
+        std::vector<std::pair<std::string, Expr>> fields;
+        std::vector<Field> type_fields;
+        for (size_t i = 0; i < ast.args.size(); ++i) {
+          std::string fname = !ast.args[i].extra.empty() ? ast.args[i].extra : ("f" + std::to_string(i));
+          auto v = BindExpr(st, ast.args[i], cols, group_env, windows);
+          if (v.is_untyped_null) v = CoerceTo(st, std::move(v), Type::Int32, ast.args[i].pos);
+          type_fields.push_back({fname, v.type, true, {}});
+          fields.emplace_back(std::move(fname), std::move(v.expr));
+        }
+        return {StructPack(std::move(fields)), Type::Struct(std::move(type_fields)), false, nullptr};
+      }
+      if (fn == "struct_field" || fn == "struct_extract") {
+        if (ast.args.size() != 2) Fail(ast.pos, fn + " requires (struct, field_name)");
+        auto s = BindExpr(st, ast.args[0], cols, group_env, windows);
+        if (s.type.id() != TypeId::kStruct) Fail(ast.args[0].pos, fn + " requires a struct");
+        const std::string fname = RequireConstString(ast.args[1], fn + " field name");
+        const auto folded = detail::FoldAscii(fname);
+        for (const auto& f : s.type.fields()) {
+          if (detail::FoldAscii(f.name) == folded) {
+            return {s.expr.StructField(f.name), f.type, false, nullptr};
+          }
+        }
+        Fail(ast.args[1].pos, "struct has no field '" + fname + "'");
+      }
+      if (fn == "list_length" || fn == "array_length" || fn == "len") {
+        if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
+        auto v = BindExpr(st, ast.args[0], cols, group_env, windows);
+        if (v.type.is_list()) return {v.expr.ListLength(), Type::Int64, false, nullptr};
+        if (v.type.is_text()) return {v.expr.Length(), Type::Int64, false, nullptr};
+        Fail(ast.pos, fn + " requires a list or string", ErrorCode::Type);
+      }
+      if (fn == "list_element" || fn == "array_extract") {
+        if (ast.args.size() != 2) Fail(ast.pos, fn + " requires 2 arguments");
+        auto l = BindExpr(st, ast.args[0], cols, group_env, windows);
+        if (!l.type.is_list()) Fail(ast.args[0].pos, fn + " requires a list", ErrorCode::Type);
+        const int64_t idx = RequireConstInt(ast.args[1], fn + " index");
+        if (idx == 0) return {LitNull(l.type.value_field().type), l.type.value_field().type, false, nullptr};
+        return {l.expr.ListElement(idx > 0 ? idx - 1 : idx), l.type.value_field().type, false, nullptr};
+      }
+      if (fn == "list_contains" || fn == "array_contains") {
+        if (ast.args.size() != 2) Fail(ast.pos, fn + " requires 2 arguments");
+        auto l = BindExpr(st, ast.args[0], cols, group_env, windows);
+        if (!l.type.is_list()) Fail(ast.args[0].pos, fn + " requires a list", ErrorCode::Type);
+        const Type et = l.type.value_field().type;
+        auto needle = BindExpr(st, ast.args[1], cols, group_env, windows, et);
+        if (needle.is_untyped_null) return {l.expr.ListContains(std::nullopt), Type::Boolean, false, nullptr};
+        needle = CoerceTo(st, std::move(needle), et, ast.args[1].pos);
+        return {l.expr.ListContains(std::move(needle.expr)), Type::Boolean, false, nullptr};
+      }
+      if (fn == "map_keys") {
+        if (ast.args.size() != 1) Fail(ast.pos, "MAP_KEYS requires 1 argument");
+        auto m = BindExpr(st, ast.args[0], cols, group_env, windows);
+        if (m.type.id() != TypeId::kMap) Fail(ast.args[0].pos, "MAP_KEYS requires a map", ErrorCode::Type);
+        return {m.expr.MapKeys(), Type::List(m.type.key_field()), false, nullptr};
+      }
+      if (fn == "map_values") {
+        if (ast.args.size() != 1) Fail(ast.pos, "MAP_VALUES requires 1 argument");
+        auto m = BindExpr(st, ast.args[0], cols, group_env, windows);
+        if (m.type.id() != TypeId::kMap) Fail(ast.args[0].pos, "MAP_VALUES requires a map", ErrorCode::Type);
+        return {m.expr.MapValues(), Type::List(m.type.item_field()), false, nullptr};
+      }
+      if (fn == "map_extract" || fn == "element_at") {
+        if (ast.args.size() != 2) Fail(ast.pos, fn + " requires 2 arguments");
+        auto m = BindExpr(st, ast.args[0], cols, group_env, windows);
+        if (m.type.id() != TypeId::kMap) Fail(ast.args[0].pos, fn + " requires a map", ErrorCode::Type);
+        const Type kt = m.type.key_field().type;
+        auto k = BindExpr(st, ast.args[1], cols, group_env, windows, kt);
+        if (k.is_untyped_null) return {m.expr.MapGet(std::nullopt), m.type.item_field().type, false, nullptr};
+        k = CoerceTo(st, std::move(k), kt, ast.args[1].pos);
+        return {m.expr.MapGet(std::move(k.expr)), m.type.item_field().type, false, nullptr};
+      }
+
+      Fail(ast.pos, "unknown SQL function: " + ast.text, ErrorCode::NotImplemented);
+    }
+
+    case ExprKind::Exists:
+    case ExprKind::InSubquery:
+    case ExprKind::ScalarSubquery:
+      Fail(ast.pos, "subquery in this expression context is not supported", ErrorCode::NotImplemented);
+  }
+  Fail(ast.pos, "unsupported expression");
+}
+
+// ============================================================================
+// Subquery Decorrelation
+// ============================================================================
+
+namespace {
+
+// Helper to project additional expressions onto a Relation's Query, preserving all existing columns.
+std::vector<std::string> AppendProjectedCols(PlannerState& st, Relation& rel,
+                                             std::vector<std::pair<Expr, Type>> extra) {
+  std::vector<Expr> proj;
+  proj.reserve(rel.columns.size() + extra.size());
+  for (const auto& c : rel.columns) proj.push_back(Col(c.physical));
+  std::vector<std::string> names;
+  names.reserve(extra.size());
+  for (auto& [e, t] : extra) {
+    (void)t;
+    std::string p = st.FreshCol("__k");
+    proj.push_back(std::move(e).Alias(p));
+    names.push_back(std::move(p));
+  }
+  rel.query = rel.query.Select(std::move(proj));
+  return names;
+}
+
+void RestoreRelationCols(Relation& rel) {
+  std::vector<Expr> proj;
+  proj.reserve(rel.columns.size());
+  for (const auto& c : rel.columns) proj.push_back(Col(c.physical));
+  rel.query = rel.query.Select(std::move(proj));
+}
+
+struct CorrSplit {
+  std::vector<ExprAst> inner_only;
+  std::vector<std::pair<ExprAst, ExprAst>> corr_eqs;  // (outer_expr, inner_expr)
+  std::vector<ExprAst> corr_other;
+};
+
+CorrSplit SplitCorrelatedWhere(const ExprAst& where_ast, const std::vector<ColumnRef>& inner_cols,
+                               const std::vector<ColumnRef>& outer_cols) {
+  CorrSplit split;
+  std::vector<const ExprAst*> conjuncts;
+  SplitConjuncts(where_ast, conjuncts);
+  for (const ExprAst* c : conjuncts) {
+    const bool has_outer = ReferencesOuter(*c, inner_cols, outer_cols);
+    if (!has_outer) {
+      split.inner_only.push_back(*c);
+      continue;
+    }
+    if (c->kind == ExprKind::Binary && c->text == "=" && c->args.size() == 2) {
+      const bool l_out = ReferencesOuter(c->args[0], inner_cols, outer_cols);
+      const bool l_in = ReferencesInner(c->args[0], inner_cols);
+      const bool r_out = ReferencesOuter(c->args[1], inner_cols, outer_cols);
+      const bool r_in = ReferencesInner(c->args[1], inner_cols);
+      if (l_out && !l_in && r_in && !r_out) {
+        split.corr_eqs.emplace_back(c->args[0], c->args[1]);
+        continue;
+      }
+      if (r_out && !r_in && l_in && !l_out) {
+        split.corr_eqs.emplace_back(c->args[1], c->args[0]);
+        continue;
+      }
+    }
+    split.corr_other.push_back(*c);
+  }
+  return split;
+}
+
+// Check if a QueryAst references any column of `outer_cols` (quick syntactic check after binding inner FROM).
+bool QueryReferencesOuter(const QueryAst& q, const std::vector<ColumnRef>& outer_cols);
+
+bool SelectReferencesOuter(const SelectAst& s, const std::vector<ColumnRef>& outer_cols,
+                           const std::vector<ColumnRef>& inner_cols) {
+  if (s.where && ReferencesOuter(*s.where, inner_cols, outer_cols)) return true;
+  for (const auto& it : s.items) {
+    if (ReferencesOuter(it.expr, inner_cols, outer_cols)) return true;
+  }
+  for (const auto& g : s.group_by) {
+    if (ReferencesOuter(g, inner_cols, outer_cols)) return true;
+  }
+  if (s.having && ReferencesOuter(*s.having, inner_cols, outer_cols)) return true;
+  return false;
+}
+
+// Build inner FROM relation for a correlated SelectAst (helper declared in planner.cc via PlanFrom).
+// We expose a small internal helper for FROM planning from planner.cc.
+}  // namespace
+
+// Forward declarations implemented in planner.cc:
+Relation PlanFromClause(PlannerState& st, const TableRefAst* from);
+Relation PlanFromWithPredicates(PlannerState& st, const TableRefAst& from, std::vector<ExprAst> preds);
+
+namespace {
+
+bool IsInnerCorrelated(PlannerState& st, const QueryAst& sub, const std::vector<ColumnRef>& outer_cols,
+                       std::optional<Relation>& cached_from) {
+  if (!std::holds_alternative<SelectAst>(sub.body)) return false;
+  if (!sub.ctes.empty()) return false;
+  const auto& sel = std::get<SelectAst>(sub.body);
+  cached_from = PlanFromClause(st, sel.from.get());
+  return SelectReferencesOuter(sel, outer_cols, cached_from->columns);
+}
+
+// Build an AND expression from a list of ASTs.
+std::optional<ExprAst> CombineConjuncts(const std::vector<ExprAst>& list) {
+  if (list.empty()) return std::nullopt;
+  ExprAst cur = list[0];
+  for (size_t i = 1; i < list.size(); ++i) {
+    ExprAst next;
+    next.kind = ExprKind::Binary;
+    next.pos = list[i].pos;
+    next.text = "and";
+    next.args = {std::move(cur), list[i]};
+    cur = std::move(next);
+  }
+  return cur;
+}
+
+// Decorrelate a single ScalarSubquery node, adding its result column to `rel`, and return replacement Column AST.
+ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_ast,
+                             bool strict_null_rejecting_parent) {
+  const auto& sub = *sq_ast.subquery;
+  std::optional<Relation> inner_from;
+  const bool correlated = IsInnerCorrelated(st, sub, rel.columns, inner_from);
+
+  if (!correlated) {
+    Relation inner = PlanQuery(st, sub);
+    if (inner.columns.size() != 1) {
+      Fail(sq_ast.pos, "scalar subquery must return exactly 1 column, got " + std::to_string(inner.columns.size()));
+    }
+    bool pure_ungrouped_agg = false;
+    if (std::holds_alternative<SelectAst>(sub.body) && !sub.limit && sub.offset == 0) {
+      const auto& sel = std::get<SelectAst>(sub.body);
+      if (sel.group_by.empty() && !sel.having && sel.items.size() == 1 && ContainsAggregate(sel.items[0].expr)) {
+        pure_ungrouped_agg = true;
+      }
+    }
+    Query sq_q = pure_ungrouped_agg ? inner.query : detail::QueryAccess::SingleRow(inner.query);
+    const std::string phys = st.FreshCol("__sq");
+    sq_q = sq_q.Select({Col(inner.columns[0].physical).Alias(phys)});
+    rel.query = rel.query.Join(sq_q, {}, {}, JoinType::Cross);
+    rel.columns.push_back({"", "", phys, detail::FoldAscii(phys), phys, inner.columns[0].type, true, true});
+    ExprAst col_ast;
+    col_ast.kind = ExprKind::Column;
+    col_ast.pos = sq_ast.pos;
+    col_ast.text = phys;
+    col_ast.physical = phys;
+    return col_ast;
+  }
+
+  // Correlated scalar subquery
+  if (sub.limit || sub.offset > 0) {
+    Fail(sq_ast.pos, "correlated scalar subquery with LIMIT/OFFSET is not supported", ErrorCode::NotImplemented);
+  }
+  // Outer references are bound once, here; every later step binds them by physical name.
+  const SelectAst sel = AnnotateSelect(std::get<SelectAst>(sub.body), inner_from->columns, rel.columns);
+  if (sel.items.size() != 1 || sel.items[0].expr.kind == ExprKind::Star) {
+    Fail(sq_ast.pos, "scalar subquery must return exactly 1 column");
+  }
+  Relation inner = std::move(*inner_from);
+
+  CorrSplit split;
+  if (sel.where) split = SplitCorrelatedWhere(*sel.where, inner.columns, rel.columns);
+  if (split.corr_eqs.empty() || !split.corr_other.empty()) {
+    Fail(sq_ast.pos, "correlated scalar subquery requires equi-join correlation predicates", ErrorCode::NotImplemented);
+  }
+
+  // Apply inner-only WHERE predicates (including nested uncorrelated subqueries inside inner!).
+  // Replan the inner FROM with its inner-only predicates so they become join keys
+  // and scan filters instead of a filter over a cross product (TPC-H Q02).
+  if (!split.inner_only.empty() && sel.from) {
+    inner = PlanFromWithPredicates(st, *sel.from, split.inner_only);
+  } else if (auto inner_where = CombineConjuncts(split.inner_only)) {
+    ExprAst rewritten = DecorrelatePredicate(st, inner, *inner_where, true);
+    auto pred = CoerceTo(st, BindExpr(st, rewritten, inner.columns, nullptr, nullptr, Type::Boolean),
+                         Type::Boolean, rewritten.pos);
+    inner.query = inner.query.Filter(std::move(pred.expr));
+  }
+
+  // Bind and coerce correlation key pairs.
+  std::vector<std::pair<Expr, Type>> outer_key_exprs, inner_key_exprs;
+  outer_key_exprs.reserve(split.corr_eqs.size());
+  inner_key_exprs.reserve(split.corr_eqs.size());
+  for (const auto& [o_ast, i_ast] : split.corr_eqs) {
+    auto ob = BindExpr(st, o_ast, rel.columns);
+    auto ib = BindExpr(st, i_ast, inner.columns);
+    auto [ou, iu] = UnifyPair(st, std::move(ob), std::move(ib), o_ast.pos);
+    outer_key_exprs.emplace_back(std::move(ou.expr), ou.type);
+    inner_key_exprs.emplace_back(std::move(iu.expr), iu.type);
+  }
+
+  // HAVING without GROUP BY, or an aggregate anywhere in the select item or ORDER BY,
+  // forms one global group: an outer row with no match still gets one row.
+  bool order_aggregate = false;
+  for (const auto& o : sub.order_by) order_aggregate = order_aggregate || ContainsAggregate(o.expr);
+  const bool is_ungrouped_agg =
+      sel.group_by.empty() && (ContainsAggregate(sel.items[0].expr) || sel.having || order_aggregate);
+  // ORDER BY does not change a scalar subquery's single value, but it must be valid.
+  ValidateUnevaluatedClauses(st, sub, sel, inner.columns, rel.columns, is_ungrouped_agg, false);
+
+  if (is_ungrouped_agg) {
+    // 1. Project correlation keys on inner & outer.
+    auto outer_key_names = AppendProjectedCols(st, rel, outer_key_exprs);
+    auto inner_key_names = AppendProjectedCols(st, inner, inner_key_exprs);
+
+    // 2. Collect raw aggregates from sel.items[0].expr and optional HAVING.
+    GroupEnv genv;
+    genv.active = true;
+    genv.collect_aggs = true;
+    // Allow references to outer columns inside post-agg expression by substituting them after join!
+    ExprAst post_expr_ast = sel.items[0].expr;
+    BindOuterRefsToPhysical(post_expr_ast, inner.columns, rel.columns);
+    std::optional<ExprAst> post_having_ast;
+    if (sel.having) {
+      post_having_ast = *sel.having;
+      BindOuterRefsToPhysical(*post_having_ast, inner.columns, rel.columns);
+    }
+
+    // Combined scope for collecting aggregates (inner + outer physicals so outer refs bind cleanly).
+    // Outer references are already bound to physical names above; hide the outer copies
+    // so unqualified inner names shadow same-named outer columns (TPC-H Q02).
+    std::vector<ColumnRef> combined_collect = CombinedScope(inner.columns, rel.columns);
+    // Also mark outer columns as group keys so post-agg expressions referencing outer cols are accepted.
+    for (const auto& oc : rel.columns) {
+      genv.keys.push_back({nullptr, oc.physical, oc.type});
+    }
+    genv.allow_bare_cols = true;
+    (void)BindExpr(st, post_expr_ast, combined_collect, &genv);
+    if (post_having_ast) (void)BindExpr(st, *post_having_ast, combined_collect, &genv, nullptr, Type::Boolean);
+
+    // 3. Group inner by correlation keys, computing raw aggregates.
+    std::vector<Expr> gb_keys;
+    for (const auto& ik : inner_key_names) gb_keys.push_back(Col(ik));
+    std::vector<Expr> gb_aggs;
+    for (const auto& a : genv.aggs) gb_aggs.push_back(a.agg_expr);
+    if (gb_aggs.empty()) gb_aggs.push_back(CountRows().Alias(st.FreshCol("__cnt")));
+    Query grouped_inner = inner.query.GroupBy(std::move(gb_keys), std::move(gb_aggs));
+
+    // 4. Decide Left vs Inner join optimization (only when mathematically identical).
+    const bool use_inner = strict_null_rejecting_parent && !sel.having &&
+                           IsAbsentGroupGuaranteedNull(sel.items[0].expr);
+    rel.query = rel.query.Join(grouped_inner, outer_key_names, inner_key_names,
+                               use_inner ? JoinType::Inner : JoinType::Left);
+
+    // 5. Restore COUNT/COUNT(*) NULL -> 0 for absent groups, then apply HAVING & post-agg expression!
+    // Outer references were bound to physical names before grouping. Make the outer
+    // columns unreachable by name here, so an ungrouped inner column cannot silently
+    // bind to a same-named outer column.
+    std::vector<ColumnRef> post_cols = rel.columns;
+    for (auto& c : post_cols) {
+      c.folded_name.clear();
+      c.folded_qualifier.clear();
+    }
+    std::vector<Expr> count_fixups;
+    count_fixups.reserve(rel.columns.size() + genv.aggs.size());
+    for (const auto& c : rel.columns) count_fixups.push_back(Col(c.physical));
+    for (const auto& a : genv.aggs) {
+      if (a.is_count) {
+        count_fixups.push_back(Coalesce({Col(a.physical), Lit(int64_t{0})}).Alias(a.physical));
+      } else {
+        count_fixups.push_back(Col(a.physical));
+      }
+      post_cols.push_back({"", "", a.physical, detail::FoldAscii(a.physical), a.physical, a.result_type, !a.is_count, true});
+    }
+    rel.query = rel.query.Select(std::move(count_fixups));
+
+    // Bind post-agg expression where each aggregate resolves to its physical column in post_cols!
+    // Reuse genv (its aggs vector already has matching key_sig -> physical!).
+    auto val_bv = BindExpr(st, post_expr_ast, post_cols, &genv);
+    if (val_bv.is_untyped_null) val_bv = CoerceTo(st, std::move(val_bv), Type::Int32, post_expr_ast.pos);
+    Expr final_expr = std::move(val_bv.expr);
+    if (post_having_ast) {
+      auto hb = CoerceTo(st, BindExpr(st, *post_having_ast, post_cols, &genv, nullptr, Type::Boolean),
+                         Type::Boolean, post_having_ast->pos);
+      final_expr = IfElse(Coalesce({std::move(hb.expr), Lit(false)}), std::move(final_expr), LitNull(val_bv.type));
+    }
+
+    const std::string phys = st.FreshCol("__sq");
+    std::vector<Expr> out_proj;
+    out_proj.reserve(rel.columns.size() + 1);
+    for (const auto& c : rel.columns) out_proj.push_back(Col(c.physical));
+    out_proj.push_back(std::move(final_expr).Alias(phys));
+    rel.query = rel.query.Select(std::move(out_proj));
+    rel.columns.push_back({"", "", phys, detail::FoldAscii(phys), phys, val_bv.type, true, true});
+
+    ExprAst col_ast;
+    col_ast.kind = ExprKind::Column;
+    col_ast.pos = sq_ast.pos;
+    col_ast.text = phys;
+    col_ast.physical = phys;
+    return col_ast;
+  }
+
+  // Correlated non-aggregate (or grouped) scalar subquery:
+  // Restrict inner to demanded outer keys via LeftSemi BEFORE grouping & asserting count <= 1!
+  auto outer_key_names = AppendProjectedCols(st, rel, outer_key_exprs);
+  auto inner_key_names = AppendProjectedCols(st, inner, inner_key_exprs);
+
+  // Build demanded distinct outer keys.
+  std::vector<Expr> demand_proj;
+  std::vector<std::string> demand_names;
+  for (size_t i = 0; i < outer_key_names.size(); ++i) {
+    std::string dn = st.FreshCol("__dk");
+    demand_proj.push_back(Col(outer_key_names[i]).Alias(dn));
+    demand_names.push_back(std::move(dn));
+  }
+  Query demanded = rel.query.Select(std::move(demand_proj)).Distinct();
+
+  // Filter inner to demanded keys only.
+  inner.query = inner.query.Join(demanded, inner_key_names, demand_names, JoinType::LeftSemi);
+
+  // Evaluate inner scalar expression (if inner has GROUP BY, fail for now or handle simple grouped scalar).
+  if (!sel.group_by.empty()) {
+    Fail(sq_ast.pos, "correlated scalar subquery with GROUP BY is not supported", ErrorCode::NotImplemented);
+  }
+  if (ReferencesOuter(sel.items[0].expr, inner.columns, rel.columns)) {
+    Fail(sq_ast.pos, "a correlated scalar subquery without aggregates cannot use outer columns in its select list",
+         ErrorCode::NotImplemented);
+  }
+  auto val_bv = BindExpr(st, sel.items[0].expr, inner.columns);
+  if (val_bv.is_untyped_null) val_bv = CoerceTo(st, std::move(val_bv), Type::Int32, sel.items[0].expr.pos);
+  const std::string val_phys = st.FreshCol("__sv");
+  {
+    std::vector<Expr> iproj;
+    for (const auto& ik : inner_key_names) iproj.push_back(Col(ik));
+    iproj.push_back(std::move(val_bv.expr).Alias(val_phys));
+    inner.query = inner.query.Select(std::move(iproj));
+    // SELECT DISTINCT counts distinct values per key, so duplicates of one value pass.
+    if (sel.distinct) inner.query = inner.query.Distinct();
+  }
+
+  // Group by inner correlation keys and assert count(*) <= 1 on demanded keys.
+  const std::string cnt_phys = st.FreshCol("__scnt");
+  const std::string any_phys = st.FreshCol("__sany");
+  std::vector<Expr> gb_keys;
+  for (const auto& ik : inner_key_names) gb_keys.push_back(Col(ik));
+  Query checked = inner.query.GroupBy(std::move(gb_keys),
+                                      {CountRows().Alias(cnt_phys), Col(val_phys).AnyValue().Alias(any_phys)});
+  const std::string sq_phys = st.FreshCol("__sq");
+  {
+    std::vector<Expr> cproj;
+    for (const auto& ik : inner_key_names) cproj.push_back(Col(ik));
+    Expr guard = detail::ExprAccess::Assert(Col(cnt_phys).LessEqual(Lit(int64_t{1})),
+                                            "scalar subquery returned more than one row");
+    cproj.push_back(IfElse(std::move(guard), Col(any_phys), LitNull(val_bv.type)).Alias(sq_phys));
+    checked = checked.Select(std::move(cproj));
+  }
+
+  rel.query = rel.query.Join(checked, outer_key_names, inner_key_names, JoinType::Left);
+  rel.columns.push_back({"", "", sq_phys, detail::FoldAscii(sq_phys), sq_phys, val_bv.type, true, true});
+  RestoreRelationCols(rel);
+
+  ExprAst col_ast;
+  col_ast.kind = ExprKind::Column;
+  col_ast.pos = sq_ast.pos;
+  col_ast.text = sq_phys;
+  col_ast.physical = sq_phys;
+  return col_ast;
+}
+
+// Decorrelate top-level EXISTS / NOT EXISTS conjunct, mutating `rel`.
+// Returns optional residual ExprAst (e.g., for uncorrelated EXISTS) or std::nullopt if fully absorbed into `rel`.
+std::optional<ExprAst> DecorrelateExists(PlannerState& st, Relation& rel, const ExprAst& ex_ast) {
+  const bool negated = ex_ast.flag;
+  const auto& sub = *ex_ast.subquery;
+  std::optional<Relation> inner_from;
+  const bool correlated = IsInnerCorrelated(st, sub, rel.columns, inner_from);
+
+  if (!correlated) {
+    Relation inner = PlanQuery(st, sub);
+    const std::string cnt_phys = st.FreshCol("__ex");
+    Query exists_q = inner.query.Limit(1).Select({CountRows().Alias(cnt_phys)});
+    rel.query = rel.query.Join(exists_q, {}, {}, JoinType::Cross);
+    rel.query = rel.query.Filter(negated ? Col(cnt_phys).Equal(Lit(int64_t{0}))
+                                         : Col(cnt_phys).Greater(Lit(int64_t{0})));
+    RestoreRelationCols(rel);
+    return std::nullopt;
+  }
+
+  // Correlated EXISTS / NOT EXISTS
+  if (sub.limit || sub.offset > 0) {
+    Fail(ex_ast.pos, "correlated EXISTS with LIMIT/OFFSET is not supported", ErrorCode::NotImplemented);
+  }
+  // Outer references are bound once, here; every later step binds them by physical name.
+  const SelectAst sel = AnnotateSelect(std::get<SelectAst>(sub.body), inner_from->columns, rel.columns);
+  if (!sel.group_by.empty() || sel.having) {
+    Fail(ex_ast.pos, "correlated EXISTS with GROUP BY/HAVING is not supported", ErrorCode::NotImplemented);
+  }
+  // As in ordinary SELECT, an aggregate in the select list or ORDER BY makes one global group.
+  bool ungrouped_aggregate = false;
+  for (const auto& it : sel.items) ungrouped_aggregate = ungrouped_aggregate || ContainsAggregate(it.expr);
+  for (const auto& o : sub.order_by) ungrouped_aggregate = ungrouped_aggregate || ContainsAggregate(o.expr);
+  Relation inner = std::move(*inner_from);
+  CorrSplit split;
+  if (sel.where) split = SplitCorrelatedWhere(*sel.where, inner.columns, rel.columns);
+  if (split.corr_eqs.empty()) {
+    Fail(ex_ast.pos, "correlated EXISTS requires at least one equality correlation predicate", ErrorCode::NotImplemented);
+  }
+  // Replan the inner FROM with its inner-only predicates so they become join keys
+  // and scan filters instead of a filter over a cross product (TPC-H Q02).
+  if (!split.inner_only.empty() && sel.from) {
+    inner = PlanFromWithPredicates(st, *sel.from, split.inner_only);
+  } else if (auto inner_where = CombineConjuncts(split.inner_only)) {
+    ExprAst rewritten = DecorrelatePredicate(st, inner, *inner_where, true);
+    auto pred = CoerceTo(st, BindExpr(st, rewritten, inner.columns, nullptr, nullptr, Type::Boolean),
+                         Type::Boolean, rewritten.pos);
+    inner.query = inner.query.Filter(std::move(pred.expr));
+  }
+
+  std::vector<std::pair<Expr, Type>> outer_key_exprs, inner_key_exprs;
+  for (const auto& [o_ast, i_ast] : split.corr_eqs) {
+    auto ob = BindExpr(st, o_ast, rel.columns);
+    auto ib = BindExpr(st, i_ast, inner.columns);
+    auto [ou, iu] = UnifyPair(st, std::move(ob), std::move(ib), o_ast.pos);
+    outer_key_exprs.emplace_back(std::move(ou.expr), ou.type);
+    inner_key_exprs.emplace_back(std::move(iu.expr), iu.type);
+  }
+  auto outer_key_names = AppendProjectedCols(st, rel, outer_key_exprs);
+  auto inner_key_names = AppendProjectedCols(st, inner, inner_key_exprs);
+
+  std::optional<Expr> residual;
+  if (auto res_ast = CombineConjuncts(split.corr_other)) {
+    // Outer references are bound to physical names first; the outer copies are hidden so
+    // unqualified inner names shadow same-named outer columns.
+    std::vector<ColumnRef> combined = CombinedScope(inner.columns, rel.columns);
+    ExprAst bound_res = *res_ast;
+    BindOuterRefsToPhysical(bound_res, inner.columns, rel.columns);
+    auto rb = CoerceTo(st, BindExpr(st, bound_res, combined, nullptr, nullptr, Type::Boolean),
+                       Type::Boolean, bound_res.pos);
+    residual = std::move(rb.expr);
+  }
+
+  // EXISTS evaluates neither its select list nor its ORDER BY, but both must be valid.
+  ValidateUnevaluatedClauses(st, sub, sel, inner.columns, rel.columns, ungrouped_aggregate, true);
+  if (ungrouped_aggregate) {
+    // A global aggregate returns exactly one row for every outer row, matched or not.
+    if (negated) rel.query = rel.query.Filter(Lit(false));
+    RestoreRelationCols(rel);
+    return std::nullopt;
+  }
+  rel.query = rel.query.Join(inner.query, outer_key_names, inner_key_names,
+                             negated ? JoinType::LeftAnti : JoinType::LeftSemi, residual);
+  RestoreRelationCols(rel);
+  return std::nullopt;
+}
+
+// Decorrelate top-level IN / NOT IN subquery conjunct with exact 3VL semantics.
+std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, const ExprAst& in_ast) {
+  const bool negated = in_ast.flag;
+  const auto& sub = *in_ast.subquery;
+  ExprAst probe_ast = DecorrelateScalarSubqueries(st, rel, in_ast.args[0]);
+  std::optional<Relation> inner_from;
+  const bool correlated = IsInnerCorrelated(st, sub, rel.columns, inner_from);
+
+  if (!correlated) {
+    Relation inner = PlanQuery(st, sub);
+    if (inner.columns.size() != 1) {
+      Fail(in_ast.pos, "IN subquery must return exactly 1 column");
+    }
+    auto pb = BindExpr(st, probe_ast, rel.columns);
+    BoundVal yb{Col(inner.columns[0].physical), inner.columns[0].type, false, nullptr};
+    auto [pu, yu] = UnifyPair(st, std::move(pb), std::move(yb), in_ast.pos);
+
+    auto outer_k = AppendProjectedCols(st, rel, {{std::move(pu.expr), pu.type}});
+    auto inner_k = AppendProjectedCols(st, inner, {{std::move(yu.expr), yu.type}});
+
+    if (!negated) {
+      rel.query = rel.query.Join(inner.query, outer_k, inner_k, JoinType::LeftSemi);
+      RestoreRelationCols(rel);
+      return std::nullopt;
+    }
+
+    // Exact 3VL NOT IN:
+    // non_empty = (cnt > 0), has_null = (cnt > nn)
+    // Keep row iff (cnt == 0) OR (cnt == nn AND probe IS NOT NULL AND probe not matched).
+    const std::string cnt_p = st.FreshCol("__nic");
+    const std::string nn_p = st.FreshCol("__ninn");
+    Query stats = inner.query.Select({CountRows().Alias(cnt_p), Col(inner_k[0]).Count().Alias(nn_p)});
+    rel.query = rel.query.Join(inner.query, outer_k, inner_k, JoinType::LeftAnti);
+    rel.query = rel.query.Join(stats, {}, {}, JoinType::Cross);
+    Expr keep = Col(cnt_p).Equal(Lit(int64_t{0})).Or(
+        Col(cnt_p).Equal(Col(nn_p)).And(Col(outer_k[0]).IsNotNull()));
+    rel.query = rel.query.Filter(std::move(keep));
+    RestoreRelationCols(rel);
+    return std::nullopt;
+  }
+
+  // Correlated IN / NOT IN
+  if (sub.limit || sub.offset > 0) {
+    Fail(in_ast.pos, "correlated IN subquery with LIMIT/OFFSET is not supported", ErrorCode::NotImplemented);
+  }
+  {
+    // A global aggregate (no GROUP BY; an aggregate in the select list, HAVING or ORDER BY)
+    // returns exactly one row per outer row, so x IN (sub) is x = (sub) under SQL's
+    // three-valued logic, and NOT IN is <>.
+    const auto& raw = std::get<SelectAst>(sub.body);
+    bool global_aggregate = false;
+    for (const auto& it : raw.items) global_aggregate = global_aggregate || (raw.group_by.empty() && ContainsAggregate(it.expr));
+    for (const auto& o : sub.order_by) global_aggregate = global_aggregate || (raw.group_by.empty() && ContainsAggregate(o.expr));
+    if (global_aggregate) {
+      // The scalar form needs exactly one row per outer row: HAVING can remove it (and
+      // NOT IN over no rows is true even for a NULL probe), and a non-equality
+      // correlation would have to filter before aggregating.
+      if (raw.having) {
+        Fail(in_ast.pos, "correlated IN over an aggregate with HAVING is not supported", ErrorCode::NotImplemented);
+      }
+      if (raw.where) {
+        const auto annotated = AnnotateSelect(raw, inner_from->columns, rel.columns);
+        if (!SplitCorrelatedWhere(*annotated.where, inner_from->columns, rel.columns).corr_other.empty()) {
+          Fail(in_ast.pos, "correlated IN over an aggregate needs equality correlation predicates",
+               ErrorCode::NotImplemented);
+        }
+      }
+      ExprAst scalar;
+      scalar.kind = ExprKind::ScalarSubquery;
+      scalar.pos = in_ast.pos;
+      scalar.subquery = in_ast.subquery;
+      ExprAst compare;
+      compare.kind = ExprKind::Binary;
+      compare.pos = in_ast.pos;
+      compare.text = negated ? "!=" : "=";
+      compare.args = {probe_ast, DecorrelateOneScalar(st, rel, scalar, false)};
+      return compare;
+    }
+  }
+  // Outer references are bound once, here; every later step binds them by physical name.
+  const SelectAst sel = AnnotateSelect(std::get<SelectAst>(sub.body), inner_from->columns, rel.columns);
+  if (!sel.group_by.empty() || sel.having || sel.items.size() != 1 || sel.items[0].expr.kind == ExprKind::Star) {
+    Fail(in_ast.pos, "correlated IN subquery must select 1 column without GROUP BY/HAVING", ErrorCode::NotImplemented);
+  }
+  Relation inner = std::move(*inner_from);
+  CorrSplit split;
+  if (sel.where) split = SplitCorrelatedWhere(*sel.where, inner.columns, rel.columns);
+  if (split.corr_eqs.empty()) {
+    Fail(in_ast.pos, "correlated IN subquery requires equality correlation predicates", ErrorCode::NotImplemented);
+  }
+  if (negated && !split.corr_other.empty()) {
+    Fail(in_ast.pos, "correlated NOT IN with non-equality correlation predicates is not supported",
+         ErrorCode::NotImplemented);
+  }
+  // Replan the inner FROM with its inner-only predicates so they become join keys
+  // and scan filters instead of a filter over a cross product (TPC-H Q02).
+  if (!split.inner_only.empty() && sel.from) {
+    inner = PlanFromWithPredicates(st, *sel.from, split.inner_only);
+  } else if (auto inner_where = CombineConjuncts(split.inner_only)) {
+    ExprAst rewritten = DecorrelatePredicate(st, inner, *inner_where, true);
+    auto pred = CoerceTo(st, BindExpr(st, rewritten, inner.columns, nullptr, nullptr, Type::Boolean),
+                         Type::Boolean, rewritten.pos);
+    inner.query = inner.query.Filter(std::move(pred.expr));
+  }
+
+  std::vector<std::pair<Expr, Type>> outer_corr_exprs, inner_corr_exprs;
+  for (const auto& [o_ast, i_ast] : split.corr_eqs) {
+    auto ob = BindExpr(st, o_ast, rel.columns);
+    auto ib = BindExpr(st, i_ast, inner.columns);
+    auto [ou, iu] = UnifyPair(st, std::move(ob), std::move(ib), o_ast.pos);
+    outer_corr_exprs.emplace_back(std::move(ou.expr), ou.type);
+    inner_corr_exprs.emplace_back(std::move(iu.expr), iu.type);
+  }
+  auto pb = BindExpr(st, probe_ast, rel.columns);
+  if (ReferencesOuter(sel.items[0].expr, inner.columns, rel.columns)) {
+    Fail(in_ast.pos, "a correlated IN subquery cannot use outer columns in its select list", ErrorCode::NotImplemented);
+  }
+  auto yb = BindExpr(st, sel.items[0].expr, inner.columns);
+  auto [pu, yu] = UnifyPair(st, std::move(pb), std::move(yb), in_ast.pos);
+
+  outer_corr_exprs.emplace_back(std::move(pu.expr), pu.type);
+  inner_corr_exprs.emplace_back(std::move(yu.expr), yu.type);
+  auto all_outer_keys = AppendProjectedCols(st, rel, std::move(outer_corr_exprs));
+  auto all_inner_keys = AppendProjectedCols(st, inner, std::move(inner_corr_exprs));
+  std::vector<std::string> outer_corr_names(all_outer_keys.begin(), all_outer_keys.end() - 1);
+  std::vector<std::string> inner_corr_names(all_inner_keys.begin(), all_inner_keys.end() - 1);
+  const std::string outer_probe_name = all_outer_keys.back();
+  const std::string inner_val_name = all_inner_keys.back();
+
+  if (!negated) {
+    std::optional<Expr> residual;
+    if (auto res_ast = CombineConjuncts(split.corr_other)) {
+      std::vector<ColumnRef> combined = CombinedScope(inner.columns, rel.columns);
+      ExprAst bound_res = *res_ast;
+      BindOuterRefsToPhysical(bound_res, inner.columns, rel.columns);
+      auto rb = CoerceTo(st, BindExpr(st, bound_res, combined, nullptr, nullptr, Type::Boolean),
+                         Type::Boolean, bound_res.pos);
+      residual = std::move(rb.expr);
+    }
+    rel.query = rel.query.Join(inner.query, all_outer_keys, all_inner_keys, JoinType::LeftSemi, residual);
+    RestoreRelationCols(rel);
+    return std::nullopt;
+  }
+
+  // Correlated NOT IN with exact per-group 3VL:
+  const std::string cnt_p = st.FreshCol("__nic");
+  const std::string nn_p = st.FreshCol("__ninn");
+  std::vector<Expr> gb_keys;
+  for (const auto& ik : inner_corr_names) gb_keys.push_back(Col(ik));
+  Query stats = inner.query.GroupBy(std::move(gb_keys),
+                                    {CountRows().Alias(cnt_p), Col(inner_val_name).Count().Alias(nn_p)});
+  rel.query = rel.query.Join(inner.query, all_outer_keys, all_inner_keys, JoinType::LeftAnti);
+  rel.query = rel.query.Join(stats, outer_corr_names, inner_corr_names, JoinType::Left);
+  Expr cnt0 = Coalesce({Col(cnt_p), Lit(int64_t{0})});
+  Expr nn0 = Coalesce({Col(nn_p), Lit(int64_t{0})});
+  Expr keep = cnt0.Equal(Lit(int64_t{0})).Or(cnt0.Equal(nn0).And(Col(outer_probe_name).IsNotNull()));
+  rel.query = rel.query.Filter(std::move(keep));
+  RestoreRelationCols(rel);
+  return std::nullopt;
+}
+
+ExprAst RewriteScalarsInExpr(PlannerState& st, Relation& rel, const ExprAst& expr,
+                             const ExprAst* top_conjunct, bool allow_subqueries) {
+  if (expr.kind == ExprKind::ScalarSubquery) {
+    if (!allow_subqueries) {
+      Fail(expr.pos, "scalar subquery inside OR/NOT/CASE is not supported", ErrorCode::NotImplemented);
+    }
+    const bool strict = top_conjunct && IsStrictNullRejectingConjunct(*top_conjunct, &expr);
+    return DecorrelateOneScalar(st, rel, expr, strict);
+  }
+  if (expr.kind == ExprKind::Exists || expr.kind == ExprKind::InSubquery) {
+    Fail(expr.pos, "EXISTS/IN subquery is only supported as a top-level WHERE conjunct", ErrorCode::NotImplemented);
+  }
+  ExprAst out = expr;
+  const bool child_allow = allow_subqueries &&
+                           !(expr.kind == ExprKind::Binary && expr.text == "or") &&
+                           !(expr.kind == ExprKind::Unary && expr.text == "not") &&
+                           expr.kind != ExprKind::Case;
+  for (size_t i = 0; i < expr.args.size(); ++i) {
+    // Only pass top_conjunct when we are directly at the top conjunct level.
+    const ExprAst* pass_top = (top_conjunct == &expr) ? top_conjunct : nullptr;
+    out.args[i] = RewriteScalarsInExpr(st, rel, expr.args[i], pass_top, child_allow);
+  }
+  if (expr.filter) {
+    out.filter = std::make_shared<ExprAst>(RewriteScalarsInExpr(st, rel, *expr.filter, nullptr, false));
+  }
+  return out;
+}
+
+}  // namespace
+
+ExprAst DecorrelateScalarSubqueries(PlannerState& st, Relation& rel, const ExprAst& expr) {
+  if (!ContainsSubquery(expr)) return expr;
+  return RewriteScalarsInExpr(st, rel, expr, nullptr, true);
+}
+
+ExprAst DecorrelatePredicate(PlannerState& st, Relation& rel, const ExprAst& pred, bool is_top_level_filter) {
+  if (!ContainsSubquery(pred)) return pred;
+  if (!is_top_level_filter) {
+    return RewriteScalarsInExpr(st, rel, pred, nullptr, true);
+  }
+  std::vector<const ExprAst*> conjuncts;
+  SplitConjuncts(pred, conjuncts);
+  std::vector<ExprAst> remaining;
+  for (const ExprAst* c : conjuncts) {
+    if (!ContainsSubquery(*c)) {
+      remaining.push_back(*c);
+      continue;
+    }
+    if (c->kind == ExprKind::Exists) {
+      if (auto r = DecorrelateExists(st, rel, *c)) remaining.push_back(std::move(*r));
+      continue;
+    }
+    if (c->kind == ExprKind::InSubquery) {
+      if (auto r = DecorrelateInSubquery(st, rel, *c)) remaining.push_back(std::move(*r));
+      continue;
+    }
+    // Check for NOT (x IN (subquery)) parsed as Unary("not", InSubquery)
+    if (c->kind == ExprKind::Unary && c->text == "not" && c->args.size() == 1 &&
+        (c->args[0].kind == ExprKind::InSubquery || c->args[0].kind == ExprKind::Exists)) {
+      ExprAst flipped = c->args[0];
+      flipped.flag = !flipped.flag;
+      if (flipped.kind == ExprKind::Exists) {
+        if (auto r = DecorrelateExists(st, rel, flipped)) remaining.push_back(std::move(*r));
+      } else {
+        if (auto r = DecorrelateInSubquery(st, rel, flipped)) remaining.push_back(std::move(*r));
+      }
+      continue;
+    }
+    // Scalar subquery inside conjunct (e.g. a = (SELECT ...))
+    remaining.push_back(RewriteScalarsInExpr(st, rel, *c, c, true));
+  }
+  if (remaining.empty()) {
+    ExprAst tr;
+    tr.kind = ExprKind::Boolean;
+    tr.pos = pred.pos;
+    tr.flag = true;
+    return tr;
+  }
+  return *CombineConjuncts(remaining);
+}
+
+}  // namespace quixote::sql

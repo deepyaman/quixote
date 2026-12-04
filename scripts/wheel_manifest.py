@@ -207,8 +207,10 @@ def write_manifest(source, artifacts, output):
             wheel_info = BytesParser().parsebytes(archive.read(str(Path(info).parent / "WHEEL")))
             require(set(wheel_info.get_all("Tag", [])) == {str(tag) for tag in tags},
                     "filename and WHEEL tags disagree")
-            required = {"quixote/__init__.pyi", "quixote/py.typed"}
+            driver = "libquixote_adbc.dylib" if platform.startswith("macosx") else "libquixote_adbc.so"
+            required = {"quixote/__init__.pyi", "quixote/py.typed", "quixote/" + driver}
             required.update("quixote/licenses/" + name for name in [
+                "adbc-LICENSE.txt", "adbc-NOTICE.txt",
                 "arrow-NOTICE.txt", "nanoarrow-LICENSE.txt", "nanoarrow-NOTICE.txt", "nanobind.txt",
                 "thrift-LICENSE.txt", "thrift-NOTICE.txt", "unicode-LICENSE.txt", "zstd-LICENSE.txt"])
             required.update(str(Path(info).parent / "licenses" / name) for name in ["LICENSE", "NOTICE"])

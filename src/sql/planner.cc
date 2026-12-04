@@ -1,0 +1,1850 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "sql/planner_internal.h"
+#include "batch.h"
+#include "expression.h"
+#include "memory.h"
+#include "query.h"
+#include "runtime.h"
+#include "quixote/error.h"
+#include <algorithm>
+#include <cstring>
+#include <limits>
+#include <sstream>
+#include <unordered_set>
+
+namespace quixote::sql {
+
+// ============================================================================
+// Synthetic Tables & Scope Helpers
+// ============================================================================
+
+Table MakeDummyOneRowTable() {
+  Schema schema{{{"__one", Type::Int64, false, {}}}, {}};
+  auto budget = std::make_shared<detail::QueryBudget>(
+      std::make_shared<detail::MemoryLedger>(), 1024 * 1024);
+  auto batch = detail::BuildBatch(budget, schema, 1, [&](size_t) {
+    auto buf = detail::MutableBuffer::Allocate(budget, sizeof(int64_t));
+    int64_t zero = 0;
+    std::memcpy(buf.data(), &zero, sizeof(int64_t));
+    return detail::Column{std::move(buf).Freeze()};
+  });
+  return Table::FromBatches(std::move(schema), {std::move(batch)});
+}
+
+Table MakeUtf8Table(std::vector<std::string> col_names, std::vector<std::vector<std::string>> rows) {
+  Schema schema;
+  schema.fields.reserve(col_names.size());
+  for (auto& name : col_names) schema.fields.push_back({std::move(name), Type::Utf8, false, {}});
+  if (rows.empty()) return Table::FromBatches(std::move(schema), {});
+  const size_t nrows = rows.size();
+  size_t total_bytes = 64 * 1024;
+  for (const auto& r : rows) {
+    for (const auto& cell : r) total_bytes += cell.size() + sizeof(int32_t);
+  }
+  auto budget = std::make_shared<detail::QueryBudget>(
+      std::make_shared<detail::MemoryLedger>(), total_bytes * 4 + 1024 * 1024);
+  auto batch = detail::BuildBatch(budget, schema, nrows, [&](size_t col_idx) {
+    size_t data_bytes = 0;
+    for (size_t r = 0; r < nrows; ++r) data_bytes += (col_idx < rows[r].size() ? rows[r][col_idx].size() : 0);
+    auto offsets = detail::MutableBuffer::Allocate(budget, (nrows + 1) * sizeof(int32_t));
+    auto values = detail::MutableBuffer::Allocate(budget, std::max<size_t>(1, data_bytes));
+    auto* off_ptr = reinterpret_cast<int32_t*>(offsets.data());
+    auto* val_ptr = reinterpret_cast<char*>(values.data());
+    int32_t cur = 0;
+    off_ptr[0] = 0;
+    for (size_t r = 0; r < nrows; ++r) {
+      const std::string& cell = col_idx < rows[r].size() ? rows[r][col_idx] : std::string{};
+      if (!cell.empty()) std::memcpy(val_ptr + cur, cell.data(), cell.size());
+      cur += static_cast<int32_t>(cell.size());
+      off_ptr[r + 1] = cur;
+    }
+    return detail::Column{std::move(values).Freeze(), {}, 0, 0, std::move(offsets).Freeze(), 4};
+  });
+  return Table::FromBatches(std::move(schema), {std::move(batch)});
+}
+
+Query RenameToFresh(PlannerState& st, const Query& q, std::string qualifier,
+                    std::vector<ColumnRef>& out_cols,
+                    const std::vector<std::string>* override_names) {
+  const auto& sc = q.schema();
+  if (override_names && !override_names->empty() && override_names->size() != sc.fields.size()) {
+    throw EngineError(ErrorCode::Invalid,
+                      "column alias list has " + std::to_string(override_names->size()) +
+                          " names, expected " + std::to_string(sc.fields.size()));
+  }
+  std::vector<Expr> proj;
+  proj.reserve(sc.fields.size());
+  out_cols.clear();
+  out_cols.reserve(sc.fields.size());
+  const std::string fq = detail::FoldAscii(qualifier);
+  for (size_t i = 0; i < sc.fields.size(); ++i) {
+    const auto& f = sc.fields[i];
+    std::string disp = (override_names && !override_names->empty()) ? (*override_names)[i] : f.name;
+    std::string phys = st.FreshCol("__c");
+    proj.push_back(Col(f.name).Alias(phys));
+    out_cols.push_back({qualifier, fq, disp, detail::FoldAscii(disp), phys, f.type, f.nullable, false});
+  }
+  return q.Select(std::move(proj));
+}
+
+const ColumnRef* ResolveColumn(const std::vector<ColumnRef>& cols, std::string_view qualifier,
+                               std::string_view name, Position pos, bool allow_missing) {
+  const std::string fq = detail::FoldAscii(qualifier);
+  const std::string fn = detail::FoldAscii(name);
+  const ColumnRef* match = nullptr;
+  size_t hits = 0;
+  if (!qualifier.empty()) {
+    for (const auto& c : cols) {
+      if (c.folded_qualifier == fq && c.folded_name == fn) {
+        match = &c;
+        ++hits;
+      }
+    }
+  } else {
+    // Prefer visible columns first (so USING merged column wins cleanly over hidden RHS duplicate).
+    for (const auto& c : cols) {
+      if (!c.hidden && c.folded_name == fn) {
+        match = &c;
+        ++hits;
+      }
+    }
+    if (hits == 0) {
+      for (const auto& c : cols) {
+        if (c.hidden && c.folded_name == fn) {
+          match = &c;
+          ++hits;
+        }
+      }
+    }
+  }
+  if (hits == 1) return match;
+  if (hits > 1) {
+    if (allow_missing) return nullptr;
+    Fail(pos, "ambiguous column reference: " +
+                  (qualifier.empty() ? std::string(name) : std::string(qualifier) + "." + std::string(name)));
+  }
+  if (allow_missing) return nullptr;
+  Fail(pos, "unknown column: " +
+                (qualifier.empty() ? std::string(name) : std::string(qualifier) + "." + std::string(name)));
+}
+
+std::string ExprDefaultName(const ExprAst& ast, const std::vector<ColumnRef>& cols) {
+  if (ast.kind == ExprKind::Column) {
+    if (!ast.physical.empty()) {
+      for (const auto& c : cols) if (c.physical == ast.physical) return c.name;
+    }
+    if (const auto* c = ResolveColumn(cols, ast.qualifier, ast.text, ast.pos, true)) return c->name;
+    return ast.text;
+  }
+  if (!ast.spelling.empty()) {
+    std::string s(ast.spelling);
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+    if (!s.empty()) return s;
+  }
+  if (ast.kind == ExprKind::Call) return ast.text;
+  return "expr";
+}
+
+// ============================================================================
+// Catalog Lookup & Table / FROM Planning
+// ============================================================================
+
+namespace {
+
+std::vector<std::string> ExtractParquetPaths(const TableRefAst& ref) {
+  std::vector<std::string> raw;
+  if (ref.func_args.size() != 1) Fail(ref.pos, "read_parquet requires 1 path or list of paths argument");
+  const auto& arg = ref.func_args[0];
+  if (arg.kind == ExprKind::String) {
+    raw.push_back(arg.text);
+  } else if (arg.kind == ExprKind::Call && arg.text == "__list_literal") {
+    for (const auto& elem : arg.args) {
+      if (elem.kind != ExprKind::String) Fail(elem.pos, "read_parquet path list entries must be string literals");
+      raw.push_back(elem.text);
+    }
+  } else {
+    Fail(arg.pos, "read_parquet requires a string literal or list of string literals");
+  }
+  std::vector<std::string> expanded;
+  for (const auto& p : raw) {
+    auto ex = detail::CatalogAccess::ExpandParquetPath(p);
+    expanded.insert(expanded.end(), ex.begin(), ex.end());
+  }
+  if (expanded.empty()) Fail(ref.pos, "read_parquet matched no files");
+  return expanded;
+}
+
+Relation PlanValues(PlannerState& st, const std::vector<std::vector<ExprAst>>& rows,
+                    Position pos, std::string qualifier,
+                    const std::vector<std::string>* col_aliases = nullptr) {
+  if (rows.empty()) Fail(pos, "VALUES requires at least one row");
+  const size_t ncols = rows[0].size();
+  if (ncols == 0) Fail(pos, "VALUES row cannot be empty");
+  for (const auto& r : rows) {
+    if (r.size() != ncols) Fail(pos, "all VALUES rows must have the same number of columns");
+  }
+  Table dummy = MakeDummyOneRowTable();
+  Query one_row = st.session.FromTable(dummy);
+  std::vector<ColumnRef> empty_cols;
+
+  std::vector<std::vector<BoundVal>> bound_rows;
+  bound_rows.reserve(rows.size());
+  std::vector<std::optional<Type>> unified(ncols);
+  for (const auto& r : rows) {
+    std::vector<BoundVal> br;
+    br.reserve(ncols);
+    for (size_t c = 0; c < ncols; ++c) {
+      auto bv = BindExpr(st, r[c], empty_cols);
+      if (!bv.is_untyped_null) {
+        unified[c] = unified[c] ? CommonSqlType(*unified[c], bv.type, r[c].pos) : bv.type;
+      }
+      br.push_back(std::move(bv));
+    }
+    bound_rows.push_back(std::move(br));
+  }
+
+  std::vector<std::string> phys_names;
+  phys_names.reserve(ncols);
+  std::vector<ColumnRef> out_cols;
+  out_cols.reserve(ncols);
+  const std::string fq = detail::FoldAscii(qualifier);
+  for (size_t c = 0; c < ncols; ++c) {
+    const Type t = unified[c].value_or(Type::Int32);
+    std::string disp = (col_aliases && !col_aliases->empty())
+                           ? (col_aliases->size() == ncols
+                                  ? (*col_aliases)[c]
+                                  : (Fail(pos, "column alias count mismatch in VALUES"), std::string{}))
+                           : ("col" + std::to_string(c + 1));
+    std::string phys = st.FreshCol("__c");
+    phys_names.push_back(phys);
+    // A column of only bare NULLs takes its type from the other arm of a set operation.
+    out_cols.push_back({qualifier, fq, disp, detail::FoldAscii(disp), phys, t, true, false, !unified[c]});
+  }
+
+  std::optional<Query> acc;
+  for (size_t r = 0; r < bound_rows.size(); ++r) {
+    std::vector<Expr> proj;
+    proj.reserve(ncols);
+    for (size_t c = 0; c < ncols; ++c) {
+      auto cv = CoerceTo(st, std::move(bound_rows[r][c]), out_cols[c].type, rows[r][c].pos);
+      proj.push_back(std::move(cv.expr).Alias(phys_names[c]));
+    }
+    Query rq = one_row.Select(std::move(proj));
+    acc = acc ? acc->UnionAll(std::move(rq)) : std::move(rq);
+  }
+  return {std::move(*acc), std::move(out_cols)};
+}
+
+Relation ExpandStoredObject(PlannerState& st, const detail::StoredCatalogObject& obj, bool is_temp,
+                            std::string qualifier, const std::vector<std::string>* col_aliases, Position pos) {
+  if (const auto* t = std::get_if<detail::TableCatalogEntry>(&obj.payload)) {
+    Query q = st.session.FromTable(t->table);
+    std::vector<ColumnRef> cols;
+    q = RenameToFresh(st, q, std::move(qualifier), cols, col_aliases);
+    return {std::move(q), std::move(cols)};
+  }
+  if (const auto* r = std::get_if<detail::QueryCatalogEntry>(&obj.payload)) {
+    std::vector<ColumnRef> cols;
+    Query q = RenameToFresh(st, r->query, std::move(qualifier), cols, col_aliases);
+    return {std::move(q), std::move(cols)};
+  }
+  if (const auto* p = std::get_if<detail::ParquetCatalogEntry>(&obj.payload)) {
+    auto hooks = detail::CatalogAccess::Get(st.session)->GetParquetHooks();
+    if (!hooks.scan) {
+      Fail(pos, "Parquet SQL support is not enabled; call EnableParquetSql(session)", ErrorCode::NotImplemented);
+    }
+    Query q = hooks.scan(st.session, p->paths);
+    std::vector<ColumnRef> cols;
+    q = RenameToFresh(st, q, std::move(qualifier), cols, col_aliases);
+    return {std::move(q), std::move(cols)};
+  }
+  const auto& v = std::get<detail::ViewCatalogEntry>(obj.payload);
+  const std::string view_key = detail::FoldAscii(obj.catalog) + "." + detail::FoldAscii(obj.schema) + "." +
+                               detail::FoldAscii(obj.name);
+  if (st.active_views.count(view_key)) Fail(pos, "cyclic view definition involving '" + obj.name + "'");
+  if (st.expansion_depth >= kMaxExpansionDepth) Fail(pos, "view expansion depth limit exceeded");
+
+  st.active_views.insert(view_key);
+  ++st.expansion_depth;
+  const bool prev_pv = st.in_persistent_view;
+  const bool prev_temp = st.allow_temp_in_view;
+  st.in_persistent_view = true;
+  st.allow_temp_in_view = is_temp;
+
+  // A stored view resolves names as it did when created: the caller's CTEs are not visible.
+  auto outer_ctes = std::exchange(st.cte_stack, {});
+  struct Guard {
+    PlannerState& s;
+    std::string k;
+    bool pv, tv;
+    decltype(PlannerState::cte_stack) ctes;
+    ~Guard() {
+      s.active_views.erase(k);
+      --s.expansion_depth;
+      s.in_persistent_view = pv;
+      s.allow_temp_in_view = tv;
+      s.cte_stack = std::move(ctes);
+    }
+  } guard{st, view_key, prev_pv, prev_temp, std::move(outer_ctes)};
+
+  StatementAst parsed = ParseStatement(v.sql);
+  if (!std::holds_alternative<QueryAst>(parsed.body)) {
+    Fail(pos, "view '" + obj.name + "' does not contain a query");
+  }
+  Relation inner = PlanQuery(st, std::get<QueryAst>(parsed.body));
+  // Apply view's own column aliases first, then table-ref aliases if provided.
+  const auto* eff_aliases = (col_aliases && !col_aliases->empty())
+                                ? col_aliases
+                                : (!v.column_aliases.empty() ? &v.column_aliases : nullptr);
+  std::vector<ColumnRef> cols;
+  Query q = RenameToFresh(st, inner.query, std::move(qualifier), cols, eff_aliases);
+  return {std::move(q), std::move(cols)};
+}
+
+Relation ResolveNamedTable(PlannerState& st, const TableRefAst& ref) {
+  const std::string disp_qual = ref.alias.empty() ? ref.name : ref.alias;
+  const std::string folded_name = detail::FoldAscii(ref.name);
+  const std::string folded_schema = detail::FoldAscii(ref.schema);
+  const std::string folded_catalog = detail::FoldAscii(ref.catalog);
+  const auto* aliases = ref.column_aliases.empty() ? nullptr : &ref.column_aliases;
+
+  // 1. Unqualified name: check CTEs -> per-call tables -> session_queries -> temp -> database
+  if (ref.schema.empty() && ref.catalog.empty()) {
+    for (auto it = st.cte_stack.rbegin(); it != st.cte_stack.rend(); ++it) {
+      for (const auto& cte : *it) {
+        if (cte.folded_name == folded_name) {
+          std::vector<ColumnRef> cols;
+          const auto* eff = aliases ? aliases : (cte.output_names.empty() ? nullptr : &cte.output_names);
+          Query q = RenameToFresh(st, cte.query, disp_qual, cols, eff);
+          for (size_t i = 0; i < cols.size() && i < cte.untyped_nulls.size(); ++i) cols[i].untyped_null = cte.untyped_nulls[i];
+          return {std::move(q), std::move(cols)};
+        }
+      }
+    }
+    if (!st.in_persistent_view) {
+      const Query* per_call_hit = nullptr;
+      size_t hits = 0;
+      for (const auto& [k, q] : st.per_call_tables) {
+        if (detail::FoldAscii(k) == folded_name) {
+          per_call_hit = &q;
+          ++hits;
+        }
+      }
+      if (hits > 1) Fail(ref.pos, "ambiguous per-call table name: " + ref.name);
+      if (hits == 1) {
+        if (!detail::QueryAccess::BelongsTo(st.session, *per_call_hit)) {
+          Fail(ref.pos, "table '" + ref.name + "' does not belong to this session");
+        }
+        std::vector<ColumnRef> cols;
+        Query q = RenameToFresh(st, *per_call_hit, disp_qual, cols, aliases);
+        return {std::move(q), std::move(cols)};
+      }
+    }
+    // Temporary objects (including registered queries) shadow main ones; plain queries
+    // and TEMP views may read them, persistent views may not.
+    auto temp_obj = st.catalog.FindTemp(ref.name);
+    if (temp_obj && st.allow_temp_in_view) {
+      return ExpandStoredObject(st, *temp_obj, true, disp_qual, aliases, ref.pos);
+    }
+    if (auto obj = st.catalog.FindMain("", ref.name)) {
+      return ExpandStoredObject(st, *obj, false, disp_qual, aliases, ref.pos);
+    }
+    if (temp_obj) {
+      Fail(ref.pos, "persistent view cannot reference temporary object: " + ref.name + "; use CREATE TEMP VIEW");
+    }
+    Fail(ref.pos, "unknown table or view: " + ref.name);
+  }
+
+  // 2. Qualified schema.name or catalog.schema.name
+  const auto& temp_catalog = *st.catalog.temp_catalog;
+  const auto& main_catalog = *st.catalog.main_catalog;
+  if (folded_schema == "temp" && (folded_catalog.empty() || folded_catalog == detail::FoldAscii(temp_catalog.default_catalog()))) {
+    if (!st.allow_temp_in_view) Fail(ref.pos, "persistent view cannot reference temporary object: " + ref.name);
+    if (auto obj = st.catalog.FindTemp(ref.name)) {
+      return ExpandStoredObject(st, *obj, true, disp_qual, aliases, ref.pos);
+    }
+    Fail(ref.pos, "unknown temporary table or view: " + ref.name);
+  }
+  if (!folded_catalog.empty() && folded_catalog != detail::FoldAscii(main_catalog.default_catalog())) {
+    Fail(ref.pos, "unknown catalog: " + ref.catalog);
+  }
+  if (auto obj = st.catalog.FindMain(ref.schema, ref.name)) {
+    return ExpandStoredObject(st, *obj, false, disp_qual, aliases, ref.pos);
+  }
+  Fail(ref.pos, "unknown table or view: " + ref.schema + "." + ref.name);
+}
+
+// ============================================================================
+// Join Tree Planning (Inner/Comma Reordering + Common-OR-Key Extraction + Outer Boundaries)
+// ============================================================================
+
+struct LeafEntry {
+  Relation rel;
+};
+
+// True when `ref` is a single table or an inner/comma join. Its inner-join region is
+// planned together; outer-join subtrees inside it become leaves, so WHERE conjuncts can
+// still filter those leaves (above their outer joins) before the inner joins.
+bool IsContiguousInnerJoinTree(const TableRefAst& ref) {
+  if (ref.kind != TableRefKind::Join) return true;
+  return (ref.join_type == JoinType::Inner || ref.join_type == JoinType::Cross) && ref.using_cols.empty();
+}
+
+Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref);
+
+void CollectInnerRegion(PlannerState& st, const TableRefAst& ref,
+                        std::vector<Relation>& leaves,
+                        std::vector<ExprAst>& inner_preds) {
+  if (ref.kind == TableRefKind::Join &&
+      (ref.join_type == JoinType::Inner || ref.join_type == JoinType::Cross) &&
+      ref.using_cols.empty()) {
+    CollectInnerRegion(st, *ref.left, leaves, inner_preds);
+    CollectInnerRegion(st, *ref.right, leaves, inner_preds);
+    if (ref.on) {
+      std::vector<const ExprAst*> cs;
+      SplitConjuncts(*ref.on, cs);
+      for (const ExprAst* c : cs) inner_preds.push_back(*c);
+    }
+    return;
+  }
+  leaves.push_back(PlanSingleTableRef(st, ref));
+}
+
+// Determine which leaf indices (0..leaves.size()-1) an expression references.
+void CollectLeafDeps(const ExprAst& ast, const std::vector<Relation>& leaves, std::set<size_t>& deps) {
+  if (ast.kind == ExprKind::Column) {
+    if (!ast.physical.empty()) {
+      for (size_t i = 0; i < leaves.size(); ++i) {
+        for (const auto& c : leaves[i].columns) {
+          if (c.physical == ast.physical) { deps.insert(i); return; }
+        }
+      }
+      return;
+    }
+    // Count a leaf with any match, including an ambiguous one, so a multi-leaf predicate
+    // is bound against the combined scope and reports the ambiguity.
+    const auto fq = detail::FoldAscii(ast.qualifier);
+    const auto fn = detail::FoldAscii(ast.text);
+    const size_t before = deps.size();
+    for (size_t i = 0; i < leaves.size(); ++i) {
+      for (const auto& c : leaves[i].columns) {
+        if (c.folded_name == fn && (fq.empty() || c.folded_qualifier == fq)) {
+          deps.insert(i);
+          break;
+        }
+      }
+    }
+    // Mirror BindExpr's struct-field fallback (struct_col.field) when no table-qualified column matched.
+    if (deps.size() == before && !fq.empty()) {
+      for (size_t i = 0; i < leaves.size(); ++i) {
+        for (const auto& c : leaves[i].columns) {
+          if (c.folded_name == fq && c.type.id() == TypeId::kStruct) {
+            deps.insert(i);
+            break;
+          }
+        }
+      }
+    }
+    return;
+  }
+  if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists || ast.kind == ExprKind::InSubquery) {
+    return;
+  }
+  for (const auto& a : ast.args) CollectLeafDeps(a, leaves, deps);
+  if (ast.filter) CollectLeafDeps(*ast.filter, leaves, deps);
+}
+
+// Extract equality predicates common to EVERY arm of a top-level OR disjunction (e.g. TPC-H Q19).
+void SplitDisjuncts(const ExprAst& ast, std::vector<const ExprAst*>& out) {
+  if (ast.kind == ExprKind::Binary && ast.text == "or" && ast.args.size() == 2) {
+    SplitDisjuncts(ast.args[0], out);
+    SplitDisjuncts(ast.args[1], out);
+    return;
+  }
+  out.push_back(&ast);
+}
+
+bool SameEquality(const ExprAst& a, const ExprAst& b) {
+  if (a.kind != ExprKind::Binary || a.text != "=" || a.args.size() != 2) return false;
+  if (b.kind != ExprKind::Binary || b.text != "=" || b.args.size() != 2) return false;
+  return (AstStructurallyEqual(a.args[0], b.args[0]) && AstStructurallyEqual(a.args[1], b.args[1])) ||
+         (AstStructurallyEqual(a.args[0], b.args[1]) && AstStructurallyEqual(a.args[1], b.args[0]));
+}
+
+std::vector<ExprAst> ExtractCommonOrEqualities(const ExprAst& pred) {
+  std::vector<const ExprAst*> arms;
+  SplitDisjuncts(pred, arms);
+  if (arms.size() < 2) return {};
+  std::vector<const ExprAst*> first_conj;
+  SplitConjuncts(*arms[0], first_conj);
+  std::vector<ExprAst> common;
+  for (const ExprAst* cand : first_conj) {
+    if (cand->kind != ExprKind::Binary || cand->text != "=" || cand->args.size() != 2) continue;
+    bool in_all = true;
+    for (size_t i = 1; i < arms.size(); ++i) {
+      std::vector<const ExprAst*> arm_conj;
+      SplitConjuncts(*arms[i], arm_conj);
+      bool found = false;
+      for (const ExprAst* ac : arm_conj) {
+        if (SameEquality(*cand, *ac)) { found = true; break; }
+      }
+      if (!found) { in_all = false; break; }
+    }
+    if (in_all) common.push_back(*cand);
+  }
+  return common;
+}
+
+// Helper: execute a join between `left` and `right` given extracted equality pairs and optional residual filter.
+Relation ExecuteInnerJoinPair(PlannerState& st, Relation left, Relation right,
+                              const std::vector<std::pair<ExprAst, ExprAst>>& eqs,
+                              const std::vector<ExprAst>& residuals) {
+  std::vector<std::string> left_keys, right_keys;
+  if (!eqs.empty()) {
+    std::vector<Expr> lproj, rproj;
+    for (const auto& c : left.columns) lproj.push_back(Col(c.physical));
+    for (const auto& c : right.columns) rproj.push_back(Col(c.physical));
+    for (const auto& [la, ra] : eqs) {
+      auto lb = BindExpr(st, la, left.columns);
+      auto rb = BindExpr(st, ra, right.columns);
+      auto [lu, ru] = UnifyPair(st, std::move(lb), std::move(rb), la.pos);
+      std::string lk = st.FreshCol("__jk");
+      std::string rk = st.FreshCol("__jk");
+      lproj.push_back(std::move(lu.expr).Alias(lk));
+      rproj.push_back(std::move(ru.expr).Alias(rk));
+      left_keys.push_back(std::move(lk));
+      right_keys.push_back(std::move(rk));
+    }
+    left.query = left.query.Select(std::move(lproj));
+    right.query = right.query.Select(std::move(rproj));
+  }
+
+  std::vector<ColumnRef> combined = left.columns;
+  combined.insert(combined.end(), right.columns.begin(), right.columns.end());
+
+  std::optional<Expr> res_expr;
+  for (const auto& r : residuals) {
+    auto rb = CoerceTo(st, BindExpr(st, r, combined, nullptr, nullptr, Type::Boolean), Type::Boolean, r.pos);
+    res_expr = res_expr ? res_expr->And(std::move(rb.expr)) : std::move(rb.expr);
+  }
+
+  Query joined = left_keys.empty()
+                     ? left.query.Join(right.query, {}, {}, JoinType::Cross, res_expr)
+                     : left.query.Join(right.query, left_keys, right_keys, JoinType::Inner, res_expr);
+
+  // Drop temporary join key columns (__jk*) so combined schema matches `combined` exactly.
+  if (!left_keys.empty()) {
+    std::vector<Expr> clean;
+    clean.reserve(combined.size());
+    for (const auto& c : combined) clean.push_back(Col(c.physical));
+    joined = joined.Select(std::move(clean));
+  }
+  return {std::move(joined), std::move(combined)};
+}
+
+// Plan a contiguous inner/comma join region with single-table pushdown & greedy connected join ordering.
+Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
+                         std::vector<ExprAst> preds, std::vector<ExprAst>& leftover_preds) {
+  if (leaves.size() == 1) {
+    for (const auto& p : preds) {
+      if (ContainsSubquery(p)) { leftover_preds.push_back(p); continue; }
+      auto pb = CoerceTo(st, BindExpr(st, p, leaves[0].columns, nullptr, nullptr, Type::Boolean), Type::Boolean, p.pos);
+      leaves[0].query = leaves[0].query.Filter(std::move(pb.expr));
+    }
+    return std::move(leaves[0]);
+  }
+
+  // Classify predicates: single-leaf filters push directly to leaf scans; multi-leaf predicates drive joins.
+  struct PredInfo {
+    ExprAst ast;
+    std::set<size_t> deps;
+    bool synthetic_key_only = false;  // extracted from OR disjunction (must keep original OR too)
+    bool consumed = false;
+    // Leaf dependencies of each side of an equality, resolved before leaves move into the join.
+    std::set<size_t> lhs_deps, rhs_deps;
+  };
+  std::vector<PredInfo> multi;
+  auto add_multi = [&](ExprAst ast, std::set<size_t> deps, bool synthetic) {
+    PredInfo info{std::move(ast), std::move(deps), synthetic, false, {}, {}};
+    if (info.ast.kind == ExprKind::Binary && info.ast.text == "=" && info.ast.args.size() == 2) {
+      CollectLeafDeps(info.ast.args[0], leaves, info.lhs_deps);
+      CollectLeafDeps(info.ast.args[1], leaves, info.rhs_deps);
+    }
+    multi.push_back(std::move(info));
+  };
+  for (const auto& p : preds) {
+    if (ContainsSubquery(p)) { leftover_preds.push_back(p); continue; }
+    std::set<size_t> deps;
+    CollectLeafDeps(p, leaves, deps);
+    if (deps.size() == 1) {
+      const size_t idx = *deps.begin();
+      auto pb = CoerceTo(st, BindExpr(st, p, leaves[idx].columns, nullptr, nullptr, Type::Boolean), Type::Boolean, p.pos);
+      leaves[idx].query = leaves[idx].query.Filter(std::move(pb.expr));
+    } else if (deps.empty()) {
+      // Constant predicate -> apply to leaf 0.
+      auto pb = CoerceTo(st, BindExpr(st, p, leaves[0].columns, nullptr, nullptr, Type::Boolean), Type::Boolean, p.pos);
+      leaves[0].query = leaves[0].query.Filter(std::move(pb.expr));
+    } else {
+      // Extract common equalities across OR arms (TPC-H Q19!) as extra join-key candidates.
+      if (p.kind == ExprKind::Binary && p.text == "or") {
+        for (auto& eq : ExtractCommonOrEqualities(p)) {
+          std::set<size_t> eq_deps;
+          CollectLeafDeps(eq, leaves, eq_deps);
+          if (eq_deps.size() >= 2) add_multi(std::move(eq), std::move(eq_deps), true);
+        }
+      }
+      add_multi(p, std::move(deps), false);
+    }
+  }
+
+  // SQL column order follows the FROM clause, not the chosen join order.
+  std::vector<ColumnRef> source_order;
+  for (const auto& leaf : leaves) source_order.insert(source_order.end(), leaf.columns.begin(), leaf.columns.end());
+
+  // Greedy connected left-deep join ordering: start with leaf 0, repeatedly pick next remaining leaf
+  // that has an equality join edge to the current joined set (avoiding cross joins whenever possible).
+  std::set<size_t> joined_set{0};
+  Relation current = std::move(leaves[0]);
+  std::vector<bool> used(leaves.size(), false);
+  used[0] = true;
+
+  auto is_eq_between = [&](const PredInfo& pi, const std::set<size_t>& lhs_set, size_t rhs_idx,
+                           ExprAst& out_l, ExprAst& out_r) -> bool {
+    if (pi.ast.kind != ExprKind::Binary || pi.ast.text != "=" || pi.ast.args.size() != 2) return false;
+    const auto& d0 = pi.lhs_deps;
+    const auto& d1 = pi.rhs_deps;
+    if (d0.empty() || d1.empty()) return false;
+    auto all_in = [](const std::set<size_t>& sub, const std::set<size_t>& sup) {
+      for (size_t x : sub) if (!sup.count(x)) return false;
+      return true;
+    };
+    if (all_in(d0, lhs_set) && d1.size() == 1 && *d1.begin() == rhs_idx) {
+      out_l = pi.ast.args[0];
+      out_r = pi.ast.args[1];
+      return true;
+    }
+    if (all_in(d1, lhs_set) && d0.size() == 1 && *d0.begin() == rhs_idx) {
+      out_l = pi.ast.args[1];
+      out_r = pi.ast.args[0];
+      return true;
+    }
+    return false;
+  };
+
+  for (size_t step = 1; step < leaves.size(); ++step) {
+    // Pick unjoined leaf with maximum equality edges to `joined_set`.
+    size_t best_leaf = leaves.size();
+    size_t best_edges = 0;
+    for (size_t cand = 0; cand < leaves.size(); ++cand) {
+      if (used[cand]) continue;
+      size_t edges = 0;
+      for (const auto& pi : multi) {
+        if (pi.consumed) continue;
+        ExprAst l, r;
+        if (is_eq_between(pi, joined_set, cand, l, r)) ++edges;
+      }
+      if (best_leaf == leaves.size() || edges > best_edges) {
+        best_leaf = cand;
+        best_edges = edges;
+      }
+    }
+
+    std::vector<std::pair<ExprAst, ExprAst>> eqs;
+    std::vector<ExprAst> residuals;
+    std::set<size_t> next_set = joined_set;
+    next_set.insert(best_leaf);
+
+    for (auto& pi : multi) {
+      if (pi.consumed) continue;
+      ExprAst l, r;
+      if (is_eq_between(pi, joined_set, best_leaf, l, r)) {
+        eqs.emplace_back(std::move(l), std::move(r));
+        pi.consumed = true;
+        continue;
+      }
+      if (pi.synthetic_key_only) continue;
+      bool ready = true;
+      for (size_t d : pi.deps) if (!next_set.count(d)) { ready = false; break; }
+      if (ready) {
+        residuals.push_back(pi.ast);
+        pi.consumed = true;
+      }
+    }
+
+    current = ExecuteInnerJoinPair(st, std::move(current), std::move(leaves[best_leaf]), eqs, residuals);
+    joined_set = std::move(next_set);
+    used[best_leaf] = true;
+  }
+
+  for (const auto& pi : multi) {
+    if (!pi.consumed && !pi.synthetic_key_only) leftover_preds.push_back(pi.ast);
+  }
+  current.columns = std::move(source_order);
+  return current;
+}
+
+// Plan an explicit outer join (LEFT / RIGHT / FULL) or USING join.
+Relation PlanOuterOrUsingJoin(PlannerState& st, const TableRefAst& ref) {
+  Relation left = PlanSingleTableRef(st, *ref.left);
+  Relation right = PlanSingleTableRef(st, *ref.right);
+
+  if (!ref.using_cols.empty()) {
+    // USING (col1, col2, ...)
+    std::vector<std::string> lkeys, rkeys;
+    std::vector<Expr> lproj, rproj;
+    for (const auto& c : left.columns) lproj.push_back(Col(c.physical));
+    for (const auto& c : right.columns) rproj.push_back(Col(c.physical));
+
+    struct UsingPair {
+      size_t l_idx;
+      size_t r_idx;
+      Type common;
+      std::string display_name;
+    };
+    std::vector<UsingPair> pairs;
+    std::set<size_t> l_used, r_used;
+    for (const auto& uname : ref.using_cols) {
+      const auto* lc = ResolveColumn(left.columns, "", uname, ref.pos);
+      const auto* rc = ResolveColumn(right.columns, "", uname, ref.pos);
+      const size_t li = static_cast<size_t>(lc - left.columns.data());
+      const size_t ri = static_cast<size_t>(rc - right.columns.data());
+      const Type common = CommonSqlType(lc->type, rc->type, ref.pos);
+      std::string lk = st.FreshCol("__uk");
+      std::string rk = st.FreshCol("__uk");
+      lproj.push_back(SqlCast(Col(lc->physical), lc->type, common, ref.pos).Alias(lk));
+      rproj.push_back(SqlCast(Col(rc->physical), rc->type, common, ref.pos).Alias(rk));
+      lkeys.push_back(std::move(lk));
+      rkeys.push_back(std::move(rk));
+      pairs.push_back({li, ri, common, lc->name});
+      l_used.insert(li);
+      r_used.insert(ri);
+    }
+    left.query = left.query.Select(std::move(lproj));
+    right.query = right.query.Select(std::move(rproj));
+    Query joined = left.query.Join(right.query, lkeys, rkeys, ref.join_type);
+    if (ref.join_type == JoinType::LeftSemi || ref.join_type == JoinType::LeftAnti) {
+      // Semi and anti joins output only the left input; there is no merged key.
+      std::vector<Expr> left_only;
+      for (const auto& c : left.columns) left_only.push_back(Col(c.physical));
+      return {joined.Select(std::move(left_only)), std::move(left.columns)};
+    }
+
+    // Output columns: coalesced USING columns first (unqualified, visible to SELECT *),
+    // then non-USING left columns, then non-USING right columns, plus hidden qualified originals.
+    std::vector<Expr> out_proj;
+    std::vector<ColumnRef> out_cols;
+    for (const auto& up : pairs) {
+      const auto& lc = left.columns[up.l_idx];
+      const auto& rc = right.columns[up.r_idx];
+      std::string merged_p = st.FreshCol("__c");
+      Expr l_cast = SqlCast(Col(lc.physical), lc.type, up.common, ref.pos);
+      Expr r_cast = SqlCast(Col(rc.physical), rc.type, up.common, ref.pos);
+      out_proj.push_back(Coalesce({std::move(l_cast), std::move(r_cast)}).Alias(merged_p));
+      out_cols.push_back({"", "", up.display_name, detail::FoldAscii(up.display_name), merged_p, up.common, true, false});
+    }
+    const bool left_nulls = (ref.join_type == JoinType::Right || ref.join_type == JoinType::Full);
+    const bool right_nulls = (ref.join_type == JoinType::Left || ref.join_type == JoinType::Full);
+    for (size_t i = 0; i < left.columns.size(); ++i) {
+      auto c = left.columns[i];
+      if (left_nulls) c.nullable = true;
+      if (l_used.count(i)) c.hidden = true;
+      out_proj.push_back(Col(c.physical));
+      out_cols.push_back(std::move(c));
+    }
+    for (size_t i = 0; i < right.columns.size(); ++i) {
+      auto c = right.columns[i];
+      if (right_nulls) c.nullable = true;
+      if (r_used.count(i)) c.hidden = true;
+      out_proj.push_back(Col(c.physical));
+      out_cols.push_back(std::move(c));
+    }
+    return {joined.Select(std::move(out_proj)), std::move(out_cols)};
+  }
+
+  // Explicit ON predicate on outer join:
+  // - Push RHS-only ON conjuncts to RHS for LEFT JOIN (TPC-H Q13!)
+  // - Push LHS-only ON conjuncts to LHS for RIGHT JOIN
+  // - Never push ON conjuncts on FULL JOIN
+  // - Require at least 1 equi-join key for LEFT/RIGHT/FULL joins.
+  std::vector<std::pair<ExprAst, ExprAst>> eqs;
+  std::vector<ExprAst> residuals;
+  if (ref.on) {
+    std::vector<const ExprAst*> cs;
+    SplitConjuncts(*ref.on, cs);
+    for (const ExprAst* c : cs) {
+      const bool touches_l = ReferencesInner(*c, left.columns);
+      const bool touches_r = ReferencesInner(*c, right.columns);
+      if (ref.join_type == JoinType::Left && touches_r && !touches_l) {
+        auto pb = CoerceTo(st, BindExpr(st, *c, right.columns, nullptr, nullptr, Type::Boolean), Type::Boolean, c->pos);
+        right.query = right.query.Filter(std::move(pb.expr));
+        continue;
+      }
+      if (ref.join_type == JoinType::Right && touches_l && !touches_r) {
+        auto pb = CoerceTo(st, BindExpr(st, *c, left.columns, nullptr, nullptr, Type::Boolean), Type::Boolean, c->pos);
+        left.query = left.query.Filter(std::move(pb.expr));
+        continue;
+      }
+      if (c->kind == ExprKind::Binary && c->text == "=" && c->args.size() == 2) {
+        const bool l0 = ReferencesInner(c->args[0], left.columns);
+        const bool r0 = ReferencesInner(c->args[0], right.columns);
+        const bool l1 = ReferencesInner(c->args[1], left.columns);
+        const bool r1 = ReferencesInner(c->args[1], right.columns);
+        if (l0 && !r0 && r1 && !l1) { eqs.emplace_back(c->args[0], c->args[1]); continue; }
+        if (r0 && !l0 && l1 && !r1) { eqs.emplace_back(c->args[1], c->args[0]); continue; }
+      }
+      residuals.push_back(*c);
+    }
+  }
+  if (eqs.empty()) {
+    Fail(ref.pos, "outer join without equality join keys is not supported", ErrorCode::NotImplemented);
+  }
+
+  std::vector<std::string> lkeys, rkeys;
+  std::vector<Expr> lproj, rproj;
+  for (const auto& c : left.columns) lproj.push_back(Col(c.physical));
+  for (const auto& c : right.columns) rproj.push_back(Col(c.physical));
+  for (const auto& [la, ra] : eqs) {
+    auto lb = BindExpr(st, la, left.columns);
+    auto rb = BindExpr(st, ra, right.columns);
+    auto [lu, ru] = UnifyPair(st, std::move(lb), std::move(rb), la.pos);
+    std::string lk = st.FreshCol("__jk");
+    std::string rk = st.FreshCol("__jk");
+    lproj.push_back(std::move(lu.expr).Alias(lk));
+    rproj.push_back(std::move(ru.expr).Alias(rk));
+    lkeys.push_back(std::move(lk));
+    rkeys.push_back(std::move(rk));
+  }
+  left.query = left.query.Select(std::move(lproj));
+  right.query = right.query.Select(std::move(rproj));
+
+  const bool left_nulls = (ref.join_type == JoinType::Right || ref.join_type == JoinType::Full);
+  const bool right_nulls = (ref.join_type == JoinType::Left || ref.join_type == JoinType::Full);
+  std::vector<ColumnRef> combined;
+  combined.reserve(left.columns.size() + right.columns.size());
+  for (auto c : left.columns) { if (left_nulls) c.nullable = true; combined.push_back(std::move(c)); }
+  for (auto c : right.columns) { if (right_nulls) c.nullable = true; combined.push_back(std::move(c)); }
+
+  std::optional<Expr> res_expr;
+  for (const auto& r : residuals) {
+    auto rb = CoerceTo(st, BindExpr(st, r, combined, nullptr, nullptr, Type::Boolean), Type::Boolean, r.pos);
+    res_expr = res_expr ? res_expr->And(std::move(rb.expr)) : std::move(rb.expr);
+  }
+
+  Query joined = left.query.Join(right.query, lkeys, rkeys, ref.join_type, res_expr);
+  // Semi and anti joins output only the left input.
+  if (ref.join_type == JoinType::LeftSemi || ref.join_type == JoinType::LeftAnti) combined.resize(left.columns.size());
+  std::vector<Expr> clean;
+  clean.reserve(combined.size());
+  for (const auto& c : combined) clean.push_back(Col(c.physical));
+  return {joined.Select(std::move(clean)), std::move(combined)};
+}
+
+Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
+  switch (ref.kind) {
+    case TableRefKind::Table:
+      return ResolveNamedTable(st, ref);
+    case TableRefKind::Subquery: {
+      Relation sub = PlanQuery(st, *ref.subquery);
+      std::vector<ColumnRef> cols;
+      const auto* aliases = ref.column_aliases.empty() ? nullptr : &ref.column_aliases;
+      Query q = RenameToFresh(st, sub.query, ref.alias, cols, aliases);
+      for (size_t i = 0; i < cols.size() && i < sub.columns.size(); ++i) cols[i].untyped_null = sub.columns[i].untyped_null;
+      return {std::move(q), std::move(cols)};
+    }
+    case TableRefKind::Values: {
+      const auto* aliases = ref.column_aliases.empty() ? nullptr : &ref.column_aliases;
+      return PlanValues(st, ref.values_rows, ref.pos, ref.alias, aliases);
+    }
+    case TableRefKind::TableFunc: {
+      const auto fn = detail::FoldAscii(ref.name);
+      if (fn != "read_parquet") Fail(ref.pos, "unknown table function: " + ref.name, ErrorCode::NotImplemented);
+      auto hooks = detail::CatalogAccess::Get(st.session)->GetParquetHooks();
+      if (!hooks.scan) {
+        Fail(ref.pos, "Parquet SQL support is not enabled; call EnableParquetSql(session)", ErrorCode::NotImplemented);
+      }
+      auto paths = ExtractParquetPaths(ref);
+      Query q = hooks.scan(st.session, paths);
+      std::vector<ColumnRef> cols;
+      const auto* aliases = ref.column_aliases.empty() ? nullptr : &ref.column_aliases;
+      q = RenameToFresh(st, q, ref.alias.empty() ? "read_parquet" : ref.alias, cols, aliases);
+      return {std::move(q), std::move(cols)};
+    }
+    case TableRefKind::Join: {
+      if (IsContiguousInnerJoinTree(ref)) {
+        std::vector<Relation> leaves;
+        std::vector<ExprAst> preds, leftover;
+        CollectInnerRegion(st, ref, leaves, preds);
+        Relation rel = PlanInnerRegion(st, std::move(leaves), std::move(preds), leftover);
+        for (const auto& p : leftover) {
+          ExprAst rw = DecorrelatePredicate(st, rel, p, true);
+          auto pb = CoerceTo(st, BindExpr(st, rw, rel.columns, nullptr, nullptr, Type::Boolean), Type::Boolean, rw.pos);
+          rel.query = rel.query.Filter(std::move(pb.expr));
+        }
+        return rel;
+      }
+      return PlanOuterOrUsingJoin(st, ref);
+    }
+  }
+  Fail(ref.pos, "unsupported table reference");
+}
+
+}  // namespace
+
+// Filters `rel` by WHERE conjuncts. Conjuncts without subqueries run first, so a
+// decorrelated scalar subquery only sees (and checks cardinality for) surviving rows.
+void ApplyConjuncts(PlannerState& st, Relation& rel, std::vector<ExprAst> preds) {
+  std::stable_partition(preds.begin(), preds.end(), [](const ExprAst& p) { return !ContainsSubquery(p); });
+  for (const auto& p : preds) {
+    ExprAst rw = DecorrelatePredicate(st, rel, p, true);
+    auto pb = CoerceTo(st, BindExpr(st, rw, rel.columns, nullptr, nullptr, Type::Boolean), Type::Boolean, rw.pos);
+    rel.query = rel.query.Filter(std::move(pb.expr));
+  }
+}
+
+Relation PlanFromWithPredicates(PlannerState& st, const TableRefAst& from, std::vector<ExprAst> preds) {
+  if (!IsContiguousInnerJoinTree(from)) {
+    Relation r = PlanSingleTableRef(st, from);
+    ApplyConjuncts(st, r, std::move(preds));
+    return r;
+  }
+  std::vector<Relation> leaves;
+  std::vector<ExprAst> region_preds, leftover;
+  CollectInnerRegion(st, from, leaves, region_preds);
+  for (auto& p : preds) region_preds.push_back(std::move(p));
+  Relation r = PlanInnerRegion(st, std::move(leaves), std::move(region_preds), leftover);
+  ApplyConjuncts(st, r, std::move(leftover));
+  return r;
+}
+
+Relation PlanFromClause(PlannerState& st, const TableRefAst* from) {
+  if (!from) {
+    Table dummy = MakeDummyOneRowTable();
+    std::string phys = st.FreshCol("__one");
+    Query q = st.session.FromTable(dummy).Select({Col("__one").Alias(phys)});
+    return {std::move(q), {{"", "", "__one", "__one", phys, Type::Int64, false, true}}};
+  }
+  return PlanSingleTableRef(st, *from);
+}
+
+// ============================================================================
+// SELECT / GROUP BY / WINDOW / ORDER BY / SET OPS
+// ============================================================================
+
+namespace {
+
+std::vector<SelectItemAst> ExpandSelectStars(const std::vector<SelectItemAst>& items,
+                                             const std::vector<ColumnRef>& cols) {
+  std::vector<SelectItemAst> out;
+  for (const auto& it : items) {
+    if (it.expr.kind == ExprKind::Star) {
+      const std::string fq = detail::FoldAscii(it.expr.qualifier);
+      size_t added = 0;
+      for (const auto& c : cols) {
+        // alias.* keeps that input's own columns, including USING keys that the
+        // unqualified star shows once as merged columns.
+        if (c.hidden && fq.empty()) continue;
+        if (!fq.empty() && c.folded_qualifier != fq) continue;
+        SelectItemAst expanded;
+        expanded.expr.kind = ExprKind::Column;
+        expanded.expr.pos = it.expr.pos;
+        expanded.expr.qualifier = c.qualifier;
+        expanded.expr.text = c.name;
+        expanded.expr.physical = c.physical;
+        expanded.alias = c.name;
+        out.push_back(std::move(expanded));
+        ++added;
+      }
+      if (added == 0) {
+        Fail(it.expr.pos, it.expr.qualifier.empty() ? "SELECT * with no visible columns"
+                                                    : "unknown table qualifier in " + it.expr.qualifier + ".*");
+      }
+    } else {
+      out.push_back(it);
+    }
+  }
+  return out;
+}
+
+// Keeps the first use of each name and gives repeats the lowest free `_N` suffix.
+// Every name the query wrote is reserved first, so `x, x, x_1` becomes `x, x_2, x_1`.
+// Names compare without regard to ASCII case, as lookups do; display spelling is kept.
+std::vector<std::string> UniqueOutputNames(std::vector<std::string> names) {
+  std::unordered_set<std::string> taken;
+  for (const auto& name : names) taken.insert(detail::FoldAscii(name));
+  std::unordered_set<std::string> seen;
+  for (auto& name : names) {
+    if (seen.insert(detail::FoldAscii(name)).second) continue;
+    for (size_t k = 1;; ++k) {
+      std::string candidate = name + "_" + std::to_string(k);
+      if (taken.insert(detail::FoldAscii(candidate)).second) {
+        name = std::move(candidate);
+        break;
+      }
+    }
+  }
+  return names;
+}
+
+// Apply Window stages to `rel` for all collected WindowBindings.
+void ApplyWindowStages(PlannerState& st, Relation& rel, const std::vector<WindowBinding>& windows) {
+  if (windows.empty()) return;
+  // Execute each window binding (or group bindings sharing identical spec).
+  for (const auto& wb : windows) {
+    std::vector<std::string> part_names;
+    std::vector<SortKey> order_keys;
+    std::vector<Expr> pre_proj;
+    for (const auto& c : rel.columns) pre_proj.push_back(Col(c.physical));
+    bool added_temp = false;
+
+    for (const auto& pe : wb.spec->partition_by) {
+      auto bv = BindExpr(st, pe, rel.columns);
+      if (bv.is_untyped_null) bv = CoerceTo(st, std::move(bv), Type::Int32, pe.pos);
+      if (detail::ExprAccess::Get(bv.expr).op == detail::Op::Column) {
+        part_names.push_back(detail::ExprAccess::Get(bv.expr).name);
+      } else {
+        std::string tmp = st.FreshCol("__wp");
+        pre_proj.push_back(std::move(bv.expr).Alias(tmp));
+        part_names.push_back(std::move(tmp));
+        added_temp = true;
+      }
+    }
+    for (const auto& oe : wb.spec->order_by) {
+      auto bv = BindExpr(st, oe.expr, rel.columns);
+      if (bv.is_untyped_null) bv = CoerceTo(st, std::move(bv), Type::Int32, oe.expr.pos);
+      std::string col_name;
+      if (detail::ExprAccess::Get(bv.expr).op == detail::Op::Column) {
+        col_name = detail::ExprAccess::Get(bv.expr).name;
+      } else {
+        col_name = st.FreshCol("__wo");
+        pre_proj.push_back(std::move(bv.expr).Alias(col_name));
+        added_temp = true;
+      }
+      order_keys.push_back({std::move(col_name), oe.descending, oe.nulls_first});
+    }
+    if (added_temp) rel.query = rel.query.Select(std::move(pre_proj));
+    rel.query = rel.query.Window(std::move(part_names), std::move(order_keys), {wb.win_expr});
+    rel.columns.push_back({"", "", wb.physical, detail::FoldAscii(wb.physical), wb.physical, wb.result_type, true, true});
+    if (added_temp) {
+      std::vector<Expr> clean;
+      for (const auto& c : rel.columns) clean.push_back(Col(c.physical));
+      rel.query = rel.query.Select(std::move(clean));
+    }
+  }
+}
+
+Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
+                         const std::vector<OrderAst>& order_by,
+                         std::optional<uint64_t> limit, uint64_t offset) {
+  // 1. Plan FROM, pushing non-subquery WHERE conjuncts into contiguous inner/comma join regions ONLY.
+  Relation rel = [&]() {
+    if (sel.from && sel.where && IsContiguousInnerJoinTree(*sel.from)) {
+      std::vector<const ExprAst*> wcs;
+      SplitConjuncts(*sel.where, wcs);
+      std::vector<ExprAst> preds;
+      for (const ExprAst* c : wcs) preds.push_back(*c);
+      return PlanFromWithPredicates(st, *sel.from, std::move(preds));
+    }
+    Relation r = PlanFromClause(st, sel.from.get());
+    if (sel.where) {
+      std::vector<const ExprAst*> wcs;
+      SplitConjuncts(*sel.where, wcs);
+      std::vector<ExprAst> preds;
+      for (const ExprAst* c : wcs) preds.push_back(*c);
+      ApplyConjuncts(st, r, std::move(preds));
+    }
+    return r;
+  }();
+
+  // 2. Expand SELECT * / t.*
+  auto items = ExpandSelectStars(sel.items, rel.columns);
+  if (items.empty()) Fail(sel.pos, "SELECT list cannot be empty");
+  // Name unaliased items from the original expressions, before aggregates, group keys and
+  // subqueries are rewritten to internal columns.
+  std::vector<std::string> raw_names;
+  raw_names.reserve(items.size());
+  for (const auto& it : items) {
+    raw_names.push_back(!it.alias.empty() ? it.alias : ExprDefaultName(it.expr, rel.columns));
+  }
+
+  // 3. Determine whether grouping/aggregation applies.
+  bool has_agg = !sel.group_by.empty() || sel.having.has_value();
+  if (!has_agg) {
+    for (const auto& it : items) if (ContainsAggregate(it.expr)) { has_agg = true; break; }
+  }
+  if (!has_agg) {
+    for (const auto& o : order_by) if (ContainsAggregate(o.expr)) { has_agg = true; break; }
+  }
+
+  // Helper to resolve GROUP BY positional integers & SELECT alias references (TPC-H Q15!).
+  std::vector<ExprAst> resolved_group_by;
+  if (has_agg) {
+    for (const auto& g : sel.group_by) {
+      if (g.kind == ExprKind::Number && !g.flag) {
+        const int64_t idx = ParseSqlInt64(g.text, g.pos);
+        if (idx < 1 || static_cast<size_t>(idx) > items.size()) {
+          Fail(g.pos, "GROUP BY position " + std::to_string(idx) + " is out of range");
+        }
+        const auto& target = items[static_cast<size_t>(idx - 1)].expr;
+        if (ContainsAggregate(target) || ContainsWindow(target)) {
+          Fail(g.pos, "GROUP BY cannot reference an aggregate or window expression");
+        }
+        resolved_group_by.push_back(target);
+        continue;
+      }
+      if (g.kind == ExprKind::Column && g.qualifier.empty() && g.physical.empty()) {
+        // Input columns take precedence; otherwise resolve unambiguous SELECT alias.
+        if (!ResolveColumn(rel.columns, "", g.text, g.pos, true)) {
+          const auto fg = detail::FoldAscii(g.text);
+          const SelectItemAst* alias_hit = nullptr;
+          size_t alias_cnt = 0;
+          for (const auto& it : items) {
+            if (!it.alias.empty() && detail::FoldAscii(it.alias) == fg) {
+              alias_hit = &it;
+              ++alias_cnt;
+            }
+          }
+          if (alias_cnt == 1) {
+            resolved_group_by.push_back(alias_hit->expr);
+            continue;
+          }
+          if (alias_cnt > 1) Fail(g.pos, "ambiguous GROUP BY alias: " + g.text);
+        }
+      }
+      resolved_group_by.push_back(g);
+    }
+  }
+
+  // 4. Grouping & HAVING stage
+  GroupEnv genv;
+  std::vector<OrderAst> eff_order_by = order_by;
+  if (has_agg) {
+    // Decorrelate any scalar subqueries in GROUP BY keys (rare) before grouping.
+    for (auto& g : resolved_group_by) g = DecorrelateScalarSubqueries(st, rel, g);
+
+    // Bind GROUP BY key expressions and project them to fresh physical key columns.
+    std::vector<Expr> gb_keys;
+    gb_keys.reserve(resolved_group_by.size());
+    std::vector<ColumnRef> post_cols;
+    for (size_t i = 0; i < resolved_group_by.size(); ++i) {
+      auto kb = BindExpr(st, resolved_group_by[i], rel.columns);
+      if (kb.is_untyped_null) kb = CoerceTo(st, std::move(kb), Type::Int32, resolved_group_by[i].pos);
+      std::string kphys = st.FreshCol("__gk");
+      gb_keys.push_back(std::move(kb.expr).Alias(kphys));
+      genv.keys.push_back({&resolved_group_by[i], kphys, kb.type});
+      // Preserve qualifier/name if the group key was a bare column so post-agg refs still work.
+      std::string q, n = kphys;
+      if (resolved_group_by[i].kind == ExprKind::Column) {
+        if (const auto* orig = ResolveColumn(rel.columns, resolved_group_by[i].qualifier,
+                                             resolved_group_by[i].text, resolved_group_by[i].pos, true)) {
+          q = orig->qualifier;
+          n = orig->name;
+        }
+      }
+      post_cols.push_back({q, detail::FoldAscii(q), n, detail::FoldAscii(n), kphys, kb.type, true, false});
+    }
+
+    // Collect pure aggregates from SELECT, HAVING, and ORDER BY (without binding scalar subqueries yet).
+    genv.active = true;
+    genv.collect_aggs = true;
+    auto collect_from = [&](auto& self, const ExprAst& ast) -> void {
+      if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists || ast.kind == ExprKind::InSubquery) {
+        return;
+      }
+      if (ast.kind == ExprKind::Call && !ast.window) {
+        const auto fn = detail::FoldAscii(ast.text);
+        if (fn == "count" || fn == "sum" || fn == "avg" || fn == "min" || fn == "max" ||
+            fn == "stddev" || fn == "stddev_samp" || fn == "stddev_pop" ||
+            fn == "var_samp" || fn == "variance" || fn == "var_pop" ||
+            fn == "any_value" || fn == "first") {
+          (void)BindExpr(st, ast, rel.columns, &genv);
+          return;
+        }
+      }
+      for (const auto& a : ast.args) self(self, a);
+      if (ast.filter) self(self, *ast.filter);
+    };
+    for (const auto& it : items) collect_from(collect_from, it.expr);
+    if (sel.having) collect_from(collect_from, *sel.having);
+    for (const auto& o : eff_order_by) collect_from(collect_from, o.expr);
+
+    // Execute GroupBy (keyed) or Select (global).
+    std::vector<Expr> gb_aggs;
+    gb_aggs.reserve(genv.aggs.size());
+    for (const auto& a : genv.aggs) {
+      gb_aggs.push_back(a.agg_expr);
+      post_cols.push_back({"", "", a.physical, detail::FoldAscii(a.physical), a.physical, a.result_type, !a.is_count, true});
+    }
+    const bool has_distinct_agg = std::any_of(gb_aggs.begin(), gb_aggs.end(), [](const Expr& e) {
+      const auto& n = detail::ExprAccess::Get(e);
+      return n.op == detail::Op::CountDistinct || (n.left && n.left->op == detail::Op::CountDistinct);
+    });
+    if (gb_keys.empty() && !has_distinct_agg) {
+      // Global aggregation (including implicit grouping for SELECT 1 FROM t HAVING ... without aggregates!).
+      if (gb_aggs.empty()) {
+        std::string dummy_cnt = st.FreshCol("__gcnt");
+        gb_aggs.push_back(CountRows().Alias(dummy_cnt));
+        post_cols.push_back({"", "", dummy_cnt, detail::FoldAscii(dummy_cnt), dummy_cnt, Type::Int64, false, true});
+      }
+      rel.query = rel.query.Select(std::move(gb_aggs));
+    } else {
+      rel.query = rel.query.GroupBy(std::move(gb_keys), std::move(gb_aggs));
+    }
+    // Keep pre-agg column list in `pre_cols` for matching column-based GROUP BY keys,
+    // while `rel.columns` now reflects the post-aggregate relation!
+    auto pre_cols = std::move(rel.columns);
+    rel.columns = std::move(post_cols);
+
+    // Rewrite any SELECT / HAVING / ORDER BY AST nodes that match a GROUP BY key or collected aggregate
+    // directly to their physical columns in `rel.columns`! This makes post-agg decorrelation (e.g. TPC-H Q11!)
+    // and window functions over aggregates completely seamless!
+    auto rewrite_post_agg = [&](auto& self, const ExprAst& ast) -> ExprAst {
+      if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists || ast.kind == ExprKind::InSubquery) {
+        return ast;
+      }
+      for (const auto& gk : genv.keys) {
+        if (gk.ast && AstStructurallyEqual(ast, *gk.ast)) {
+          ExprAst col;
+          col.kind = ExprKind::Column;
+          col.pos = ast.pos;
+          col.text = gk.physical;
+          col.physical = gk.physical;
+          return col;
+        }
+        if (ast.kind == ExprKind::Column && gk.ast && gk.ast->kind == ExprKind::Column) {
+          // Star expansion binds columns by physical name; GROUP BY keys name them in source form.
+          auto resolve = [&](const ExprAst& c) -> const ColumnRef* {
+            if (!c.physical.empty()) {
+              for (const auto& pc : pre_cols) if (pc.physical == c.physical) return &pc;
+              return nullptr;
+            }
+            return ResolveColumn(pre_cols, c.qualifier, c.text, c.pos, true);
+          };
+          const auto* c1 = resolve(ast);
+          const auto* c2 = resolve(*gk.ast);
+          if (c1 && c2 && c1->physical == c2->physical) {
+            ExprAst col;
+            col.kind = ExprKind::Column;
+            col.pos = ast.pos;
+            col.text = gk.physical;
+            col.physical = gk.physical;
+            return col;
+          }
+        }
+      }
+      if (ast.kind == ExprKind::Call && !ast.window) {
+        const auto fn = detail::FoldAscii(ast.text);
+        if (fn == "count" || fn == "sum" || fn == "avg" || fn == "min" || fn == "max" ||
+            fn == "stddev" || fn == "stddev_samp" || fn == "stddev_pop" ||
+            fn == "var_samp" || fn == "variance" || fn == "var_pop" ||
+            fn == "any_value" || fn == "first") {
+          auto bv = BindExpr(st, ast, pre_cols, &genv);
+          const std::string phys = detail::ExprAccess::Get(bv.expr).name;
+          ExprAst col;
+          col.kind = ExprKind::Column;
+          col.pos = ast.pos;
+          col.text = phys;
+          col.physical = phys;
+          return col;
+        }
+      }
+      // If a bare column was NOT in GROUP BY, verify it's not an ungrouped column!
+      if (ast.kind == ExprKind::Column && ast.physical.empty()) {
+        // Note: could be an output alias in ORDER BY (handled later), so only check inside SELECT/HAVING.
+        return ast;
+      }
+      ExprAst out = ast;
+      for (size_t i = 0; i < out.args.size(); ++i) out.args[i] = self(self, out.args[i]);
+      if (out.filter) out.filter = std::make_shared<ExprAst>(self(self, *out.filter));
+      return out;
+    };
+
+    // Enforce ungrouped column check in rewritten SELECT & HAVING ASTs:
+    auto check_no_ungrouped = [&](auto& self, const ExprAst& ast) -> void {
+      if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists || ast.kind == ExprKind::InSubquery) {
+        return;
+      }
+      if (ast.kind == ExprKind::Column && ast.physical.empty()) {
+        Fail(ast.pos, "column '" + (ast.qualifier.empty() ? ast.text : ast.qualifier + "." + ast.text) +
+                          "' must appear in the GROUP BY clause or be used in an aggregate function");
+      }
+      for (const auto& a : ast.args) self(self, a);
+    };
+
+    for (auto& it : items) {
+      it.expr = rewrite_post_agg(rewrite_post_agg, it.expr);
+      check_no_ungrouped(check_no_ungrouped, it.expr);
+    }
+    if (sel.having) {
+      ExprAst h_ast = rewrite_post_agg(rewrite_post_agg, *sel.having);
+      check_no_ungrouped(check_no_ungrouped, h_ast);
+      h_ast = DecorrelatePredicate(st, rel, h_ast, true);
+      auto hb = CoerceTo(st, BindExpr(st, h_ast, rel.columns, nullptr, nullptr, Type::Boolean), Type::Boolean, h_ast.pos);
+      rel.query = rel.query.Filter(std::move(hb.expr));
+    }
+    // An unqualified ORDER BY name refers to an output alias before an input column,
+    // so leave alias references for the output-name match below.
+    std::unordered_set<std::string> aliases;
+    for (const auto& it : items) {
+      if (!it.alias.empty()) aliases.insert(detail::FoldAscii(it.alias));
+    }
+    for (auto& o : eff_order_by) {
+      const bool alias_ref = o.expr.kind == ExprKind::Column && o.expr.qualifier.empty() &&
+                             o.expr.physical.empty() && aliases.count(detail::FoldAscii(o.expr.text));
+      if (!alias_ref) o.expr = rewrite_post_agg(rewrite_post_agg, o.expr);
+    }
+  }
+
+  // 5. Decorrelate scalar subqueries in SELECT items (and ORDER BY).
+  for (auto& it : items) {
+    it.expr = DecorrelateScalarSubqueries(st, rel, it.expr);
+  }
+  for (auto& o : eff_order_by) {
+    if (ContainsSubquery(o.expr)) o.expr = DecorrelateScalarSubqueries(st, rel, o.expr);
+  }
+
+  // 6. Bind SELECT expressions (collecting any window functions first).
+  std::vector<WindowBinding> windows;
+  std::vector<BoundVal> bound_items;
+  bound_items.reserve(items.size());
+  std::vector<bool> untyped_items;
+  for (const auto& it : items) {
+    auto bv = BindExpr(st, it.expr, rel.columns, nullptr, &windows);
+    // A column that passes through a bare NULL from a derived table or VALUES stays untyped.
+    bool untyped = bv.is_untyped_null;
+    if (it.expr.kind == ExprKind::Column) {
+      for (const auto& c : rel.columns) {
+        if (c.untyped_null && ((!it.expr.physical.empty() && c.physical == it.expr.physical) ||
+                               (it.expr.physical.empty() &&
+                                &c == ResolveColumn(rel.columns, it.expr.qualifier, it.expr.text, it.expr.pos, true)))) {
+          untyped = true;
+        }
+      }
+    }
+    untyped_items.push_back(untyped);
+    if (bv.is_untyped_null) bv = CoerceTo(st, std::move(bv), Type::Int32, it.expr.pos);
+    bound_items.push_back(std::move(bv));
+  }
+  ApplyWindowStages(st, rel, windows);
+
+  // 7. Compute output column display names (deterministic deduplication).
+  std::vector<std::string> out_names = UniqueOutputNames(std::move(raw_names));
+
+  // 8. Bind ORDER BY (resolving 1-based positions, output aliases, or input expressions).
+  std::vector<Expr> proj_exprs;
+  proj_exprs.reserve(items.size() + eff_order_by.size());
+  std::vector<ColumnRef> out_cols;
+  out_cols.reserve(items.size());
+  std::unordered_set<std::string> proj_names;
+  proj_names.reserve(items.size() + eff_order_by.size());
+  for (size_t i = 0; i < items.size(); ++i) {
+    std::string phys = out_names[i];
+    proj_names.insert(phys);
+    proj_exprs.push_back(std::move(bound_items[i].expr).Alias(phys));
+    out_cols.push_back({"", "", phys, detail::FoldAscii(phys), phys, bound_items[i].type, true, false,
+                        untyped_items[i]});
+  }
+
+  std::vector<SortKey> sort_keys;
+  size_t extra_sort_cols = 0;
+  for (const auto& o : eff_order_by) {
+    if (o.expr.kind == ExprKind::Number && !o.expr.flag) {
+      const int64_t idx = ParseSqlInt64(o.expr.text, o.expr.pos);
+      if (idx < 1 || static_cast<size_t>(idx) > out_cols.size()) {
+        Fail(o.expr.pos, "ORDER BY position " + std::to_string(idx) + " is out of range");
+      }
+      sort_keys.push_back({out_cols[static_cast<size_t>(idx - 1)].physical, o.descending, o.nulls_first});
+      continue;
+    }
+    // Check unambiguous output alias / output name match for unqualified identifier.
+    if (o.expr.kind == ExprKind::Column && o.expr.qualifier.empty() && o.expr.physical.empty()) {
+      const auto fo = detail::FoldAscii(o.expr.text);
+      size_t hit_idx = out_cols.size();
+      size_t hit_cnt = 0;
+      for (size_t i = 0; i < out_cols.size(); ++i) {
+        if (out_cols[i].folded_name == fo) { hit_idx = i; ++hit_cnt; }
+      }
+      if (hit_cnt == 1) {
+        sort_keys.push_back({out_cols[hit_idx].physical, o.descending, o.nulls_first});
+        continue;
+      }
+      if (hit_cnt > 1 && !ResolveColumn(rel.columns, "", o.expr.text, o.expr.pos, true)) {
+        Fail(o.expr.pos, "ambiguous ORDER BY column: " + o.expr.text);
+      }
+    }
+    // Check if ORDER BY expression structurally matches one of the SELECT item expressions!
+    bool matched_select = false;
+    for (size_t i = 0; i < items.size(); ++i) {
+      if (AstStructurallyEqual(o.expr, items[i].expr)) {
+        sort_keys.push_back({out_cols[i].physical, o.descending, o.nulls_first});
+        matched_select = true;
+        break;
+      }
+    }
+    if (matched_select) continue;
+
+    if (sel.distinct) {
+      Fail(o.expr.pos, "ORDER BY expressions must appear in SELECT list when DISTINCT is specified");
+    }
+    // Evaluate extra sort expression before projection, sort, then drop it.
+    std::vector<WindowBinding> ord_wins;
+    auto ob = BindExpr(st, o.expr, rel.columns, nullptr, &ord_wins);
+    if (ob.is_untyped_null) ob = CoerceTo(st, std::move(ob), Type::Int32, o.expr.pos);
+    ApplyWindowStages(st, rel, ord_wins);
+    std::string sp;
+    do { sp = st.FreshCol("__ord"); } while (!proj_names.insert(sp).second);
+    proj_exprs.push_back(std::move(ob.expr).Alias(sp));
+    sort_keys.push_back({sp, o.descending, o.nulls_first});
+    ++extra_sort_cols;
+  }
+
+  Query q = rel.query.Select(std::move(proj_exprs));
+  if (sel.distinct) q = q.Distinct();
+  if (!sort_keys.empty()) q = q.Sort(std::move(sort_keys));
+  if (extra_sort_cols > 0) {
+    std::vector<Expr> drop_extra;
+    drop_extra.reserve(out_cols.size());
+    for (const auto& c : out_cols) drop_extra.push_back(Col(c.physical));
+    q = q.Select(std::move(drop_extra));
+  }
+  if (limit || offset > 0) {
+    const uint64_t lim = limit ? *limit : (std::numeric_limits<uint64_t>::max() - offset);
+    q = q.Limit(lim, offset);
+  }
+  return {std::move(q), std::move(out_cols)};
+}
+
+Relation PlanSetOp(PlannerState& st, const SetOpAst& op,
+                   const std::vector<OrderAst>& order_by,
+                   std::optional<uint64_t> limit, uint64_t offset) {
+  Relation left = PlanQuery(st, *op.left);
+  Relation right = PlanQuery(st, *op.right);
+  if (left.columns.size() != right.columns.size()) {
+    Fail(op.pos, "set operation inputs must have the same number of columns (" +
+                     std::to_string(left.columns.size()) + " vs " + std::to_string(right.columns.size()) + ")");
+  }
+  std::vector<Expr> lproj, rproj;
+  std::vector<ColumnRef> out_cols;
+  for (size_t i = 0; i < left.columns.size(); ++i) {
+    const auto& lc = left.columns[i];
+    const auto& rc = right.columns[i];
+    const Type target = lc.untyped_null ? rc.type : rc.untyped_null ? lc.type : CommonSqlType(lc.type, rc.type, op.pos);
+    const std::string name = left.columns[i].name;
+    // A bare NULL arm becomes a NULL of the target type; casting its placeholder Int32
+    // would fail for types such as DATE.
+    lproj.push_back((lc.untyped_null ? LitNull(target) : SqlCast(Col(lc.physical), lc.type, target, op.pos)).Alias(name));
+    rproj.push_back((rc.untyped_null ? LitNull(target) : SqlCast(Col(rc.physical), rc.type, target, op.pos)).Alias(name));
+    out_cols.push_back({"", "", name, detail::FoldAscii(name), name, target, true, false,
+                        lc.untyped_null && rc.untyped_null});
+  }
+  Query lq = left.query.Select(std::move(lproj));
+  Query rq = right.query.Select(std::move(rproj));
+  Query combined = [&]() {
+    switch (op.kind) {
+      case SetOpKind::UnionAll: return lq.UnionAll(std::move(rq));
+      case SetOpKind::Union: return lq.UnionAll(std::move(rq)).Distinct();
+      case SetOpKind::Intersect: return lq.Intersect(std::move(rq), false);
+      case SetOpKind::IntersectAll: return lq.Intersect(std::move(rq), true);
+      case SetOpKind::Except: return lq.Except(std::move(rq), false);
+      case SetOpKind::ExceptAll: return lq.Except(std::move(rq), true);
+    }
+    return lq;
+  }();
+
+  if (!order_by.empty()) {
+    std::vector<SortKey> keys;
+    for (const auto& o : order_by) {
+      if (o.expr.kind == ExprKind::Number && !o.expr.flag) {
+        const int64_t idx = ParseSqlInt64(o.expr.text, o.expr.pos);
+        if (idx < 1 || static_cast<size_t>(idx) > out_cols.size()) {
+          Fail(o.expr.pos, "ORDER BY position out of range");
+        }
+        keys.push_back({out_cols[static_cast<size_t>(idx - 1)].physical, o.descending, o.nulls_first});
+      } else {
+        const auto* c = ResolveColumn(out_cols, o.expr.qualifier, o.expr.text, o.expr.pos);
+        keys.push_back({c->physical, o.descending, o.nulls_first});
+      }
+    }
+    combined = combined.Sort(std::move(keys));
+  }
+  if (limit || offset > 0) {
+    const uint64_t lim = limit ? *limit : (std::numeric_limits<uint64_t>::max() - offset);
+    combined = combined.Limit(lim, offset);
+  }
+  return {std::move(combined), std::move(out_cols)};
+}
+
+}  // namespace
+
+Relation PlanQuery(PlannerState& st, const QueryAst& ast, const std::vector<ColumnRef>*) {
+  // Bind CTEs once and push onto CTE scope stack (so multiple references share the same Query node!).
+  std::vector<CteEntry> frame;
+  if (!ast.ctes.empty()) {
+    st.cte_stack.push_back({});
+    for (const auto& cte : ast.ctes) {
+      const std::string folded = detail::FoldAscii(cte.name);
+      for (const auto& existing : st.cte_stack.back()) {
+        if (existing.folded_name == folded) Fail(cte.pos, "duplicate CTE name: " + cte.name);
+      }
+      Relation r = PlanQuery(st, *cte.query);
+      std::vector<std::string> names;
+      if (!cte.column_aliases.empty()) {
+        if (cte.column_aliases.size() != r.columns.size()) {
+          Fail(cte.pos, "CTE '" + cte.name + "' column alias count mismatch");
+        }
+        names = cte.column_aliases;
+      } else {
+        for (const auto& c : r.columns) names.push_back(c.name);
+      }
+      std::vector<bool> untyped;
+      for (const auto& c : r.columns) untyped.push_back(c.untyped_null);
+      st.cte_stack.back().push_back({folded, std::move(r.query), std::move(names), std::move(untyped)});
+    }
+  }
+  struct CteGuard {
+    PlannerState& s;
+    bool pushed;
+    ~CteGuard() { if (pushed) s.cte_stack.pop_back(); }
+  } guard{st, !ast.ctes.empty()};
+
+  if (const auto* sel = std::get_if<SelectAst>(&ast.body)) {
+    return PlanSelectQuery(st, *sel, ast.order_by, ast.limit, ast.offset);
+  }
+  if (const auto* setop = std::get_if<SetOpAst>(&ast.body)) {
+    return PlanSetOp(st, *setop, ast.order_by, ast.limit, ast.offset);
+  }
+  const auto& vals = std::get<ValuesAst>(ast.body);
+  Relation rel = PlanValues(st, vals.rows, vals.pos, "");
+  // Rename physicals to col1..colN for standalone VALUES output.
+  std::vector<Expr> proj;
+  for (auto& c : rel.columns) {
+    proj.push_back(Col(c.physical).Alias(c.name));
+    c.physical = c.name;
+  }
+  Query q = rel.query.Select(std::move(proj));
+  if (!ast.order_by.empty()) {
+    std::vector<SortKey> keys;
+    for (const auto& o : ast.order_by) {
+      if (o.expr.kind == ExprKind::Number && !o.expr.flag) {
+        const int64_t idx = ParseSqlInt64(o.expr.text, o.expr.pos);
+        if (idx < 1 || static_cast<size_t>(idx) > rel.columns.size()) Fail(o.expr.pos, "ORDER BY position out of range");
+        keys.push_back({rel.columns[static_cast<size_t>(idx - 1)].physical, o.descending, o.nulls_first});
+      } else {
+        const auto* c = ResolveColumn(rel.columns, o.expr.qualifier, o.expr.text, o.expr.pos);
+        keys.push_back({c->physical, o.descending, o.nulls_first});
+      }
+    }
+    q = q.Sort(std::move(keys));
+  }
+  if (ast.limit || ast.offset > 0) {
+    const uint64_t lim = ast.limit ? *ast.limit : (std::numeric_limits<uint64_t>::max() - ast.offset);
+    q = q.Limit(lim, ast.offset);
+  }
+  return {std::move(q), std::move(rel.columns)};
+}
+
+// ============================================================================
+// Top-level Statement Planning & Execution
+// ============================================================================
+
+namespace {
+
+Table BuildShowTables(const Session& session) {
+  auto entries = session.ListTables();
+  std::vector<std::vector<std::string>> rows;
+  rows.reserve(entries.size());
+  for (const auto& e : entries) {
+    rows.push_back({e.catalog, e.schema, e.name, e.kind == CatalogObjectKind::View ? "VIEW" : "TABLE"});
+  }
+  return MakeUtf8Table({"catalog", "schema", "name", "kind"}, std::move(rows));
+}
+
+Table BuildDescribe(const Relation& rel) {
+  const auto& fields = rel.query.schema().fields;
+  std::vector<std::vector<std::string>> rows;
+  rows.reserve(rel.columns.size());
+  for (const auto& c : rel.columns) {
+    if (c.hidden) continue;
+    bool nullable = c.nullable;
+    for (const auto& f : fields) {
+      if (f.name == c.physical) nullable = f.nullable;
+    }
+    rows.push_back({c.name, c.type.ToString(), nullable ? "YES" : "NO"});
+  }
+  return MakeUtf8Table({"column_name", "column_type", "null"}, std::move(rows));
+}
+
+std::string FormatProfileSummary(const std::optional<QueryProfile>& prof) {
+  if (!prof) return "";
+  return "\nExecution Profile:\n" + prof->Summary();
+}
+
+}  // namespace
+
+Query PlanStatement(const Session& session, const StatementAst& stmt,
+                    const std::map<std::string, Query>& tables,
+                    const std::vector<BoundParam>& params) {
+  PlannerState st{session, tables, params};
+  if (const auto* q = std::get_if<QueryAst>(&stmt.body)) {
+    return PlanQuery(st, *q).query;
+  }
+  if (const auto* ex = std::get_if<ExplainAst>(&stmt.body)) {
+    if (ex->analyze) {
+      Fail(ex->pos, "EXPLAIN ANALYZE executes the query; use Session::Execute()", ErrorCode::Invalid);
+    }
+    Query planned = PlanQuery(st, *ex->query).query;
+    Table t = MakeUtf8Table({"plan"}, {{planned.Explain()}});
+    return session.FromTable(std::move(t));
+  }
+  if (std::holds_alternative<ShowTablesAst>(stmt.body)) {
+    return session.FromTable(BuildShowTables(session));
+  }
+  if (const auto* desc = std::get_if<DescribeAst>(&stmt.body)) {
+    if (desc->query) {
+      return session.FromTable(BuildDescribe(PlanQuery(st, *desc->query)));
+    } else {
+      TableRefAst ref;
+      ref.kind = TableRefKind::Table;
+      ref.pos = desc->pos;
+      ref.catalog = desc->catalog;
+      ref.schema = desc->schema;
+      ref.name = desc->name;
+      return session.FromTable(BuildDescribe(ResolveNamedTable(st, ref)));
+    }
+  }
+  throw EngineError(ErrorCode::Invalid, "DDL/COPY statements must be run through Session::Execute()");
+}
+
+// Resolves a DDL target to (catalog, schema). Unknown catalogs and schemas fail
+// before any mutation; schema "temp" selects the temporary catalog.
+struct DdlTarget {
+  std::shared_ptr<detail::DatabaseCatalog> db;
+  std::string schema;
+  bool temporary;
+};
+DdlTarget ResolveDdlTarget(const detail::SessionCatalog& cat, const std::string& catalog, const std::string& schema,
+                           bool temporary, Position pos) {
+  const auto folded_catalog = detail::FoldAscii(catalog);
+  const auto folded_schema = detail::FoldAscii(schema);
+  if (!catalog.empty() && folded_catalog != detail::FoldAscii(cat.database->default_catalog())) {
+    Fail(pos, "unknown catalog: " + catalog);
+  }
+  if (folded_schema == "temp") return {cat.temp, "temp", true};
+  if (temporary) {
+    if (!schema.empty()) Fail(pos, "temporary objects cannot name schema: " + schema);
+    return {cat.temp, "temp", true};
+  }
+  if (!schema.empty() && folded_schema != detail::FoldAscii(cat.database->default_schema())) {
+    Fail(pos, "unknown schema: " + schema);
+  }
+  return {cat.database, cat.database->default_schema(), false};
+}
+
+detail::SessionCatalog::Existing PutMode(bool or_replace, bool if_not_exists) {
+  using Existing = detail::SessionCatalog::Existing;
+  return or_replace ? Existing::Replace : if_not_exists ? Existing::Skip : Existing::Fail;
+}
+
+// Drops the visible object named by a DDL target. Session-registered queries are
+// temporary tables, so they are checked before stored temporary objects.
+bool DropObject(detail::SessionCatalog& cat, const std::string& catalog, const std::string& schema,
+                const std::string& name, CatalogObjectKind kind, Position pos,
+                const std::function<bool()>& cancelled = {}) {
+  const auto folded_catalog = detail::FoldAscii(catalog);
+  if (!catalog.empty() && folded_catalog != detail::FoldAscii(cat.database->default_catalog())) {
+    Fail(pos, "unknown catalog: " + catalog);
+  }
+  const auto folded_schema = detail::FoldAscii(schema);
+  const bool temp_only = folded_schema == "temp";
+  const bool main_only = !schema.empty() && !temp_only;
+  if (main_only && folded_schema != detail::FoldAscii(cat.database->default_schema())) {
+    Fail(pos, "unknown schema: " + schema);
+  }
+  return cat.DropVisible(temp_only ? "temp" : main_only ? cat.database->default_schema() : "", name, kind, cancelled);
+}
+
+Query PlanExplained(const Session& session, const StatementAst& stmt,
+                    const std::map<std::string, Query>& tables,
+                    const std::vector<BoundParam>& params) {
+  const auto* ex = std::get_if<ExplainAst>(&stmt.body);
+  if (!ex) throw EngineError(ErrorCode::Invalid, "not an EXPLAIN statement");
+  PlannerState st{session, tables, params};
+  return PlanQuery(st, *ex->query).query;
+}
+
+Table ExplainAnalyzeResult(const Query& planned, const std::optional<QueryProfile>& profile) {
+  return MakeUtf8Table({"plan"}, {{planned.Explain() + FormatProfileSummary(profile)}});
+}
+
+SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
+                                    const std::map<std::string, Query>& tables,
+                                    ExecutionOptions options,
+                                    const std::vector<BoundParam>& params,
+                                    const std::function<bool()>& cancelled) {
+  auto check_cancelled = [&] {
+    if (cancelled && cancelled()) throw EngineError(ErrorCode::Cancelled, "statement was cancelled");
+  };
+  check_cancelled();
+  if (std::holds_alternative<QueryAst>(stmt.body) ||
+      std::holds_alternative<ShowTablesAst>(stmt.body) ||
+      std::holds_alternative<DescribeAst>(stmt.body)) {
+    Query q = PlanStatement(session, stmt, tables, params);
+    check_cancelled();
+    return {q.Collect(options), -1};
+  }
+  if (const auto* ex = std::get_if<ExplainAst>(&stmt.body)) {
+    Query planned = PlanExplained(session, stmt, tables, params);
+    check_cancelled();
+    if (!ex->analyze) return {MakeUtf8Table({"plan"}, {{planned.Explain()}}), -1};
+    ExecutionOptions prof_opts = options;
+    prof_opts.profile = true;
+    Table res = planned.Collect(prof_opts);
+    return {ExplainAnalyzeResult(planned, res.profile()), -1};
+  }
+
+  auto cat = detail::CatalogAccess::Get(session);
+  cat->CheckOpen();
+
+  if (const auto* cv = std::get_if<CreateViewAst>(&stmt.body)) {
+    // A view stores its SQL text: a placeholder would read whatever its future reader binds.
+    if (stmt.param_count > 0) Fail(cv->pos, "a view definition cannot use parameters");
+    const auto target = ResolveDdlTarget(*cat, cv->catalog, cv->schema, cv->temporary, cv->pos);
+    const auto& target_db = target.db;
+    const std::string& schema = target.schema;
+    if (cv->if_not_exists && target_db->Lookup(schema, cv->name)) {
+      check_cancelled();
+      return {std::nullopt, 0};
+    }
+    // Validate view query against catalog (without per-call tables shadowing persistent views).
+    std::map<std::string, Query> empty_tables;
+    PlannerState st{session, empty_tables, params};
+    st.in_persistent_view = true;
+    st.allow_temp_in_view = target.temporary;
+    Relation rel = PlanQuery(st, *cv->query);
+    Schema view_schema = rel.query.schema();
+    if (!cv->columns.empty()) {
+      if (cv->columns.size() != view_schema.fields.size()) {
+        Fail(cv->pos, "view column alias count does not match query output count");
+      }
+      for (size_t i = 0; i < cv->columns.size(); ++i) view_schema.fields[i].name = cv->columns[i];
+    }
+    (void)cat->PutObject(target.temporary, cv->name,
+                         detail::ViewCatalogEntry{cv->query_sql, cv->columns, std::move(view_schema)},
+                         PutMode(cv->or_replace, cv->if_not_exists), cancelled);
+    return {std::nullopt, 0};
+  }
+
+  if (const auto* dv = std::get_if<DropViewAst>(&stmt.body)) {
+    const bool dropped = DropObject(*cat, dv->catalog, dv->schema, dv->name, CatalogObjectKind::View, dv->pos, cancelled);
+    if (!dropped && !dv->if_exists) Fail(dv->pos, "view does not exist: " + dv->name);
+    return {std::nullopt, 0};
+  }
+
+  if (const auto* ct = std::get_if<CreateTableAsAst>(&stmt.body)) {
+    const auto target = ResolveDdlTarget(*cat, ct->catalog, ct->schema, ct->temporary, ct->pos);
+    const auto& target_db = target.db;
+    const std::string& schema = target.schema;
+    if (ct->if_not_exists && target_db->Lookup(schema, ct->name)) {
+      check_cancelled();
+      return {std::nullopt, 0};
+    }
+    PlannerState st{session, tables, params};
+    Query planned = PlanQuery(st, *ct->query).query;
+    check_cancelled();
+    Table materialized = planned.Collect(options);
+    const int64_t nrows = static_cast<int64_t>(materialized.num_rows());
+    // IF NOT EXISTS is decided again at publication: another session may have created
+    // the name while this statement ran. Cancelled is also re-checked under the lock.
+    const bool created = cat->PutObject(target.temporary, ct->name, detail::TableCatalogEntry{std::move(materialized)},
+                                        PutMode(ct->or_replace, ct->if_not_exists), cancelled);
+    return {std::nullopt, created ? nrows : 0};
+  }
+
+  if (const auto* dt = std::get_if<DropTableAst>(&stmt.body)) {
+    const bool dropped = DropObject(*cat, dt->catalog, dt->schema, dt->name, CatalogObjectKind::Table, dt->pos, cancelled);
+    if (!dropped && !dt->if_exists) Fail(dt->pos, "table does not exist: " + dt->name);
+    return {std::nullopt, 0};
+  }
+
+  if (const auto* cp = std::get_if<CopyAst>(&stmt.body)) {
+    if (detail::FoldAscii(cp->format) != "parquet") {
+      Fail(cp->pos, "COPY only supports FORMAT PARQUET", ErrorCode::NotImplemented);
+    }
+    auto hooks = cat->GetParquetHooks();
+    if (!hooks.write) {
+      Fail(cp->pos, "Parquet SQL support is not enabled; call EnableParquetSql(session)", ErrorCode::NotImplemented);
+    }
+    PlannerState st{session, tables, params};
+    Query planned = PlanQuery(st, *cp->query).query;
+    check_cancelled();
+    hooks.write(planned, cp->path, cp->compression, cp->overwrite, options);
+    return {std::nullopt, -1};
+  }
+
+  throw EngineError(ErrorCode::Internal, "unhandled SQL statement kind");
+}
+
+std::vector<std::optional<Type>> InferParameterTypes(const Session& session, const StatementAst& stmt,
+                                                     const std::map<std::string, Query>& tables) {
+  std::vector<std::optional<Type>> inferred(stmt.param_count);
+  if (stmt.param_count == 0) return inferred;
+  std::vector<BoundParam> empty_params;
+  PlannerState st{session, tables, empty_params};
+  st.inferred_params = &inferred;
+  if (const auto* q = std::get_if<QueryAst>(&stmt.body)) {
+    (void)PlanQuery(st, *q);
+  } else if (const auto* ex = std::get_if<ExplainAst>(&stmt.body)) {
+    (void)PlanQuery(st, *ex->query);
+  } else if (const auto* ct = std::get_if<CreateTableAsAst>(&stmt.body)) {
+    (void)PlanQuery(st, *ct->query);
+  } else if (const auto* cp = std::get_if<CopyAst>(&stmt.body)) {
+    (void)PlanQuery(st, *cp->query);
+  }
+  return inferred;
+}
+
+Schema ResolveCatalogObjectSchema(const Session& session, const detail::CatalogSnapshot& snapshot,
+                                  const detail::StoredCatalogObject& obj, bool is_temp) {
+  if (!std::holds_alternative<detail::ViewCatalogEntry>(obj.payload)) return obj.table_schema();
+  const std::map<std::string, Query> empty_tables;
+  const std::vector<BoundParam> empty_params;
+  PlannerState st{session, empty_tables, empty_params, snapshot};
+  Relation rel = ExpandStoredObject(st, obj, is_temp, obj.name, nullptr, Position{1, 1});
+  const auto& fields = rel.query.schema().fields;
+  Schema out;
+  out.fields.reserve(rel.columns.size());
+  for (const auto& c : rel.columns) {
+    if (c.hidden) continue;
+    bool nullable = c.nullable;
+    for (const auto& f : fields) {
+      if (f.name == c.physical) { nullable = f.nullable; break; }
+    }
+    out.fields.push_back({c.name, c.type, nullable, {}});
+  }
+  return out;
+}
+
+}  // namespace quixote::sql
+
+namespace quixote {
+
+Query Session::Sql(std::string_view sql_text, const SqlCatalog& tables) const {
+  auto stmt = sql::ParseStatement(sql_text);
+  return sql::PlanStatement(*this, stmt, tables);
+}
+
+SqlExecutionResult Session::Execute(std::string_view sql_text, const SqlCatalog& tables) {
+  return Execute(sql_text, tables, ExecutionOptions{});
+}
+
+SqlExecutionResult Session::Execute(std::string_view sql_text, const SqlCatalog& tables, ExecutionOptions options) {
+  auto stmts = sql::ParseScript(sql_text);
+  if (stmts.empty()) throw EngineError(ErrorCode::Invalid, "empty SQL script");
+  SqlExecutionResult last;
+  for (const auto& stmt : stmts) {
+    last = sql::ExecuteStatement(*this, stmt, tables, options);
+  }
+  return last;
+}
+
+}  // namespace quixote

@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "sql/ast.h"
+#include "sql/catalog.h"
+#include "sql/types.h"
+
+namespace quixote::sql {
+
+constexpr size_t kMaxExpansionDepth = 32;
+
+struct ColumnRef {
+  std::string qualifier;         // display table/alias name
+  std::string folded_qualifier;  // ASCII lowercase qualifier
+  std::string name;              // display column name
+  std::string folded_name;       // ASCII lowercase column name
+  std::string physical;          // unique physical column name in Query ("__cN")
+  Type type = Type::Int64;
+  bool nullable = true;
+  bool hidden = false;           // hidden from SELECT * (e.g. synthetic dummy col or USING duplicate)
+  bool untyped_null = false;     // bare NULL select item; set operations give it the other arm's type
+};
+
+struct Relation {
+  Query query;
+  std::vector<ColumnRef> columns;
+};
+
+struct BoundVal {
+  Expr expr;
+  Type type = Type::Int64;
+  bool is_untyped_null = false;
+  const ExprAst* literal_ast = nullptr;
+};
+
+struct CteEntry {
+  std::string folded_name;
+  Query query;
+  std::vector<std::string> output_names;  // display column names
+  std::vector<bool> untyped_nulls;        // bare NULL columns (see ColumnRef::untyped_null)
+};
+
+struct AggBinding {
+  std::string key_sig;     // structural key for deduplicating identical aggregates
+  std::string physical;    // "__aggN"
+  Expr agg_expr;           // pure Quixote aggregate expression (already aliased to physical)
+  Type result_type = Type::Int64;
+  bool is_count = false;   // true for COUNT(*) / COUNT(x) / COUNT(DISTINCT x) -> 0 on empty group
+};
+
+struct WindowBinding {
+  std::string physical;    // "__winN"
+  Expr win_expr;           // pure Quixote window expression (already aliased to physical)
+  Type result_type = Type::Int64;
+  std::shared_ptr<WindowAst> spec;
+};
+
+struct GroupEnv {
+  // Maps normalized AST key of a GROUP BY expression to its physical column & type.
+  struct GroupKeyEntry {
+    const ExprAst* ast = nullptr;
+    std::string physical;
+    Type type = Type::Int64;
+  };
+  std::vector<GroupKeyEntry> keys;
+  std::vector<AggBinding> aggs;
+  bool active = false;          // true when binding post-aggregate expressions (HAVING / SELECT / ORDER BY)
+  bool collect_aggs = false;    // true during aggregate extraction pass
+  bool allow_bare_cols = false; // false inside post-agg expressions unless matched to a group key
+};
+
+struct OuterContext {
+  const std::vector<ColumnRef>* outer_cols = nullptr;
+  const OuterContext* parent = nullptr;
+  std::set<std::string> used_outer_physicals;  // physical columns of immediate outer referenced
+};
+
+struct PlannerState {
+  const Session& session;
+  const std::map<std::string, Query>& per_call_tables;
+  const std::vector<BoundParam>& params;
+  // Every catalog lookup in one statement reads this snapshot, so a concurrent
+  // registration cannot make one reference see two versions of a name.
+  detail::CatalogSnapshot catalog = detail::CatalogAccess::Get(session)->Snapshot();
+  uint64_t next_col_id = 0;
+  std::vector<std::vector<CteEntry>> cte_stack;
+  std::set<std::string> active_views;
+  size_t expansion_depth = 0;
+  bool in_persistent_view = false;
+  bool allow_temp_in_view = true;
+  // Optional parameter type inference sink (non-null only during InferParameterTypes).
+  std::vector<std::optional<Type>>* inferred_params = nullptr;
+
+  std::string FreshCol(std::string_view prefix = "__c") {
+    return std::string(prefix) + std::to_string(next_col_id++);
+  }
+};
+
+// Shared helper functions across planner.cc and decorrelate.cc:
+Table MakeDummyOneRowTable();
+Table MakeUtf8Table(std::vector<std::string> col_names, std::vector<std::vector<std::string>> rows);
+Query RenameToFresh(PlannerState& st, const Query& q, std::string qualifier,
+                    std::vector<ColumnRef>& out_cols,
+                    const std::vector<std::string>* override_names = nullptr);
+
+const ColumnRef* ResolveColumn(const std::vector<ColumnRef>& cols, std::string_view qualifier,
+                               std::string_view name, Position pos, bool allow_missing = false);
+
+// AST structural inspection helpers:
+bool ContainsAggregate(const ExprAst& ast);
+bool ContainsWindow(const ExprAst& ast);
+bool ContainsSubquery(const ExprAst& ast);
+bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b);
+std::string ExprDefaultName(const ExprAst& ast, const std::vector<ColumnRef>& cols);
+
+// Split top-level AND conjuncts into a flat list.
+void SplitConjuncts(const ExprAst& ast, std::vector<const ExprAst*>& out);
+// Check which physical columns / outer references an AST touches.
+bool ReferencesOuter(const ExprAst& ast, const std::vector<ColumnRef>& inner_cols,
+                     const std::vector<ColumnRef>& outer_cols);
+bool ReferencesInner(const ExprAst& ast, const std::vector<ColumnRef>& inner_cols);
+
+// Decorrelator & Expression Binder (implemented in decorrelate.cc):
+BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols,
+                  GroupEnv* group_env = nullptr,
+                  std::vector<WindowBinding>* windows = nullptr,
+                  std::optional<Type> expected_type = std::nullopt);
+
+// Decorrelates subqueries in top-level WHERE/HAVING predicates and scalar subqueries in expressions.
+// Returns rewritten ExprAst with subqueries replaced by physical columns added to `rel`.
+ExprAst DecorrelatePredicate(PlannerState& st, Relation& rel, const ExprAst& pred,
+                             bool is_top_level_filter);
+ExprAst DecorrelateScalarSubqueries(PlannerState& st, Relation& rel, const ExprAst& expr);
+
+// Query planner (implemented in planner.cc):
+Relation PlanQuery(PlannerState& st, const QueryAst& ast,
+                   const std::vector<ColumnRef>* outer_cols = nullptr);
+
+// Helper to coerce BoundVal to target type (handling untyped NULL and string/date literals).
+BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos);
+
+// Helper to resolve common type of two BoundVals (handling untyped NULL).
+std::pair<BoundVal, BoundVal> UnifyPair(PlannerState& st, BoundVal a, BoundVal b, Position pos);
+
+// Helper to determine the Quixote output type of a bound expression on a given column scope.
+Type InferExprType(const std::vector<ColumnRef>& cols, const Expr& expr);
+
+}  // namespace quixote::sql

@@ -181,7 +181,7 @@ std::shared_ptr<Input> ReuseGroupedProbePages(const std::shared_ptr<Input>& inpu
 bool HasSharedWork(const QueryData& node) {
   if (node.input->join || node.input->set_op) return true;
   for (auto stage = node.plan.get(); stage; stage = stage->upstream.get()) {
-    if (stage->window || stage->aggregate || !stage->predicates.empty() || !stage->order.empty() ||
+    if (stage->window || stage->single_row || stage->aggregate || !stage->predicates.empty() || !stage->order.empty() ||
         std::ranges::any_of(stage->values, [](const auto& e) { return e->op != Op::Column; }))
       return true;
   }
@@ -192,7 +192,7 @@ bool HasSharedWork(const QueryData& node) {
 // computed values too, e.g. SUM(price * quantity). Do not evaluate a
 // throwing expression that both branches pruned or guarded by a filter.
 bool NeedsValues(const QueryData& parent, const QueryData& child) {
-  if (parent.right || child.plan->aggregate || !child.plan->order.empty()) return true;
+  if (parent.right || child.plan->aggregate || child.plan->single_row || !child.plan->order.empty()) return true;
   const auto& next = *parent.plan;
   const bool reduces_rows = next.aggregate && next.predicates == child.plan->predicates;
   if (!reduces_rows && !std::ranges::all_of(child.plan->predicates,
