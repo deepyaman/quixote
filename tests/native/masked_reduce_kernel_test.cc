@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include "masked_reduce.h"
 #include "kernels.h"
 #include "check.h"

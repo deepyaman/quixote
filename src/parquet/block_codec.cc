@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include "block_codec.h"
 #include "quixote/error.h"
 #include <algorithm>

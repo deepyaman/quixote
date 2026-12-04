@@ -155,7 +155,8 @@ install(FILES third_party/nanoarrow/LICENSE.txt
   DESTINATION ${CMAKE_INSTALL_DATADIR}/quixote/licenses RENAME nanoarrow-LICENSE.txt COMPONENT Development)
 install(FILES third_party/nanoarrow/NOTICE.txt
   DESTINATION ${CMAKE_INSTALL_DATADIR}/quixote/licenses RENAME nanoarrow-NOTICE.txt COMPONENT Development)
-install(FILES third_party/licenses/arrow-NOTICE.txt third_party/licenses/unicode-LICENSE.txt
+install(FILES third_party/licenses/arrow-LICENSE.txt third_party/licenses/arrow-NOTICE.txt
+  third_party/licenses/unicode-LICENSE.txt
   DESTINATION ${CMAKE_INSTALL_DATADIR}/quixote/licenses COMPONENT Development)
 
 if(QUIXOTE_BUILD_PARQUET)
@@ -303,7 +304,8 @@ if(QUIXOTE_BUILD_PYTHON)
     DESTINATION quixote/licenses RENAME nanoarrow-NOTICE.txt COMPONENT Python)
   install(FILES third_party/licenses/nanobind.txt
     DESTINATION quixote/licenses RENAME nanobind.txt COMPONENT Python)
-  install(FILES third_party/licenses/arrow-NOTICE.txt third_party/licenses/unicode-LICENSE.txt
+  install(FILES third_party/licenses/arrow-LICENSE.txt third_party/licenses/arrow-NOTICE.txt
+    third_party/licenses/unicode-LICENSE.txt
     DESTINATION quixote/licenses COMPONENT Python)
 endif()
 

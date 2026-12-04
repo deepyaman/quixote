@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include "bindings.h"
 #include "quixote/error.h"
 #ifdef QUIXOTE_WITH_PARQUET

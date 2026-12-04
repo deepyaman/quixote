@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include "context_collect.h"
 #include "../../../src/table_input.h"
 #include "../../../src/task_trace.h"

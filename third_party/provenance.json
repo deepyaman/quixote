@@ -124,6 +124,13 @@
     "license": "Apache-2.0; Arrow NOTICE retained in third_party/licenses/arrow-NOTICE.txt"
   },
   {
+    "component": "arrow-LICENSE.txt",
+    "source": "https://www.apache.org/licenses/LICENSE-2.0.txt",
+    "copy": "third_party/licenses/arrow-LICENSE.txt",
+    "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+    "edits": ["None. The Apache License 2.0 text for the files taken from Apache Arrow."]
+  },
+  {
     "component": "thrift-LICENSE.txt",
     "version": "0.24.0",
     "source": "LICENSE",

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include <cstddef>
 #include <cstdint>
 #include <immintrin.h>

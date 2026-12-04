@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include "query.h"
 #include "shared_subplan.h"
 #include "task_trace.h"

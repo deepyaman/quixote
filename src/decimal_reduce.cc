@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include "decimal_reduce.h"
 #include "kernels_ext.h"
 #include "vendor/arrow/bit_util.h"

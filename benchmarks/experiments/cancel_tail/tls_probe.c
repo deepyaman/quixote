@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Linux diagnostic preload. It does not alter the engine or oneTBB runtime.
 #define _GNU_SOURCE
 #include <dlfcn.h>

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include "caller_wait.h"
 #include <arrow/api.h>
 #include <arrow/io/file.h>

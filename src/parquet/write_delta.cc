@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Independent implementation of parquet-format's DELTA_BINARY_PACKED encoding.
 #include "write_delta.h"
 #include "quixote/error.h"

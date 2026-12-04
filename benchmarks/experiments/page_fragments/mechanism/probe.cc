@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include "page.h"
 #include "file.h"
 #include "file_metadata.h"

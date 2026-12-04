@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // Capability probe for the proposed Linux cached-read path, not a speed test.
 #include <array>
 #include <cerrno>

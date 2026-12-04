@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include "profile.h"
 #include "write_file.h"
 #include "quixote/error.h"

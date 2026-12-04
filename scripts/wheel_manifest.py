@@ -209,7 +209,7 @@ def write_manifest(source, artifacts, output):
                     "filename and WHEEL tags disagree")
             required = {"quixote/__init__.pyi", "quixote/py.typed"}
             required.update("quixote/licenses/" + name for name in [
-                "arrow-NOTICE.txt", "nanoarrow-LICENSE.txt", "nanoarrow-NOTICE.txt", "nanobind.txt",
+                "arrow-LICENSE.txt", "arrow-NOTICE.txt", "nanoarrow-LICENSE.txt", "nanoarrow-NOTICE.txt", "nanobind.txt",
                 "thrift-LICENSE.txt", "thrift-NOTICE.txt", "unicode-LICENSE.txt", "zstd-LICENSE.txt"])
             required.update(str(Path(info).parent / "licenses" / name) for name in ["LICENSE", "NOTICE"])
             require(required <= set(names), "wheel is missing stubs/notices")

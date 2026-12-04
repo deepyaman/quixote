@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include "grouping.h"
 #include "group_probe.h"
 #include "string_ops_view.h"

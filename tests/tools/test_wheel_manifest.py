@@ -160,7 +160,7 @@ def candidates(tmp_path, request):
                 archive.writestr("quixote/_native.so", payload)
                 archive.writestr("quixote/__init__.pyi", "class Query: ...")
                 archive.writestr("quixote/py.typed", "")
-                for name in ["arrow-NOTICE.txt", "nanoarrow-LICENSE.txt", "nanoarrow-NOTICE.txt",
+                for name in ["arrow-LICENSE.txt", "arrow-NOTICE.txt", "nanoarrow-LICENSE.txt", "nanoarrow-NOTICE.txt",
                              "nanobind.txt", "thrift-LICENSE.txt", "thrift-NOTICE.txt", "zstd-LICENSE.txt",
                              "unicode-LICENSE.txt"]:
                     if name == getattr(request, "param", None) and minor == 11 and platform.startswith("macosx"):

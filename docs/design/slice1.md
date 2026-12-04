@@ -33,7 +33,7 @@ Tasks 5–8 remain open; see the development status for evidence.
 | Working names | Repository/distribution `quixote`, Python `quixote`, C++ namespace `quixote`, CMake package `Quixote` |
 | Initial version | `0.1.0.dev0`; local development name, with no claim of registry availability |
 | Initial branch | `feature/slice1`; create the local repository during task 1, without a remote |
-| License | Apache-2.0, preserving upstream licenses/notices and file provenance |
+| License | MIT; code taken from Apache projects stays Apache-2.0, with upstream licenses, notices and file provenance preserved |
 | Toolchain | Existing host GCC 15.2.0/libstdc++, glibc 2.43, CMake 4.2.3, Ninja 1.13.2, uv 0.13.0; CPython 3.14.4, regular GIL build |
 | Sanitizers | GCC 15.2 ASan/UBSan; installed Clang 21.1.8 lacks compiler-rt |
 | Portability claim | Local Linux development artifacts only; no manylinux, abi3, free-threaded Python or cross-libstdc++ ABI claim |

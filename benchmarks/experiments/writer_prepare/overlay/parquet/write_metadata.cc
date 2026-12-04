@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include "write_metadata.h"
 #include "quixote/error.h"
 #include "vendor/parquet/parquet_types.h"

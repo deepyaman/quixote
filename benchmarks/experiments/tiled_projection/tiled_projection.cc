@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 #include "tiled_projection.h"
 #include "masked_projection.h"
 #include "quixote/error.h"
