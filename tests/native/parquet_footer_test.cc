@@ -154,7 +154,7 @@ void MatchesGeneratedReader(const std::vector<std::byte>& bytes) {
 // True for the errors raised while decoding Thrift bytes, as opposed to checking what they say.
 bool Undecodable(std::string_view message) {
   for (std::string_view part : {" in Parquet metadata", "Parquet metadata ends", "Parquet metadata lacks",
-                                "Parquet metadata is nested", "Parquet row groups are not"})
+                                "Parquet metadata is nested", "invalid Parquet row group metadata"})
     if (message.find(part) != message.npos) return true;
   return false;
 }

@@ -2160,9 +2160,15 @@ class JoinState {
   struct Parked {
     explicit Parked(std::pmr::memory_resource* resource) : batches(resource) {}
     // A published batch is emptied at once: the consumer may free its storage
-    // long before this range finishes.
+    // long before this range finishes. Emptied entries are dropped once they
+    // are half of the vector, so it stays in proportion to what is waiting.
     std::pmr::vector<std::optional<Batch>> batches;
     size_t next = 0;  // batches[next] is the first one not yet published.
+    void DropPublished() {
+      if (next * 2 < batches.size()) return;
+      batches.erase(batches.begin(), batches.begin() + static_cast<std::ptrdiff_t>(next));
+      next = 0;
+    }
     bool finished = false;
   };
   size_t WindowCapacity() const { return locals_.size() * 4; }
@@ -2180,6 +2186,7 @@ class JoinState {
         while (front.next < front.batches.size()) {
           if (output.Full()) {
             output.BlockProducer();
+            front.DropPublished();
             return progress && std::exchange(window_waiting_, false);
           }
           auto& batch = front.batches[front.next++];
@@ -2190,6 +2197,7 @@ class JoinState {
           output.Notify();
           progress = true;
         }
+        front.DropPublished();
       }
       if (!front.finished) break;
       front.batches.clear();

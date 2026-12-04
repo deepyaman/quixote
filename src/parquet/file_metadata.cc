@@ -1129,7 +1129,7 @@ FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std:
     plan = MakeLeafPlan(std::move(parsed.schema), columns, require_all);
     CompactReader groups(groups_begin, groups_end);
     decoded = GroupDecoder(*plan).Read(groups);
-    if (groups.remaining()) Invalid("Parquet row groups are not a list of structs");
+    if (groups.remaining()) Invalid("invalid Parquet row group metadata");
   }
   const auto& roots = plan->roots;
   const auto& leaves = plan->leaves;
@@ -1160,7 +1160,7 @@ FileMetadata ReadMetadata(const File& file, const std::optional<std::vector<std:
   }
   for (auto leaf : selected_leaves)
     if (leaf >= leaves.size() || plan->slots[leaf] == SIZE_MAX)
-      throw EngineError(ErrorCode::Internal, "Parquet field resolves to leaves outside its schema subtree");
+      throw EngineError(ErrorCode::Internal, "Parquet field does not match its schema");
   int64_t rows = 0;
   result.groups.reserve(decoded->rows.size());
   for (size_t g = 0; g < decoded->rows.size(); ++g) {
