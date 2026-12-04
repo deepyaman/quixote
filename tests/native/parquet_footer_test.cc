@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
 // The footer's row groups are decoded in place. These checks compare that
 // decoder with the generated Thrift reader on real and damaged footers.
 #include "quixote/parquet.h"
