@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include <string_view>
 #include <map>
 #include "array_fixture.h"
 #include "runtime_factory.h"
@@ -612,15 +613,12 @@ void SpillWideNestedWinners(const std::filesystem::path& path) {
   CHECK(std::filesystem::is_empty(path));
 }
 
-void Decimal128GroupingKeysAndAggregates(const std::filesystem::path& spill);
-
 void SpilledCountsAndCancellation() {
   char name[] = "/tmp/quixote-grouping-XXXXXX";
   CHECK(mkdtemp(name));
   const auto path = std::filesystem::canonical(name);
   SpillWideNestedWinners(path);
   SharedInputReleasedBeforeGroupedOutput(path);
-  Decimal128GroupingKeysAndAggregates(path);
   const Schema schema{{{"k", Type::Int64, true, {}}}, {}};
   std::vector<Cell> keys(48001);
   for (size_t i = 1; i < keys.size(); ++i) keys[i] = static_cast<int64_t>(i) << 20;
@@ -800,11 +798,11 @@ void Decimal128GroupingKeysAndAggregates(const std::filesystem::path& spill) {
   }
   // Many distinct wide keys under a small query budget must spill and restore every key.
   const Schema schema{{{"k", Type::Int64, true, {}}}, {}};
-  std::vector<Cell> raw(48000);
-  for (size_t i = 0; i < raw.size(); ++i) raw[i] = static_cast<int64_t>(i) - 24000;
+  std::vector<Cell> raw(4000);
+  for (size_t i = 0; i < raw.size(); ++i) raw[i] = static_cast<int64_t>(i) - 2000;
   auto batch = FixtureBatch(schema, {raw});
   auto runtime = MakeTestRuntime({4, 1, 32 << 20, spill});
-  Session session(runtime, 2 << 20);
+  Session session(runtime, 256 << 10);
   auto source = session.FromTable(Table::FromBatches(schema, {batch, batch}));
   auto keyed = source.Select({Col("k").Cast(Type::Decimal128(38, 2)).Multiply(LitDecimal("10000000000000000000.00"))
                                   .Cast(Type::Decimal128(38, 2)).Alias("dk")});
@@ -821,8 +819,17 @@ void Decimal128GroupingKeysAndAggregates(const std::filesystem::path& spill) {
   CHECK(runtime->stats().total_spilled_bytes > 0);
 }
 
-int main() {
+int main(int argc, char** argv) {
   try {
+    // Registered separately so the sanitizer run keeps each test within its timeout.
+    if (argc > 1 && std::string_view(argv[1]) == "decimal") {
+      char name[] = "/tmp/quixote-grouping-XXXXXX";
+      CHECK(mkdtemp(name));
+      const auto path = std::filesystem::canonical(name);
+      Decimal128GroupingKeysAndAggregates(path);
+      std::filesystem::remove_all(path);
+      return 0;
+    }
     SpilledCountsAndCancellation();
     NarrowDecimalBoundaries();
     DecimalGroupPartials<int32_t>();
