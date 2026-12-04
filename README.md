@@ -1,0 +1,46 @@
+# Quixote benchmark data
+
+Result files written by Quixote's benchmark harness. This branch has no code
+and shares no history with `main`. Nothing here is built, tested or shipped.
+
+Result files stay off `main` and off code branches. The charts on the
+benchmarks page are drawn from a checkout of this branch:
+
+```sh
+git fetch origin benchmark-data
+git worktree add build/benchmark-data benchmark-data
+uv run scripts/render_benchmark_charts.py
+```
+
+## What is here
+
+Every directory under `tpch/` is the output directory of one run of the
+harness, copied whole and never edited. Each `suite.json` records the source
+commit, the exact command for every run and the CPUs it was bound to.
+
+| Directory | What it holds |
+| --- | --- |
+| `tpch/sf100-8t/` | SF 100 at 8 threads on a Linux workstation and an Apple M4 laptop, from commit `8c70ca9`. These runs predate the suite, core pinning and the Acero runner. |
+| `tpch/sf100-scaling/sweep/` | The first core-scaling sweep on one socket of a dual AMD EPYC 7763 server: four engines at 64 down to 2 cores. Its Quixote runs predate the high-thread contention fix (`c9a3c4e`). |
+| `tpch/sf100-scaling/rerun/` | The same host and data after that fix: Quixote at every core count from 64 down to 1, plus the 1-core DuckDB and Acero runs the sweep had not reached. |
+
+The two scaling directories are history, not publishable results. They were
+recorded before the suite measured what other processes used during a run and
+before it hashed its reports, so the chart script refuses to publish them. It
+still draws them for local viewing.
+
+The sweep ran at commit `3f225ef`, whose engine source is identical to `main`
+at `7e6b70b`.
+
+DataFusion has no result at 2 cores or 1 core in these sweeps. Its Q18 ran for
+more than three hours at 2 cores without finishing, against 39 seconds at 4
+cores, and we stopped it. A second attempt at Q18 alone, limited to 20
+minutes, also did not finish. The 1-core run was not attempted.
+
+## Adding results
+
+Run `benchmarks/tpch/suite.py` from a clean checkout of the commit you want to
+measure, with `--max-background-cpus` so `suite.json` shows the machine was
+quiet. Copy its whole output directory under `tpch/` and commit it here. Do
+not edit a result file: the chart script checks each report against the hash
+the suite recorded.
