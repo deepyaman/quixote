@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 #include "group_hash.h"
 #include "group_probe.h"
 #if defined(__aarch64__) && defined(__ARM_NEON)
