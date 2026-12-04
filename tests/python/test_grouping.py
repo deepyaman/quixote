@@ -2,6 +2,7 @@ from collections import Counter
 import gc
 import os
 import struct
+import time
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -633,6 +634,24 @@ def test_colliding_oversized_group_keys(spill_path):
         assert stats["peak_working_bytes"] <= 4 * 2**20
         assert stats["total_spilled_bytes"] > stats["peak_spilled_bytes"] > 0
         assert stats["spilled_bytes"] == 0
+
+
+def test_spilled_groups_wait_for_a_slow_consumer(spill_path):
+    # Each 1.5 MiB key fills most of the 4 MiB budget while its partition is
+    # read back. A batch the consumer has not taken yet still counts against
+    # the budget, so the next partition must wait for it.
+    keys = [bytes([i]) * (1536 * 1024) for i in range(17)]
+    batch = pa.record_batch({"k": pa.array(keys, pa.binary())})
+    with qe.Runtime(cpu_threads=1, spill_directory=spill_path) as rt, qe.Session(rt) as s:
+        query = s.from_arrow(pa.Table.from_batches([batch, batch])).group_by("k").agg(qe.count_rows().alias("n"))
+        seen = Counter()
+        with query.stream(memory_limit="4 MiB", max_contexts=1) as stream:
+            for result in stream:
+                seen.update(rows(pa.Table.from_batches([pa.record_batch(result)])))
+                del result
+                time.sleep(0.02)  # Let the producer run ahead of the next pull.
+        assert seen == Counter((k, 2) for k in keys)
+        assert rt.stats()["peak_working_bytes"] <= 4 * 2**20
 
 
 @pytest.mark.parametrize("op", ["min", "max"])
