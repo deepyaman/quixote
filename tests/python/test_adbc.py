@@ -167,3 +167,24 @@ def test_append_with_nullable_data_reports_schema_mismatch(conn):
         with pytest.raises(adbc_dbapi.Error) as raised:
             cur.adbc_ingest("strict", pa.table({"v": [2]}), mode="append")
         assert raised.value.status_code.name == "ALREADY_EXISTS"
+
+
+def test_typed_parameters_need_no_inference(conn):
+    import datetime
+
+    with conn.cursor() as cur:
+        # The placeholder's type comes from the bound date, not from the expression.
+        cur.execute("SELECT ? + INTERVAL '1' DAY AS d", (datetime.date(2024, 1, 31),))
+        assert cur.fetchall() == [(datetime.date(2024, 2, 1),)]
+        huge = pa.record_batch([pa.array([2**62], pa.timestamp("s"))], names=["t"])
+        with pytest.raises(adbc_dbapi.ProgrammingError, match="out of range"):
+            cur.execute("SELECT ? AS t", huge)
+
+
+def test_manifest_keeps_non_bmp_paths(tmp_path, monkeypatch):
+    import tomllib
+
+    driver = tmp_path / "drivers \U0001F600" / "libquixote_adbc.so"
+    monkeypatch.setattr(qadbc, "driver_path", lambda: driver)
+    path = qadbc.install_manifest(tmp_path)
+    assert tomllib.loads(path.read_text(encoding="utf-8"))["Driver"]["shared"] == str(driver)

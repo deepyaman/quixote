@@ -312,6 +312,20 @@ void GetTableTypes(ArrowArrayStream* out) {
   Publish(schema, array, out);
 }
 
+void ExportCount(std::optional<int64_t> count, ArrowArrayStream* out) {
+  SchemaOwner schema;
+  ArrowSchemaInit(&schema.value);
+  Check(ArrowSchemaSetTypeStruct(&schema.value, 1), "count");
+  Field(schema.value.children[0], "Count", NANOARROW_TYPE_INT64, false);
+  ArrayOwner array;
+  StartArray(schema, array);
+  if (count) {
+    AppendInt(array.value.children[0], *count);
+    Finish(&array.value);
+  }
+  Publish(schema, array, out);
+}
+
 void GetObjects(const std::vector<CatalogEntry>& entries, const ObjectFilter& filter, ArrowArrayStream* out) {
   // Catalogs and schemas exist even when empty.
   std::map<std::string, std::set<std::string>> schemas{{"quixote", {"main", "temp"}}};

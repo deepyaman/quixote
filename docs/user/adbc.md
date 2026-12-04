@@ -52,7 +52,8 @@ that returns no rows reports a `Count` column with its affected row count.
 - Quixote runs in autocommit mode only; each statement takes effect when it
   finishes.
 - Bulk ingest (`adbc_ingest`) supports the `create`, `append`, `replace` and
-  `create_append` modes.
+  `create_append` modes. Data bound as a stream is held in memory and counts
+  against `quixote.query_memory_limit`.
 - Parameters use `?` or `$1` and are positional: bind exactly one value per
   placeholder (`None` is a typed null). A query that returns rows accepts one
   row of parameters; statements without results accept many, and zero rows run

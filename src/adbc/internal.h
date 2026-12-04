@@ -64,6 +64,9 @@ void ExportSingleBatch(ArrowSchema* schema, ArrowArray* array, ArrowArrayStream*
 // Metadata result builders (metadata.cc). Each writes a complete stream to out.
 void GetInfo(const uint32_t* info_codes, size_t length, ArrowArrayStream* out);
 void GetTableTypes(ArrowArrayStream* out);
+// The result of a statement without rows: a non-null Int64 "Count" column with
+// one row holding the affected row count when known, else no rows.
+void ExportCount(std::optional<int64_t> count, ArrowArrayStream* out);
 struct ObjectFilter {
   int depth = ADBC_OBJECT_DEPTH_ALL;
   std::optional<std::string> catalog, db_schema, table_name, column_name;

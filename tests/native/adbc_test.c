@@ -1,10 +1,13 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* ADBC 1.0/1.1 behavior of the statically linked driver, exercised from C11. */
+#define _POSIX_C_SOURCE 200809L
 #include <errno.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "quixote/adbc.h"
 
@@ -337,6 +340,7 @@ static void CancelIsOwnedByOneStatement(struct AdbcConnection* conn) {
 
 /* A producer that cancels the binding statement from inside get_next. */
 static struct AdbcStatement* cancel_target;
+static struct AdbcConnection* cancel_connection; /* cancels the connection instead when set */
 static int cancel_calls;
 static int CancellingSchema(struct ArrowArrayStream* s, struct ArrowSchema* out) {
   (void)s;
@@ -353,7 +357,8 @@ static int CancellingNext(struct ArrowArrayStream* s, struct ArrowArray* out) {
     return 0;
   }
   struct AdbcError error = ADBC_ERROR_INIT;
-  CHECK(driver.StatementCancel(cancel_target, &error) == ADBC_STATUS_OK);
+  if (cancel_connection) CHECK(driver.ConnectionCancel(cancel_connection, &error) == ADBC_STATUS_OK);
+  else CHECK(driver.StatementCancel(cancel_target, &error) == ADBC_STATUS_OK);
   struct ArrowSchema schema;
   const int64_t one = 1;
   MakeInt64Batch("v", &one, 1, &schema, out);
@@ -381,6 +386,33 @@ static void BindingAndIngestRules(struct AdbcConnection* conn) {
   CHECK(driver.StatementExecuteQuery(&stmt, NULL, &affected, &error) == ADBC_STATUS_INVALID_STATE);
   error.release(&error);
   OK(driver.StatementRelease(&stmt, &ok_error));
+
+  /* ConnectionCancel also stops a binding in progress. */
+  OK(driver.StatementNew(conn, &stmt, &ok_error));
+  OK(driver.StatementSetOption(&stmt, ADBC_INGEST_OPTION_TARGET_TABLE, "never", &ok_error));
+  cancel_connection = conn;
+  cancel_calls = 0;
+  struct ArrowArrayStream connection_producer = {CancellingSchema, CancellingNext, CancellingError, CancellingRelease,
+                                                 NULL};
+  CHECK(driver.StatementBindStream(&stmt, &connection_producer, &error) == ADBC_STATUS_CANCELLED);
+  error.release(&error);
+  cancel_connection = NULL;
+  OK(driver.StatementRelease(&stmt, &ok_error));
+
+  /* A failed ingest keeps its binding, so it can run again in another mode. */
+  OK(driver.StatementNew(conn, &stmt, &ok_error));
+  OK(driver.StatementSetOption(&stmt, ADBC_INGEST_OPTION_TARGET_TABLE, "retried", &ok_error));
+  OK(driver.StatementSetOption(&stmt, ADBC_INGEST_OPTION_MODE, ADBC_INGEST_OPTION_MODE_APPEND, &ok_error));
+  const int64_t retry_values[2] = {4, 5};
+  MakeInt64Batch("v", retry_values, 2, &schema, &array);
+  OK(driver.StatementBind(&stmt, &array, &schema, &ok_error));
+  CHECK(driver.StatementExecuteQuery(&stmt, NULL, &affected, &error) == ADBC_STATUS_NOT_FOUND);
+  error.release(&error);
+  OK(driver.StatementSetOption(&stmt, ADBC_INGEST_OPTION_MODE, ADBC_INGEST_OPTION_MODE_CREATE, &ok_error));
+  OK(driver.StatementExecuteQuery(&stmt, NULL, &affected, &ok_error));
+  CHECK(affected == 2);
+  OK(driver.StatementRelease(&stmt, &ok_error));
+  CHECK(QueryInt64Sum(conn, "SELECT v FROM retried", &sum) == 2 && sum == 9);
 
   /* Ingest into schema temp lands where SQL reads temp. */
   OK(driver.StatementNew(conn, &stmt, &ok_error));
@@ -421,6 +453,172 @@ static void BindingAndIngestRules(struct AdbcConnection* conn) {
   CHECK(driver.StatementPrepare(&stmt, &error) == ADBC_STATUS_NOT_IMPLEMENTED);
   error.release(&error);
   OK(driver.StatementRelease(&stmt, &ok_error));
+}
+
+/* Runs `sql` with one bound row taken from a struct batch over values[0..length). */
+static int64_t BoundQuery(struct AdbcConnection* conn, const char* sql, const int64_t* values, int64_t length,
+                          int64_t offset, const uint8_t* struct_validity) {
+  struct AdbcStatement stmt = {0};
+  OK(driver.StatementNew(conn, &stmt, &ok_error));
+  OK(driver.StatementSetSqlQuery(&stmt, sql, &ok_error));
+  struct ArrowSchema schema;
+  struct ArrowArray array;
+  MakeInt64Batch("p", values, length, &schema, &array);
+  static const void* validity_buffers[1];
+  if (struct_validity) {
+    validity_buffers[0] = struct_validity;
+    array.buffers = validity_buffers;
+    array.null_count = -1;
+  }
+  array.offset = offset;
+  array.length = 1;
+  OK(driver.StatementBind(&stmt, &array, &schema, &ok_error));
+  struct ArrowArrayStream stream;
+  OK(driver.StatementExecuteQuery(&stmt, &stream, NULL, &ok_error));
+  int64_t sum = 0;
+  CHECK(ReadInt64Sum(&stream, &sum) == 1);
+  OK(driver.StatementRelease(&stmt, &ok_error));
+  return sum;
+}
+
+/* Parameters read the bound struct's own slice and validity, not the children's. */
+static void SlicedParameters(struct AdbcConnection* conn) {
+  const int64_t values[3] = {10, 20, 30};
+  CHECK(BoundQuery(conn, "SELECT ? AS v", values, 3, 1, NULL) == 20);
+  const uint8_t middle_null = 0x5; /* rows 0 and 2 valid */
+  const char* sql = "SELECT CAST(COALESCE(?, -1) AS BIGINT) AS v";
+  CHECK(BoundQuery(conn, sql, values, 3, 1, &middle_null) == -1);
+  CHECK(BoundQuery(conn, sql, values, 3, 2, &middle_null) == 30);
+}
+
+/* Streams released early or queries that fail leave nothing for ConnectionCancel. */
+static void FinishedWorkIsNotCancellable(struct AdbcConnection* conn) {
+  struct AdbcStatement stmt = {0};
+  struct AdbcError error = ADBC_ERROR_INIT;
+  OK(driver.StatementNew(conn, &stmt, &ok_error));
+  OK(driver.StatementSetSqlQuery(&stmt, "SELECT x FROM base", &ok_error));
+  struct ArrowArrayStream stream;
+  OK(driver.StatementExecuteQuery(&stmt, &stream, NULL, &ok_error));
+  stream.release(&stream);
+  CHECK(driver.ConnectionCancel(conn, &error) == ADBC_STATUS_INVALID_STATE);
+  error.release(&error);
+  OK(driver.StatementSetSqlQuery(&stmt, "SELECT CAST(s AS INTEGER) AS v FROM (VALUES ('x')) t(s)", &ok_error));
+  CHECK(driver.StatementExecuteQuery(&stmt, NULL, NULL, &error) != ADBC_STATUS_OK);
+  error.release(&error);
+  CHECK(driver.ConnectionCancel(conn, &error) == ADBC_STATUS_INVALID_STATE);
+  error.release(&error);
+  OK(driver.StatementRelease(&stmt, &ok_error));
+}
+
+struct ExplainRun {
+  struct AdbcStatement* stmt;
+  AdbcStatusCode status;
+  int finished;
+};
+
+static void* RunExplain(void* arg) {
+  struct ExplainRun* run = arg;
+  struct AdbcError error = ADBC_ERROR_INIT;
+  run->status = driver.StatementExecuteQuery(run->stmt, NULL, NULL, &error);
+  if (error.release) error.release(&error);
+  __atomic_store_n(&run->finished, 1, __ATOMIC_RELEASE);
+  return NULL;
+}
+
+/* EXPLAIN ANALYZE reports a profile, and cancelling it leaves other statements' streams. */
+static void ExplainAnalyzeIsOwnedByItsStatement(struct AdbcConnection* conn) {
+  struct AdbcStatement explain = {0}, other = {0};
+  OK(driver.StatementNew(conn, &explain, &ok_error));
+  OK(driver.StatementSetSqlQuery(&explain, "EXPLAIN ANALYZE SELECT sum(x) AS s FROM base", &ok_error));
+  struct ArrowArrayStream stream;
+  OK(driver.StatementExecuteQuery(&explain, &stream, NULL, &ok_error));
+  struct ArrowArray array;
+  CHECK(stream.get_next(&stream, &array) == 0 && array.length == 1);
+  const int32_t* offsets = array.children[0]->buffers[1];
+  const char* text = array.children[0]->buffers[2];
+  char plan[4096] = {0};
+  const int32_t size = offsets[1] - offsets[0];
+  CHECK(size > 0 && size < (int32_t)sizeof(plan));
+  memcpy(plan, text + offsets[0], (size_t)size);
+  CHECK(strstr(plan, "Execution Profile") != NULL);
+  array.release(&array);
+  stream.release(&stream);
+
+  CHECK(Update(conn, "CREATE TABLE ten AS SELECT x FROM (VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9)) t(x)",
+               NULL) == ADBC_STATUS_OK);
+  CHECK(Update(conn, "CREATE TABLE wide AS SELECT a.x FROM ten a, ten b, ten c, ten d", NULL) == ADBC_STATUS_OK);
+  OK(driver.StatementSetSqlQuery(&explain, "EXPLAIN ANALYZE SELECT count(*) AS n FROM wide a, wide b, wide c",
+                                 &ok_error));
+  OK(driver.StatementNew(conn, &other, &ok_error));
+  OK(driver.StatementSetSqlQuery(&other, "SELECT x FROM base", &ok_error));
+  struct ArrowArrayStream kept;
+  OK(driver.StatementExecuteQuery(&other, &kept, NULL, &ok_error));
+
+  /* The statements share a connection, whose lock the running EXPLAIN holds;
+     cancel takes no lock. Retry until the profiled query is running. */
+  struct ExplainRun run = {&explain, ADBC_STATUS_OK, 0};
+  pthread_t thread;
+  CHECK(pthread_create(&thread, NULL, RunExplain, &run) == 0);
+  int cancelled = 0;
+  for (int i = 0; i < 60000 && !cancelled && !__atomic_load_n(&run.finished, __ATOMIC_ACQUIRE); ++i) {
+    struct AdbcError error = ADBC_ERROR_INIT;
+    cancelled = driver.StatementCancel(&explain, &error) == ADBC_STATUS_OK;
+    if (error.release) error.release(&error);
+    const struct timespec pause = {0, 1000000};
+    nanosleep(&pause, NULL);
+  }
+  CHECK(pthread_join(thread, NULL) == 0);
+  CHECK(cancelled && run.status == ADBC_STATUS_CANCELLED);
+  int64_t sum = 0;
+  CHECK(ReadInt64Sum(&kept, &sum) == 3 && sum == 6);
+  OK(driver.StatementRelease(&other, &ok_error));
+  OK(driver.StatementRelease(&explain, &ok_error));
+}
+
+/* A small query memory limit caps buffered stream input, and DDL results need no query. */
+static int limit_batches;
+static int LimitSchema(struct ArrowArrayStream* s, struct ArrowSchema* out) { return CancellingSchema(s, out); }
+static int LimitNext(struct ArrowArrayStream* s, struct ArrowArray* out) {
+  (void)s;
+  if (limit_batches++ >= 64) {
+    out->release = NULL;
+    return 0;
+  }
+  const int64_t values[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+  struct ArrowSchema schema;
+  MakeInt64Batch("v", values, 8, &schema, out);
+  schema.release(&schema);
+  return 0;
+}
+
+static void SmallMemoryLimit(void) {
+  struct AdbcDatabase db = {0};
+  OK(driver.DatabaseNew(&db, &ok_error));
+  OK(driver.DatabaseSetOption(&db, "quixote.query_memory_limit", "1024", &ok_error));
+  OK(driver.DatabaseInit(&db, &ok_error));
+  struct AdbcConnection conn = {0};
+  OK(driver.ConnectionNew(&conn, &ok_error));
+  OK(driver.ConnectionInit(&conn, &db, &ok_error));
+
+  struct AdbcStatement stmt = {0};
+  struct AdbcError error = ADBC_ERROR_INIT;
+  OK(driver.StatementNew(&conn, &stmt, &ok_error));
+  OK(driver.StatementSetOption(&stmt, ADBC_INGEST_OPTION_TARGET_TABLE, "too_big", &ok_error));
+  limit_batches = 0;
+  struct ArrowArrayStream producer = {LimitSchema, LimitNext, CancellingError, CancellingRelease, NULL};
+  CHECK(driver.StatementBindStream(&stmt, &producer, &error) == ADBC_STATUS_INTERNAL);
+  CHECK(error.message && strstr(error.message, "memory limit"));
+  error.release(&error);
+  CHECK(limit_batches < 64);
+
+  OK(driver.StatementSetSqlQuery(&stmt, "CREATE VIEW small AS SELECT 1 AS x", &ok_error));
+  struct ArrowArrayStream stream;
+  OK(driver.StatementExecuteQuery(&stmt, &stream, NULL, &ok_error));
+  int64_t count = -1;
+  CHECK(ReadInt64Sum(&stream, &count) == 1 && count == 0);
+  OK(driver.StatementRelease(&stmt, &ok_error));
+  OK(driver.ConnectionRelease(&conn, &ok_error));
+  OK(driver.DatabaseRelease(&db, &ok_error));
 }
 
 static void ReleaseOrder(struct AdbcDatabase* db, struct AdbcConnection* conn) {
@@ -482,6 +680,10 @@ int main(void) {
   ReExecuteInvalidatesOnlyTheOldStream(&conn);
   CancelIsOwnedByOneStatement(&conn);
   BindingAndIngestRules(&conn);
+  SlicedParameters(&conn);
+  FinishedWorkIsNotCancellable(&conn);
+  ExplainAnalyzeIsOwnedByItsStatement(&conn);
+  SmallMemoryLimit();
   SharedDatabaseCatalog(&db);
   ReleaseOrder(&db, &conn);
 

@@ -1642,6 +1642,19 @@ bool DropObject(detail::SessionCatalog& cat, const std::string& catalog, const s
   return cat.DropVisible(temp_only ? "temp" : main_only ? cat.database->default_schema() : "", name, kind);
 }
 
+Query PlanExplained(const Session& session, const StatementAst& stmt,
+                    const std::map<std::string, Query>& tables,
+                    const std::vector<BoundParam>& params) {
+  const auto* ex = std::get_if<ExplainAst>(&stmt.body);
+  if (!ex) throw EngineError(ErrorCode::Invalid, "not an EXPLAIN statement");
+  PlannerState st{session, tables, params};
+  return PlanQuery(st, *ex->query).query;
+}
+
+Table ExplainAnalyzeResult(const Query& planned, const std::optional<QueryProfile>& profile) {
+  return MakeUtf8Table({"plan"}, {{planned.Explain() + FormatProfileSummary(profile)}});
+}
+
 SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
                                     const std::map<std::string, Query>& tables,
                                     ExecutionOptions options,
@@ -1653,16 +1666,12 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
     return {q.Collect(options), -1};
   }
   if (const auto* ex = std::get_if<ExplainAst>(&stmt.body)) {
-    PlannerState st{session, tables, params};
-    Query planned = PlanQuery(st, *ex->query).query;
-    std::string text = planned.Explain();
-    if (ex->analyze) {
-      ExecutionOptions prof_opts = options;
-      prof_opts.profile = true;
-      Table res = planned.Collect(prof_opts);
-      text += FormatProfileSummary(res.profile());
-    }
-    return {MakeUtf8Table({"plan"}, {{std::move(text)}}), -1};
+    Query planned = PlanExplained(session, stmt, tables, params);
+    if (!ex->analyze) return {MakeUtf8Table({"plan"}, {{planned.Explain()}}), -1};
+    ExecutionOptions prof_opts = options;
+    prof_opts.profile = true;
+    Table res = planned.Collect(prof_opts);
+    return {ExplainAnalyzeResult(planned, res.profile()), -1};
   }
 
   auto cat = detail::CatalogAccess::Get(session);

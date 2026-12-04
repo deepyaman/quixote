@@ -249,6 +249,14 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
                                     ExecutionOptions options,
                                     const std::vector<BoundParam>& params = {});
 
+// EXPLAIN ANALYZE in two parts, for callers that run the profiled query as their
+// own stream: the query an EXPLAIN statement describes, and the one-row "plan"
+// table reporting it with the profile of its run.
+Query PlanExplained(const Session& session, const StatementAst& stmt,
+                    const std::map<std::string, Query>& tables,
+                    const std::vector<BoundParam>& params = {});
+Table ExplainAnalyzeResult(const Query& planned, const std::optional<QueryProfile>& profile);
+
 // Inspect expected parameter types from a parsed statement where inferable.
 // Unknown/unconstrained placeholders return std::nullopt (mapped to Arrow NullType in ADBC).
 std::vector<std::optional<Type>> InferParameterTypes(const Session& session, const StatementAst& stmt,

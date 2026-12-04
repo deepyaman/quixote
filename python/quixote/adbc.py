@@ -57,7 +57,9 @@ def manifest() -> str:
     from . import __version__
 
     def text(value: str) -> str:
-        return json.dumps(value)  # a JSON string is a valid TOML basic string
+        # A JSON string is a TOML basic string, but JSON's surrogate-pair escapes for
+        # characters outside the BMP are not valid TOML, so keep them literal.
+        return json.dumps(value, ensure_ascii=False)
 
     return "\n".join([
         "manifest_version = 1",
@@ -95,7 +97,7 @@ def install_manifest(directory: str | os.PathLike[str] | None = None) -> pathlib
     target = pathlib.Path(directory) if directory is not None else user_manifest_dir()
     target.mkdir(parents=True, exist_ok=True)
     path = target / "quixote.toml"
-    path.write_text(manifest())
+    path.write_text(manifest(), encoding="utf-8")
     return path
 
 

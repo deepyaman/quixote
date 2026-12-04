@@ -384,10 +384,15 @@ a top-level conjunct) fail cleanly with `ErrorCode::NotImplemented`.
       execution on the same statement.
     - `StatementCancel` cancels only this statement's active execution and returns
       `ADBC_STATUS_INVALID_STATE` when there is nothing to cancel (as does
-      `ConnectionCancel`), per `adbc.h`. Synchronous DDL is cancelled through the
-      connection's session.
-    - `ConnectionCancel` calls `Session::Cancel()` and marks connection-level
-      cancel flag checked by ingest/metadata loops.
+      `ConnectionCancel`), per `adbc.h`. Queries, including the profiled query
+      of `EXPLAIN ANALYZE`, run as statement-owned streams; synchronous DDL is
+      cancelled through the connection's session.
+    - `ConnectionCancel` calls `Session::Cancel()` and advances a connection
+      cancel epoch that binding and ingest check before publishing.
+    - A stream released before its end, or a synchronous run that fails, leaves
+      nothing for either cancel call.
+    - A statement without result rows returns a `Count` batch built directly,
+      so nothing can fail after its DDL has taken effect.
 
 ### 4.3 Bulk ingest and metadata
 
@@ -396,8 +401,10 @@ a top-level conjunct) fail cleanly with `ErrorCode::NotImplemented`.
     (rejecting `temporary="true"` combined with explicit catalog/schema per
     ADBC spec), and modes `create` (default), `append`, `replace`,
     `create_append`.
-  - Drains `ImportStream` / imports `ImportArray` OUTSIDE the catalog mutex into
-    a budgeted `Table` (validating schema and checking cancellation), then
+  - `BindStream` buffers the caller's batches, failing once their buffers
+    exceed the connection's query memory limit. Ingest imports them OUTSIDE the
+    catalog mutex into a `Table` kept on the binding (so a failed ingest can
+    run again), checks cancellation, then
     atomically validates and publishes under the catalog lock (leaving prior
     table untouched on failure/cancel, returning `NOT_FOUND` on missing `append`
     target, `ALREADY_EXISTS` on duplicate `create` or schema mismatch on

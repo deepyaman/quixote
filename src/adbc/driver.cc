@@ -179,6 +179,9 @@ struct ConnectionState {
   std::unique_ptr<Session> session;
   std::atomic<int64_t> statements{0};
   std::mutex mutex;  // serializes statement work and metadata on this connection
+  uint64_t query_memory_limit = 0;  // also caps data buffered by BindStream
+  // Advanced by ConnectionCancel; operations started earlier observe the change.
+  std::atomic<uint64_t> cancel_epoch{0};
   // Running operations plus unfinished result streams; ConnectionCancel needs one.
   // Shared with streams, which can outlive the connection.
   std::shared_ptr<std::atomic<int64_t>> busy = std::make_shared<std::atomic<int64_t>>(0);
@@ -218,6 +221,9 @@ enum class IngestMode { Create, Append, Replace, CreateAppend };
 struct BoundData {
   ArrowSchema schema{};
   std::vector<ArrowArray> batches;
+  // Ingest data converted from batches (which conversion consumes), kept so that a
+  // failed ingest can run again.
+  std::optional<Table> table;
   BoundData() = default;
   BoundData(const BoundData&) = delete;
   BoundData& operator=(const BoundData&) = delete;
@@ -250,7 +256,10 @@ struct StatementState {
 
 // Marks an operation in progress for StatementCancel and ConnectionCancel.
 struct Operation {
-  Operation(StatementState& st, std::atomic<bool>& flag) : st(st), flag(flag) {
+  // The epoch is read before busy is raised, so a ConnectionCancel that sees this
+  // operation also advances the epoch past it.
+  Operation(StatementState& st, std::atomic<bool>& flag)
+      : st(st), flag(flag), epoch(st.connection->cancel_epoch.load()) {
     st.cancel_requested = false;
     flag = true;
     ++*st.connection->busy;
@@ -259,8 +268,11 @@ struct Operation {
     flag = false;
     --*st.connection->busy;
   }
+  // StatementCancel, or ConnectionCancel since this operation started.
+  bool Cancelled() const { return st.cancel_requested || st.connection->cancel_epoch.load() != epoch; }
   StatementState& st;
   std::atomic<bool>& flag;
+  uint64_t epoch;
 };
 
 template <class T>
@@ -365,6 +377,7 @@ void StreamRelease(ArrowArrayStream* stream) {
       std::lock_guard lock(state->execution->mutex);
       try { state->execution->stream.reset(); } catch (...) {}
     }
+    state->execution->Finish();  // nothing is left for ConnectionCancel to stop
     delete state;
   }
   stream->private_data = nullptr;
@@ -381,15 +394,28 @@ void ExportExecution(std::shared_ptr<Execution> execution, ArrowArrayStream* out
   out->private_data = state.release();
 }
 
-std::shared_ptr<Execution> StartStream(const Query& query, const std::shared_ptr<std::atomic<int64_t>>& busy) {
+std::shared_ptr<Execution> StartStream(const Query& query, const std::shared_ptr<std::atomic<int64_t>>& busy,
+                                       ExecutionOptions options = {}) {
   auto execution = std::make_shared<Execution>();
   execution->schema = query.schema();
-  auto stream = query.Stream();
+  auto stream = query.Stream(options);
   execution->cancel = detail::QueryAccess::CancelHandle(stream);
   execution->stream.emplace(std::move(stream));
   execution->busy = busy;
   ++*busy;
   return execution;
+}
+
+// Runs an execution to its end on this thread. StatementCancel invalidates it;
+// ConnectionCancel makes its stream fail.
+void Drain(Execution& execution) {
+  struct Done {
+    Execution& e;
+    ~Done() { e.Finish(); }
+  } done{execution};
+  std::lock_guard lock(execution.mutex);
+  while (!execution.invalidated && execution.stream && execution.stream->Next()) {}
+  if (execution.invalidated) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
 }
 
 // --------------------------------------------------------------------------
@@ -429,9 +455,15 @@ Type ParamType(const ArrowSchemaView& view, const std::optional<Type>& inferred)
 }
 
 int64_t ToMicros(int64_t value, ArrowTimeUnit unit) {
+  auto scale = [&](int64_t factor) {
+    int64_t micros;
+    if (__builtin_mul_overflow(value, factor, &micros))
+      Fail(ADBC_STATUS_INVALID_ARGUMENT, "timestamp parameter is out of range for microseconds");
+    return micros;
+  };
   switch (unit) {
-    case NANOARROW_TIME_UNIT_SECOND: return value * 1000000;
-    case NANOARROW_TIME_UNIT_MILLI: return value * 1000;
+    case NANOARROW_TIME_UNIT_SECOND: return scale(1000000);
+    case NANOARROW_TIME_UNIT_MILLI: return scale(1000);
     case NANOARROW_TIME_UNIT_MICRO: return value;
     case NANOARROW_TIME_UNIT_NANO: return value / 1000 - (value % 1000 < 0);  // floor
   }
@@ -457,13 +489,17 @@ std::vector<std::vector<sql::BoundParam>> ParamRows(const BoundData& bound,
   for (const auto& batch : bound.batches) {
     if (ArrowArrayViewSetArray(&view.value, &batch, &error) != NANOARROW_OK)
       Fail(ADBC_STATUS_INVALID_ARGUMENT, std::string("invalid parameter array: ") + error.message);
-    for (int64_t r = 0; r < batch.length; ++r) {
+    for (int64_t row_index = 0; row_index < batch.length; ++row_index) {
+      // A null struct row makes every parameter null. Children are not offset by
+      // the struct's slice offset, so their row is shifted explicitly.
+      const bool null_row = ArrowArrayViewIsNull(&view.value, row_index);
+      const int64_t r = view.value.offset + row_index;
       std::vector<sql::BoundParam> row(columns);
       for (size_t c = 0; c < columns; ++c) {
         const ArrowArrayView* child = view.value.children[c];
         auto& p = row[c];
         p.type = types[c];
-        p.is_null = views[c].type == NANOARROW_TYPE_NA || ArrowArrayViewIsNull(child, r);
+        p.is_null = null_row || views[c].type == NANOARROW_TYPE_NA || ArrowArrayViewIsNull(child, r);
         if (p.is_null) continue;
         switch (views[c].type) {
           case NANOARROW_TYPE_BOOL: p.bool_val = ArrowArrayViewGetIntUnsafe(child, r) != 0; break;
@@ -503,6 +539,16 @@ std::vector<std::vector<sql::BoundParam>> ParamRows(const BoundData& bound,
   return rows;
 }
 
+// Bytes referenced by an array's buffers, children and dictionary.
+uint64_t BufferBytes(const ArrowArrayView& view) {
+  uint64_t bytes = 0;
+  for (const auto& buffer : view.buffer_views) bytes += static_cast<uint64_t>(buffer.size_bytes);
+  for (int32_t i = 0; i < view.n_variadic_buffers; ++i) bytes += static_cast<uint64_t>(view.variadic_buffer_sizes[i]);
+  for (int64_t i = 0; i < view.n_children; ++i) bytes += BufferBytes(*view.children[i]);
+  if (view.dictionary) bytes += BufferBytes(*view.dictionary);
+  return bytes;
+}
+
 bool ProducesRows(const sql::StatementAst& stmt) {
   return std::holds_alternative<sql::QueryAst>(stmt.body) ||
          std::holds_alternative<sql::ShowTablesAst>(stmt.body) ||
@@ -514,18 +560,21 @@ bool ProducesRows(const sql::StatementAst& stmt) {
 // Ingest
 // --------------------------------------------------------------------------
 
-Table ToTable(BoundData& bound) {
-  const Schema schema = detail::interop::ReadSchema(&bound.schema);
-  std::vector<Batch> batches;
-  for (auto& array : bound.batches) {
-    detail::interop::Owned<ArrowSchema> copy;
-    if (ArrowSchemaDeepCopy(&bound.schema, &copy.value) != NANOARROW_OK) Fail(ADBC_STATUS_INTERNAL, "out of memory");
-    batches.push_back(ImportArray(&copy.value, &array));  // consumes both on success
+const Table& ToTable(BoundData& bound) {
+  if (!bound.table) {
+    const Schema schema = detail::interop::ReadSchema(&bound.schema);
+    std::vector<Batch> batches;
+    for (auto& array : bound.batches) {
+      detail::interop::Owned<ArrowSchema> copy;
+      if (ArrowSchemaDeepCopy(&bound.schema, &copy.value) != NANOARROW_OK) Fail(ADBC_STATUS_INTERNAL, "out of memory");
+      batches.push_back(ImportArray(&copy.value, &array));  // consumes both on success
+    }
+    bound.table = Table::FromBatches(schema, std::move(batches));
   }
-  return Table::FromBatches(schema, std::move(batches));
+  return *bound.table;
 }
 
-int64_t Ingest(StatementState& st) {
+int64_t Ingest(StatementState& st, const Operation& operation) {
   if (!st.bound) Fail(ADBC_STATUS_INVALID_STATE, "bulk ingest requires bound data");
   if (st.temporary && (st.target_catalog || st.target_schema))
     Fail(ADBC_STATUS_INVALID_ARGUMENT, "temporary ingest cannot name a catalog or schema");
@@ -543,9 +592,9 @@ int64_t Ingest(StatementState& st) {
   const Mode mode = st.mode == IngestMode::Append ? Mode::Append
                   : st.mode == IngestMode::Replace ? Mode::Replace
                   : st.mode == IngestMode::CreateAppend ? Mode::CreateAppend : Mode::Create;
-  Table data = ToTable(*st.bound);
+  Table data = ToTable(*st.bound);  // a copy: the binding stays usable if ingest fails
   const auto rows = static_cast<int64_t>(data.num_rows());
-  if (st.cancel_requested) Fail(ADBC_STATUS_CANCELLED, "ingest was cancelled");
+  if (operation.Cancelled()) Fail(ADBC_STATUS_CANCELLED, "ingest was cancelled");
   switch (target->IngestTable(target->default_schema(), *st.target_table, std::move(data), mode)) {
     case detail::DatabaseCatalog::IngestStatus::Ok: break;
     case detail::DatabaseCatalog::IngestStatus::NotFound:
@@ -589,7 +638,20 @@ std::vector<std::vector<sql::BoundParam>> BoundParamRows(StatementState& st, con
   if (columns != stmt.param_count)
     Fail(ADBC_STATUS_INVALID_ARGUMENT, "statement has " + std::to_string(stmt.param_count) + " parameters but " +
                                            std::to_string(columns) + " values are bound");
-  return ParamRows(*st.bound, sql::InferParameterTypes(*st.connection->session, stmt));
+  // Only Arrow null columns need the statement's expected types. Inference fails on
+  // placeholders whose type depends on others (? + INTERVAL ...); bound types decide those.
+  std::vector<std::optional<Type>> inferred;
+  for (int64_t c = 0; c < st.bound->schema.n_children; ++c) {
+    const char* format = st.bound->schema.children[c]->format;
+    if (format && std::string_view(format) == "n") {
+      try {
+        inferred = sql::InferParameterTypes(*st.connection->session, stmt);
+      } catch (const EngineError&) {
+      }
+      break;
+    }
+  }
+  return ParamRows(*st.bound, inferred);
 }
 
 void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affected) {
@@ -598,7 +660,7 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
   if (st.target_table) {
     if (out) Fail(ADBC_STATUS_INVALID_ARGUMENT, "bulk ingest does not return a result set");
     Operation operation(st, st.binding);
-    const auto rows = Ingest(st);
+    const auto rows = Ingest(st, operation);
     if (rows_affected) *rows_affected = rows;
     return;
   }
@@ -615,6 +677,10 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
 
   int64_t affected = 0;
   bool any_count = false;
+  // The last statement's result when it is not a query stream: built here, so that
+  // nothing can fail after a DDL statement has taken effect.
+  std::optional<Table> plan;
+  std::optional<std::optional<int64_t>> count;
   const std::map<std::string, Query> no_tables;
   for (const auto& params : param_rows) {
     for (size_t i = 0; i < statements.size(); ++i) {
@@ -624,13 +690,18 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
         // Queries run as this statement's own stream, so StatementCancel stops only them.
         auto execution = StartStream(sql::PlanStatement(session, stmt, no_tables, params), st.connection->busy);
         st.active.store(execution);
-        if (last && out) continue;
-        {
-          std::lock_guard lock(execution->mutex);
-          while (!execution->invalidated && execution->stream && execution->stream->Next()) {}
-        }
-        if (execution->invalidated) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
-        execution->Finish();
+        if (!(last && out)) Drain(*execution);
+        continue;
+      }
+      if (const auto* explain = std::get_if<sql::ExplainAst>(&stmt.body); explain && explain->analyze) {
+        // The profiled query is this statement's own stream too.
+        const Query planned = sql::PlanExplained(session, stmt, no_tables, params);
+        ExecutionOptions options;
+        options.profile = true;
+        auto execution = StartStream(planned, st.connection->busy, options);
+        st.active.store(execution);
+        Drain(*execution);
+        if (last && out) plan = sql::ExplainAnalyzeResult(planned, execution->stream->profile());
         continue;
       }
       SqlExecutionResult result;
@@ -643,18 +714,22 @@ void ExecuteQuery(StatementState& st, ArrowArrayStream* out, int64_t* rows_affec
         affected += result.rows_affected;
         any_count = true;
       }
-      if (last && out) {
-        // As DuckDB does, a statement without result rows returns a Count column: one
-        // row with the affected row count when known (CREATE TABLE AS), else none.
-        Query output = result.table ? session.FromTable(std::move(*result.table))
-                       : result.rows_affected >= 0
-                           ? session.Sql("SELECT CAST(" + std::to_string(result.rows_affected) + " AS BIGINT) AS \"Count\"")
-                           : session.Sql("SELECT CAST(0 AS BIGINT) AS \"Count\" WHERE FALSE");
-        st.active.store(StartStream(output, st.connection->busy));
-      }
+      // As DuckDB does, a statement without result rows returns a Count column: one
+      // row with the affected row count when known (CREATE TABLE AS), else none.
+      if (last && out) count = result.rows_affected >= 0 ? std::optional<int64_t>(result.rows_affected) : std::nullopt;
     }
   }
-  if (out) ExportExecution(st.active.load(), out);
+  if (out) {
+    if (plan) {
+      st.active.store(nullptr);
+      ExportTable(*plan, out);
+    } else if (count) {
+      st.active.store(nullptr);
+      ExportCount(*count, out);
+    } else {
+      ExportExecution(st.active.load(), out);
+    }
+  }
   if (rows_affected && any_count) *rows_affected = affected;
 }
 
@@ -800,6 +875,7 @@ AdbcStatusCode QxConnectionInit(AdbcConnection* connection, AdbcDatabase* databa
       limit = db->query_memory_limit;
     }
     conn->session = detail::CatalogAccess::NewSession(runtime, limit, catalog);
+    conn->query_memory_limit = limit;
 #ifdef QUIXOTE_ADBC_PARQUET
     EnableParquetSql(*conn->session);
 #endif
@@ -833,6 +909,7 @@ AdbcStatusCode QxConnectionCancel(AdbcConnection* connection, AdbcError* error) 
   return Guard(error, [&] {
     auto* conn = Live(connection);
     if (conn->busy->load() == 0) Fail(ADBC_STATUS_INVALID_STATE, "connection has no operation to cancel");
+    ++conn->cancel_epoch;  // stops binding and ingest, which run outside the session
     conn->session->Cancel();
   });
 }
@@ -1057,6 +1134,9 @@ AdbcStatusCode QxStatementBindStream(AdbcStatement* statement, ArrowArrayStream*
     } owner{stream};
     Operation operation(*st, st->binding);
     auto data = std::make_unique<BoundData>();
+    ArrowError view_error;
+    ArrayViewOwner view;
+    uint64_t bytes = 0;
     auto check = [&](int code) {
       if (code == 0) return;
       const char* message = stream->get_last_error ? stream->get_last_error(stream) : nullptr;
@@ -1065,8 +1145,10 @@ AdbcStatusCode QxStatementBindStream(AdbcStatement* statement, ArrowArrayStream*
     };
     check(stream->get_schema(stream, &data->schema));
     if (!IsStruct(data->schema)) Fail(ADBC_STATUS_INVALID_ARGUMENT, "bound stream must produce struct arrays");
+    if (ArrowArrayViewInitFromSchema(&view.value, &data->schema, &view_error) != NANOARROW_OK)
+      Fail(ADBC_STATUS_INVALID_ARGUMENT, std::string("invalid bound schema: ") + view_error.message);
     for (;;) {
-      if (st->cancel_requested) Fail(ADBC_STATUS_CANCELLED, "binding was cancelled");
+      if (operation.Cancelled()) Fail(ADBC_STATUS_CANCELLED, "binding was cancelled");
       ArrowArray batch{};
       check(stream->get_next(stream, &batch));
       if (!batch.release) break;
@@ -1076,8 +1158,15 @@ AdbcStatusCode QxStatementBindStream(AdbcStatement* statement, ArrowArrayStream*
         batch.release(&batch);
         throw;
       }
+      // Buffered input counts against the query memory limit, as a query's would.
+      if (ArrowArrayViewSetArray(&view.value, &data->batches.back(), &view_error) != NANOARROW_OK)
+        Fail(ADBC_STATUS_INVALID_ARGUMENT, std::string("invalid bound array: ") + view_error.message);
+      bytes += BufferBytes(view.value);
+      if (bytes > st->connection->query_memory_limit)
+        Fail(ADBC_STATUS_INTERNAL, "bound stream exceeds the query memory limit of " +
+                                       std::to_string(st->connection->query_memory_limit) + " bytes");
     }
-    if (st->cancel_requested) Fail(ADBC_STATUS_CANCELLED, "binding was cancelled");
+    if (operation.Cancelled()) Fail(ADBC_STATUS_CANCELLED, "binding was cancelled");
     st->bound = std::move(data);
   });
 }
