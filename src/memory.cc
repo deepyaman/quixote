@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "memory.h"
+#include <thread>
 #include "profile.h"
 
 #include <algorithm>
@@ -161,6 +162,7 @@ void ProfileLease::ReleaseWorking(uint64_t bytes) {
 
 uint64_t ProfileLease::Available() const {
   std::lock_guard lock(ledger_->mutex);
+  BudgetState::Exact exact(*working_);
   return working_->remaining.load(std::memory_order_relaxed);
 }
 
@@ -188,23 +190,45 @@ void BudgetState::ReleaseWorking(uint64_t bytes) noexcept {
   remaining.fetch_add(bytes, std::memory_order_release);
 }
 
+BudgetState::Exact::Exact(BudgetState& state) noexcept : state_(state) {
+  state_.settling.store(true, std::memory_order_seq_cst);
+  while (state_.claiming.load(std::memory_order_seq_cst) != 0) std::this_thread::yield();
+}
+BudgetState::Exact::~Exact() { state_.settling.store(false, std::memory_order_seq_cst); }
+
 bool BudgetState::Claim(uint64_t bytes, bool optional, uint64_t& usage) {
-  auto free = remaining.load(std::memory_order_relaxed);
-  for (;;) {
-    if (!active.load(std::memory_order_acquire))
-      throw EngineError(ErrorCode::Invalid, "query budget is closed");
+  if (!active.load(std::memory_order_acquire))
+    throw EngineError(ErrorCode::Invalid, "query budget is closed");
+  // With many threads a compare-and-swap loop on `remaining` retries without
+  // bound, because every other claim and release invalidates it. Subtract
+  // once instead. A subtraction that overdraws wraps far above any real
+  // balance until it is undone, so a claim that reads such a value, or too
+  // few bytes, settles under the ledger mutex.
+  constexpr uint64_t kLargestFastClaim = uint64_t{1} << 40;
+  constexpr uint64_t kLargestBalance = UINT64_MAX - (uint64_t{1} << 57);
+  bool claimed = false;
+  if (bytes <= kLargestFastClaim) {
+    claiming.fetch_add(1, std::memory_order_seq_cst);
+    if (!settling.load(std::memory_order_seq_cst)) {
+      const auto before = remaining.fetch_sub(bytes, std::memory_order_acq_rel);
+      claimed = bytes <= before && before <= kLargestBalance;
+      if (!claimed) remaining.fetch_add(bytes, std::memory_order_acq_rel);
+    }
+    claiming.fetch_sub(1, std::memory_order_seq_cst);
+  }
+  if (!claimed) {
+    // Grant changes hold the same mutex, so the public limit can be told
+    // apart from an underestimated prepared bound.
+    std::lock_guard lock(ledger->mutex);
+    Exact exact(*this);
+    const auto free = remaining.load(std::memory_order_acquire);
     if (bytes > free) {
       if (optional) return false;
-      // Synchronize with grant changes before distinguishing the public limit
-      // from an underestimated prepared bound. Another release may allow a retry.
-      std::lock_guard lock(ledger->mutex);
-      free = remaining.load(std::memory_order_relaxed);
-      if (bytes <= free) continue;
       if (bytes - free > limit - reservation)
         throw EngineError(ErrorCode::ResourceLimit, "query working memory limit exceeded");
       throw EngineError(ErrorCode::Internal, "prepared plan exceeded its working memory bound");
     }
-    if (remaining.compare_exchange_weak(free, free - bytes, std::memory_order_acq_rel)) break;
+    remaining.fetch_sub(bytes, std::memory_order_acq_rel);
   }
   try {
     if (!active.load(std::memory_order_acquire))
@@ -270,6 +294,8 @@ QueryBudget::~QueryBudget() { Close(); }
 bool QueryBudget::RestrictRemaining(uint64_t additional_bytes) {
   std::lock_guard lock(state_->ledger->mutex);
   if (!state_->active) return false;
+  BudgetState::Exact exact(*state_);
+  // Only releases change the balance now, and they only raise it.
   auto unused = state_->remaining.load(std::memory_order_relaxed);
   do {
     if (additional_bytes >= unused) return false;

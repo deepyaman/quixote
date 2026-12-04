@@ -59,8 +59,24 @@ struct BudgetState {
   BudgetState(std::shared_ptr<MemoryLedger> ledger, uint64_t limit, uint64_t reservation);
   std::shared_ptr<MemoryLedger> ledger;
   const uint64_t limit;
-  // Grant changes and allocations compete for the same remaining bytes.
+  // Grant changes and allocations compete for the same remaining bytes. A
+  // claim subtracts first and puts the bytes back when too few remained, so
+  // `remaining` can read low for an instant. Read or lower it through Exact.
   alignas(64) std::atomic<uint64_t> remaining, used{0};
+  // Claims between their subtraction and its result, and a request that new ones wait.
+  std::atomic<uint32_t> claiming{0};
+  std::atomic<bool> settling{false};
+  // Makes `remaining` exact for its holder: no claim is in flight and none
+  // starts. Releases still add to it. Hold the ledger mutex first.
+  class Exact {
+   public:
+    explicit Exact(BudgetState& state) noexcept;
+    ~Exact();
+    Exact(const Exact&) = delete;
+    Exact& operator=(const Exact&) = delete;
+   private:
+    BudgetState& state_;
+  };
   uint64_t reservation;
   std::atomic<bool> active{true};
   MetadataCharge metadata;

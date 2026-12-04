@@ -113,6 +113,41 @@ void ConcurrentWorkingCeilings() {
   }
 }
 
+// A claim that cannot fit lowers the balance for an instant before it puts the
+// bytes back. Claims that do fit must not see that dip: two that fill the
+// budget exactly always succeed, however many oversized claims fail beside them.
+void ClaimsThatFitSucceedBesideClaimsThatDoNot() {
+  constexpr uint64_t limit = 4096, large = 3072, small = limit - large;
+  auto ledger = std::make_shared<MemoryLedger>();
+  auto budget = std::make_shared<QueryBudget>(ledger, limit);
+  const auto state = budget->state();
+  std::atomic<bool> stop{false};
+  std::atomic<int> refused{0}, oversized{0};
+  std::vector<std::thread> workers;
+  for (int i = 0; i < 6; ++i) workers.emplace_back([&, i] {
+    while (!stop.load(std::memory_order_relaxed)) {
+      if (state->Reserve(limit + 1 + i, true)) refused.fetch_add(1);  // Must never be granted.
+      oversized.fetch_add(1, std::memory_order_relaxed);
+    }
+  });
+  auto fits = [&](uint64_t bytes) {
+    for (int i = 0; i < 20000; ++i) {
+      if (state->Reserve(bytes, true)) state->ReleaseWorking(bytes);
+      else refused.fetch_add(1);
+    }
+  };
+  std::thread first(fits, large), second(fits, small);
+  first.join();
+  second.join();
+  stop = true;
+  for (auto& worker : workers) worker.join();
+  CHECK(oversized.load() > 0 && refused.load() == 0);
+  CHECK(ledger->stats().peak_working_bytes <= limit);
+  CHECK(state->Reserve(limit, true) && !state->Reserve(1, true));
+  state->ReleaseWorking(limit);
+  CHECK(ledger->stats().working_live_bytes == 0);
+}
+
 void CloseDuringAllocation() {
   struct BlockingResource : std::pmr::memory_resource {
     std::latch entered{1}, release{1};
@@ -606,6 +641,7 @@ int main() {
     TableInputLeaseOwnsOriginalBuffers();
     IndependentAllocationsWhileLedgerIsBusy();
     ConcurrentWorkingCeilings();
+    ClaimsThatFitSucceedBesideClaimsThatDoNot();
     CloseDuringAllocation();
     return 0;
   } catch (const std::exception& error) {
