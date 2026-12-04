@@ -45,6 +45,7 @@ struct CteEntry {
   std::string folded_name;
   Query query;
   std::vector<std::string> output_names;  // display column names
+  std::vector<bool> untyped_nulls;        // bare NULL columns (see ColumnRef::untyped_null)
 };
 
 struct AggBinding {

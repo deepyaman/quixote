@@ -155,6 +155,60 @@ struct ReentrantSource : BatchSource {
   static inline bool reentered_after_close = false;
 };
 
+// A source whose destructor lists the session's tables (re-entering the catalog).
+struct ListingSource : BatchSource {
+  ListingSource(Session* owner, Schema s) : owner(owner), s(std::move(s)) {}
+  ~ListingSource() override {
+    FailNewAfter(-1);
+    (void)owner->ListTables();
+    released = true;
+  }
+  const Schema& schema() const override { return s; }
+  std::optional<Batch> Next() override { return std::nullopt; }
+  void RequestCancel() noexcept override {}
+  Session* owner;
+  Schema s;
+  static inline bool released = false;
+};
+
+void FailedRegistrationTests() {
+  auto rt = MakeTestRuntime({1, 1, 16 << 20});
+  Session s(rt, 4 << 20);
+  // A registration that fails at any allocation leaves the previous object readable.
+  s.RegisterTable("r", IntTable("k", {1}));
+  for (int n = 0; n < 12; ++n) {
+    auto replacement = s.FromTable(IntTable("k", {2}));
+    bool failed = false;
+    FailNewAfter(n);
+    try { s.RegisterQuery("r", std::move(replacement)); } catch (const std::bad_alloc&) { failed = true; }
+    FailNewAfter(-1);
+    size_t listed = 0;
+    for (const auto& e : s.ListTables()) listed += e.name == "r";
+    CHECK(listed == 1);
+    const auto value = IntValues(s.Sql("SELECT k FROM r").Collect(), 0);
+    CHECK(value == (std::vector<std::optional<int64_t>>{failed ? 1 : 2}));
+    if (!failed) break;
+    s.RegisterTable("r", IntTable("k", {1}));
+  }
+  // A rejected registration releases its object after the catalog lock, so a
+  // destructor that re-enters the catalog cannot deadlock.
+  Schema schema{{{"x", Type::Int64, true, {}}}, {}};
+  auto query = s.FromSource(std::make_shared<ListingSource>(&s, schema));
+  bool failed = false;
+  FailNewAfter(0);
+  try { s.RegisterQuery("listing", std::move(query)); } catch (const std::bad_alloc&) { failed = true; }
+  FailNewAfter(-1);
+  CHECK(failed && ListingSource::released);
+
+  // IF NOT EXISTS is decided at publication: a name created meanwhile is kept.
+  s.RegisterTable("r", IntTable("k", {1}));
+  auto catalog = detail::CatalogAccess::Get(s);
+  CHECK(!catalog->PutObject(false, "r", detail::TableCatalogEntry{IntTable("k", {9})},
+                            detail::SessionCatalog::Existing::Skip));
+  CHECK(IntValues(s.Sql("SELECT k FROM r").Collect(), 0) == (std::vector<std::optional<int64_t>>{1}));
+  s.Close();
+}
+
 void CatalogConsistencyTests() {
   auto rt = MakeTestRuntime({2, 1, 16 << 20});
   auto shared_db = std::make_shared<detail::DatabaseCatalog>();
@@ -569,6 +623,7 @@ int main() {
   JoinsPushdownAndCteTests();
   SharedCatalogAndDdlTests();
   CatalogConsistencyTests();
+  FailedRegistrationTests();
 #ifdef QUIXOTE_TEST_PARQUET
   ParquetSqlTests();
 #endif

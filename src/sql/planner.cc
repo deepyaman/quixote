@@ -317,6 +317,7 @@ Relation ResolveNamedTable(PlannerState& st, const TableRefAst& ref) {
           std::vector<ColumnRef> cols;
           const auto* eff = aliases ? aliases : (cte.output_names.empty() ? nullptr : &cte.output_names);
           Query q = RenameToFresh(st, cte.query, disp_qual, cols, eff);
+          for (size_t i = 0; i < cols.size() && i < cte.untyped_nulls.size(); ++i) cols[i].untyped_null = cte.untyped_nulls[i];
           return {std::move(q), std::move(cols)};
         }
       }
@@ -1475,7 +1476,9 @@ Relation PlanQuery(PlannerState& st, const QueryAst& ast, const std::vector<Colu
       } else {
         for (const auto& c : r.columns) names.push_back(c.name);
       }
-      st.cte_stack.back().push_back({folded, std::move(r.query), std::move(names)});
+      std::vector<bool> untyped;
+      for (const auto& c : r.columns) untyped.push_back(c.untyped_null);
+      st.cte_stack.back().push_back({folded, std::move(r.query), std::move(names), std::move(untyped)});
     }
   }
   struct CteGuard {
@@ -1617,6 +1620,11 @@ DdlTarget ResolveDdlTarget(const detail::SessionCatalog& cat, const std::string&
   return {cat.database, cat.database->default_schema(), false};
 }
 
+detail::SessionCatalog::Existing PutMode(bool or_replace, bool if_not_exists) {
+  using Existing = detail::SessionCatalog::Existing;
+  return or_replace ? Existing::Replace : if_not_exists ? Existing::Skip : Existing::Fail;
+}
+
 // Drops the visible object named by a DDL target. Session-registered queries are
 // temporary tables, so they are checked before stored temporary objects.
 bool DropObject(detail::SessionCatalog& cat, const std::string& catalog, const std::string& schema,
@@ -1680,8 +1688,9 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
       }
       for (size_t i = 0; i < cv->columns.size(); ++i) view_schema.fields[i].name = cv->columns[i];
     }
-    cat->PutObject(target.temporary, cv->name, detail::ViewCatalogEntry{cv->query_sql, cv->columns, std::move(view_schema)},
-                   cv->or_replace);
+    (void)cat->PutObject(target.temporary, cv->name,
+                         detail::ViewCatalogEntry{cv->query_sql, cv->columns, std::move(view_schema)},
+                         PutMode(cv->or_replace, cv->if_not_exists));
     return {std::nullopt, 0};
   }
 
@@ -1702,8 +1711,11 @@ SqlExecutionResult ExecuteStatement(Session& session, const StatementAst& stmt,
     Query planned = PlanQuery(st, *ct->query).query;
     Table materialized = planned.Collect(options);
     const int64_t nrows = static_cast<int64_t>(materialized.num_rows());
-    cat->PutObject(target.temporary, ct->name, detail::TableCatalogEntry{std::move(materialized)}, ct->or_replace);
-    return {std::nullopt, nrows};
+    // IF NOT EXISTS is decided again at publication: another session may have created
+    // the name while this statement ran.
+    const bool created = cat->PutObject(target.temporary, ct->name, detail::TableCatalogEntry{std::move(materialized)},
+                                        PutMode(ct->or_replace, ct->if_not_exists));
+    return {std::nullopt, created ? nrows : 0};
   }
 
   if (const auto* dt = std::get_if<DropTableAst>(&stmt.body)) {

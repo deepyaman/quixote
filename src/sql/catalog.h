@@ -102,7 +102,11 @@ class DatabaseCatalog {
   void Clear();
 
  private:
+  friend class SessionCatalog;
   Key MakeKey(std::string_view schema, std::string_view name) const;
+  // Pure builders: a new version derived from `base`; nothing is published.
+  Version With(const Version& base, std::string schema, std::string name, const SharedCatalogPayload& payload) const;
+  Version Without(const Version& base, std::string_view name, std::optional<CatalogObjectKind> expected_kind) const;
   std::string default_catalog_;
   std::string default_schema_;
   mutable std::mutex mutex_;
@@ -130,11 +134,14 @@ class SessionCatalog {
   std::shared_ptr<DatabaseCatalog> temp;
 
   // Every mutation below holds the admission lock, fails once the session is closed,
-  // and destroys replaced or removed objects only after that lock is released (their
-  // release can run foreign code that re-enters the session).
+  // builds all new versions before publishing any (so a failure changes nothing), and
+  // destroys replaced, removed or rejected objects only after that lock is released
+  // (their release can run foreign code that re-enters the session).
 
-  // Creates or replaces one object in the temporary or main schema (DDL).
-  void PutObject(bool temporary, std::string name, SharedCatalogPayload payload, bool replace);
+  // Creates one object in the temporary or main schema (DDL). Returns false when the
+  // name exists and `existing` is Skip; throws when it exists and `existing` is Fail.
+  enum class Existing : uint8_t { Replace, Fail, Skip };
+  bool PutObject(bool temporary, std::string name, SharedCatalogPayload payload, Existing existing);
   // Registers a name so that it reads `payload`: a temporary registration also removes
   // the name from a session-owned main schema; a main one removes the temporary object.
   void Register(bool temporary, std::string name, SharedCatalogPayload payload);

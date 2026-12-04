@@ -16,6 +16,8 @@ def session():
         s.register("i", pa.table({"k": [1], "j": [1], "v": [7], "val": [5]}))
         s.register("dup", pa.table({"k": [1, 1], "v": [7, 7]}))
         s.register("objs", pa.table({"k": [1, 2], "payload": [{"v": 3}, {"v": 5}]}))
+        s.register("t", pa.table({"p": [1, 2], "v": [100, 100], "payload": [{"v": 3}, {"v": 5}]}))
+        s.register("si", pa.table({"k": [1], "t": [{"v": 3}]}))
         s.register("dec", pa.table({
             "a": pa.array([Decimal("9007199254740993")], pa.decimal128(38, 0)),
             "b": pa.array([Decimal("9007199254740992.0")], pa.decimal128(38, 1)),
@@ -91,6 +93,18 @@ CASES = [
      [{"d": __import__("datetime").date(2024, 1, 1)}, {"d": None}]),
     ("SELECT DATE '2024-01-01' AS d UNION ALL VALUES (NULL)",
      [{"d": __import__("datetime").date(2024, 1, 1)}, {"d": None}]),
+    # A quoted literal takes the other operand's type in = and IN (only BETWEEN infers a wider one).
+    ("SELECT 0::DECIMAL(4,0) = '-0.1' AS a, 0::DECIMAL(4,0) IN ('-0.1') AS b", [{"a": True, "b": True}]),
+    # t.v names the inner struct column t, not the outer table t.
+    ("SELECT p FROM t WHERE EXISTS (SELECT 1 FROM si WHERE si.k = p AND t.v < p + 10)", [{"p": 1}]),
+    # An aggregate only in ORDER BY still forms one global group per outer row.
+    ("SELECT p, (SELECT 1 FROM si WHERE si.k = p ORDER BY count(*)) AS r FROM t ORDER BY p",
+     [{"p": 1, "r": 1}, {"p": 2, "r": 1}]),
+    ("SELECT p FROM t WHERE 1 IN (SELECT 1 FROM si WHERE si.k = p ORDER BY count(*)) ORDER BY p", [{"p": 1}, {"p": 2}]),
+    ("SELECT (SELECT struct_pack(x := payload.v, n := count(*)) FROM si WHERE si.k = p) AS s FROM t ORDER BY p",
+     [{"s": {"x": 3, "n": 1}}, {"s": {"x": 5, "n": 0}}]),
+    ("WITH a(x) AS (VALUES (NULL)) SELECT DATE '2024-01-01' AS d UNION ALL SELECT x FROM a",
+     [{"d": __import__("datetime").date(2024, 1, 1)}, {"d": None}]),
     # Outer struct fields bind inside a correlated aggregate.
     ("SELECT k, (SELECT count(*) + payload.v FROM i WHERE i.k = objs.k) AS r FROM objs ORDER BY k",
      [{"k": 1, "r": 4}, {"k": 2, "r": 5}]),
@@ -142,22 +156,24 @@ def test_output_names_keep_explicit_names(session):
     ("SELECT k FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.k = o.k ORDER BY sum(missing))", ValueError),
     ("SELECT k FROM o WHERE EXISTS (SELECT val, count(*) FROM i WHERE i.k = o.k)", ValueError),
     ("SELECT o.k, (SELECT val FROM i a CROSS JOIN i b WHERE a.k = o.k HAVING TRUE) AS r FROM o", ValueError),
+    ("SELECT p FROM t WHERE EXISTS (SELECT count(*) FROM si WHERE si.k = p ORDER BY missing)", ValueError),
+    ("SELECT p FROM t WHERE EXISTS (SELECT missing FROM si WHERE si.k = p)", ValueError),
 ], ids=["unknown-column", "nonliteral-like", "first", "not-depth", "or-chain", "exists-binds",
         "having-ungrouped-inner", "ambiguous-after-pushdown", "exists-order-binds", "exists-ungrouped",
-        "inner-ambiguity-not-outer"])
+        "inner-ambiguity-not-outer", "exists-aggregate-order", "exists-select-list"])
 def test_rejected(session, sql, error):
     with pytest.raises(error):
         session.sql(sql)
 
 
 def test_ddl_rejects_unknown_catalog_and_schema_without_changes(session):
-    session.execute("CREATE TABLE t AS SELECT 1 AS x")
-    for statement in ["DROP TABLE absent.main.t", "DROP TABLE absent_schema.t", "CREATE TABLE absent.main.u AS SELECT 1"]:
+    session.execute("CREATE TABLE ddl_t AS SELECT 1 AS x")
+    for statement in ["DROP TABLE absent.main.ddl_t", "DROP TABLE absent_schema.ddl_t", "CREATE TABLE absent.main.u AS SELECT 1"]:
         with pytest.raises(ValueError, match="unknown"):
             session.execute(statement)
-    assert rows(session, "SELECT * FROM t") == [{"x": 1}]
-    session.execute("DROP TABLE quixote.main.t")
-    assert "t" not in session.tables()
+    assert rows(session, "SELECT * FROM ddl_t") == [{"x": 1}]
+    session.execute("DROP TABLE quixote.main.ddl_t")
+    assert "ddl_t" not in session.tables()
 
 
 def test_view_ignores_caller_ctes(session):

@@ -79,6 +79,31 @@ DatabaseCatalog::Version DatabaseCatalog::Remove(std::string_view schema, std::s
   return std::exchange(entries_, std::move(next));
 }
 
+DatabaseCatalog::Version DatabaseCatalog::With(const Version& base, std::string schema, std::string name,
+                                               const SharedCatalogPayload& payload) const {
+  if (name.empty()) throw EngineError(ErrorCode::Invalid, "table or view name must be nonempty");
+  if (schema.empty()) schema = default_schema_;
+  auto next = std::make_shared<Entries>(*base);
+  auto key = MakeKey(schema, name);
+  next->insert_or_assign(std::move(key), StoredCatalogObject{default_catalog_, std::move(schema), std::move(name), payload});
+  return next;
+}
+
+DatabaseCatalog::Version DatabaseCatalog::Without(const Version& base, std::string_view name,
+                                                  std::optional<CatalogObjectKind> expected_kind) const {
+  const auto key = MakeKey(default_schema_, name);
+  auto it = base->find(key);
+  if (it == base->end()) return base;
+  if (expected_kind && it->second.kind() != *expected_kind) {
+    throw EngineError(ErrorCode::Invalid,
+        std::string("catalog object ") + std::string(name) + " is not a " +
+        (*expected_kind == CatalogObjectKind::View ? "view" : "table"));
+  }
+  auto next = std::make_shared<Entries>(*base);
+  next->erase(key);
+  return next;
+}
+
 DatabaseCatalog::Version DatabaseCatalog::TakeAll() noexcept {
   std::lock_guard lock(mutex_);
   return std::exchange(entries_, EmptyVersion());
@@ -182,33 +207,47 @@ void SessionCatalog::CheckOpen() const {
   if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
 }
 
-// Each mutation keeps the versions it replaced alive until after the admission lock is
-// released: dropping the last reference can run foreign release callbacks.
-void SessionCatalog::PutObject(bool temporary, std::string name, SharedCatalogPayload payload, bool replace) {
+// Mutations take the payload by value: on any exit, including an exception, it is
+// destroyed after the locks below are released, as are the versions they replace.
+// Both catalogs are locked together so new versions are built from the current ones
+// and published with non-throwing pointer swaps.
+
+bool SessionCatalog::PutObject(bool temporary, std::string name, SharedCatalogPayload payload, Existing existing) {
   DatabaseCatalog::Version previous;
-  std::lock_guard lock(admission_);
+  std::lock_guard admission(admission_);
   if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
   auto& target = temporary ? *temp : *database;
-  previous = target.Replace(target.default_schema(), std::move(name), std::move(payload), replace);
+  std::lock_guard lock(target.mutex_);
+  if (existing != Existing::Replace && target.entries_->count(target.MakeKey(target.default_schema(), name))) {
+    if (existing == Existing::Skip) return false;
+    throw EngineError(ErrorCode::Invalid, "catalog object already exists: " + name);
+  }
+  auto next = target.With(target.entries_, target.default_schema(), std::move(name), payload);
+  previous = std::exchange(target.entries_, std::move(next));
+  return true;
 }
 
 void SessionCatalog::Register(bool temporary, std::string name, SharedCatalogPayload payload) {
-  DatabaseCatalog::Version previous, shadowed;
-  std::lock_guard lock(admission_);
+  DatabaseCatalog::Version previous_temp, previous_main;
+  std::lock_guard admission(admission_);
   if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
+  std::scoped_lock both(temp->mutex_, database->mutex_);
+  DatabaseCatalog::Version next_temp, next_main;
   if (temporary) {
     // A shared main schema belongs to other sessions too; there the temporary name shadows it.
-    if (owns_database_) shadowed = database->Remove(database->default_schema(), name);
-    previous = temp->Replace(temp->default_schema(), std::move(name), std::move(payload), true);
+    next_main = owns_database_ ? database->Without(database->entries_, name, std::nullopt) : database->entries_;
+    next_temp = temp->With(temp->entries_, temp->default_schema(), std::move(name), payload);
   } else {
-    shadowed = temp->Remove(temp->default_schema(), name);
-    previous = database->Replace(database->default_schema(), std::move(name), std::move(payload), true);
+    next_temp = temp->Without(temp->entries_, name, std::nullopt);
+    next_main = database->With(database->entries_, database->default_schema(), std::move(name), payload);
   }
+  previous_temp = std::exchange(temp->entries_, std::move(next_temp));
+  previous_main = std::exchange(database->entries_, std::move(next_main));
 }
 
 bool SessionCatalog::DropVisible(std::string_view schema, std::string_view name, CatalogObjectKind kind) {
   DatabaseCatalog::Version previous;
-  std::lock_guard lock(admission_);
+  std::lock_guard admission(admission_);
   if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
   const auto folded = FoldAscii(schema);
   const bool use_temp = folded == "temp" || (folded.empty() && temp->Lookup(temp->default_schema(), name));
@@ -219,7 +258,7 @@ bool SessionCatalog::DropVisible(std::string_view schema, std::string_view name,
 
 bool SessionCatalog::Unregister(std::string_view name) {
   DatabaseCatalog::Version previous;
-  std::lock_guard lock(admission_);
+  std::lock_guard admission(admission_);
   if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
   previous = temp->Remove(temp->default_schema(), name);
   if (!previous) previous = database->Remove(database->default_schema(), name);

@@ -8,6 +8,7 @@
 #include <cmath>
 #include <limits>
 #include <sstream>
+#include <unordered_set>
 
 namespace quixote::sql {
 
@@ -272,6 +273,7 @@ void BindOuterRefsToPhysical(ExprAst& ast, const std::vector<ColumnRef>& inner_c
         access.kind = ExprKind::Call;
         access.pos = ast.pos;
         access.text = "struct_field";
+        access.extra = ast.extra;  // e.g. the field name of a struct_pack(name := ...) argument
         access.args = {std::move(column), std::move(field)};
         ast = std::move(access);
         return;
@@ -286,6 +288,20 @@ void BindOuterRefsToPhysical(ExprAst& ast, const std::vector<ColumnRef>& inner_c
     for (auto& e : ast.window->partition_by) BindOuterRefsToPhysical(e, inner_cols, outer_cols);
     for (auto& o : ast.window->order_by) BindOuterRefsToPhysical(o.expr, inner_cols, outer_cols);
   }
+}
+
+// The inner scope plus the outer columns, which are reachable only by physical name:
+// outer references were bound physically up front, so an inner name (including a
+// qualified struct field such as t.v) can never resolve to an outer column here.
+std::vector<ColumnRef> CombinedScope(const std::vector<ColumnRef>& inner, const std::vector<ColumnRef>& outer) {
+  std::vector<ColumnRef> combined = inner;
+  for (auto c : outer) {
+    c.folded_name.clear();
+    c.folded_qualifier.clear();
+    c.hidden = true;
+    combined.push_back(std::move(c));
+  }
+  return combined;
 }
 
 // A correlated subquery's clauses with every outer reference bound once, up front.
@@ -466,17 +482,6 @@ std::pair<BoundVal, BoundVal> UnifyPair(PlannerState& st, BoundVal a, BoundVal b
 // precision and scale, because the engine compares mixed-scale decimals exactly and a
 // shared type may need more than 38 digits.
 std::pair<BoundVal, BoundVal> UnifyForCompare(PlannerState& st, BoundVal a, BoundVal b, Position pos) {
-  // A quoted number compared with a decimal keeps its own scale: '-0.1' must not
-  // become the other operand's DECIMAL(4,0).
-  auto literal_decimal = [](BoundVal& v) {
-    if (v.literal_ast && v.literal_ast->kind == ExprKind::String && v.type.is_text()) {
-      auto expr = LitDecimal(v.literal_ast->text);
-      const Type type = detail::ExprAccess::Get(expr).type;
-      v = {std::move(expr), type, false, nullptr};
-    }
-  };
-  if (a.type.id() == TypeId::Decimal128 && !b.is_untyped_null) literal_decimal(b);
-  if (b.type.id() == TypeId::Decimal128 && !a.is_untyped_null) literal_decimal(a);
   if (!a.is_untyped_null && !b.is_untyped_null &&
       (a.type.id() == TypeId::Decimal128 || b.type.id() == TypeId::Decimal128)) {
     if (a.type.id() != TypeId::Decimal128) {
@@ -943,6 +948,21 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
       std::array<BoundVal, 3> ops{BindExpr(st, ast.args[0], cols, group_env, windows),
                                   BindExpr(st, ast.args[1], cols, group_env, windows),
                                   BindExpr(st, ast.args[2], cols, group_env, windows)};
+      // As in DuckDB, a quoted bound takes the common type of the other typed operands:
+      // 0::DECIMAL(4,0) BETWEEN -1.1 AND '-0.1' reads '-0.1' as DECIMAL(5,1).
+      auto quoted = [](const BoundVal& v) {
+        return v.literal_ast && v.literal_ast->kind == ExprKind::String && v.type.is_text();
+      };
+      std::optional<Type> typed;
+      for (const auto& op : ops) {
+        if (op.is_untyped_null || quoted(op)) continue;
+        typed = !typed ? op.type : DecimalCommonFits(*typed, op.type) ? CommonSqlType(*typed, op.type, ast.pos) : *typed;
+      }
+      if (typed && typed->id() == TypeId::Decimal128) {
+        for (auto& op : ops) {
+          if (quoted(op)) op = CoerceTo(st, std::move(op), *typed, ast.pos);
+        }
+      }
       // Unify the typed operands; untyped NULLs then take their common type.
       BoundVal* anchor = nullptr;
       for (auto& op : ops) {
@@ -1656,8 +1676,12 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
     inner_key_exprs.emplace_back(std::move(iu.expr), iu.type);
   }
 
-  // HAVING without GROUP BY also forms one implicit group, even with no aggregate in the select item.
-  const bool is_ungrouped_agg = sel.group_by.empty() && (ContainsAggregate(sel.items[0].expr) || sel.having);
+  // HAVING without GROUP BY, or an aggregate anywhere in the select item or ORDER BY,
+  // forms one global group: an outer row with no match still gets one row.
+  bool order_aggregate = false;
+  for (const auto& o : sub.order_by) order_aggregate = order_aggregate || ContainsAggregate(o.expr);
+  const bool is_ungrouped_agg =
+      sel.group_by.empty() && (ContainsAggregate(sel.items[0].expr) || sel.having || order_aggregate);
 
   if (is_ungrouped_agg) {
     // 1. Project correlation keys on inner & outer.
@@ -1680,11 +1704,7 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
     // Combined scope for collecting aggregates (inner + outer physicals so outer refs bind cleanly).
     // Outer references are already bound to physical names above; hide the outer copies
     // so unqualified inner names shadow same-named outer columns (TPC-H Q02).
-    std::vector<ColumnRef> combined_collect = inner.columns;
-    for (auto oc : rel.columns) {
-      oc.hidden = true;
-      combined_collect.push_back(std::move(oc));
-    }
+    std::vector<ColumnRef> combined_collect = CombinedScope(inner.columns, rel.columns);
     // Also mark outer columns as group keys so post-agg expressions referencing outer cols are accepted.
     for (const auto& oc : rel.columns) {
       genv.keys.push_back({nullptr, oc.physical, oc.type});
@@ -1887,11 +1907,7 @@ std::optional<ExprAst> DecorrelateExists(PlannerState& st, Relation& rel, const 
   if (auto res_ast = CombineConjuncts(split.corr_other)) {
     // Outer references are bound to physical names first; the outer copies are hidden so
     // unqualified inner names shadow same-named outer columns.
-    std::vector<ColumnRef> combined = inner.columns;
-    for (auto oc : rel.columns) {
-      oc.hidden = true;
-      combined.push_back(std::move(oc));
-    }
+    std::vector<ColumnRef> combined = CombinedScope(inner.columns, rel.columns);
     ExprAst bound_res = *res_ast;
     BindOuterRefsToPhysical(bound_res, inner.columns, rel.columns);
     auto rb = CoerceTo(st, BindExpr(st, bound_res, combined, nullptr, nullptr, Type::Boolean),
@@ -1899,20 +1915,39 @@ std::optional<ExprAst> DecorrelateExists(PlannerState& st, Relation& rel, const 
     residual = std::move(rb.expr);
   }
 
+  if (!ungrouped_aggregate) {
+    // EXISTS does not evaluate its select list or ORDER BY, but their names must still bind.
+    const auto scope = CombinedScope(inner.columns, rel.columns);
+    std::unordered_set<std::string> aliases;
+    for (const auto& it : sel.items) {
+      if (!it.alias.empty()) aliases.insert(detail::FoldAscii(it.alias));
+      if (it.expr.kind != ExprKind::Star) (void)BindExpr(st, it.expr, scope);
+    }
+    for (const auto& o : sub.order_by) {
+      if (o.expr.kind == ExprKind::Number) continue;  // ordinal
+      if (o.expr.kind == ExprKind::Column && o.expr.qualifier.empty() && aliases.count(detail::FoldAscii(o.expr.text)))
+        continue;
+      ExprAst item = o.expr;
+      BindOuterRefsToPhysical(item, inner.columns, rel.columns);
+      (void)BindExpr(st, item, scope);
+    }
+  }
   if (ungrouped_aggregate) {
     // Every reference above has been bound; validate the select list as well.
-    std::vector<ColumnRef> scope = inner.columns;
-    for (auto oc : rel.columns) {
-      oc.hidden = true;
-      scope.push_back(std::move(oc));
-    }
+    std::vector<ColumnRef> scope = CombinedScope(inner.columns, rel.columns);
     // As in an ordinary ungrouped aggregate, inner columns must be aggregated.
     GroupEnv genv;
     genv.active = true;
     genv.collect_aggs = true;
-    for (const auto& it : sel.items) (void)BindExpr(st, it.expr, scope, &genv);
+    std::unordered_set<std::string> aliases;
+    for (const auto& it : sel.items) {
+      if (!it.alias.empty()) aliases.insert(detail::FoldAscii(it.alias));
+      (void)BindExpr(st, it.expr, scope, &genv);
+    }
     for (const auto& o : sub.order_by) {
-      if (!ContainsAggregate(o.expr)) continue;  // other ORDER BY items may name select aliases
+      if (o.expr.kind == ExprKind::Number) continue;  // ordinal
+      if (o.expr.kind == ExprKind::Column && o.expr.qualifier.empty() && aliases.count(detail::FoldAscii(o.expr.text)))
+        continue;
       ExprAst item = o.expr;
       BindOuterRefsToPhysical(item, inner.columns, rel.columns);
       (void)BindExpr(st, item, scope, &genv);
@@ -1973,6 +2008,27 @@ std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, co
   if (sub.limit || sub.offset > 0) {
     Fail(in_ast.pos, "correlated IN subquery with LIMIT/OFFSET is not supported", ErrorCode::NotImplemented);
   }
+  {
+    // A global aggregate (no GROUP BY; an aggregate in the select list, HAVING or ORDER BY)
+    // returns exactly one row per outer row, so x IN (sub) is x = (sub) under SQL's
+    // three-valued logic, and NOT IN is <>.
+    const auto& raw = std::get<SelectAst>(sub.body);
+    bool global_aggregate = raw.group_by.empty() && raw.having.has_value();
+    for (const auto& it : raw.items) global_aggregate = global_aggregate || (raw.group_by.empty() && ContainsAggregate(it.expr));
+    for (const auto& o : sub.order_by) global_aggregate = global_aggregate || (raw.group_by.empty() && ContainsAggregate(o.expr));
+    if (global_aggregate) {
+      ExprAst scalar;
+      scalar.kind = ExprKind::ScalarSubquery;
+      scalar.pos = in_ast.pos;
+      scalar.subquery = in_ast.subquery;
+      ExprAst compare;
+      compare.kind = ExprKind::Binary;
+      compare.pos = in_ast.pos;
+      compare.text = negated ? "!=" : "=";
+      compare.args = {probe_ast, DecorrelateOneScalar(st, rel, scalar, false)};
+      return compare;
+    }
+  }
   // Outer references are bound once, here; every later step binds them by physical name.
   const SelectAst sel = AnnotateSelect(std::get<SelectAst>(sub.body), inner_from->columns, rel.columns);
   if (!sel.group_by.empty() || sel.having || sel.items.size() != 1 || sel.items[0].expr.kind == ExprKind::Star) {
@@ -2026,11 +2082,7 @@ std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, co
   if (!negated) {
     std::optional<Expr> residual;
     if (auto res_ast = CombineConjuncts(split.corr_other)) {
-      std::vector<ColumnRef> combined = inner.columns;
-      for (auto oc : rel.columns) {
-        oc.hidden = true;
-        combined.push_back(std::move(oc));
-      }
+      std::vector<ColumnRef> combined = CombinedScope(inner.columns, rel.columns);
       ExprAst bound_res = *res_ast;
       BindOuterRefsToPhysical(bound_res, inner.columns, rel.columns);
       auto rb = CoerceTo(st, BindExpr(st, bound_res, combined, nullptr, nullptr, Type::Boolean),
