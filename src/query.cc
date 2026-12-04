@@ -123,6 +123,13 @@ Query Query::Except(Query other, bool all) const {
   const auto kind = all ? detail::SetKind::ExceptAll : detail::SetKind::Except;
   return detail::QueryAccess::SetOperation(*this, other, kind);
 }
+std::function<void()> detail::QueryAccess::CancelHandle(const ResultStream& stream) {
+  if (!stream.data_ || !stream.data_->query) return [] {};
+  std::weak_ptr<QueryState> query = stream.data_->query;
+  return [query] {
+    if (auto live = query.lock()) live->Cancel();
+  };
+}
 Query detail::QueryAccess::SingleRow(const Query& query) {
   return Query(detail::QueryData::Derive(query.data_, detail::BindSingleRow));
 }

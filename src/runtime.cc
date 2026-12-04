@@ -975,14 +975,23 @@ std::shared_ptr<SessionCatalog> CatalogAccess::Get(const Session& session) {
 }
 Session CatalogAccess::MakeSession(std::shared_ptr<Runtime> runtime, uint64_t query_memory_limit,
                                    std::shared_ptr<DatabaseCatalog> shared_database) {
+  auto state = NewSessionState(runtime, query_memory_limit, std::move(shared_database));
+  return Session(std::move(runtime), std::move(state));
+}
+std::unique_ptr<Session> CatalogAccess::NewSession(std::shared_ptr<Runtime> runtime, uint64_t query_memory_limit,
+                                                   std::shared_ptr<DatabaseCatalog> shared_database) {
+  auto state = NewSessionState(runtime, query_memory_limit, std::move(shared_database));
+  return std::unique_ptr<Session>(new Session(std::move(runtime), std::move(state)));
+}
+std::shared_ptr<SessionState> CatalogAccess::NewSessionState(const std::shared_ptr<Runtime>& runtime,
+                                                            uint64_t query_memory_limit,
+                                                            std::shared_ptr<DatabaseCatalog> shared_database) {
   if (!runtime || query_memory_limit == 0)
     throw EngineError(ErrorCode::Invalid, "session needs a runtime and positive query budget");
   auto state = std::make_shared<SessionState>(runtime->state_->ledger, query_memory_limit, std::move(shared_database));
-  {
-    std::lock_guard lock(runtime->state_->mutex);
-    if (runtime->state_->closed) throw EngineError(ErrorCode::Invalid, "runtime is closed");
-  }
-  return Session(std::move(runtime), std::move(state));
+  std::lock_guard lock(runtime->state_->mutex);
+  if (runtime->state_->closed) throw EngineError(ErrorCode::Invalid, "runtime is closed");
+  return state;
 }
 void CatalogAccess::SetParquetHooks(Session& session, ParquetSqlHooks hooks) {
   session.state_->catalog->SetParquetHooks(std::move(hooks));

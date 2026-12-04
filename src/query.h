@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include <functional>
 #include <mutex>
 #include <utility>
 #include "quixote/query.h"
@@ -41,6 +42,8 @@ struct QueryAccess {
   static std::shared_ptr<ProfileCompletion> Completion(const ResultStream&);
   static Query SetOperation(const Query& left, const Query& right, SetKind);
   static Query SingleRow(const Query& query);
+  // Thread-safe cancellation of a running stream; safe to call after the stream is gone.
+  static std::function<void()> CancelHandle(const ResultStream&);
   static bool BelongsTo(const Session& session, const Query& query);
   static Query Make(const Session&, std::shared_ptr<Input>);
   static Collection StartCollect(const Query&, ExecutionOptions = {});

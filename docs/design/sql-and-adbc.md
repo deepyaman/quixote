@@ -418,13 +418,12 @@ a top-level conjunct) fail cleanly with `ErrorCode::NotImplemented`.
 - Keep `pyproject.toml` `dependencies = []`; add `adbc-driver-manager` to the
   `interop` dependency group (and lock in `uv.lock`).
 - `python/quixote/adbc.py`:
-  - `driver_path() -> pathlib.Path` returning bundled `libquixote_adbc.{so,dylib}`.
-  - `connect(...)` wrapping `adbc_driver_manager.dbapi.connect(..., autocommit=True)`
-    (defaulting `autocommit=True` to avoid spurious driver-manager warnings;
-    documenting autocommit-only operation and optional PyArrow dependency for
-    `fetch_arrow_table`).
-  - `connect_lowlevel(...)` for direct `adbc_driver_manager.AdbcDatabase`/
-    `AdbcConnection` access.
+  - `driver_path() -> pathlib.Path` returning the bundled `libquixote_adbc.{so,dylib}`,
+    installed beside the compiled `_native` extension (also for editable installs).
+  - `connect(*, db_kwargs=None, conn_kwargs=None)` wrapping
+    `adbc_driver_manager.dbapi.connect(..., autocommit=True)`; autocommit is the
+    only mode. Low-level access uses `adbc_driver_manager.AdbcDatabase` with
+    `driver_path()` directly.
 - Qualification updates (`tests/wheel/run.py`, `scripts/wheel_manifest.py`,
   `tests/consumer/CMakeLists.txt`):
   - Bare wheel check audits `libquixote_adbc` exported symbols and loaded

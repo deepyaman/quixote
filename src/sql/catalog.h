@@ -170,6 +170,12 @@ struct CatalogAccess {
   static std::shared_ptr<SessionCatalog> Get(const Session& session);
   static Session MakeSession(std::shared_ptr<Runtime> runtime, uint64_t query_memory_limit,
                              std::shared_ptr<DatabaseCatalog> shared_database);
+  // Same, for owners that hold a Session by pointer (Session cannot be moved).
+  static std::unique_ptr<Session> NewSession(std::shared_ptr<Runtime> runtime, uint64_t query_memory_limit,
+                                             std::shared_ptr<DatabaseCatalog> shared_database);
+  static std::shared_ptr<SessionState> NewSessionState(const std::shared_ptr<Runtime>& runtime,
+                                                       uint64_t query_memory_limit,
+                                                       std::shared_ptr<DatabaseCatalog> shared_database);
   static void SetParquetHooks(Session& session, ParquetSqlHooks hooks);
   static void RegisterParquetEntry(Session& session, std::string name, std::vector<std::string> paths,
                                    Schema schema, bool temporary = false);

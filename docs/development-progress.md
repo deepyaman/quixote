@@ -42,7 +42,12 @@ Parquet files with Python (`quixote-engine`) and C++20 APIs.
   (32 ms). Likely causes: wider decimal arithmetic, no column pruning through
   joins and first-table join order. Published benchmarks still use the
   hand-written plans.
-- ADBC 1.1 driver: not started.
+- ADBC 1.1 driver: `Quixote::adbc` (static) and `libquixote_adbc` (exports only
+  `AdbcDriverInit` and `QuixoteAdbcDriverInit`; links no Arrow, Python or Parquet
+  shared library), bundled in the Python package as `quixote.adbc`. Checked by C11
+  tests (static and `dlopen`), `adbc_driver_manager` tests, and a manual build of a
+  C consumer against a relocated installed SDK on Linux x86-64. Not yet part of
+  `scripts/qualify_install.py` or verified on macOS.
 
 See [docs/user/benchmarks.md](user/benchmarks.md) for current TPC-H reference
 numbers and reproduction steps, [docs/design/engine.md](design/engine.md) for
