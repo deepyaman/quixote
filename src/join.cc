@@ -2052,7 +2052,7 @@ class JoinState {
             // turn so the context can go on probing.
             mark();
             parked_rows_ += local.pending->num_rows();
-            parked->batches.push_back(std::move(*local.pending));
+            parked->batches.emplace_back(std::move(*local.pending));
           } else {
             window_waiting_ = true;
             return leave(InvokeResult::OutputBlocked);
@@ -2159,7 +2159,9 @@ class JoinState {
   // The output of one probe range that waits for the ranges before it.
   struct Parked {
     explicit Parked(std::pmr::memory_resource* resource) : batches(resource) {}
-    std::pmr::vector<Batch> batches;
+    // A published batch is emptied at once: the consumer may free its storage
+    // long before this range finishes.
+    std::pmr::vector<std::optional<Batch>> batches;
     size_t next = 0;  // batches[next] is the first one not yet published.
     bool finished = false;
   };
@@ -2181,9 +2183,10 @@ class JoinState {
             return progress && std::exchange(window_waiting_, false);
           }
           auto& batch = front.batches[front.next++];
-          parked_rows_ -= batch.num_rows();
-          output.CountOutput(batch.num_rows());
-          output.PushBatch(std::move(batch));
+          parked_rows_ -= batch->num_rows();
+          output.CountOutput(batch->num_rows());
+          output.PushBatch(std::move(*batch));
+          batch.reset();
           output.Notify();
           progress = true;
         }

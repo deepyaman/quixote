@@ -137,10 +137,11 @@ struct SharedProducer {
 class OrderedBatches {
  public:
   OrderedBatches(std::size_t contexts, std::size_t depth, std::pmr::memory_resource* resource, bool ordered = true)
-      : slots_(contexts * depth, resource), order_(resource), contexts_(contexts), ordered_(ordered) {
+      : slots_(contexts * depth, resource), ordered_(ordered) {
     // One slot per context is quick to search and must fit the smallest
-    // budgets. A deeper buffer keeps an index of its slots.
-    if (depth > 1) order_.reserve(slots_.size());
+    // budgets, so only a deeper buffer pays for an index of its slots.
+    if (depth > 1)
+      ahead_ = std::allocate_shared<Ahead>(std::pmr::polymorphic_allocator<Ahead>(resource), contexts, slots_.size(), resource);
   }
   static uint64_t StorageBytes(std::size_t capacity, uint64_t cap) {
     WorkingBound total(cap);
@@ -152,8 +153,8 @@ class OrderedBatches {
   // eligible. Another one is while fewer than `ahead_rows` rows are waiting.
   std::size_t FreeSlot(std::size_t context, uint64_t ahead_rows) const {
     if (!slots_[context].reserved) return context;
-    if (waiting_rows_ >= ahead_rows) return SIZE_MAX;
-    for (auto slot = context + contexts_; slot < slots_.size(); slot += contexts_)
+    if (!ahead_ || ahead_->waiting_rows >= ahead_rows) return SIZE_MAX;
+    for (auto slot = context + ahead_->contexts; slot < slots_.size(); slot += ahead_->contexts)
       if (!slots_[slot].reserved) return slot;
     return SIZE_MAX;
   }
@@ -162,16 +163,16 @@ class OrderedBatches {
     slots_[slot].ordinal = ordinal;
     slots_[slot].extent = extent;
     ++count_;
-    if (indexed() && ordered_) {
-      order_.push_back({ordinal, slot});
-      std::push_heap(order_.begin(), order_.end(), Later);
+    if (ahead_ && ordered_) {
+      ahead_->order.push_back({ordinal, slot});
+      std::push_heap(ahead_->order.begin(), ahead_->order.end(), Later);
     }
   }
   void Publish(std::size_t slot, std::optional<Batch> batch) {
-    if (batch) waiting_rows_ += batch->num_rows();
+    if (ahead_ && batch) ahead_->waiting_rows += batch->num_rows();
     slots_[slot].batch = std::move(batch);
     slots_[slot].ready = true;
-    if (indexed() && !ordered_) order_.push_back({0, slot});
+    if (ahead_ && !ordered_) ahead_->order.push_back({0, slot});
   }
   bool front_ready() const { return Front() != SIZE_MAX; }
   bool empty() const { return count_ == 0; }
@@ -179,13 +180,13 @@ class OrderedBatches {
   std::optional<Batch> Take() {
     const auto front = Front();
     if (front == SIZE_MAX) return {};
-    if (indexed()) {
-      if (ordered_) std::pop_heap(order_.begin(), order_.end(), Later);
-      order_.pop_back();
-    }
     auto& slot = slots_[front];
     auto batch = std::move(slot.batch);
-    if (batch) waiting_rows_ -= batch->num_rows();
+    if (ahead_) {
+      if (ordered_) std::pop_heap(ahead_->order.begin(), ahead_->order.end(), Later);
+      ahead_->order.pop_back();
+      if (batch) ahead_->waiting_rows -= batch->num_rows();
+    }
     next_ += slot.extent;
     slot = {};
     --count_;
@@ -200,24 +201,31 @@ class OrderedBatches {
   // Ordered: a heap of reserved slots, earliest ordinal first. Unordered: the ready slots.
   struct Entry { uint64_t ordinal; std::size_t slot; };
   static bool Later(const Entry& a, const Entry& b) { return a.ordinal > b.ordinal; }
-  bool indexed() const { return slots_.size() > contexts_; }
+  // What a buffer with more than one slot per context keeps besides its slots.
+  struct Ahead {
+    Ahead(std::size_t contexts, std::size_t slots, std::pmr::memory_resource* resource)
+        : order(resource), contexts(contexts) { order.reserve(slots); }
+    std::pmr::vector<Entry> order;
+    uint64_t waiting_rows = 0;  // Rows in batches that wait to be published.
+    std::size_t contexts;
+  };
   // The slot to publish next, or SIZE_MAX.
   std::size_t Front() const {
-    if (!indexed()) {
+    if (!ahead_) {
       for (std::size_t i = 0; i < slots_.size(); ++i)
         if (slots_[i].ready && (!ordered_ || slots_[i].ordinal == next_)) return i;
       return SIZE_MAX;
     }
-    if (order_.empty()) return SIZE_MAX;
-    const auto& front = ordered_ ? order_.front() : order_.back();
+    const auto& order = ahead_->order;
+    if (order.empty()) return SIZE_MAX;
+    const auto& front = ordered_ ? order.front() : order.back();
     return !ordered_ || (front.ordinal == next_ && slots_[front.slot].ready) ? front.slot : SIZE_MAX;
   }
   std::pmr::vector<Slot> slots_;
-  std::pmr::vector<Entry> order_;
-  std::size_t contexts_;
+  std::shared_ptr<Ahead> ahead_;
   bool ordered_;
   std::size_t count_ = 0;
-  uint64_t next_ = 0, waiting_rows_ = 0;
+  uint64_t next_ = 0;
 };
 
 struct PreparedPipeline {
