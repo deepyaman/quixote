@@ -27,10 +27,10 @@ Parquet files with Python (`quixote-engine`) and C++20 APIs.
   Q01–Q22 verified against DuckDB 2.0.1 at SF 1.0, SF 10, and SF 100 on both
   Linux x86-64 and Apple Silicon.
 
-## Scaling past 32 cores (`bbc0da3`)
+## Scaling past 32 cores (`ecad311`)
 
 At SF 100 the 22 TPC-H queries took as long on 64 cores as on 32, and kept
-only half of the 64 cores busy. Three causes are fixed:
+only half of the 64 cores busy. Four causes are fixed:
 
 - **Planning read the Parquet footer slowly on one thread.** Each `lineitem`
   scan spent 115 to 220 ms building objects for 146,000 column chunks. Row
@@ -43,24 +43,29 @@ only half of the 64 cores busy. Three causes are fixed:
   bytes in a compare-and-swap loop that the other threads kept invalidating.
   A claim is now one subtraction, settled exactly when the budget is nearly
   used up.
+- **Ordered join probes waited their turn.** A context that finished a later
+  4,096-row range waited for every earlier range, and each finished range woke
+  all the waiters. Finished output is now parked in order and the context goes
+  on probing.
 
 Sum of the best of three runs per query, one socket of the dual EPYC 7763
 host, one thread per pinned core:
 
 | Cores | Before | After | Context switches before | After |
 | ---: | ---: | ---: | ---: | ---: |
-| 64 | 22.3 s | 18.7 s | 7.6 million | 5.1 million |
-| 32 | 22.5 s | 20.0 s | 1.8 million | 1.2 million |
-| 16 | 32.9 s | 30.8 s | 0.44 million | 0.31 million |
+| 64 | 22.3 s | 16.6 s | 7.6 million | 2.2 million |
+| 32 | 22.5 s | 19.6 s | 1.8 million | 0.72 million |
+| 16 | 32.9 s | 30.8 s | 0.44 million | 0.23 million |
 
-No query is more than 3% slower at 64 cores. Q01 at 16 cores measured 7%
-slower and has not been rechecked. These are not the published benchmark
-numbers: they come from a diagnostic script, not `benchmarks/tpch/suite.py`.
+At 8 cores the total is 52.8 s with these changes; the baseline was not
+measured with the same script. No query is more than 2% slower at 64 or 32
+cores. These are not the published benchmark numbers: they come from a
+diagnostic script, not `benchmarks/tpch/suite.py`.
 
-Still open at 64 cores: Q09 (2.2 s), Q21 (2.3 s) and Q13 (2.1 s) are barely
-faster. A join probe still publishes its output in strict order with one
-pending batch per context, and Q13 spends 1.5 s finishing a 10-million-group
-aggregation on about seven threads.
+Still open at 64 cores: Q13 is unchanged at 2.1 s. After its scan ends it
+spends about 1.2 s finishing a 10-million-group aggregation, and raising the
+8-partition cap on the group merge did not help. Q09 (1.7 s) and Q21 (1.8 s)
+are next: their scans still run at about half the cores.
 
 See [docs/user/benchmarks.md](user/benchmarks.md) for current TPC-H reference
 numbers and reproduction steps, [docs/design/engine.md](design/engine.md) for
