@@ -16,6 +16,9 @@
 #include <optional>
 #include <string>
 #include <vector>
+#include <atomic>
+#include <thread>
+#include "failing_new.h"
 
 using namespace quixote;
 
@@ -134,6 +137,99 @@ void ExpectThrows(Fn&& fn, ErrorCode expected, std::string_view substr = "") {
     if (!substr.empty()) {
       CHECK(std::string_view(e.what()).find(substr) != std::string_view::npos);
     }
+  }
+}
+
+
+// A source whose destructor calls back into the session that owned it.
+struct ReentrantSource : BatchSource {
+  ReentrantSource(Session* owner, Schema s) : owner(owner), s(std::move(s)) {}
+  ~ReentrantSource() override {
+    try { (void)owner->Unregister("anything"); } catch (const EngineError&) { reentered_after_close = true; }
+  }
+  const Schema& schema() const override { return s; }
+  std::optional<Batch> Next() override { return std::nullopt; }
+  void RequestCancel() noexcept override {}
+  Session* owner;
+  Schema s;
+  static inline bool reentered_after_close = false;
+};
+
+void CatalogConsistencyTests() {
+  auto rt = MakeTestRuntime({2, 1, 16 << 20});
+  auto shared_db = std::make_shared<detail::DatabaseCatalog>();
+  auto a = detail::CatalogAccess::MakeSession(rt, 4 << 20, shared_db);
+  auto b = detail::CatalogAccess::MakeSession(rt, 4 << 20, shared_db);
+
+  // Readers never see a name vanish or appear twice while a writer replaces it with
+  // another kind (a session-owned database, where registration replaces both schemas).
+  {
+    Session own(rt, 4 << 20);
+    own.RegisterTable("r", IntTable("k", {1}));
+    std::atomic<bool> done{false};
+    std::thread writer([&] {
+      for (int i = 0; i < 200; ++i) {
+        if (i % 2) own.RegisterTable("r", IntTable("k", {1}));
+        else own.RegisterQuery("r", own.FromTable(IntTable("k", {1})));
+      }
+      done = true;
+    });
+    int reads = 0;
+    while (!done || reads < 50) {
+      (void)own.Sql("SELECT k FROM r");
+      size_t listed = 0;
+      for (const auto& e : own.ListTables()) listed += e.name == "r";
+      CHECK(listed == 1);
+      ++reads;
+    }
+    writer.join();
+    own.Close();
+  }
+
+  // One statement reads one version of a shared table.
+  {
+    a.RegisterTable("r", IntTable("k", {1}));
+    std::atomic<bool> done{false};
+    std::thread writer([&] {
+      for (int i = 0; i < 200; ++i) a.RegisterTable("r", IntTable("k", {i % 2 + 1}));
+      done = true;
+    });
+    int reads = 0;
+    while (!done || reads < 50) {
+      CHECK(b.Sql("SELECT l.k, r.k FROM r AS l CROSS JOIN r WHERE l.k <> r.k").Collect().num_rows() == 0);
+      ++reads;
+    }
+    writer.join();
+    CHECK(a.Unregister("r"));
+  }
+
+  // Unregister removes only the visible temporary name, not the shared object it shadows.
+  b.Execute("CREATE VIEW shadowed AS SELECT 7 AS v");
+  a.RegisterQuery("shadowed", a.FromTable(IntTable("v", {8})));
+  CHECK(IntValues(a.Sql("SELECT v FROM shadowed").Collect(), 0) == (std::vector<std::optional<int64_t>>{8}));
+  CHECK(a.Unregister("shadowed"));
+  CHECK(IntValues(b.Sql("SELECT v FROM shadowed").Collect(), 0) == (std::vector<std::optional<int64_t>>{7}));
+  CHECK(IntValues(a.Sql("SELECT v FROM shadowed").Collect(), 0) == (std::vector<std::optional<int64_t>>{7}));
+
+  // Close detaches every session-owned entry without allocating.
+  {
+    Session owned(rt, 4 << 20);
+    owned.RegisterTable("t", IntTable("x", {1}));
+    owned.RegisterQuery("q", owned.FromTable(IntTable("x", {2})));
+    auto catalog = detail::CatalogAccess::Get(owned);
+    FailNewAfter(0);
+    catalog->Close();
+    FailNewAfter(-1);
+    CHECK(catalog->temp->Current()->empty() && catalog->database->Current()->empty());
+    owned.Close();
+  }
+  // Objects released by Close may call back into the closed session without deadlock.
+  {
+    Session owned(rt, 4 << 20);
+    Schema schema{{{"x", Type::Int64, true, {}}}, {}};
+    owned.RegisterQuery("q", owned.FromSource(std::make_shared<ReentrantSource>(&owned, schema)));
+    owned.Close();
+    CHECK(ReentrantSource::reentered_after_close);
   }
 }
 
@@ -472,6 +568,7 @@ int main() {
   DecorrelationEdgeCaseTests();
   JoinsPushdownAndCteTests();
   SharedCatalogAndDdlTests();
+  CatalogConsistencyTests();
 #ifdef QUIXOTE_TEST_PARQUET
   ParquetSqlTests();
 #endif

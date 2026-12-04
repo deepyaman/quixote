@@ -86,6 +86,9 @@ struct PlannerState {
   const Session& session;
   const std::map<std::string, Query>& per_call_tables;
   const std::vector<BoundParam>& params;
+  // Every catalog lookup in one statement reads this snapshot, so a concurrent
+  // registration cannot make one reference see two versions of a name.
+  detail::CatalogSnapshot catalog = detail::CatalogAccess::Get(session)->Snapshot();
   uint64_t next_col_id = 0;
   std::vector<std::vector<CteEntry>> cte_stack;
   std::set<std::string> active_views;

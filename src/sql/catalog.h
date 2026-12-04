@@ -64,37 +64,59 @@ struct StoredCatalogObject {
 
 // Catalog of named tables and views, safe to share across ADBC connections on one
 // Database. A shared instance never stores QueryCatalogEntry (see above).
+//
+// Entries are immutable versions: readers take the current version (a pointer copy)
+// and writers publish a modified copy. Mutations return the version they replaced, so
+// callers can release it, and the objects it alone holds, after their own locks.
 class DatabaseCatalog {
  public:
+  using Key = std::pair<std::string, std::string>;  // (folded_schema, folded_name)
+  using Entries = std::map<Key, StoredCatalogObject>;
+  using Version = std::shared_ptr<const Entries>;
+
   explicit DatabaseCatalog(std::string default_catalog = "quixote", std::string default_schema = "main");
 
   const std::string& default_catalog() const noexcept { return default_catalog_; }
   const std::string& default_schema() const noexcept { return default_schema_; }
 
-  void Put(std::string schema, std::string name, SharedCatalogPayload payload, bool replace = true);
-  // Like Put/Drop, but hand the replaced or removed object to the caller so it can be
-  // destroyed after the caller's own locks are released.
-  std::optional<StoredCatalogObject> Replace(std::string schema, std::string name, SharedCatalogPayload payload,
-                                             bool replace);
-  std::optional<StoredCatalogObject> Remove(std::string_view schema, std::string_view name,
-                                            std::optional<CatalogObjectKind> expected_kind = {});
-  std::vector<StoredCatalogObject> TakeAll();
+  Version Current() const;
+  std::optional<StoredCatalogObject> Find(const Version& version, std::string_view schema, std::string_view name) const;
+  std::vector<CatalogEntry> List(const Version& version) const;
+
+  Version Replace(std::string schema, std::string name, SharedCatalogPayload payload, bool replace);
+  // Returns null when nothing matched; throws Invalid when the object has another kind.
+  Version Remove(std::string_view schema, std::string_view name, std::optional<CatalogObjectKind> expected_kind = {});
+  // Publishes an empty version without allocating.
+  Version TakeAll() noexcept;
+
   // Atomic ingest modes for ADBC bulk ingestion.
   enum class IngestMode : uint8_t { Create, Append, Replace, CreateAppend };
   enum class IngestStatus : uint8_t { Ok, NotFound, AlreadyExists, SchemaMismatch };
   IngestStatus IngestTable(std::string schema, std::string name, Table data, IngestMode mode);
 
+  // Convenience forms for callers that hold no other lock.
+  void Put(std::string schema, std::string name, SharedCatalogPayload payload, bool replace = true);
   bool Drop(std::string_view schema, std::string_view name, std::optional<CatalogObjectKind> expected_kind = {});
   std::optional<StoredCatalogObject> Lookup(std::string_view schema, std::string_view name) const;
   std::vector<CatalogEntry> List() const;
   void Clear();
 
  private:
-  using Key = std::pair<std::string, std::string>;  // (folded_schema, folded_name)
+  Key MakeKey(std::string_view schema, std::string_view name) const;
   std::string default_catalog_;
   std::string default_schema_;
   mutable std::mutex mutex_;
-  std::map<Key, StoredCatalogObject> entries_;
+  Version entries_;
+};
+
+// One consistent view of a session's temporary and main schemas, taken once per
+// statement so every table reference in it reads the same versions.
+struct CatalogSnapshot {
+  std::shared_ptr<const DatabaseCatalog> temp_catalog, main_catalog;
+  DatabaseCatalog::Version temp, main;
+  std::optional<StoredCatalogObject> FindTemp(std::string_view name) const;
+  std::optional<StoredCatalogObject> FindMain(std::string_view schema, std::string_view name) const;
+  std::vector<CatalogEntry> List() const;
 };
 
 // Per-session catalog container stored on SessionState: the session's temporary
@@ -119,8 +141,9 @@ class SessionCatalog {
   // Drops the object a statement would read: schema "" checks temp first, then main.
   // A visible object of another kind fails without removing anything.
   bool DropVisible(std::string_view schema, std::string_view name, CatalogObjectKind kind);
-  // Removes the name from both the temporary and main schemas.
+  // Removes the visible object: the temporary one if present, otherwise the main one.
   bool Unregister(std::string_view name);
+  CatalogSnapshot Snapshot() const;
   void CheckOpen() const;
   void Close() noexcept;
 

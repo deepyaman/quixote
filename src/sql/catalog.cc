@@ -16,138 +16,152 @@ std::string FoldAscii(std::string_view text) {
   return out;
 }
 
-DatabaseCatalog::DatabaseCatalog(std::string default_catalog, std::string default_schema)
-    : default_catalog_(std::move(default_catalog)), default_schema_(std::move(default_schema)) {}
+namespace {
+const DatabaseCatalog::Version& EmptyVersion() {
+  static const DatabaseCatalog::Version empty = std::make_shared<const DatabaseCatalog::Entries>();
+  return empty;
+}
+}  // namespace
 
-void DatabaseCatalog::Put(std::string schema, std::string name, SharedCatalogPayload payload, bool replace) {
-  (void)Replace(std::move(schema), std::move(name), std::move(payload), replace);
+DatabaseCatalog::DatabaseCatalog(std::string default_catalog, std::string default_schema)
+    : default_catalog_(std::move(default_catalog)), default_schema_(std::move(default_schema)),
+      entries_(EmptyVersion()) {}
+
+DatabaseCatalog::Key DatabaseCatalog::MakeKey(std::string_view schema, std::string_view name) const {
+  return {FoldAscii(schema.empty() ? std::string_view(default_schema_) : schema), FoldAscii(name)};
 }
 
-std::optional<StoredCatalogObject> DatabaseCatalog::Replace(std::string schema, std::string name,
-                                                            SharedCatalogPayload payload, bool replace) {
+DatabaseCatalog::Version DatabaseCatalog::Current() const {
+  std::lock_guard lock(mutex_);
+  return entries_;
+}
+
+std::optional<StoredCatalogObject> DatabaseCatalog::Find(const Version& version, std::string_view schema,
+                                                         std::string_view name) const {
+  auto it = version->find(MakeKey(schema, name));
+  if (it == version->end()) return std::nullopt;
+  return it->second;
+}
+
+std::vector<CatalogEntry> DatabaseCatalog::List(const Version& version) const {
+  std::vector<CatalogEntry> out;
+  out.reserve(version->size());
+  for (const auto& [_, obj] : *version) out.push_back({obj.catalog, obj.schema, obj.name, obj.kind(), obj.table_schema()});
+  return out;
+}
+
+DatabaseCatalog::Version DatabaseCatalog::Replace(std::string schema, std::string name, SharedCatalogPayload payload,
+                                                  bool replace) {
   if (name.empty()) throw EngineError(ErrorCode::Invalid, "table or view name must be nonempty");
   if (schema.empty()) schema = default_schema_;
-  Key key{FoldAscii(schema), FoldAscii(name)};
-  std::optional<StoredCatalogObject> evicted;
+  auto key = MakeKey(schema, name);
   std::lock_guard lock(mutex_);
-  auto it = entries_.find(key);
-  if (it != entries_.end()) {
-    if (!replace) throw EngineError(ErrorCode::Invalid, "catalog object already exists: " + name);
-    evicted.emplace(std::move(it->second));
-    it->second = StoredCatalogObject{default_catalog_, std::move(schema), std::move(name), std::move(payload)};
-  } else {
-    entries_.emplace(std::move(key),
-                     StoredCatalogObject{default_catalog_, std::move(schema), std::move(name), std::move(payload)});
+  if (!replace && entries_->count(key)) throw EngineError(ErrorCode::Invalid, "catalog object already exists: " + name);
+  auto next = std::make_shared<Entries>(*entries_);
+  next->insert_or_assign(std::move(key), StoredCatalogObject{default_catalog_, std::move(schema), std::move(name),
+                                                             std::move(payload)});
+  return std::exchange(entries_, std::move(next));
+}
+
+DatabaseCatalog::Version DatabaseCatalog::Remove(std::string_view schema, std::string_view name,
+                                                 std::optional<CatalogObjectKind> expected_kind) {
+  const auto key = MakeKey(schema, name);
+  std::lock_guard lock(mutex_);
+  auto it = entries_->find(key);
+  if (it == entries_->end()) return nullptr;
+  if (expected_kind && it->second.kind() != *expected_kind) {
+    throw EngineError(ErrorCode::Invalid,
+        std::string("catalog object ") + std::string(name) + " is not a " +
+        (*expected_kind == CatalogObjectKind::View ? "view" : "table"));
   }
-  return evicted;
+  auto next = std::make_shared<Entries>(*entries_);
+  next->erase(key);
+  return std::exchange(entries_, std::move(next));
+}
+
+DatabaseCatalog::Version DatabaseCatalog::TakeAll() noexcept {
+  std::lock_guard lock(mutex_);
+  return std::exchange(entries_, EmptyVersion());
 }
 
 DatabaseCatalog::IngestStatus DatabaseCatalog::IngestTable(std::string schema, std::string name,
                                                            Table data, IngestMode mode) {
   if (name.empty()) throw EngineError(ErrorCode::Invalid, "target table name must be nonempty");
   if (schema.empty()) schema = default_schema_;
-  Key key{FoldAscii(schema), FoldAscii(name)};
-  std::optional<StoredCatalogObject> evicted;
-  {
-    std::lock_guard lock(mutex_);
-    auto it = entries_.find(key);
-    if (mode == IngestMode::Create) {
-      if (it != entries_.end()) return IngestStatus::AlreadyExists;
-      entries_.emplace(std::move(key),
-                       StoredCatalogObject{default_catalog_, std::move(schema), std::move(name),
-                                           TableCatalogEntry{std::move(data)}});
+  auto key = MakeKey(schema, name);
+  Version previous;  // released after the lock
+  std::lock_guard lock(mutex_);
+  auto it = entries_->find(key);
+  auto publish = [&](Table table) {
+    auto next = std::make_shared<Entries>(*entries_);
+    next->insert_or_assign(key, StoredCatalogObject{default_catalog_, schema, name, TableCatalogEntry{std::move(table)}});
+    previous = std::exchange(entries_, std::move(next));
+  };
+  switch (mode) {
+    case IngestMode::Create:
+      if (it != entries_->end()) return IngestStatus::AlreadyExists;
+      publish(std::move(data));
       return IngestStatus::Ok;
-    }
-    if (mode == IngestMode::Replace) {
-      if (it != entries_.end()) {
-        evicted.emplace(std::move(it->second));
-        it->second = StoredCatalogObject{default_catalog_, std::move(schema), std::move(name),
-                                         TableCatalogEntry{std::move(data)}};
-      } else {
-        entries_.emplace(std::move(key),
-                         StoredCatalogObject{default_catalog_, std::move(schema), std::move(name),
-                                             TableCatalogEntry{std::move(data)}});
-      }
+    case IngestMode::Replace:
+      publish(std::move(data));
       return IngestStatus::Ok;
-    }
-    // Append or CreateAppend
-    if (it == entries_.end()) {
-      if (mode == IngestMode::Append) return IngestStatus::NotFound;
-      entries_.emplace(std::move(key),
-                       StoredCatalogObject{default_catalog_, std::move(schema), std::move(name),
-                                           TableCatalogEntry{std::move(data)}});
-      return IngestStatus::Ok;
-    }
-    auto* existing = std::get_if<TableCatalogEntry>(&it->second.payload);
-    if (!existing) return IngestStatus::AlreadyExists;
-    const auto& lhs = existing->table.schema();
-    const auto& rhs = data.schema();
-    if (lhs.fields.size() != rhs.fields.size()) return IngestStatus::SchemaMismatch;
-    Schema merged = lhs;
-    for (size_t i = 0; i < lhs.fields.size(); ++i) {
-      if (lhs.fields[i].name != rhs.fields[i].name || lhs.fields[i].type != rhs.fields[i].type)
-        return IngestStatus::SchemaMismatch;
-      merged.fields[i].nullable = lhs.fields[i].nullable || rhs.fields[i].nullable;
-    }
-    std::vector<Batch> combined;
-    combined.reserve(existing->table.batches().size() + data.batches().size());
-    for (const auto& b : existing->table.batches()) combined.push_back(b);
-    for (const auto& b : data.batches()) combined.push_back(b);
-    existing->table = Table::FromBatches(std::move(merged), std::move(combined));
+    case IngestMode::Append:
+    case IngestMode::CreateAppend:
+      break;
+  }
+  if (it == entries_->end()) {
+    if (mode == IngestMode::Append) return IngestStatus::NotFound;
+    publish(std::move(data));
     return IngestStatus::Ok;
   }
+  const auto* existing = std::get_if<TableCatalogEntry>(&it->second.payload);
+  if (!existing) return IngestStatus::AlreadyExists;
+  const auto& lhs = existing->table.schema();
+  const auto& rhs = data.schema();
+  if (lhs.fields.size() != rhs.fields.size()) return IngestStatus::SchemaMismatch;
+  Schema merged = lhs;
+  for (size_t i = 0; i < lhs.fields.size(); ++i) {
+    if (lhs.fields[i].name != rhs.fields[i].name || lhs.fields[i].type != rhs.fields[i].type)
+      return IngestStatus::SchemaMismatch;
+    merged.fields[i].nullable = lhs.fields[i].nullable || rhs.fields[i].nullable;
+  }
+  std::vector<Batch> combined;
+  combined.reserve(existing->table.batches().size() + data.batches().size());
+  for (const auto& b : existing->table.batches()) combined.push_back(b);
+  for (const auto& b : data.batches()) combined.push_back(b);
+  publish(Table::FromBatches(std::move(merged), std::move(combined)));
+  return IngestStatus::Ok;
+}
+
+void DatabaseCatalog::Put(std::string schema, std::string name, SharedCatalogPayload payload, bool replace) {
+  (void)Replace(std::move(schema), std::move(name), std::move(payload), replace);
 }
 
 bool DatabaseCatalog::Drop(std::string_view schema, std::string_view name,
                            std::optional<CatalogObjectKind> expected_kind) {
-  return Remove(schema, name, expected_kind).has_value();
-}
-
-std::optional<StoredCatalogObject> DatabaseCatalog::Remove(std::string_view schema, std::string_view name,
-                                                           std::optional<CatalogObjectKind> expected_kind) {
-  Key key{FoldAscii(schema.empty() ? std::string_view(default_schema_) : schema), FoldAscii(name)};
-  std::lock_guard lock(mutex_);
-  auto it = entries_.find(key);
-  if (it == entries_.end()) return std::nullopt;
-  if (expected_kind && it->second.kind() != *expected_kind) {
-    throw EngineError(ErrorCode::Invalid,
-        std::string("catalog object ") + std::string(name) + " is not a " +
-        (*expected_kind == CatalogObjectKind::View ? "view" : "table"));
-  }
-  std::optional<StoredCatalogObject> removed(std::move(it->second));
-  entries_.erase(it);
-  return removed;
+  return Remove(schema, name, expected_kind) != nullptr;
 }
 
 std::optional<StoredCatalogObject> DatabaseCatalog::Lookup(std::string_view schema, std::string_view name) const {
-  Key key{FoldAscii(schema.empty() ? std::string_view(default_schema_) : schema), FoldAscii(name)};
-  std::lock_guard lock(mutex_);
-  auto it = entries_.find(key);
-  if (it == entries_.end()) return std::nullopt;
-  return it->second;
+  return Find(Current(), schema, name);
 }
 
-std::vector<CatalogEntry> DatabaseCatalog::List() const {
-  std::vector<CatalogEntry> out;
-  std::lock_guard lock(mutex_);
-  out.reserve(entries_.size());
-  for (const auto& [_, obj] : entries_) {
-    out.push_back({obj.catalog, obj.schema, obj.name, obj.kind(), obj.table_schema()});
-  }
-  return out;
-}
+std::vector<CatalogEntry> DatabaseCatalog::List() const { return List(Current()); }
 
 void DatabaseCatalog::Clear() { (void)TakeAll(); }
 
-std::vector<StoredCatalogObject> DatabaseCatalog::TakeAll() {
-  std::map<Key, StoredCatalogObject> old;
-  {
-    std::lock_guard lock(mutex_);
-    old.swap(entries_);
-  }
-  std::vector<StoredCatalogObject> out;
-  out.reserve(old.size());
-  for (auto& [_, obj] : old) out.push_back(std::move(obj));
+std::optional<StoredCatalogObject> CatalogSnapshot::FindTemp(std::string_view name) const {
+  return temp_catalog->Find(temp, temp_catalog->default_schema(), name);
+}
+
+std::optional<StoredCatalogObject> CatalogSnapshot::FindMain(std::string_view schema, std::string_view name) const {
+  return main_catalog->Find(main, schema, name);
+}
+
+std::vector<CatalogEntry> CatalogSnapshot::List() const {
+  auto out = main_catalog->List(main);
+  auto temps = temp_catalog->List(temp);
+  out.insert(out.end(), std::make_move_iterator(temps.begin()), std::make_move_iterator(temps.end()));
   return out;
 }
 
@@ -158,73 +172,66 @@ SessionCatalog::SessionCatalog(std::shared_ptr<DatabaseCatalog> shared_database)
   if (owns_database_) database = std::make_shared<DatabaseCatalog>("quixote", "main");
 }
 
+CatalogSnapshot SessionCatalog::Snapshot() const {
+  std::lock_guard lock(admission_);
+  return {temp, database, temp->Current(), database->Current()};
+}
+
 void SessionCatalog::CheckOpen() const {
   std::lock_guard lock(admission_);
   if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
 }
 
+// Each mutation keeps the versions it replaced alive until after the admission lock is
+// released: dropping the last reference can run foreign release callbacks.
 void SessionCatalog::PutObject(bool temporary, std::string name, SharedCatalogPayload payload, bool replace) {
-  std::optional<StoredCatalogObject> evicted;
-  {
-    std::lock_guard lock(admission_);
-    if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
-    auto& target = temporary ? *temp : *database;
-    evicted = target.Replace(target.default_schema(), std::move(name), std::move(payload), replace);
-  }
+  DatabaseCatalog::Version previous;
+  std::lock_guard lock(admission_);
+  if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
+  auto& target = temporary ? *temp : *database;
+  previous = target.Replace(target.default_schema(), std::move(name), std::move(payload), replace);
 }
 
 void SessionCatalog::Register(bool temporary, std::string name, SharedCatalogPayload payload) {
-  std::optional<StoredCatalogObject> evicted, shadowed;
-  {
-    std::lock_guard lock(admission_);
-    if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
-    if (temporary) {
-      // A shared main schema belongs to other sessions too; there the temporary name shadows it.
-      if (owns_database_) shadowed = database->Remove(database->default_schema(), name);
-      evicted = temp->Replace(temp->default_schema(), std::move(name), std::move(payload), true);
-    } else {
-      shadowed = temp->Remove(temp->default_schema(), name);
-      evicted = database->Replace(database->default_schema(), std::move(name), std::move(payload), true);
-    }
+  DatabaseCatalog::Version previous, shadowed;
+  std::lock_guard lock(admission_);
+  if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
+  if (temporary) {
+    // A shared main schema belongs to other sessions too; there the temporary name shadows it.
+    if (owns_database_) shadowed = database->Remove(database->default_schema(), name);
+    previous = temp->Replace(temp->default_schema(), std::move(name), std::move(payload), true);
+  } else {
+    shadowed = temp->Remove(temp->default_schema(), name);
+    previous = database->Replace(database->default_schema(), std::move(name), std::move(payload), true);
   }
 }
 
 bool SessionCatalog::DropVisible(std::string_view schema, std::string_view name, CatalogObjectKind kind) {
-  std::optional<StoredCatalogObject> removed;
-  {
-    std::lock_guard lock(admission_);
-    if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
-    const auto folded = FoldAscii(schema);
-    const bool use_temp = folded == "temp" || (folded.empty() && temp->Lookup(temp->default_schema(), name));
-    removed = use_temp ? temp->Remove(temp->default_schema(), name, kind)
-                       : database->Remove(database->default_schema(), name, kind);
-  }
-  return removed.has_value();
+  DatabaseCatalog::Version previous;
+  std::lock_guard lock(admission_);
+  if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
+  const auto folded = FoldAscii(schema);
+  const bool use_temp = folded == "temp" || (folded.empty() && temp->Lookup(temp->default_schema(), name));
+  previous = use_temp ? temp->Remove(temp->default_schema(), name, kind)
+                      : database->Remove(database->default_schema(), name, kind);
+  return previous != nullptr;
 }
 
 bool SessionCatalog::Unregister(std::string_view name) {
-  std::optional<StoredCatalogObject> from_temp, from_main;
-  {
-    std::lock_guard lock(admission_);
-    if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
-    from_temp = temp->Remove(temp->default_schema(), name);
-    from_main = database->Remove(database->default_schema(), name);
-  }
-  return from_temp.has_value() || from_main.has_value();
+  DatabaseCatalog::Version previous;
+  std::lock_guard lock(admission_);
+  if (closed_) throw EngineError(ErrorCode::Invalid, "session is closed");
+  previous = temp->Remove(temp->default_schema(), name);
+  if (!previous) previous = database->Remove(database->default_schema(), name);
+  return previous != nullptr;
 }
 
 void SessionCatalog::Close() noexcept {
-  std::vector<StoredCatalogObject> released;
-  try {
-    std::lock_guard lock(admission_);
-    closed_ = true;
-    released = temp->TakeAll();
-    if (owns_database_) {
-      auto owned = database->TakeAll();
-      std::move(owned.begin(), owned.end(), std::back_inserter(released));
-    }
-  } catch (...) {}
-  // Released objects (which may run foreign release callbacks) are destroyed unlocked.
+  DatabaseCatalog::Version temp_entries, main_entries;
+  std::lock_guard lock(admission_);
+  closed_ = true;
+  temp_entries = temp->TakeAll();
+  if (owns_database_) main_entries = database->TakeAll();
 }
 
 ParquetSqlHooks SessionCatalog::GetParquetHooks() {

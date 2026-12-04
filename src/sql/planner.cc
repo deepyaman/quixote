@@ -339,14 +339,13 @@ Relation ResolveNamedTable(PlannerState& st, const TableRefAst& ref) {
         return {std::move(q), std::move(cols)};
       }
     }
-    auto cat = detail::CatalogAccess::Get(st.session);
     // Temporary objects (including registered queries) shadow main ones; plain queries
     // and TEMP views may read them, persistent views may not.
-    auto temp_obj = cat->temp->Lookup(cat->temp->default_schema(), ref.name);
+    auto temp_obj = st.catalog.FindTemp(ref.name);
     if (temp_obj && st.allow_temp_in_view) {
       return ExpandStoredObject(st, *temp_obj, true, disp_qual, aliases, ref.pos);
     }
-    if (auto obj = cat->database->Lookup(cat->database->default_schema(), ref.name)) {
+    if (auto obj = st.catalog.FindMain("", ref.name)) {
       return ExpandStoredObject(st, *obj, false, disp_qual, aliases, ref.pos);
     }
     if (temp_obj) {
@@ -356,18 +355,19 @@ Relation ResolveNamedTable(PlannerState& st, const TableRefAst& ref) {
   }
 
   // 2. Qualified schema.name or catalog.schema.name
-  auto cat = detail::CatalogAccess::Get(st.session);
-  if (folded_schema == "temp" && (folded_catalog.empty() || folded_catalog == detail::FoldAscii(cat->temp->default_catalog()))) {
+  const auto& temp_catalog = *st.catalog.temp_catalog;
+  const auto& main_catalog = *st.catalog.main_catalog;
+  if (folded_schema == "temp" && (folded_catalog.empty() || folded_catalog == detail::FoldAscii(temp_catalog.default_catalog()))) {
     if (!st.allow_temp_in_view) Fail(ref.pos, "persistent view cannot reference temporary object: " + ref.name);
-    if (auto obj = cat->temp->Lookup("temp", ref.name)) {
+    if (auto obj = st.catalog.FindTemp(ref.name)) {
       return ExpandStoredObject(st, *obj, true, disp_qual, aliases, ref.pos);
     }
     Fail(ref.pos, "unknown temporary table or view: " + ref.name);
   }
-  if (!folded_catalog.empty() && folded_catalog != detail::FoldAscii(cat->database->default_catalog())) {
+  if (!folded_catalog.empty() && folded_catalog != detail::FoldAscii(main_catalog.default_catalog())) {
     Fail(ref.pos, "unknown catalog: " + ref.catalog);
   }
-  if (auto obj = cat->database->Lookup(ref.schema, ref.name)) {
+  if (auto obj = st.catalog.FindMain(ref.schema, ref.name)) {
     return ExpandStoredObject(st, *obj, false, disp_qual, aliases, ref.pos);
   }
   Fail(ref.pos, "unknown table or view: " + ref.schema + "." + ref.name);

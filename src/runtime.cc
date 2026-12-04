@@ -960,18 +960,12 @@ void Session::RegisterQuery(std::string name, Query query) {
 
 bool Session::Unregister(std::string_view name) { return state_->catalog->Unregister(name); }
 
-std::vector<CatalogEntry> Session::ListTables() const {
-  auto& catalog = *state_->catalog;
-  std::vector<CatalogEntry> out = catalog.database->List();
-  auto temps = catalog.temp->List();
-  out.insert(out.end(), std::make_move_iterator(temps.begin()), std::make_move_iterator(temps.end()));
-  return out;
-}
+std::vector<CatalogEntry> Session::ListTables() const { return state_->catalog->Snapshot().List(); }
 
 Schema Session::GetTableSchema(std::string_view name) const {
-  auto& catalog = *state_->catalog;
-  if (auto temp = catalog.temp->Lookup(catalog.temp->default_schema(), name)) return temp->table_schema();
-  if (auto main = catalog.database->Lookup(catalog.database->default_schema(), name)) return main->table_schema();
+  const auto snapshot = state_->catalog->Snapshot();
+  if (auto temp = snapshot.FindTemp(name)) return temp->table_schema();
+  if (auto main = snapshot.FindMain("", name)) return main->table_schema();
   throw EngineError(ErrorCode::Invalid, "unknown table or view: " + std::string(name));
 }
 
