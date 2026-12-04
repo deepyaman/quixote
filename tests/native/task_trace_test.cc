@@ -15,10 +15,36 @@
 #include <fstream>
 #include <iostream>
 #include <latch>
+#include <sstream>
 #include <thread>
+#include <unordered_set>
 
 using namespace quixote;
 using namespace quixote::detail;
+
+namespace {
+struct TraceRow {
+  uint64_t ns = 0, tid = 0, object = 0, task = 0, value = 0;
+  std::string event;
+};
+
+bool ParseRow(const std::string& line, TraceRow& row) {
+  std::istringstream in(line);
+  std::string part;
+  if (!std::getline(in, part, ',')) return false;
+  row.ns = std::stoull(part);
+  if (!std::getline(in, part, ',')) return false;
+  row.tid = std::stoull(part);
+  if (!std::getline(in, row.event, ',')) return false;
+  if (!std::getline(in, part, ',')) return false;
+  row.object = std::stoull(part);
+  if (!std::getline(in, part, ',')) return false;
+  row.task = std::stoull(part);
+  if (!std::getline(in, part)) return false;
+  row.value = std::stoull(part);
+  return true;
+}
+}  // namespace
 
 int main(int argc, char** argv) {
   CHECK(argc == 2 || argc == 3);
@@ -73,26 +99,30 @@ int main(int argc, char** argv) {
         .Select({Col("x").Sum()}).Collect();
     CHECK(Values(result) == (std::vector<Cell>{11}));
   }
-  // Exercise cross-query direct handoff on a single CPU worker and verify
-  // output publication attributes to the handed-off query in both detail modes.
+  // Admit a second Collect() query while the single CPU worker is held by the
+  // first, wait until ShouldYield() confirms it is queued, then return Ready so
+  // ClaimCpuDirectLocked() performs a direct cross-query handoff and verify
+  // output_publish attributes to the second query in both detail modes.
+  uint64_t first_query_obj = 0, second_caller_id = 0;
   {
     const Schema schema{{{"x", Type::Int64, true, {}}}, {}};
     auto table = Table::FromBatches(schema, {FixtureBatch(schema, {{4, 5}})});
-    std::latch entered(1), second_queued(1);
+    std::latch entered(1);
     int first_turns = 0;
-    auto first = RuntimeAccess::Start(session, [&](QueryState&, std::size_t) {
+    auto first = RuntimeAccess::Start(session, [&](QueryState& query, std::size_t) {
       if (++first_turns == 1) {
         entered.count_down();
-        second_queued.wait();
+        while (!query.ShouldYield()) std::this_thread::yield();
         return InvokeResult::Ready;
       }
       return InvokeResult::Finished;
     });
+    first_query_obj = uint64_t(reinterpret_cast<uintptr_t>(first.get()));
     entered.wait();
     std::optional<Table> second_result;
     std::thread second_thread([&] {
       task_trace::CallerScope caller(true, 2);
-      second_queued.count_down();
+      second_caller_id = task_trace::CallerID();
       second_result = session.FromTable(table).Select({Col("x").Sum()}).Collect();
     });
     second_thread.join();
@@ -111,27 +141,82 @@ int main(int argc, char** argv) {
   CHECK(!overflow);
   std::ifstream file(path);
   std::string line;
+  CHECK(static_cast<bool>(std::getline(file, line)));  // JSON metadata
+  CHECK(static_cast<bool>(std::getline(file, line)) && line == "ns,tid,event,object,task,value");
   std::size_t submitted = 0, settled = 0, released = 0, published = 0, pulled = 0;
   std::size_t worker_cpu = 0, caller_cpu = 0;
   std::size_t owners = 0, constructed = 0, built = 0, initialized = 0;
   std::size_t zstd_begin = 0, zstd_end = 0;
+  uint64_t second_query_obj = 0;
+  std::size_t first_create_idx = 0;
+  bool found_first_create = false;
+  uint64_t first_worker_tid = 0, first_worker_end_ns = 0;
+  uint64_t first_done_ns = 0, second_admit_ns = 0;
+  std::size_t first_published = 0, second_published = 0;
+  bool direct_handoff_submit = false, direct_handoff_begin = false;
+  std::unordered_set<uint64_t> invoked_tasks, ended_tasks;
+  std::vector<TraceRow> rows;
   while (std::getline(file, line)) {
-    submitted += line.find(",task_submit,") != std::string::npos;
-    settled += line.find(",worker_end,") != std::string::npos;
-    released += line.find(",captures_released,") != std::string::npos;
-    published += line.find(",output_publish,") != std::string::npos;
-    pulled += line.find(",output_wait_ready,") != std::string::npos;
-    worker_cpu += line.find(",worker_cpu,") != std::string::npos;
-    caller_cpu += line.find(",caller_cpu,") != std::string::npos;
-    owners += line.find(",initialization_owner,") != std::string::npos;
-    constructed += line.find(",initialization_constructed,") != std::string::npos;
-    built += line.find(",initialization_built,") != std::string::npos;
-    initialized += line.find(",initialization_end,") != std::string::npos;
-    zstd_begin += line.find(",zstd_begin,") != std::string::npos;
-    zstd_end += line.find(",zstd_end,") != std::string::npos;
-    if (line.find(",output_publish,") != std::string::npos)
-      CHECK(queries_only || initialized >= 1);
+    TraceRow row;
+    CHECK(ParseRow(line, row));
+    if (row.event == "query_create" && row.object == first_query_obj && row.task == 0) {
+      first_create_idx = rows.size();
+      found_first_create = true;
+    }
+    if (row.event == "query_create" && row.task == second_caller_id) {
+      CHECK(second_query_obj == 0);
+      second_query_obj = row.object;
+    }
+    rows.push_back(row);
   }
+  CHECK(found_first_create && second_query_obj != 0 && second_query_obj != first_query_obj);
+  for (std::size_t i = 0; i < rows.size(); ++i) {
+    const auto& row = rows[i];
+    submitted += row.event == "task_submit";
+    settled += row.event == "worker_end";
+    released += row.event == "captures_released";
+    published += row.event == "output_publish";
+    pulled += row.event == "output_wait_ready";
+    worker_cpu += row.event == "worker_cpu";
+    caller_cpu += row.event == "caller_cpu";
+    owners += row.event == "initialization_owner";
+    constructed += row.event == "initialization_constructed";
+    built += row.event == "initialization_built";
+    initialized += row.event == "initialization_end";
+    zstd_begin += row.event == "zstd_begin";
+    zstd_end += row.event == "zstd_end";
+    if (row.event == "output_publish") {
+      CHECK(queries_only || initialized >= 1);
+      if (i >= first_create_idx) {
+        first_published += row.object == first_query_obj;
+        second_published += row.object == second_query_obj;
+      }
+    }
+    if (i >= first_create_idx) {
+      if (row.event == "query_done" && row.object == first_query_obj) first_done_ns = row.ns;
+      if (row.event == "query_admit" && row.object == second_query_obj) second_admit_ns = row.ns;
+      if (row.event == "worker_end" && row.object == first_query_obj && first_worker_tid == 0) {
+        first_worker_tid = row.tid;
+        first_worker_end_ns = row.ns;
+      }
+    }
+    if (row.event == "invoke_begin") CHECK(invoked_tasks.insert(row.task).second);
+    if (row.event == "worker_end") CHECK(ended_tasks.insert(row.task).second);
+  }
+  if (!queries_only) {
+    CHECK(first_worker_tid != 0 && first_worker_end_ns != 0);
+    for (std::size_t i = first_create_idx; i < rows.size(); ++i) {
+      const auto& row = rows[i];
+      if (row.object == second_query_obj && row.event == "task_submit" && row.tid == first_worker_tid)
+        direct_handoff_submit = true;
+      if (row.object == second_query_obj && row.event == "worker_begin" &&
+          row.tid == first_worker_tid && row.ns == first_worker_end_ns)
+        direct_handoff_begin = true;
+    }
+    CHECK(direct_handoff_submit && direct_handoff_begin);
+  }
+  CHECK(first_done_ns != 0 && second_admit_ns != 0 && second_admit_ns <= first_done_ns);
+  CHECK(first_published == 0 && second_published == 1);
   CHECK((queries_only ? submitted == 0 : submitted >= 5) && settled == submitted && released == submitted);
   CHECK(published == 2 && pulled == 2);
   CHECK(worker_cpu == submitted && caller_cpu == 3);
