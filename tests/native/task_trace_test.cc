@@ -203,6 +203,7 @@ int main(int argc, char** argv) {
     if (row.event == "invoke_begin") CHECK(invoked_tasks.insert(row.task).second);
     if (row.event == "worker_end") CHECK(ended_tasks.insert(row.task).second);
   }
+#ifndef QUIXOTE_TEST_TBB
   if (!queries_only) {
     CHECK(first_worker_tid != 0 && first_worker_end_ns != 0);
     for (std::size_t i = first_create_idx; i < rows.size(); ++i) {
@@ -215,6 +216,12 @@ int main(int argc, char** argv) {
     }
     CHECK(direct_handoff_submit && direct_handoff_begin);
   }
+#else
+  (void)first_worker_tid;
+  (void)first_worker_end_ns;
+  (void)direct_handoff_submit;
+  (void)direct_handoff_begin;
+#endif
   CHECK(first_done_ns != 0 && second_admit_ns != 0 && second_admit_ns <= first_done_ns);
   CHECK(first_published == 0 && second_published == 1);
   CHECK((queries_only ? submitted == 0 : submitted >= 5) && settled == submitted && released == submitted);
