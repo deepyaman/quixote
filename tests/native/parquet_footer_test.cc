@@ -13,6 +13,8 @@
 #include "vendor/thrift/transport/TBufferTransports.h"
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <initializer_list>
 #include <iostream>
 #include <optional>
 #include <random>
@@ -152,7 +154,7 @@ void MatchesGeneratedReader(const std::vector<std::byte>& bytes) {
 // True for the errors raised while decoding Thrift bytes, as opposed to checking what they say.
 bool Undecodable(std::string_view message) {
   for (std::string_view part : {" in Parquet metadata", "Parquet metadata ends", "Parquet metadata lacks",
-                                "Parquet metadata is nested"})
+                                "Parquet metadata is nested", "Parquet row groups are not"})
     if (message.find(part) != message.npos) return true;
   return false;
 }
@@ -194,6 +196,90 @@ void SurvivesDamage(const std::vector<std::byte>& original, std::mt19937& random
   }
 }
 
+// Replaces the file's footer with `footer`, writing its top-level fields in
+// the given order. A field ID may repeat; `second_schema` is then written for
+// the second occurrence of the schema.
+std::vector<std::byte> WithFooter(const std::vector<std::byte>& file, const format::FileMetaData& footer,
+                                  std::initializer_list<int> order,
+                                  const std::vector<format::SchemaElement>* second_schema = nullptr) {
+  using Transport = quixote_thrift::thrift::transport::TMemoryBuffer;
+  using namespace quixote_thrift::thrift::protocol;
+  auto encoded = std::make_shared<Transport>();
+  TCompactProtocolT<Transport> out(encoded);
+  auto list = [&](const char* name, int16_t id, const auto& values) {
+    out.writeFieldBegin(name, T_LIST, id);
+    out.writeListBegin(T_STRUCT, static_cast<uint32_t>(values.size()));
+    for (const auto& value : values) value.write(&out);
+    out.writeListEnd();
+    out.writeFieldEnd();
+  };
+  out.writeStructBegin("FileMetaData");
+  int schemas = 0;
+  for (const int id : order) {
+    switch (id) {
+      case 1: out.writeFieldBegin("version", T_I32, 1); out.writeI32(footer.version); out.writeFieldEnd(); break;
+      case 2: list("schema", 2, schemas++ && second_schema ? *second_schema : footer.schema); break;
+      case 3: out.writeFieldBegin("num_rows", T_I64, 3); out.writeI64(footer.num_rows); out.writeFieldEnd(); break;
+      case 4: list("row_groups", 4, footer.row_groups); break;
+      case 5: list("key_value_metadata", 5, footer.key_value_metadata); break;
+      case 7: list("column_orders", 7, footer.column_orders); break;
+      default: CHECK(false);
+    }
+  }
+  out.writeFieldStop();
+  out.writeStructEnd();
+  uint8_t* data;
+  uint32_t length;
+  encoded->getBuffer(&data, &length);
+  std::vector<std::byte> result(file.begin(), file.end() - 8 - FooterLength(file));
+  const auto* bytes = reinterpret_cast<const std::byte*>(data);
+  result.insert(result.end(), bytes, bytes + length);
+  for (int i = 0; i < 4; ++i) result.push_back(std::byte(length >> (8 * i)));
+  for (const char c : {'P', 'A', 'R', '1'}) result.push_back(std::byte(c));
+  return result;
+}
+
+bool Rejected(const std::vector<std::byte>& bytes) {
+  try { ReadMetadata(MemoryFile(bytes), {}); }
+  catch (const EngineError& error) { return error.code() == ErrorCode::Invalid; }
+  return false;
+}
+
+// Thrift lets a struct's fields come in any order and repeat, the last one
+// winning. Writers emit them in ascending order, which takes a shorter path.
+void FieldOrderDoesNotChangeTheResult(const std::vector<std::byte>& file) {
+  const auto ref = Reference(file);
+  CHECK(ref && Flat(*ref) && ref->row_groups.size() > 1);
+  const auto canonical = ReadMetadata(MemoryFile(file), {});
+  for (const auto order : {std::initializer_list<int>{1, 2, 3, 4, 5, 7}, {1, 2, 4, 3, 5, 7}, {4, 7, 5, 3, 2, 1}}) {
+    const auto reordered = WithFooter(file, *ref, order);
+    const auto parsed = Reference(reordered);
+    CHECK(parsed);
+    const auto got = ReadMetadata(MemoryFile(reordered), {});
+    Compare(got, *parsed, AllLeaves(*parsed));
+    CHECK(got.groups.size() == canonical.groups.size() && got.schema == canonical.schema);
+  }
+  // A second schema after the row groups replaces the first. Here it marks
+  // the first column unsigned, which no check on the column chunks can see.
+  auto annotated = ref->schema;
+  annotated[1].__set_converted_type(format::ConvertedType::UINT_64);
+  CHECK(!canonical.schema.fields[0].type.is_unsigned_integer());
+  const auto repeated = WithFooter(file, *ref, {1, 2, 3, 4, 2, 5, 7}, &annotated);
+  CHECK(ReadMetadata(MemoryFile(repeated), {}).schema.fields[0].type.is_unsigned_integer());
+  CHECK(Rejected(WithFooter(file, *ref, {1, 2, 3, 4, 4, 5, 7})));
+}
+
+// A row group whose column list does not fit the schema is rejected.
+void ColumnCountMustFitTheSchema(const std::vector<std::byte>& file) {
+  auto ref = Reference(file);
+  CHECK(ref);
+  for (auto& group : ref->row_groups) group.columns.clear();
+  CHECK(Rejected(WithFooter(file, *ref, {1, 2, 3, 4, 5, 7})));
+  ref = Reference(file);
+  ref->row_groups.back().columns.push_back(ref->row_groups.back().columns.front());
+  CHECK(Rejected(WithFooter(file, *ref, {1, 2, 3, 4, 5, 7})));
+}
+
 std::vector<std::byte> ManyGroups(const std::string& dir) {
   const auto path = (std::filesystem::path(dir) / "groups.parquet").string();
   const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, false, {}}, {"w", Type::Int64, true, {}}}, {}};
@@ -215,27 +301,33 @@ int main(int argc, char** argv) {
   CHECK(argc == 2);
   char scratch[] = "/tmp/quixote-footer-XXXXXX";
   CHECK(mkdtemp(scratch));
-  std::vector<std::vector<std::byte>> files;
-  files.push_back(ManyGroups(scratch));
+  const auto groups = ManyGroups(scratch);
   std::filesystem::remove_all(scratch);
-  const auto groups = Reference(files.front());
-  CHECK(groups && groups->row_groups.size() == 16);
-  for (const auto& entry : std::filesystem::directory_iterator(argv[1])) {
-    if (entry.path().extension() != ".parquet") continue;
-    auto bytes = ReadAll(entry.path().string());
-    const auto ref = Reference(bytes);
-    if (ref && Flat(*ref)) files.push_back(std::move(bytes));
+  const auto reference = Reference(groups);
+  CHECK(reference && reference->row_groups.size() == 16);
+  // The generated file and the fixtures listed as readable must decode and
+  // agree with the generated reader. Which files those are comes from
+  // cases.txt, not from whether the reader under test accepts them.
+  MatchesGeneratedReader(groups);
+  FieldOrderDoesNotChangeTheResult(groups);
+  ColumnCountMustFitTheSchema(groups);
+  std::vector<std::vector<std::byte>> files{groups};
+  std::ifstream cases(std::filesystem::path(argv[1]) / "cases.txt");
+  std::string name, kind;
+  size_t readable = 0;
+  while (cases >> name >> kind) {
+    auto bytes = ReadAll((std::filesystem::path(argv[1]) / (name + ".parquet")).string());
+    CHECK(kind == "values" || kind == "invalid");
+    if (kind == "values") {
+      MatchesGeneratedReader(bytes);
+      ++readable;
+    }
+    files.push_back(std::move(bytes));
   }
-  CHECK(files.size() > 8);
+  CHECK(readable >= 8 && files.size() > readable + 1);
   int accepted = 0, rejected = 0;
   std::mt19937 random(20261204);
-  for (const auto& bytes : files) {
-    bool readable = true;
-    try { ReadMetadata(MemoryFile(bytes), {}); }
-    catch (const EngineError&) { readable = false; }  // Fixtures of invalid or unsupported files.
-    if (readable) MatchesGeneratedReader(bytes);
-    SurvivesDamage(bytes, random, 1500, accepted, rejected);
-  }
+  for (const auto& bytes : files) SurvivesDamage(bytes, random, 1500, accepted, rejected);
   CHECK(accepted > 1000 && rejected > 1000);
   std::cout << "footers=" << files.size() << " accepted=" << accepted << " rejected=" << rejected << "\n";
   return 0;
