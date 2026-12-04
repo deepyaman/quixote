@@ -304,6 +304,49 @@ std::vector<ColumnRef> CombinedScope(const std::vector<ColumnRef>& inner, const 
   return combined;
 }
 
+// Validates the clauses of a correlated subquery that its rewrite does not evaluate
+// (EXISTS select lists; ORDER BY everywhere): every name must bind, an ordinal must
+// name a select item, and in a global aggregate every column must be aggregated.
+// Window and subquery items are checked where such clauses are evaluated, and ORDER BY
+// items that use select aliases are left to alias resolution.
+void ValidateUnevaluatedClauses(PlannerState& st, const QueryAst& sub, const SelectAst& sel,
+                                const std::vector<ColumnRef>& inner_cols, const std::vector<ColumnRef>& outer_cols,
+                                bool aggregate, bool check_items) {
+  const auto scope = CombinedScope(inner_cols, outer_cols);
+  GroupEnv genv;
+  genv.active = aggregate;
+  genv.collect_aggs = aggregate;
+  GroupEnv* env = aggregate ? &genv : nullptr;
+  std::unordered_set<std::string> aliases;
+  bool star = false;
+  for (const auto& it : sel.items) {
+    if (!it.alias.empty()) aliases.insert(detail::FoldAscii(it.alias));
+    star = star || it.expr.kind == ExprKind::Star;
+    if (!check_items || it.expr.kind == ExprKind::Star || ContainsWindow(it.expr) || ContainsSubquery(it.expr)) continue;
+    (void)BindExpr(st, it.expr, scope, env);
+  }
+  auto uses_alias = [&](auto& self, const ExprAst& a) -> bool {
+    if (a.kind == ExprKind::Column && a.qualifier.empty() && a.physical.empty() &&
+        aliases.count(detail::FoldAscii(a.text)))
+      return true;
+    for (const auto& arg : a.args) if (self(self, arg)) return true;
+    return false;
+  };
+  for (const auto& o : sub.order_by) {
+    if (o.expr.kind == ExprKind::Number && !o.expr.flag) {
+      const int64_t position = ParseSqlInt64(o.expr.text, o.expr.pos);
+      if (!star && (position < 1 || static_cast<size_t>(position) > sel.items.size())) {
+        Fail(o.expr.pos, "ORDER BY position " + std::to_string(position) + " is out of range");
+      }
+      continue;
+    }
+    if (uses_alias(uses_alias, o.expr) || ContainsWindow(o.expr) || ContainsSubquery(o.expr)) continue;
+    ExprAst item = o.expr;
+    BindOuterRefsToPhysical(item, inner_cols, outer_cols);
+    (void)BindExpr(st, item, scope, env);
+  }
+}
+
 // A correlated subquery's clauses with every outer reference bound once, up front.
 SelectAst AnnotateSelect(const SelectAst& sel, const std::vector<ColumnRef>& inner_cols,
                          const std::vector<ColumnRef>& outer_cols) {
@@ -954,13 +997,22 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
         return v.literal_ast && v.literal_ast->kind == ExprKind::String && v.type.is_text();
       };
       std::optional<Type> typed;
+      bool exact = true;  // a common type exists (decimals that need over 38 digits have none)
       for (const auto& op : ops) {
         if (op.is_untyped_null || quoted(op)) continue;
-        typed = !typed ? op.type : DecimalCommonFits(*typed, op.type) ? CommonSqlType(*typed, op.type, ast.pos) : *typed;
+        if (typed && !DecimalCommonFits(*typed, op.type)) exact = false;
+        typed = !typed ? op.type : exact ? CommonSqlType(*typed, op.type, ast.pos) : *typed;
       }
-      if (typed && typed->id() == TypeId::Decimal128) {
-        for (auto& op : ops) {
-          if (quoted(op)) op = CoerceTo(st, std::move(op), *typed, ast.pos);
+      for (auto& op : ops) {
+        if (!typed || !quoted(op)) continue;
+        if (exact) {
+          op = CoerceTo(st, std::move(op), *typed, ast.pos);
+        } else {
+          // No common decimal type: read the literal at its own scale; the kernel then
+          // compares mixed-scale decimals exactly.
+          auto value = LitDecimal(op.literal_ast->text);
+          const Type type = detail::ExprAccess::Get(value).type;
+          op = {std::move(value), type, false, nullptr};
         }
       }
       // Unify the typed operands; untyped NULLs then take their common type.
@@ -1682,6 +1734,8 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
   for (const auto& o : sub.order_by) order_aggregate = order_aggregate || ContainsAggregate(o.expr);
   const bool is_ungrouped_agg =
       sel.group_by.empty() && (ContainsAggregate(sel.items[0].expr) || sel.having || order_aggregate);
+  // ORDER BY does not change a scalar subquery's single value, but it must be valid.
+  ValidateUnevaluatedClauses(st, sub, sel, inner.columns, rel.columns, is_ungrouped_agg, false);
 
   if (is_ungrouped_agg) {
     // 1. Project correlation keys on inner & outer.
@@ -1915,43 +1969,9 @@ std::optional<ExprAst> DecorrelateExists(PlannerState& st, Relation& rel, const 
     residual = std::move(rb.expr);
   }
 
-  if (!ungrouped_aggregate) {
-    // EXISTS does not evaluate its select list or ORDER BY, but their names must still bind.
-    const auto scope = CombinedScope(inner.columns, rel.columns);
-    std::unordered_set<std::string> aliases;
-    for (const auto& it : sel.items) {
-      if (!it.alias.empty()) aliases.insert(detail::FoldAscii(it.alias));
-      if (it.expr.kind != ExprKind::Star) (void)BindExpr(st, it.expr, scope);
-    }
-    for (const auto& o : sub.order_by) {
-      if (o.expr.kind == ExprKind::Number) continue;  // ordinal
-      if (o.expr.kind == ExprKind::Column && o.expr.qualifier.empty() && aliases.count(detail::FoldAscii(o.expr.text)))
-        continue;
-      ExprAst item = o.expr;
-      BindOuterRefsToPhysical(item, inner.columns, rel.columns);
-      (void)BindExpr(st, item, scope);
-    }
-  }
+  // EXISTS evaluates neither its select list nor its ORDER BY, but both must be valid.
+  ValidateUnevaluatedClauses(st, sub, sel, inner.columns, rel.columns, ungrouped_aggregate, true);
   if (ungrouped_aggregate) {
-    // Every reference above has been bound; validate the select list as well.
-    std::vector<ColumnRef> scope = CombinedScope(inner.columns, rel.columns);
-    // As in an ordinary ungrouped aggregate, inner columns must be aggregated.
-    GroupEnv genv;
-    genv.active = true;
-    genv.collect_aggs = true;
-    std::unordered_set<std::string> aliases;
-    for (const auto& it : sel.items) {
-      if (!it.alias.empty()) aliases.insert(detail::FoldAscii(it.alias));
-      (void)BindExpr(st, it.expr, scope, &genv);
-    }
-    for (const auto& o : sub.order_by) {
-      if (o.expr.kind == ExprKind::Number) continue;  // ordinal
-      if (o.expr.kind == ExprKind::Column && o.expr.qualifier.empty() && aliases.count(detail::FoldAscii(o.expr.text)))
-        continue;
-      ExprAst item = o.expr;
-      BindOuterRefsToPhysical(item, inner.columns, rel.columns);
-      (void)BindExpr(st, item, scope, &genv);
-    }
     // A global aggregate returns exactly one row for every outer row, matched or not.
     if (negated) rel.query = rel.query.Filter(Lit(false));
     RestoreRelationCols(rel);
@@ -2013,10 +2033,23 @@ std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, co
     // returns exactly one row per outer row, so x IN (sub) is x = (sub) under SQL's
     // three-valued logic, and NOT IN is <>.
     const auto& raw = std::get<SelectAst>(sub.body);
-    bool global_aggregate = raw.group_by.empty() && raw.having.has_value();
+    bool global_aggregate = false;
     for (const auto& it : raw.items) global_aggregate = global_aggregate || (raw.group_by.empty() && ContainsAggregate(it.expr));
     for (const auto& o : sub.order_by) global_aggregate = global_aggregate || (raw.group_by.empty() && ContainsAggregate(o.expr));
     if (global_aggregate) {
+      // The scalar form needs exactly one row per outer row: HAVING can remove it (and
+      // NOT IN over no rows is true even for a NULL probe), and a non-equality
+      // correlation would have to filter before aggregating.
+      if (raw.having) {
+        Fail(in_ast.pos, "correlated IN over an aggregate with HAVING is not supported", ErrorCode::NotImplemented);
+      }
+      if (raw.where) {
+        const auto annotated = AnnotateSelect(raw, inner_from->columns, rel.columns);
+        if (!SplitCorrelatedWhere(*annotated.where, inner_from->columns, rel.columns).corr_other.empty()) {
+          Fail(in_ast.pos, "correlated IN over an aggregate needs equality correlation predicates",
+               ErrorCode::NotImplemented);
+        }
+      }
       ExprAst scalar;
       scalar.kind = ExprKind::ScalarSubquery;
       scalar.pos = in_ast.pos;

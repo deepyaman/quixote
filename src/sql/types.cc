@@ -272,7 +272,13 @@ Expr SqlCast(Expr expr, Type source_type, Type target_type, Position pos, const 
       ts.utc = (target_type == Type::TimestampUtc());
       return LitTimestamp(ts);
     }
-    if (target_type.id() == TypeId::Decimal128) return LitDecimal(literal_ast->text).Cast(target_type);
+    if (target_type.id() == TypeId::Decimal128) {
+      // As in DuckDB, a quoted number rounds half away from zero to the target scale
+      // ('0.9' as DECIMAL(4,0) is 1); a plain Cast would truncate.
+      auto value = LitDecimal(literal_ast->text);
+      if (detail::ExprAccess::Get(value).type.scale() > target_type.scale()) value = value.Round(target_type.scale());
+      return value.Cast(target_type);
+    }
     if (target_type == Type::Float64) return Lit(ParseSqlDouble(literal_ast->text, literal_ast->pos));
     if (target_type == Type::Float32) return LitFloat32(static_cast<float>(ParseSqlDouble(literal_ast->text, literal_ast->pos)));
     if (target_type == Type::Boolean) {

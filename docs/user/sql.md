@@ -55,8 +55,9 @@ DuckDB's TPC-H queries Q01–Q22 unchanged. Where the two differ, Quixote uses:
 These forms are not supported yet: `WITH RECURSIVE`, `NATURAL JOIN`, outer joins
 without an equality condition, custom window frames, window functions over
 aggregates such as `rank() OVER (ORDER BY sum(x))`, `first()` (use `any_value()`),
-non-literal `LIKE` patterns, and subqueries inside `OR`, `NOT` or `CASE`. They
-raise `NotImplementedError` or `ValueError`.
+non-literal `LIKE` patterns, subqueries inside `OR`, `NOT` or `CASE`, and a
+correlated `IN` over an aggregate that uses `HAVING` or a non-equality correlation.
+They raise `NotImplementedError` or `ValueError`.
 
 ## C++
 

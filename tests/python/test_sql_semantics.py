@@ -105,6 +105,16 @@ CASES = [
      [{"s": {"x": 3, "n": 1}}, {"s": {"x": 5, "n": 0}}]),
     ("WITH a(x) AS (VALUES (NULL)) SELECT DATE '2024-01-01' AS d UNION ALL SELECT x FROM a",
      [{"d": __import__("datetime").date(2024, 1, 1)}, {"d": None}]),
+    # Quoted literals round to the comparison scale, and BETWEEN infers any typed common type.
+    ("SELECT 0::DECIMAL(4,0) = '0.9' AS a, 1::DECIMAL(4,0) = '0.9' AS b, 0::DECIMAL(4,0) = '-0.1' AS c",
+     [{"a": False, "b": True, "c": True}]),
+    ("SELECT 0::DECIMAL(38,0) BETWEEN -1::DECIMAL(38,1) AND '-0.1' AS a, '-0.1' BETWEEN 0::DECIMAL(4,0) AND 1::DOUBLE AS b",
+     [{"a": False, "b": False}]),
+    # EXISTS ignores its select list (windows and scalar subqueries included) and ORDER BY aliases.
+    ("SELECT k FROM o WHERE EXISTS (SELECT row_number() OVER () FROM i WHERE i.k = o.k) ORDER BY k", [{"k": 1}]),
+    ("SELECT k FROM o WHERE EXISTS (SELECT (SELECT 1) FROM i WHERE i.k = o.k) ORDER BY k", [{"k": 1}]),
+    ("SELECT k FROM o WHERE EXISTS (SELECT count(*) AS n FROM i WHERE i.k = o.k ORDER BY n + 1) ORDER BY k",
+     [{"k": 1}, {"k": 2}]),
     # Outer struct fields bind inside a correlated aggregate.
     ("SELECT k, (SELECT count(*) + payload.v FROM i WHERE i.k = objs.k) AS r FROM objs ORDER BY k",
      [{"k": 1, "r": 4}, {"k": 2, "r": 5}]),
@@ -158,9 +168,13 @@ def test_output_names_keep_explicit_names(session):
     ("SELECT o.k, (SELECT val FROM i a CROSS JOIN i b WHERE a.k = o.k HAVING TRUE) AS r FROM o", ValueError),
     ("SELECT p FROM t WHERE EXISTS (SELECT count(*) FROM si WHERE si.k = p ORDER BY missing)", ValueError),
     ("SELECT p FROM t WHERE EXISTS (SELECT missing FROM si WHERE si.k = p)", ValueError),
+    ("SELECT k FROM o WHERE 1 IN (SELECT count(*) FROM i WHERE i.k = o.k ORDER BY missing)", ValueError),
+    ("SELECT k FROM o WHERE EXISTS (SELECT i.k FROM i WHERE i.k = o.k ORDER BY 2)", ValueError),
+    ("SELECT k FROM o WHERE k NOT IN (SELECT count(*) FROM i WHERE i.k = o.k HAVING FALSE)", NotImplementedError),
 ], ids=["unknown-column", "nonliteral-like", "first", "not-depth", "or-chain", "exists-binds",
         "having-ungrouped-inner", "ambiguous-after-pushdown", "exists-order-binds", "exists-ungrouped",
-        "inner-ambiguity-not-outer", "exists-aggregate-order", "exists-select-list"])
+        "inner-ambiguity-not-outer", "exists-aggregate-order", "exists-select-list", "in-aggregate-order",
+        "exists-ordinal", "not-in-aggregate-having"])
 def test_rejected(session, sql, error):
     with pytest.raises(error):
         session.sql(sql)
