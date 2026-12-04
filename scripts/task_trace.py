@@ -354,12 +354,22 @@ def replay(path, receipt=None):
                        "complete_begin", "complete_locked", "complete_unlocked", "runtime_end",
                        "body_end", "captures_released", "worker_cpu", "worker_end"}
     for task in tasks.values():
-        entry_event = "entry_ready" if (task["value"] & 1) else "entry_locked"
-        missing = (required_common | {entry_event}) - task["events"].keys()
+        events = task["events"]
+        missing = required_common - events.keys()
+        if task["value"] & 1:
+            entry_events = {"entry_ready", "entry_locked"} & events.keys()
+            if not entry_events:
+                missing.add("entry_ready")
+            elif len(entry_events) > 1:
+                raise ValueError("conflicting CPU entry events: both entry_locked and entry_ready")
+        else:
+            if "entry_ready" in events:
+                raise ValueError("unexpected entry_ready on I/O task")
+            if "entry_locked" not in events:
+                missing.add("entry_locked")
         if missing:
             raise ValueError(f"incomplete task: missing {sorted(missing)}")
         task["costs"] = {}
-        events = task["events"]
         zstd_begin = None
         for event, ns in task.get('zstd_events', []):
             if event == 'zstd_begin':

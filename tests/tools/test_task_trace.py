@@ -574,6 +574,36 @@ def test_short_task_counts_distinguish_cpu_from_io(capture, cpu):
     assert report["short_task_counts"]["io"]["max"] == int(not cpu)
 
 
+def test_replays_v3_cpu_capture_with_locked_entry_and_rejects_invalid_entries(capture):
+    legacy = capture.read_text().replace('"events": 28', '"events": 30').replace(",entry_ready,", ",entry_locked,")
+    capture.write_text(legacy)
+    result = analyze(capture)
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["task_us"]["cpu"]["entry_to_locked_us"]["median"] == 1
+    assert "entry_to_ready_us" not in report["task_us"]["cpu"]
+
+    missing_entry = legacy.replace('"events": 30', '"events": 29').replace("13000,2,entry_locked,99,10,1\n", "")
+    capture.write_text(missing_entry)
+    bad = analyze(capture)
+    assert bad.returncode != 0 and "incomplete task" in bad.stderr
+
+    both_entries = legacy.replace('"events": 30', '"events": 31').replace(
+        "13000,2,entry_locked,99,10,1\n",
+        "13000,2,entry_locked,99,10,1\n13500,2,entry_ready,99,10,1\n",
+    )
+    capture.write_text(both_entries)
+    bad = analyze(capture)
+    assert bad.returncode != 0 and "conflicting CPU entry events" in bad.stderr
+
+    io_with_ready = legacy.replace("context_ready,99,0,1", "context_ready,99,0,0").replace(
+        ",99,10,1\n", ",99,10,0\n"
+    ).replace(",entry_locked,", ",entry_ready,")
+    capture.write_text(io_with_ready)
+    bad = analyze(capture)
+    assert bad.returncode != 0 and "unexpected entry_ready on I/O task" in bad.stderr
+
+
 def test_repeated_wait_does_not_replace_first_wakeup(capture):
     text = capture.read_text().replace('"events": 28', '"events": 33')
     text = text.replace("28000,1,caller_cpu", "27500,1,wait_begin,99,0,0\n"
