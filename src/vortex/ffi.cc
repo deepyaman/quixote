@@ -35,6 +35,7 @@ struct FileIdentity {
   ino_t inode;
   off_t size;
   int64_t modified_ns;
+  int64_t changed_ns;  // Inode change time: users cannot set it back.
   bool operator==(const FileIdentity&) const = default;
 };
 
@@ -43,11 +44,14 @@ std::optional<FileIdentity> Identify(const std::string& path) {
   if (::stat(path.c_str(), &info) != 0) return std::nullopt;
 #if defined(__APPLE__)
   const auto& modified = info.st_mtimespec;
+  const auto& changed = info.st_ctimespec;
 #else
   const auto& modified = info.st_mtim;
+  const auto& changed = info.st_ctim;
 #endif
   return FileIdentity{info.st_dev, info.st_ino, info.st_size,
-                      int64_t(modified.tv_sec) * 1000000000 + modified.tv_nsec};
+                      int64_t(modified.tv_sec) * 1000000000 + modified.tv_nsec,
+                      int64_t(changed.tv_sec) * 1000000000 + changed.tv_nsec};
 }
 }  // namespace
 
@@ -70,7 +74,10 @@ std::shared_ptr<const SessionHandle> SharedSession(std::span<const std::string> 
     const auto it = seen.find(path);
     replaced |= it != seen.end() && !(it->second == identity);
   }
-  if (!current || replaced) {
+  // A fresh session also bounds the paths remembered here and the footers
+  // Vortex caches for them; each retired session keeps about 90 KB.
+  constexpr std::size_t max_paths = 4096;
+  if (!current || replaced || seen.size() + identities.size() > max_paths) {
     current = std::make_shared<const SessionHandle>(NewSession());
     seen.clear();
   }
@@ -79,13 +86,16 @@ std::shared_ptr<const SessionHandle> SharedSession(std::span<const std::string> 
 }
 
 std::string LiteralPath(const std::string& path) {
-  if (path.find_first_of("*?[]{}") != std::string::npos)
-    throw EngineError(ErrorCode::NotImplemented,
-                      "Vortex paths with glob characters (*?[]{}) are not supported: '" + path + "'");
+  // Resolve symlinks before ".." as the OS does, then check the whole string
+  // Vortex will see, including the working directory a relative path gains.
   std::error_code error;
-  auto absolute = std::filesystem::absolute(path, error);
+  const auto resolved = std::filesystem::weakly_canonical(std::filesystem::absolute(path, error), error);
   if (error) throw EngineError(ErrorCode::IO, "resolve Vortex path '" + path + "': " + error.message());
-  return absolute.lexically_normal().string();
+  auto text = resolved.string();
+  if (text.find_first_of("*?[]{}") != std::string::npos)
+    throw EngineError(ErrorCode::NotImplemented,
+                      "Vortex paths with glob characters (*?[]{}) are not supported: '" + text + "'");
+  return text;
 }
 
 SessionHandle NewSession() {

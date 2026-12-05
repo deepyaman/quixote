@@ -3,6 +3,7 @@
 // projection and import of the Arrow representations Vortex produces.
 #include "vortex/file_sink.h"
 #include "vortex/source.h"
+#include "quixote/vortex.h"
 #include "runtime_factory.h"
 #include "vortex_fixture.h"
 #include <fstream>
@@ -28,13 +29,11 @@ Table Read(const std::string& path, std::optional<std::vector<std::string>> colu
   std::vector<std::string> names;
   if (columns) names = *columns;
   else for (const auto& field : source.schema().fields) names.push_back(field.name);
+  Schema schema;
+  for (const auto& name : names) schema.fields.push_back(source.Select(name));
   const auto [begin, end] = range.value_or(std::pair<uint64_t, uint64_t>{0, source.rows()});
   RangeReader reader(session, source, names, begin, end);
   std::vector<Batch> batches;
-  Schema schema;
-  for (const auto& name : names)
-    for (const auto& field : source.schema().fields)
-      if (field.name == name) schema.fields.push_back(field);
   while (auto batch = reader.Next()) batches.push_back(std::move(*batch));
   return Table::FromBatches(schema, std::move(batches));
 }
@@ -175,9 +174,14 @@ void ReadsUpstreamFixture(const std::filesystem::path& fixtures) {
   CHECK(days[0] == 18262 && days[999] == 18262 + 999);  // 2020-01-01 is day 18262.
 }
 
-void UnsupportedDtypeNamesColumn(const std::filesystem::path& fixtures) {
-  ExpectThrows([&] { (void)Read((fixtures / "upstream_unsupported.vortex").string()); },
-               ErrorCode::NotImplemented, "column pair");
+void UnsupportedDtypeNamesColumn(const Session& s, const std::filesystem::path& fixtures) {
+  const auto path = (fixtures / "upstream_unsupported.vortex").string();
+  ExpectThrows([&] { (void)Read(path); }, ErrorCode::NotImplemented, "column pair");
+  ExpectThrows([&] { (void)ScanVortex(s, path); }, ErrorCode::NotImplemented, "column pair");
+  // Columns the engine supports stay readable when the unsupported one is not selected.
+  CHECK(Int64s(ScanVortex(s, path, std::vector<std::string>{"id"}).Collect(), 0) ==
+        (std::vector<Cell>{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}));
+  CHECK(CountRows(ScanVortex(s, path, std::vector<std::string>{})) == 10);
 }
 }  // namespace
 
@@ -186,5 +190,13 @@ int main(int argc, char** argv) {
   const std::filesystem::path fixtures = argv[1];
   auto runtime = MakeTestRuntime({2, 1, 256 << 20});
   Session session(runtime, 128 << 20);
+  RoundTripAllTypes(session);
+  LargeTypesBecomeOrdinary(session);
+  RangeReadsExactRows(session);
+  ColumnSubsetAndZeroColumns(session);
+  ImportNormalizesDictionaryAndViews(session);
+  CorruptFileFailsCleanly(session);
+  ReadsUpstreamFixture(fixtures);
+  UnsupportedDtypeNamesColumn(session, fixtures);
   std::cout << "vortex wrapper tests passed\n";
 }

@@ -10,44 +10,67 @@ namespace quixote::detail::vortex {
 namespace {
 std::string Quoted(const std::string& path) { return "'" + path + "'"; }
 
-Schema SchemaFromDtype(const SessionHandle& session, const vx_dtype* dtype, const std::string& path) {
+// Converts each column on its own, so an unsupported column fails only when it
+// is selected, and its error names it.
+std::vector<FileSource::Column> ColumnsFromDtype(const SessionHandle& session, const vx_dtype* dtype,
+                                                 const std::string& path) {
   if (vx_dtype_get_variant(dtype) != DTYPE_STRUCT)
     throw EngineError(ErrorCode::Type, "Vortex file " + Quoted(path) + " does not hold a struct of columns");
   interop::Owned<ArrowSchema> arrow;
   ErrorSlot error;
   if (vx_dtype_to_arrow_schema(session.get(), dtype, &arrow.value, error.out()) != 0)
     error.Check("read schema of Vortex file " + Quoted(path), ErrorCode::Type);
-  auto read = [](ArrowSchema* schema) {
-    if (!interop::NeedsNormalize(schema)) return interop::ReadSchema(schema);
-    interop::Owned<ArrowSchema> normalized;
-    interop::NormalizeSchema(schema, &normalized.value);
-    return interop::ReadSchema(&normalized.value);
-  };
-  try {
-    return read(&arrow.value);
-  } catch (const EngineError& e) {
-    // Name the first column the engine cannot represent. The probe borrows
-    // each child; it owns nothing, so it has no release callback.
-    for (int64_t i = 0; i < arrow.value.n_children; ++i) {
-      ArrowSchema* child = arrow.value.children[i];
-      ArrowSchema probe{};
-      probe.format = "+s";
-      probe.n_children = 1;
-      probe.children = &child;
-      try {
-        (void)read(&probe);
-      } catch (const EngineError& column) {
-        throw EngineError(column.code(), "Vortex file " + Quoted(path) + " column " +
-                                             (child->name ? child->name : "?") + ": " + column.what());
+  std::vector<FileSource::Column> columns;
+  for (int64_t i = 0; i < arrow.value.n_children; ++i) {
+    ArrowSchema* child = arrow.value.children[i];
+    FileSource::Column column{child->name ? child->name : ""};
+    // A one-column struct that borrows the child. Its release only marks it
+    // released; the child stays owned by `arrow`.
+    ArrowSchema probe{};
+    probe.format = "+s";
+    probe.name = "";
+    probe.n_children = 1;
+    probe.children = &child;
+    probe.release = [](ArrowSchema* self) { self->release = nullptr; };
+    try {
+      if (!interop::NeedsNormalize(&probe)) {
+        column.field = interop::ReadSchema(&probe).fields.at(0);
+      } else {
+        interop::Owned<ArrowSchema> normalized;
+        interop::NormalizeSchema(&probe, &normalized.value);
+        column.field = interop::ReadSchema(&normalized.value).fields.at(0);
       }
+    } catch (const EngineError& e) {
+      column.code = e.code();
+      column.error = "Vortex file " + Quoted(path) + " column " + column.name + ": " + e.what();
     }
-    throw EngineError(e.code(), "Vortex file " + Quoted(path) + ": " + e.what());
+    columns.push_back(std::move(column));
   }
+  return columns;
 }
 }  // namespace
 
-FileSource::FileSource(DataSourceHandle source, std::string path, Schema schema, uint64_t rows)
-    : source_(std::move(source)), path_(std::move(path)), schema_(std::move(schema)), rows_(rows) {}
+FileSource::FileSource(DataSourceHandle source, std::string path, std::vector<Column> columns, uint64_t rows)
+    : source_(std::move(source)), path_(std::move(path)), columns_(std::move(columns)), rows_(rows) {}
+
+const FileSource::Column* FileSource::Find(const std::string& name) const noexcept {
+  for (const auto& column : columns_)
+    if (column.name == name) return &column;
+  return nullptr;
+}
+
+const Field& FileSource::Select(const std::string& name) const {
+  const auto* column = Find(name);
+  if (!column) throw EngineError(ErrorCode::Invalid, "unknown Vortex column: " + name + " in " + Quoted(path_));
+  if (!column->field) throw EngineError(column->code, column->error);
+  return *column->field;
+}
+
+Schema FileSource::schema() const {
+  Schema schema;
+  for (const auto& column : columns_) schema.fields.push_back(Select(column.name));
+  return schema;
+}
 
 FileSource FileSource::Open(const SessionHandle& session, const std::string& path) {
   const vx_view view = View(path);
@@ -58,12 +81,12 @@ FileSource FileSource::Open(const SessionHandle& session, const std::string& pat
   if (!source) throw EngineError(ErrorCode::IO, "open Vortex file " + Quoted(path) + ": no data source");
   DtypeHandle dtype(vx_data_source_dtype(source.get()));
   if (!dtype) throw EngineError(ErrorCode::IO, "Vortex file " + Quoted(path) + " has no schema");
-  auto schema = SchemaFromDtype(session, dtype.get(), path);
+  auto columns = ColumnsFromDtype(session, dtype.get(), path);
   vx_estimate rows{};
   vx_data_source_get_row_count(source.get(), &rows);
   if (rows.type != VX_ESTIMATE_EXACT)
     throw EngineError(ErrorCode::Invalid, "Vortex file has no exact row count: " + path);
-  return FileSource(std::move(source), path, std::move(schema), rows.estimate);
+  return FileSource(std::move(source), path, std::move(columns), rows.estimate);
 }
 
 RangeReader::RangeReader(const SessionHandle& session, const FileSource& source,
@@ -122,7 +145,7 @@ RangeReader::~RangeReader() {
   interop::Release(&stream_);
 }
 
-std::optional<Batch> RangeReader::Next() {
+std::optional<Batch> RangeReader::Next(uint64_t max_converted_bytes) {
   while (stream_.release) {
     interop::Owned<ArrowArray> array;
     if (const int code = stream_.get_next(&stream_, &array.value); code != 0) {
@@ -138,7 +161,19 @@ std::optional<Batch> RangeReader::Next() {
       return std::nullopt;
     }
     if (array.value.length == 0) continue;
-    return interop::ReadArray(&schema_, &array.value);
+    if (!interop::NeedsNormalize(&schema_)) return interop::ReadArray(&schema_, &array.value);
+    interop::Owned<ArrowSchema> normalized_schema;
+    interop::NormalizeSchema(&schema_, &normalized_schema.value);
+    ArrowArray normalized{};
+    // Takes ownership of the array only on success.
+    interop::NormalizeArray(&schema_, &normalized_schema.value, &array.value, &normalized,
+                            {.max_bytes = max_converted_bytes});
+    try {
+      return interop::ReadArray(&normalized_schema.value, &normalized);
+    } catch (...) {
+      interop::RestoreNormalized(&normalized, &array.value);
+      throw;
+    }
   }
   return std::nullopt;
 }

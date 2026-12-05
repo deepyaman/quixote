@@ -40,33 +40,31 @@ std::shared_ptr<const Files> OpenFiles(const std::vector<std::string>& paths,
   uint64_t ordinal = 0;
   for (const auto& path : files->paths) {
     auto source = FileSource::Open(*files->session, path);
-    const auto& fields = source.schema().fields;
-    auto find = [&](const std::string& name) {
-      return std::find_if(fields.begin(), fields.end(), [&](const Field& f) { return f.name == name; });
-    };
     if (files->sources.empty()) {
       if (columns) {
         for (const auto& name : *columns) {
           if (std::find(names.begin(), names.end(), name) != names.end())
             throw EngineError(ErrorCode::Invalid, "duplicate Vortex column: " + name);
-          const auto it = find(name);
-          if (it == fields.end()) throw EngineError(ErrorCode::Invalid, "unknown Vortex column: " + name);
           names.push_back(name);
-          files->schema.fields.push_back(*it);
+          files->schema.fields.push_back(source.Select(name));
         }
       } else {
-        files->schema.fields = fields;
-        for (const auto& field : fields) names.push_back(field.name);
+        files->schema = source.schema();
+        for (const auto& field : files->schema.fields) names.push_back(field.name);
       }
     } else {
       for (auto& field : files->schema.fields) {
-        const auto it = find(field.name);
-        if (it == fields.end())
-          throw EngineError(ErrorCode::Invalid, "unknown Vortex column: " + field.name + " in " + Quoted(path));
-        if (it->type != field.type)
+        const auto& other = source.Select(field.name);
+        if (other.type != field.type)
           throw EngineError(ErrorCode::Invalid,
                             "incompatible Vortex type for column " + field.name + " in " + Quoted(path));
-        field.nullable |= it->nullable;
+        field.nullable |= other.nullable;
+      }
+      // Selecting all columns means every file has the same set, as for Parquet.
+      if (!columns && source.columns().size() != names.size()) {
+        for (const auto& column : source.columns())
+          if (std::find(names.begin(), names.end(), column.name) == names.end())
+            throw EngineError(ErrorCode::Invalid, "unexpected Vortex column: " + column.name + " in " + Quoted(path));
       }
     }
     if (source.rows() > UINT64_MAX - ordinal)
@@ -133,7 +131,6 @@ class State final : public ScanState {
           c.pending = false;
         }
       }
-      if (fetched.error) std::rethrow_exception(fetched.error);
       if (fetched.batch) {
         // Copy into budget-charged storage and release Vortex's buffers now.
         c.held = OwnSharedBuffers(budget_, resource_.get(), std::move(*fetched.batch), true);
@@ -165,7 +162,6 @@ class State final : public ScanState {
   struct Fetch {
     std::optional<Batch> batch;
     bool eof = false;
-    std::exception_ptr error;
   };
   struct Context {
     std::optional<Granule> granule;
@@ -207,19 +203,18 @@ class State final : public ScanState {
       std::lock_guard lock(c.mutex);
       c.pending = true;
     }
+    // A failure propagates to the runtime, which keeps the first error and
+    // never resumes this context.
     query.StartIO(index, [this, &query, &c] {
+      if (query.IsTerminal()) return;
       Fetch result;
-      try {
-        if (query.IsTerminal()) throw EngineError(ErrorCode::Cancelled, "Vortex scan cancelled");
-        if (!c.reader) {
-          const auto& granule = *c.granule;
-          c.reader.emplace(*files_->session, files_->sources[granule.file], read_names_, granule.begin, granule.end);
-        }
-        result.batch = c.reader->Next();
-        result.eof = !result.batch;
-      } catch (...) {
-        result.error = std::current_exception();
+      if (!c.reader) {
+        const auto& granule = *c.granule;
+        c.reader.emplace(*files_->session, files_->sources[granule.file], read_names_, granule.begin, granule.end);
       }
+      // Conversion storage is not charged to the budget; keep it within what remains.
+      result.batch = c.reader->Next(budget_->state()->remaining.load(std::memory_order_relaxed));
+      result.eof = !result.batch;
       std::lock_guard lock(c.mutex);
       c.fetched = std::move(result);
     });

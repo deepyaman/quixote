@@ -108,6 +108,16 @@ void MultiFileTypeMismatch(const Session& s, const TempDir& dir) {
                "incompatible Vortex type for column x in '" + b + "'");
 }
 
+void AllColumnsRequireTheSameColumnSet(const Session& s, const TempDir& dir) {
+  const auto a = dir.File("set-a.vortex"), ab = dir.File("set-ab.vortex");
+  Write(Ids(s, 2).Select({Col("id").Alias("a")}), a);
+  Write(Ids(s, 2).Select({Col("id").Alias("a"), Col("id").Alias("b")}), ab);
+  ExpectThrows([&] { (void)ScanVortex(s, std::vector<std::string>{a, ab}); }, ErrorCode::Invalid,
+               "unexpected Vortex column: b");
+  const auto selected = ScanVortex(s, std::vector<std::string>{a, ab}, std::vector<std::string>{"a"});
+  CHECK(Int64s(selected.Collect(), 0) == (std::vector<Cell>{0, 1, 0, 1}));
+}
+
 void MissingColumnAndFile(const Session& s, const TempDir& dir) {
   const auto path = dir.File("columns.vortex");
   Write(Ids(s, 3), path);
@@ -129,6 +139,23 @@ void PathsAreLiteral(const Session& s, const TempDir& dir) {
   CHECK(Int64s(ScanVortex(s, dotted).Collect(), 0) == Range(0, 3));
   ExpectThrows([&] { (void)ScanVortex(s, dir.File("lit*.vortex")); }, ErrorCode::NotImplemented,
                "glob characters");
+
+  // ".." after a symlink resolves from the link's target, as the OS does.
+  std::filesystem::create_directories(dir.path() / "target" / "inner");
+  Write(Ids(s, 1, 100), dir.File("target/data.vortex"));
+  Write(Ids(s, 1, 200), dir.File("data.vortex"));
+  std::filesystem::create_directory_symlink(dir.path() / "target" / "inner", dir.path() / "shortcut");
+  CHECK(Int64s(ScanVortex(s, dir.File("shortcut/../data.vortex")).Collect(), 0) == (std::vector<Cell>{100}));
+
+  // A relative path inside a directory whose name is a glob must not match a sibling.
+  std::filesystem::create_directories(dir.path() / "group[12]");
+  std::filesystem::create_directories(dir.path() / "group1");
+  Write(Ids(s, 1, 300), dir.File("group[12]/some.vortex"));
+  Write(Ids(s, 1, 400), dir.File("group1/some.vortex"));
+  const auto previous = std::filesystem::current_path();
+  std::filesystem::current_path(dir.path() / "group[12]");
+  struct Restore { std::filesystem::path path; ~Restore() { std::filesystem::current_path(path); } } restore{previous};
+  ExpectThrows([&] { (void)ScanVortex(s, "some.vortex"); }, ErrorCode::NotImplemented, "glob characters");
 }
 
 void CountRowsWithoutColumns(const Session& s, const TempDir& dir) {
@@ -220,6 +247,7 @@ int main() {
   BatchesLargerThanMaxRows(session, dir);
   EmptyFilesInList(session, dir);
   MultiFileTypeMismatch(session, dir);
+  AllColumnsRequireTheSameColumnSet(session, dir);
   MissingColumnAndFile(session, dir);
   PathsAreLiteral(session, dir);
   CountRowsWithoutColumns(session, dir);

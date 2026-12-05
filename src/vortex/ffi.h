@@ -76,8 +76,8 @@ SessionHandle NewSession();
 // Vortex 0.93 never fully frees a session that has run a scan (about 90 KB
 // each), so plans and writers share one session. Sessions cache footers by
 // path: when a path seen before now names a different file (device, inode,
-// size or modification time), later callers get a fresh session. Holders of
-// the previous session keep it alive.
+// size, modification or change time), later callers get a fresh session, as
+// they do after 4096 distinct paths. Holders of a previous session keep it alive.
 std::shared_ptr<const SessionHandle> SharedSession(std::span<const std::string> paths);
 
 // Vortex reads every path as a glob pattern. Returns the absolute, normalized
