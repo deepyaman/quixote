@@ -17,6 +17,11 @@ QUIXOTE_EXPORT Query ScanVortex(const Session& session, const std::string& path,
 // Scan a nonempty list in path order. Selected fields match by name and type.
 QUIXOTE_EXPORT Query ScanVortex(const Session& session, const std::vector<std::string>& paths,
     std::optional<std::vector<std::string>> columns = std::nullopt);
+// Enables read_vortex(...) and COPY ... TO ... (FORMAT VORTEX) on this session.
+QUIXOTE_EXPORT void EnableVortexSql(Session& session);
+// Registers a Vortex file or directory of .vortex files as a catalog table.
+QUIXOTE_EXPORT void RegisterVortex(Session& session, std::string name, const std::string& path);
+QUIXOTE_EXPORT void RegisterVortex(Session& session, std::string name, const std::vector<std::string>& paths);
 struct VortexWriteOptions {
   bool overwrite = false;
 };

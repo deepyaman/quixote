@@ -1537,7 +1537,7 @@ Query ScanParquet(const Session& session, const std::vector<std::string>& paths,
 }
 
 void EnableParquetSql(Session& session) {
-  detail::ParquetSqlHooks hooks;
+  detail::FileFormatSqlHooks hooks;
   hooks.scan = [](const Session& s, const std::vector<std::string>& paths) {
     return ScanParquet(s, paths);
   };
@@ -1556,17 +1556,17 @@ void EnableParquetSql(Session& session) {
     else throw EngineError(ErrorCode::Invalid, "unknown Parquet compression: " + std::string(compression));
     WriteParquet(query, path, wo, options);
   };
-  detail::CatalogAccess::SetParquetHooks(session, std::move(hooks));
+  detail::CatalogAccess::SetFormatHooks(session, "parquet", std::move(hooks));
 }
 
 void RegisterParquet(Session& session, std::string name, const std::string& path) {
-  RegisterParquet(session, std::move(name), detail::CatalogAccess::ExpandParquetPath(path));
+  RegisterParquet(session, std::move(name), detail::CatalogAccess::ExpandFilePath(path, "parquet"));
 }
 
 void RegisterParquet(Session& session, std::string name, const std::vector<std::string>& paths) {
   if (paths.empty()) throw EngineError(ErrorCode::Invalid, "RegisterParquet requires at least one path");
   EnableParquetSql(session);
   auto schema = ScanParquet(session, paths).schema();
-  detail::CatalogAccess::RegisterParquetEntry(session, std::move(name), paths, std::move(schema), false);
+  detail::CatalogAccess::RegisterFileEntry(session, "parquet", std::move(name), paths, std::move(schema), false);
 }
 }  // namespace quixote

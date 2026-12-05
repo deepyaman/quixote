@@ -328,28 +328,37 @@ void SessionCatalog::Close() noexcept {
   if (owns_database_) main_entries = database->TakeAll();
 }
 
-ParquetSqlHooks SessionCatalog::GetParquetHooks() {
+FileFormatSqlHooks SessionCatalog::GetFormatHooks(std::string_view format) {
   std::lock_guard lock(hooks_mutex_);
-  return parquet_hooks_;
+  const auto it = format_hooks_.find(format);
+  return it == format_hooks_.end() ? FileFormatSqlHooks{} : it->second;
 }
 
-void SessionCatalog::SetParquetHooks(ParquetSqlHooks hooks) {
+void SessionCatalog::SetFormatHooks(std::string format, FileFormatSqlHooks hooks) {
   std::lock_guard lock(hooks_mutex_);
-  parquet_hooks_ = std::move(hooks);
+  format_hooks_[std::move(format)] = std::move(hooks);
 }
 
-std::vector<std::string> CatalogAccess::ExpandParquetPath(const std::string& path) {
+std::string FileFormatLabel(std::string_view format) {
+  std::string label(format);
+  if (!label.empty() && label[0] >= 'a' && label[0] <= 'z') label[0] = static_cast<char>(label[0] - 'a' + 'A');
+  return label;
+}
+
+std::vector<std::string> CatalogAccess::ExpandFilePath(const std::string& path, std::string_view format) {
   std::error_code ec;
   const auto p = PathFromText(path);
   if (std::filesystem::is_directory(p, ec)) {
+    const auto label = FileFormatLabel(format);
+    const auto extension = "." + std::string(format);
     std::vector<std::string> files;
     for (const auto& entry : std::filesystem::directory_iterator(p, ec)) {
-      if (ec) throw EngineError(ErrorCode::IO, "failed to read Parquet directory: " + path);
-      if (entry.is_regular_file(ec) && entry.path().extension() == ".parquet")
+      if (ec) throw EngineError(ErrorCode::IO, "failed to read " + label + " directory: " + path);
+      if (entry.is_regular_file(ec) && entry.path().extension() == extension)
         files.push_back(PathText(entry.path()));
     }
     if (files.empty())
-      throw EngineError(ErrorCode::Invalid, "Parquet directory contains no .parquet files: " + path);
+      throw EngineError(ErrorCode::Invalid, label + " directory contains no " + extension + " files: " + path);
     std::sort(files.begin(), files.end());
     return files;
   }

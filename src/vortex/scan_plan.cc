@@ -10,6 +10,7 @@
 #include "query.h"
 #include "quixote/vortex.h"
 #include "runtime.h"
+#include "sql/catalog.h"
 #include "vortex/source.h"
 
 namespace quixote::detail::vortex {
@@ -275,5 +276,31 @@ Query ScanVortex(const Session& session, const std::vector<std::string>& paths,
   (void)detail::RuntimeAccess::Bind(session);
   auto scan = detail::vortex::MakeVortexScan(paths, std::move(columns));
   return detail::QueryAccess::Make(session, std::make_shared<detail::Input>(std::move(scan)));
+}
+
+void EnableVortexSql(Session& session) {
+  detail::FileFormatSqlHooks hooks;
+  hooks.scan = [](const Session& s, const std::vector<std::string>& paths) { return ScanVortex(s, paths); };
+  hooks.inspect = [](const Session& s, const std::vector<std::string>& paths) {
+    return ScanVortex(s, paths).schema();
+  };
+  hooks.write = [](const Query& query, const std::string& path, std::string_view compression, bool overwrite,
+                   ExecutionOptions options) {
+    if (!compression.empty())
+      throw EngineError(ErrorCode::Invalid, "Vortex files do not take a COPY compression option");
+    WriteVortex(query, path, {.overwrite = overwrite}, options);
+  };
+  detail::CatalogAccess::SetFormatHooks(session, "vortex", std::move(hooks));
+}
+
+void RegisterVortex(Session& session, std::string name, const std::string& path) {
+  RegisterVortex(session, std::move(name), detail::CatalogAccess::ExpandFilePath(path, "vortex"));
+}
+
+void RegisterVortex(Session& session, std::string name, const std::vector<std::string>& paths) {
+  if (paths.empty()) throw EngineError(ErrorCode::Invalid, "RegisterVortex requires at least one path");
+  EnableVortexSql(session);
+  auto schema = ScanVortex(session, paths).schema();
+  detail::CatalogAccess::RegisterFileEntry(session, "vortex", std::move(name), paths, std::move(schema), false);
 }
 }  // namespace quixote
