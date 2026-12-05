@@ -2,6 +2,7 @@
 // WriteVortex publishes a complete file or nothing, charges the batch in flight
 // to the writing query, and never lets a later scan see a replaced file's footer.
 #include "quixote/vortex.h"
+#include "vortex/write.h"
 #ifdef QUIXOTE_TEST_PARQUET
 #include "quixote/parquet.h"
 #endif
@@ -79,6 +80,46 @@ void OverwriteThenRescanSeesNewFile(const Session& s) {
   CHECK(Strings(second.Collect(), 0) == (std::vector<std::optional<std::string>>{"7", "8"}));
 }
 
+// A file rewritten in place, same size, with its old modification time put
+// back, must not be read with the previous file's footer.
+void InPlaceRewriteWithRestoredMtime(const Session& s) {
+  TempDir dir;
+  const auto path = dir.File("inplace.vortex"), other = dir.File("other.vortex");
+  WriteVortex(Ids(s, 4).Select({Col("id").Alias("a")}), path);
+  WriteVortex(Ids(s, 4).Select({Col("id").Alias("b")}), other);
+  CHECK(std::filesystem::file_size(path) == std::filesystem::file_size(other));
+  CHECK(ScanVortex(s, path).schema().fields[0].name == "a");
+  const auto modified = std::filesystem::last_write_time(path);
+  const auto replacement = FileBytes(other);
+  {
+    std::ofstream output(path, std::ios::binary | std::ios::in | std::ios::out);
+    output.write(replacement.data(), static_cast<std::streamsize>(replacement.size()));
+  }
+  std::filesystem::last_write_time(path, modified);
+  const auto rescanned = ScanVortex(s, path);
+  CHECK(rescanned.schema().fields[0].name == "b");
+  CHECK(Int64s(rescanned.Collect(), 0) == (std::vector<Cell>{0, 1, 2, 3}));
+}
+
+// Vortex exports string leaves of nested columns as views, which the Arrow
+// import does not yet convert below the top level. The writer refuses them
+// rather than write files a scan cannot read; numeric nested columns work.
+void NestedColumns(const Session& s) {
+  TempDir dir;
+  const auto numeric = dir.File("numeric.vortex");
+  const auto pairs = Ids(s, 5).Select({Col("id"),
+      StructPack({{"x", Col("id")}, {"y", Col("id").Multiply(Lit(int64_t{2}))}}).Alias("pair")});
+  WriteVortex(pairs, numeric);
+  const auto read = ScanVortex(s, numeric);
+  CHECK(read.schema().fields[1].type == pairs.schema().fields[1].type);
+  const auto flat = read.Select({Col("pair").StructField("x").Alias("x"), Col("pair").StructField("y").Alias("y")}).Collect();
+  CHECK(Int64s(flat, 0) == (std::vector<Cell>{0, 1, 2, 3, 4}));
+  CHECK(Int64s(flat, 1) == (std::vector<Cell>{0, 2, 4, 6, 8}));
+  const auto text = Ids(s, 5).Select({StructPack({{"key", Col("id").Cast(Type::Utf8)}}).Alias("named")});
+  ExpectThrows([&] { WriteVortex(text, dir.File("text.vortex")); }, ErrorCode::NotImplemented, "column named");
+  CHECK(!std::filesystem::exists(dir.File("text.vortex")));
+}
+
 void FailureLeavesNoFile(const Session& s) {
   TempDir dir;
   const auto path = dir.File("failed.vortex");
@@ -149,6 +190,72 @@ void CancelLeavesNoFile() {
   CHECK(runtime->stats().active_reserved_bytes == 0 && runtime->stats().working_live_bytes == 0);
 }
 
+// Cancelling at different points of an overwrite either leaves the original
+// file untouched (when the write reports an error) or publishes all rows.
+void CancelledOverwriteKeepsOriginal() {
+  TempDir dir;
+  auto runtime = MakeTestRuntime({2, 1, 64 << 20});
+  const auto path = dir.File("keep.vortex");
+  {
+    Session setup(runtime, 32 << 20);
+    WriteVortex(Ids(setup, 1, 7), path);
+  }
+  const auto original = FileBytes(path);
+  int failures = 0;
+  for (int attempt = 0; attempt < 20; ++attempt) {
+    Session session(runtime, 32 << 20);
+    std::atomic<bool> done{false};
+    std::thread canceller([&] {
+      for (;;) {
+        bool temporary = false;
+        for (const auto& entry : std::filesystem::directory_iterator(dir.path()))
+          temporary |= entry.path().filename().string().starts_with("keep.vortex.quixote-");
+        if (temporary || done) break;
+      }
+      for (volatile int spin = 0; spin < attempt * 20000; ++spin) {}
+      session.Cancel();
+    });
+    bool threw = false;
+    try {
+      WriteVortex(Ids(session, 200000), path, {.overwrite = true});
+    } catch (const EngineError&) {
+      threw = true;
+    }
+    done = true;
+    canceller.join();
+    if (threw) {
+      ++failures;
+      CHECK(FileBytes(path) == original);
+    } else {
+      CHECK(CountRows(ScanVortex(session, path)) == 200000);
+      Session restore(runtime, 32 << 20);
+      WriteVortex(Ids(restore, 1, 7), path, {.overwrite = true});
+      CHECK(FileBytes(path) == original);
+    }
+  }
+  CHECK(failures > 0);
+
+  // Closing an unfinished write, as Python does after an interrupt, cancels it.
+  for (int attempt = 0; attempt < 60; ++attempt) {
+    Session session(runtime, 32 << 20);
+    auto operation = detail::vortex::StartWrite(Ids(session, 16000), path, {.overwrite = true}, {});
+    for (;;) {
+      bool temporary = false;
+      for (const auto& entry : std::filesystem::directory_iterator(dir.path()))
+        temporary |= entry.path().filename().string().starts_with("keep.vortex.quixote-");
+      if (temporary || operation.WaitFor(std::chrono::milliseconds(0))) break;
+    }
+    for (volatile int spin = 0; spin < attempt * 5000; ++spin) {}
+    const bool finished = operation.WaitFor(std::chrono::milliseconds(0));
+    operation.Close();
+    if (!finished) CHECK(FileBytes(path) == original);
+    else {
+      Session restore(runtime, 32 << 20);
+      WriteVortex(Ids(restore, 1, 7), path, {.overwrite = true});
+    }
+  }
+}
+
 void SmallBudget() {
   TempDir dir;
   auto runtime = MakeTestRuntime({2, 1, 64 << 20});
@@ -181,9 +288,12 @@ int main() {
   RoundTripThroughQuery(session);
   ExistingTargetWithoutOverwriteFails(session);
   OverwriteThenRescanSeesNewFile(session);
+  InPlaceRewriteWithRestoredMtime(session);
+  NestedColumns(session);
   FailureLeavesNoFile(session);
   CancelLeavesNoFile();
   SmallBudget();
+  CancelledOverwriteKeepsOriginal();
 #ifdef QUIXOTE_TEST_PARQUET
   ParquetDecimalsToVortex(session);
 #endif

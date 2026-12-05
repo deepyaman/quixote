@@ -21,10 +21,10 @@ namespace quixote::detail::vortex {
 namespace {
 // A scan feeding a sink can keep small decimals in private 4/8-byte storage.
 // Vortex receives Arrow data, so widen those columns to decimal128 first.
-Batch Publishable(const std::shared_ptr<QueryBudget>& budget, Batch batch) {
+Batch Publishable(const std::shared_ptr<QueryBudget>& budget, BudgetResource* scratch, Batch batch) {
   const auto columns = Columns(batch);
   if (std::none_of(columns.begin(), columns.end(), [](const Column& c) { return c.value_width != 0; })) return batch;
-  std::vector<uint32_t> rows(batch.num_rows());
+  std::pmr::vector<uint32_t> rows(batch.num_rows(), scratch);
   std::iota(rows.begin(), rows.end(), 0U);
   std::vector<Column> widened(columns.begin(), columns.end());
   for (std::size_t i = 0; i < widened.size(); ++i)
@@ -37,26 +37,34 @@ class Writer final : public QuerySink {
   Writer(const Schema& schema, const std::string& path, bool overwrite)
       : output_(path, overwrite), session_(SharedSession({})), sink_(*session_, output_.path(), schema) {}
 
-  void Bind(std::shared_ptr<QueryBudget> budget) { budget_ = std::move(budget); }
+  void Bind(std::shared_ptr<QueryBudget> budget) {
+    budget_ = std::move(budget);
+    scratch_ = std::make_shared<BudgetResource>(budget_);
+  }
 
+  // The single preparation context takes one batch at a time; widening runs
+  // outside the locks, and the batch stays charged to the query throughout.
   InvokeResult Prepare(QueryState& query, OutputState& output, std::size_t) override {
-    InvokeResult result;
+    std::optional<Batch> taken;
     {
       std::scoped_lock lock(mutex_, output.mutex);
       if (pending_) return InvokeResult::Waiting;
       if (output.batch) {
-        pending_ = Publishable(budget_, std::move(*output.batch));
+        taken = std::move(output.batch);
         output.batch.reset();
-        result = InvokeResult::Ready;
       } else if (output.finished) {
         finished_ = true;
-        result = InvokeResult::Finished;
       } else {
         return InvokeResult::Waiting;
       }
     }
+    if (taken) {
+      auto ready = Publishable(budget_, scratch_.get(), std::move(*taken));
+      std::lock_guard lock(mutex_);
+      pending_ = std::move(ready);
+    }
     query.Wake();
-    return result;
+    return taken ? InvokeResult::Ready : InvokeResult::Finished;
   }
 
   InvokeResult Write(QueryState& query, std::size_t index) override {
@@ -79,6 +87,9 @@ class Writer final : public QuerySink {
     query.StartIO(index, [this, &query] {
       if (cancelled_) throw EngineError(ErrorCode::Cancelled, "Vortex write cancelled");
       sink_.Close();
+      // Writing the footer can take a while; a cancellation or failure that
+      // arrived meanwhile must not publish. Only the rename itself remains.
+      if (cancelled_ || query.IsTerminal()) throw EngineError(ErrorCode::Cancelled, "Vortex write cancelled");
       output_.Publish();
       {
         std::lock_guard done(mutex_);
@@ -104,6 +115,7 @@ class Writer final : public QuerySink {
   std::shared_ptr<const SessionHandle> session_;
   FileSink sink_;
   std::shared_ptr<QueryBudget> budget_;
+  std::shared_ptr<BudgetResource> scratch_;
   std::mutex mutex_;
   std::optional<Batch> pending_;
   bool finished_ = false, in_flight_ = false, published_ = false;
@@ -112,9 +124,26 @@ class Writer final : public QuerySink {
 
 }  // namespace
 
+namespace {
+bool HasTextLeaf(const Type& type) {
+  if (!type.is_nested()) return type.is_text() || type.is_binary();
+  for (const auto& field : type.fields())
+    if (HasTextLeaf(field.type)) return true;
+  return false;
+}
+}  // namespace
+
 SinkExecution StartWrite(const Query& query, const std::string& path, VortexWriteOptions options,
                          ExecutionOptions execution) {
   const auto& schema = QueryAccess::OutputSchema(query);
+  // Vortex returns string and binary values inside nested columns as Arrow
+  // views, which Quixote's Arrow import converts only at the top level. Refuse
+  // them rather than write a file that cannot be scanned.
+  for (const auto& field : schema.fields)
+    if (field.type.is_nested() && HasTextLeaf(field.type))
+      throw EngineError(ErrorCode::NotImplemented,
+                        "Vortex nested columns with string or binary values are not supported yet: column " +
+                            field.name);
   auto writer = std::make_shared<Writer>(schema, path, options.overwrite);
   return QueryAccess::StartSink(query, [writer](const Schema&, std::shared_ptr<QueryBudget> budget, std::size_t) {
     writer->Bind(std::move(budget));
