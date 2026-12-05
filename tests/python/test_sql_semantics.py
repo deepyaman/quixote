@@ -2,6 +2,7 @@
 from datetime import date
 from decimal import Decimal
 import gc
+import random
 import weakref
 
 import pyarrow as pa
@@ -19,6 +20,8 @@ def session():
         s.register("objs", pa.table({"k": [1, 2], "payload": [{"v": 3}, {"v": 5}]}))
         s.register("t", pa.table({"p": [1, 2], "v": [100, 100], "payload": [{"v": 3}, {"v": 5}]}))
         s.register("si", pa.table({"k": [1], "t": [{"v": 3}]}))
+        s.register("nx", pa.table({"k": [1, 2, 3], "x": [1, None, 3]}))
+        s.register("ny", pa.table({"k": [1, 2, 3], "y": ["a", "b", None]}))
         s.register("dec", pa.table({
             "a": pa.array([Decimal("9007199254740993")], pa.decimal128(38, 0)),
             "b": pa.array([Decimal("9007199254740992.0")], pa.decimal128(38, 1)),
@@ -119,6 +122,25 @@ CASES = [
     # Outer struct fields bind inside a correlated aggregate.
     ("SELECT k, (SELECT count(*) + payload.v FROM i WHERE i.k = objs.k) AS r FROM objs ORDER BY k",
      [{"k": 1, "r": 4}, {"k": 2, "r": 5}]),
+    # Filters derived from an OR across joined tables keep rows where an arm
+    # holds through IS NULL, shared conjuncts or an arm with no other condition.
+    ("SELECT nx.k FROM nx, ny WHERE nx.k = ny.k AND ((nx.x = 1 AND ny.y = 'a') OR (nx.x IS NULL AND ny.y = 'b')) "
+     "ORDER BY nx.k", [{"k": 1}, {"k": 2}]),
+    ("SELECT nx.k FROM nx, ny WHERE nx.k = ny.k AND ((nx.x > 0 AND ny.y = 'a') OR (nx.x > 0 AND ny.y IS NULL)) "
+     "ORDER BY nx.k", [{"k": 1}, {"k": 3}]),
+    ("SELECT nx.k FROM nx, ny WHERE nx.k = ny.k AND ((nx.x > 0 AND ny.y = 'a') OR nx.x > 0) ORDER BY nx.k",
+     [{"k": 1}, {"k": 3}]),
+    # Columns named only in EXISTS, ORDER BY, USING, struct fields or a derived
+    # table's star stay available; count(*) needs no columns.
+    ("SELECT k FROM o WHERE EXISTS (SELECT * FROM i WHERE i.k = o.k AND i.val < o.val) ORDER BY k", [{"k": 1}]),
+    ("SELECT k FROM o ORDER BY val DESC", [{"k": 2}, {"k": 1}]),
+    ("SELECT count(*) AS n FROM o, i", [{"n": 2}]),
+    ("SELECT k, v FROM o JOIN i USING (k)", [{"k": 1, "v": 7}]),
+    ("SELECT payload.v AS v FROM objs, o WHERE objs.k = o.k ORDER BY v", [{"v": 3}, {"v": 5}]),
+    ("SELECT s.v FROM (SELECT * FROM i) AS s, o WHERE s.k = o.k", [{"v": 7}]),
+    # Constant arithmetic folds; a constant that overflows still fails only if a row reaches it.
+    ("SELECT k FROM o WHERE val <= 5 + 5", [{"k": 1}]),
+    ("SELECT k FROM o WHERE k > 5 AND val > CAST(300 AS TINYINT)", []),
 ]
 
 
@@ -128,6 +150,34 @@ def test_result(session, sql, expected):
     if expected:
         assert table.column_names == list(expected[0])
     assert table.to_pylist() == expected
+
+
+def test_overflowing_constant_fails_when_a_row_reaches_it(session):
+    with pytest.raises(ValueError, match="overflow"):
+        session.sql("SELECT k FROM o WHERE val > CAST(300 AS TINYINT)").collect()
+
+
+def test_integer_literal_in_decimal_arithmetic_takes_its_own_digits(session):
+    session.register("price", pa.table({"d": pa.array([Decimal("0.05")], pa.decimal128(15, 2))}))
+    result = session.sql("SELECT 1 - d AS a, d * (1 - d) AS b FROM price").collect()
+    assert pa.table(result).schema.field("a").type == pa.decimal128(16, 2)
+    assert pa.table(result).to_pylist() == [{"a": Decimal("0.95"), "b": Decimal("0.0475")}]
+
+
+def test_join_builds_the_smaller_input_whatever_the_from_order():
+    # Scattered keys rule out the dense-key build; a 200,000-row hash table
+    # exceeds the budget, while probing the large table streams it.
+    rng = random.Random(7)
+    keys = [rng.randrange(1 << 60) for _ in range(200_000)]
+    big = pa.table({"k": pa.array(keys, pa.int64()), "v": pa.array([1] * len(keys), pa.int64())})
+    small = pa.table({"k": pa.array(keys[:10], pa.int64())})
+    with make_runtime(cpu_threads=2, io_threads=1) as runtime, \
+            qe.Session(runtime, query_memory_limit="4 MiB") as s:
+        s.register("big", big)
+        s.register("small", small)
+        for sql in ("SELECT sum(big.v) AS n FROM small, big WHERE small.k = big.k",
+                    "SELECT sum(big.v) AS n FROM big, small WHERE small.k = big.k"):
+            assert pa.table(s.sql(sql).collect()).to_pylist() == [{"n": 10}]
 
 
 def test_in_matches_equality_or_chain(session):

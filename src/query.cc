@@ -44,6 +44,72 @@ struct StreamData {
   bool closed = false, eof = false;
 };
 
+namespace {
+// Each filter conjunct keeps this share of its input. TPC-H's selective
+// dimension filters keep 1/5 to 1/25 of their rows and date ranges about half.
+constexpr double kPredicateSelectivity = 0.25;
+// An unknown source (a stream or replay) is assumed to be moderately large.
+constexpr double kUnknownRows = 1e6;
+
+RowEstimate EstimateInput(const Input& input);
+
+RowEstimate EstimatePlan(const Input& input, const BoundPlan& plan) {
+  RowEstimate est = plan.upstream ? EstimatePlan(input, *plan.upstream) : EstimateInput(input);
+  for (size_t i = 0; i < plan.predicates.size(); ++i) est.rows *= kPredicateSelectivity;
+  if (plan.aggregate) est.rows = plan.keys.empty() ? 1 : std::max(1.0, est.rows * 0.1);
+  if (plan.distinct != BoundPlan::Distinct::None) est.rows = std::max(1.0, est.rows * 0.5);
+  if (plan.single_row) est.rows = std::min(est.rows, 1.0);
+  if (plan.row_limit) est.rows = std::min(est.rows, static_cast<double>(*plan.row_limit));
+  return est;
+}
+
+RowEstimate EstimateChild(const JoinChild& child) { return EstimatePlan(*child.input, *child.plan); }
+
+RowEstimate EstimateJoin(const JoinPlan& join) {
+  const auto left = EstimateChild(join.left), right = EstimateChild(join.right);
+  const double base = std::max(left.base, right.base);
+  if (join.left_keys.empty()) return {left.rows * right.rows, base};
+  // Equality joins usually match a foreign key to the key of the side with
+  // fewer source rows. Each row of the other side then survives with the
+  // share of key rows that remain after their filters.
+  const auto& keyed = left.base <= right.base ? left : right;
+  const auto& other = left.base <= right.base ? right : left;
+  const double kept = keyed.base > 0 ? std::min(1.0, keyed.rows / keyed.base) : 1.0;
+  double inner = other.rows * kept;
+  if (join.filter) inner *= kPredicateSelectivity;
+  // A semi or anti join keeps the left rows whose key survives on the right.
+  const double left_kept = right.base > 0 ? std::min(1.0, right.rows / right.base) : 1.0;
+  switch (join.type) {
+    case JoinType::LeftSemi: return {left.rows * left_kept, left.base};
+    case JoinType::LeftAnti: return {left.rows * std::max(0.1, 1 - left_kept), left.base};
+    case JoinType::Left: return {std::max(left.rows, inner), base};
+    case JoinType::Right: return {std::max(right.rows, inner), base};
+    case JoinType::Full: return {std::max(left.rows + right.rows, inner), base};
+    default: return {inner, base};
+  }
+}
+
+RowEstimate EstimateInput(const Input& input) {
+  double rows = kUnknownRows;
+  if (input.table) {
+    rows = static_cast<double>(input.table->num_rows());
+  } else if (input.scan) {
+    if (auto count = input.scan->RowCount()) rows = static_cast<double>(*count);
+  } else if (input.join) {
+    return EstimateJoin(*input.join);
+  } else if (input.set_op) {
+    const auto left = EstimateChild(input.set_op->left), right = EstimateChild(input.set_op->right);
+    const double base = std::max(left.base, right.base);
+    return {input.set_op->kind == SetKind::UnionAll ? left.rows + right.rows : left.rows, base};
+  }
+  return {rows, rows};
+}
+}  // namespace
+
+RowEstimate QueryAccess::Estimate(const Query& query) {
+  return EstimatePlan(*query.data_->input, *query.data_->plan);
+}
+
 std::size_t InputContexts(const QueryData& data, ExecutionOptions options) {
   auto contexts = options.max_contexts.value_or(RuntimeAccess::CpuCapacity(data.binding));
   if (!contexts) throw EngineError(ErrorCode::Invalid, "max_contexts must be positive");

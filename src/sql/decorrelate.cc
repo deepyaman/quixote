@@ -571,6 +571,36 @@ Type InferExprType(const std::vector<ColumnRef>& cols, const Expr& expr) {
   return plan.schema.fields.front().type;
 }
 
+namespace {
+// Literal arithmetic and casts, which the planner can evaluate once.
+bool IsFoldable(const detail::ExprNode& n) {
+  switch (n.op) {
+    case detail::Op::Literal: return true;
+    case detail::Op::Cast: case detail::Op::Negate: return n.left && IsFoldable(*n.left);
+    case detail::Op::Add: case detail::Op::Subtract: case detail::Op::Multiply:
+      return n.left && n.right && IsFoldable(*n.left) && IsFoldable(*n.right);
+    default: return false;
+  }
+}
+
+// `l_quantity <= 1 + 10` compares with one literal, not per-row arithmetic and
+// casts. Scans then see a plain comparison, which runtime join filters require.
+// A constant that fails to evaluate (overflow) stays unfolded and fails, as
+// before, only if a row reaches it.
+BoundVal FoldConstantVal(PlannerState& st, BoundVal val) {
+  const auto& node = detail::ExprAccess::Get(val.expr);
+  if (st.inferred_params || node.op == detail::Op::Literal || !IsFoldable(node)) return val;
+  const auto id = val.type.id();
+  if (!val.type.integer_bits() && id != TypeId::Decimal128 && val.type != Type::Date32) return val;
+  try {
+    if (auto folded = FoldConstant(st.session, val.expr, val.type)) val.expr = std::move(*folded);
+  } catch (const EngineError&) {
+  }
+  return val;
+}
+
+}  // namespace
+
 BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos) {
   RecordParamType(st, val, target);
   if (val.is_untyped_null) {
@@ -579,7 +609,7 @@ BoundVal CoerceTo(PlannerState& st, BoundVal val, Type target, Position pos) {
   if (val.type == target) return val;
   // The converted value no longer equals the source literal (e.g. '1.25' -> DECIMAL(3,0)),
   // so later casts must start from the converted expression.
-  return {SqlCast(std::move(val.expr), val.type, target, pos, val.literal_ast), target, false, nullptr};
+  return FoldConstantVal(st, {SqlCast(std::move(val.expr), val.type, target, pos, val.literal_ast), target, false, nullptr});
 }
 
 bool HasUntypedParam(const BoundVal& val) {
@@ -975,9 +1005,22 @@ BoundVal BindGroupKeyRef(PlannerState& st, const GroupEnv::GroupKeyEntry& gk, st
 
 }  // namespace
 
+namespace {
+BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols,
+                      GroupEnv* group_env, std::vector<WindowBinding>* windows,
+                      std::optional<Type> expected_type);
+}  // namespace
+
 BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols,
                   GroupEnv* group_env, std::vector<WindowBinding>* windows,
                   std::optional<Type> expected_type) {
+  return FoldConstantVal(st, BindExprNode(st, ast, cols, group_env, windows, expected_type));
+}
+
+namespace {
+BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols,
+                      GroupEnv* group_env, std::vector<WindowBinding>* windows,
+                      std::optional<Type> expected_type) {
   // Check GROUP BY key match first when in post-aggregate scope.
   if (group_env && group_env->active && ast.physical.empty()) {
     for (const auto& gk : group_env->keys) {
@@ -1201,11 +1244,21 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
           return {l.expr.Divide(r.expr), Type::Float64, false, nullptr};
         }
         // Integer operands of decimal arithmetic become Decimal128(p, 0), so decimal(15,2) * int keeps scale 2.
+        // An integer literal takes only its own digits: `1 - l_discount` stays within 18 digits,
+        // where Decimal(19, 0) would push the product onto 128-bit arithmetic.
         if (op == "+" || op == "-" || op == "*") {
+          const auto as_decimal = [](const BoundVal& v) -> std::optional<Type> {
+            const auto* lit = v.literal_ast;
+            if (lit && lit->kind == ExprKind::Number && !lit->flag) {
+              const auto digits = std::ranges::count_if(lit->text, [](char c) { return c >= '0' && c <= '9'; });
+              if (digits > 0 && digits <= 18) return Type::Decimal128(static_cast<int>(digits), 0);
+            }
+            return IntegerAsDecimal(v.type);
+          };
           if (l.type.id() == TypeId::Decimal128 && r.type.id() != TypeId::Decimal128) {
-            if (auto dt = IntegerAsDecimal(r.type)) r = CoerceTo(st, std::move(r), *dt, ast.pos);
+            if (auto dt = as_decimal(r)) r = CoerceTo(st, std::move(r), *dt, ast.pos);
           } else if (r.type.id() == TypeId::Decimal128 && l.type.id() != TypeId::Decimal128) {
-            if (auto dt = IntegerAsDecimal(l.type)) l = CoerceTo(st, std::move(l), *dt, ast.pos);
+            if (auto dt = as_decimal(l)) l = CoerceTo(st, std::move(l), *dt, ast.pos);
           }
         }
         if (l.type.id() == TypeId::Decimal128 && r.type.id() == TypeId::Decimal128 && (op == "+" || op == "-" || op == "*")) {
@@ -1889,6 +1942,7 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
   }
   Fail(ast.pos, "unsupported expression");
 }
+}  // namespace
 
 // ============================================================================
 // Subquery Decorrelation

@@ -126,6 +126,11 @@ struct PlannerState {
   // Generic fallback types (Tier 3, e.g. from IS NULL or bare SELECT items).
   std::vector<std::optional<Type>> inferred_param_defaults;
 
+  // Folded column names the SELECT block being planned can reference, including
+  // through nested subqueries. FROM items keep only these columns, so scans and
+  // joins carry no unused data. Null while a block uses `*` or none is active.
+  const std::set<std::string>* referenced_columns = nullptr;
+
   std::string FreshCol(std::string_view prefix = "__c") {
     return std::string(prefix) + std::to_string(next_col_id++);
   }

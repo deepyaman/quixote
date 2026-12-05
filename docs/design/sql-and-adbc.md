@@ -235,9 +235,19 @@ Parquet helpers in `include/quixote/parquet.h`:
 
 - Parse explicit `JOIN` tighter than comma joins and honor parenthesized join
   subtrees.
-- Reorder ONLY contiguous inner-join / comma-join regions using greedy connected
-  table selection over extracted equi-join predicates (including common equality
-  conjuncts extracted across all arms of a top-level `OR`, as in TPC-H Q19).
+- Reorder ONLY contiguous inner-join / comma-join regions, left-deep, from row
+  estimates (`QueryAccess::Estimate`: Parquet footer or table row counts, 0.25
+  per filter conjunct, and a foreign-key rule for equality joins). Start from the
+  largest filtered table; at each step join the smallest table with an equality
+  edge to the joined set (extracted equi-join predicates include equalities
+  common to all arms of a top-level `OR`, as in TPC-H Q19). The right input
+  builds the hash table, so the sides swap when the new table is larger.
+- A top-level `OR` across tables also filters each table that every arm
+  restricts: conjuncts shared by all arms, then the OR of the remaining
+  per-table conjuncts. The original `OR` still runs after the join.
+- Each FROM item keeps only the columns its SELECT block (including nested
+  subqueries, ORDER BY and `USING`) names, unless the block uses `*` outside
+  `EXISTS`.
 - Outer-join pushdown boundaries:
   - Never push `WHERE` conjuncts below an outer join (`LEFT`, `RIGHT`, `FULL`).
   - `A LEFT JOIN B ON eq AND P(B)`: RHS-only conjuncts `P(B)` may push to `B`

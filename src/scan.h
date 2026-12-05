@@ -85,6 +85,9 @@ class ScanPlan {
  public:
   virtual ~ScanPlan() = default;
   virtual const Schema& schema() const = 0;
+  // Rows the scan reads before any filter, when the source records them.
+  // Planners use it to order joins; execution never depends on it.
+  virtual std::optional<uint64_t> RowCount() const { return {}; }
   // Two execution-local views may reuse pages when the first scan feeds the
   // build side of a join and the second scans the same open file afterwards.
   virtual std::pair<std::shared_ptr<ScanPlan>, std::shared_ptr<ScanPlan>>

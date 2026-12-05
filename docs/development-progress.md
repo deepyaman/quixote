@@ -156,12 +156,25 @@ Still open at 64 cores:
   decimal scales, rows and order at SF 0.01 (`tests/tools/test_tpch_sql.py`)
   and was checked once at SF 1 on Linux x86-64. The only type difference is
   `SUM(int)`: `int64` instead of `decimal(38, 0)` (Q12).
-- Limitation: SQL plans are correct but slower than the hand-written TPC-H plans.
-  Warm SF 1 medians on Linux x86-64 with 8 CPU threads: Q01 84 ms (hand-written
-  29 ms), Q03 183 ms (37 ms), Q07 860 ms (39 ms), Q18 869 ms (21 ms), Q19 860 ms
-  (32 ms). Likely causes: wider decimal arithmetic, no column pruning through
-  joins and first-table join order. Published benchmarks still use the
-  hand-written plans.
+- SQL planning: inner joins are ordered from row estimates (Parquet footer row
+  counts, a fixed 0.25 selectivity per filter conjunct and a foreign-key rule
+  for joins). The largest filtered table probes, each step joins the smallest
+  connected table, and the hash table is built from the smaller side. FROM items
+  keep only the columns their block names. An OR across tables also filters each
+  table that every arm restricts. Literal-only arithmetic and casts fold at
+  planning time, and an integer literal in decimal arithmetic keeps its own
+  digits (`1 - l_discount` is `decimal(16, 2)`, not `decimal(22, 2)`).
+- SQL TPC-H at SF 10 on kenn-beefly (shared host, load average about 35 of 128
+  CPUs; 32 threads, 6.4 GiB query budget, best of 3 warm runs): 21 of 22 queries
+  pass in 6.5 s. Before these changes 17 passed in 14.6 s; Q05, Q08, Q09, Q18
+  and Q21 exceeded the budget by building hash tables over `lineitem`. The
+  hand-written plans run all 22 in 1.7 s on the same host.
+- Limitation: Q21 still exceeds the query budget. Q04 (789 ms, hand-written
+  56 ms), Q17 (1387 ms, 72 ms), Q18 (520 ms, 56 ms), Q20 (587 ms, 85 ms) and Q13
+  (465 ms, 88 ms) remain slow: decorrelated EXISTS and IN build the larger side of
+  semi joins, and correlated aggregates group the whole table before joining.
+  Not yet measured at SF 100. Published benchmarks still use the hand-written
+  plans.
 - ADBC 1.1 driver: `Quixote::adbc` (static) and `libquixote_adbc` (exports only
   `AdbcDriverInit` and `QuixoteAdbcDriverInit`; links no Arrow, Python or Parquet
   shared library), bundled in the Python package as `quixote.adbc`. Checked by C11

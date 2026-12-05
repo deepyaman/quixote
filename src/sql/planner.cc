@@ -522,6 +522,60 @@ std::vector<ExprAst> ExtractCommonOrEqualities(const ExprAst& pred) {
   return common;
 }
 
+ExprAst MakeLogical(const char* op, ExprAst a, ExprAst b) {
+  ExprAst out;
+  out.kind = ExprKind::Binary;
+  out.pos = a.pos;
+  out.text = op;
+  out.ast_depth = std::max(a.ast_depth, b.ast_depth) + 1;
+  out.args.push_back(std::move(a));
+  out.args.push_back(std::move(b));
+  return out;
+}
+
+// Filters on one leaf implied by an OR across several leaves. When every arm
+// has conjuncts that read only `leaf`, the OR of those conjuncts holds for each
+// surviving row. Conjuncts shared by every arm become separate filters, so a
+// cheap selective test runs before the OR. TPC-H Q07 and Q19 restrict each
+// table this way. The original OR still runs after the join.
+std::vector<ExprAst> ImpliedLeafFilters(const ExprAst& pred, size_t leaf, const std::vector<Relation>& leaves) {
+  std::vector<const ExprAst*> arms;
+  SplitDisjuncts(pred, arms);
+  if (arms.size() < 2) return {};
+  std::vector<std::vector<const ExprAst*>> per_arm;
+  for (const ExprAst* arm : arms) {
+    std::vector<const ExprAst*> conj, mine;
+    SplitConjuncts(*arm, conj);
+    for (const ExprAst* c : conj) {
+      if (ContainsSubquery(*c)) continue;
+      std::set<size_t> deps;
+      CollectLeafDeps(*c, leaves, deps);
+      if (deps.size() == 1 && *deps.begin() == leaf) mine.push_back(c);
+    }
+    if (mine.empty()) return {};
+    per_arm.push_back(std::move(mine));
+  }
+  const auto in_arm = [](const ExprAst* c, const std::vector<const ExprAst*>& arm) {
+    return std::ranges::any_of(arm, [&](const ExprAst* x) { return AstStructurallyEqual(*c, *x); });
+  };
+  std::vector<ExprAst> out;
+  for (const ExprAst* c : per_arm[0]) {
+    if (std::ranges::all_of(per_arm, [&](const auto& arm) { return in_arm(c, arm); })) out.push_back(*c);
+  }
+  std::optional<ExprAst> any;
+  for (const auto& arm : per_arm) {
+    std::optional<ExprAst> rest;
+    for (const ExprAst* c : arm) {
+      if (std::ranges::any_of(out, [&](const ExprAst& common) { return AstStructurallyEqual(common, *c); })) continue;
+      rest = rest ? MakeLogical("and", std::move(*rest), *c) : *c;
+    }
+    if (!rest) return out;  // This arm needs only the shared conjuncts.
+    any = any ? MakeLogical("or", std::move(*any), std::move(*rest)) : std::move(*rest);
+  }
+  out.push_back(std::move(*any));
+  return out;
+}
+
 // Helper: execute a join between `left` and `right` given extracted equality pairs and optional residual filter.
 Relation ExecuteInnerJoinPair(PlannerState& st, Relation left, Relation right,
                               const std::vector<std::pair<ExprAst, ExprAst>>& eqs,
@@ -619,6 +673,13 @@ Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
           CollectLeafDeps(eq, leaves, eq_deps);
           if (eq_deps.size() >= 2) add_multi(std::move(eq), std::move(eq_deps), true);
         }
+        for (size_t idx : deps) {
+          for (const auto& implied : ImpliedLeafFilters(p, idx, leaves)) {
+            auto pb = CoerceTo(st, BindExpr(st, implied, leaves[idx].columns, nullptr, nullptr, Type::Boolean),
+                               Type::Boolean, implied.pos);
+            leaves[idx].query = leaves[idx].query.Filter(std::move(pb.expr));
+          }
+        }
       }
       add_multi(p, std::move(deps), false);
     }
@@ -628,12 +689,17 @@ Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
   std::vector<ColumnRef> source_order;
   for (const auto& leaf : leaves) source_order.insert(source_order.end(), leaf.columns.begin(), leaf.columns.end());
 
-  // Greedy connected left-deep join ordering: start with leaf 0, repeatedly pick next remaining leaf
-  // that has an equality join edge to the current joined set (avoiding cross joins whenever possible).
-  std::set<size_t> joined_set{0};
-  Relation current = std::move(leaves[0]);
+  // Greedy left-deep ordering from row estimates. The largest filtered leaf
+  // starts as the probe input; each step joins the smallest leaf with an
+  // equality edge to the joined set (a cross join only when none has one).
+  // The join builds its hash table from whichever side is estimated smaller.
+  std::vector<double> leaf_rows;
+  for (const auto& leaf : leaves) leaf_rows.push_back(detail::QueryAccess::Estimate(leaf.query).rows);
+  const size_t first = static_cast<size_t>(std::ranges::max_element(leaf_rows) - leaf_rows.begin());
+  std::set<size_t> joined_set{first};
+  Relation current = std::move(leaves[first]);
   std::vector<bool> used(leaves.size(), false);
-  used[0] = true;
+  used[first] = true;
 
   auto is_eq_between = [&](const PredInfo& pi, const std::set<size_t>& lhs_set, size_t rhs_idx,
                            ExprAst& out_l, ExprAst& out_r) -> bool {
@@ -659,20 +725,20 @@ Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
   };
 
   for (size_t step = 1; step < leaves.size(); ++step) {
-    // Pick unjoined leaf with maximum equality edges to `joined_set`.
+    // Pick the smallest unjoined leaf with an equality edge to `joined_set`.
     size_t best_leaf = leaves.size();
-    size_t best_edges = 0;
+    bool best_connected = false;
     for (size_t cand = 0; cand < leaves.size(); ++cand) {
       if (used[cand]) continue;
-      size_t edges = 0;
+      bool connected = false;
       for (const auto& pi : multi) {
-        if (pi.consumed) continue;
         ExprAst l, r;
-        if (is_eq_between(pi, joined_set, cand, l, r)) ++edges;
+        if (!pi.consumed && is_eq_between(pi, joined_set, cand, l, r)) { connected = true; break; }
       }
-      if (best_leaf == leaves.size() || edges > best_edges) {
+      if (best_leaf == leaves.size() || (connected && !best_connected) ||
+          (connected == best_connected && leaf_rows[cand] < leaf_rows[best_leaf])) {
         best_leaf = cand;
-        best_edges = edges;
+        best_connected = connected;
       }
     }
 
@@ -698,7 +764,13 @@ Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
       }
     }
 
-    current = ExecuteInnerJoinPair(st, std::move(current), std::move(leaves[best_leaf]), eqs, residuals);
+    // The right input is the build side. Probe with the leaf instead when it is larger.
+    if (!eqs.empty() && leaf_rows[best_leaf] > detail::QueryAccess::Estimate(current.query).rows) {
+      for (auto& [l, r] : eqs) std::swap(l, r);
+      current = ExecuteInnerJoinPair(st, std::move(leaves[best_leaf]), std::move(current), eqs, residuals);
+    } else {
+      current = ExecuteInnerJoinPair(st, std::move(current), std::move(leaves[best_leaf]), eqs, residuals);
+    }
     joined_set = std::move(next_set);
     used[best_leaf] = true;
   }
@@ -877,7 +949,29 @@ Relation PlanOuterOrUsingJoin(PlannerState& st, const TableRefAst& ref) {
   return {joined.Select(std::move(clean)), std::move(combined)};
 }
 
+// Keeps the columns the current SELECT block can name. Matching ignores the
+// qualifier, so a pruned column is one no expression in the block mentions.
+Relation PruneUnreferenced(const PlannerState& st, Relation rel) {
+  if (!st.referenced_columns) return rel;
+  std::vector<ColumnRef> kept;
+  for (const auto& c : rel.columns) {
+    if (c.hidden || st.referenced_columns->count(c.folded_name)) kept.push_back(c);
+  }
+  if (kept.size() == rel.columns.size()) return rel;
+  if (kept.empty()) kept.push_back(rel.columns.front());  // COUNT(*) still needs rows.
+  std::vector<Expr> proj;
+  for (const auto& c : kept) proj.push_back(Col(c.physical));
+  return {rel.query.Select(std::move(proj)), std::move(kept)};
+}
+
+Relation PlanUnprunedTableRef(PlannerState& st, const TableRefAst& ref);
+
 Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
+  if (ref.kind == TableRefKind::Join) return PlanUnprunedTableRef(st, ref);
+  return PruneUnreferenced(st, PlanUnprunedTableRef(st, ref));
+}
+
+Relation PlanUnprunedTableRef(PlannerState& st, const TableRefAst& ref) {
   switch (ref.kind) {
     case TableRefKind::Table: {
       if (!ref.rewrite_source) return ResolveNamedTable(st, ref);
@@ -1011,6 +1105,74 @@ std::vector<SelectItemAst> ExpandSelectStars(const std::vector<SelectItemAst>& i
   return out;
 }
 
+// Collects every column name an AST can reference. Returns false when it finds
+// a star, which can read any column.
+struct ReferenceCollector {
+  std::set<std::string> names;
+  bool star = false;
+
+  void Expr(const ExprAst& e) {
+    if (e.kind == ExprKind::Star) star = true;
+    if (e.kind == ExprKind::Column) {
+      names.insert(detail::FoldAscii(e.text));
+      // `s.field` may name struct column `s`.
+      if (!e.qualifier.empty()) names.insert(detail::FoldAscii(e.qualifier));
+    }
+    for (const auto& a : e.args) Expr(a);
+    if (e.filter) Expr(*e.filter);
+    if (e.window) {
+      for (const auto& p : e.window->partition_by) Expr(p);
+      for (const auto& o : e.window->order_by) Expr(o.expr);
+    }
+    if (e.subquery) {
+      // `EXISTS (SELECT * ...)` and `EXISTS (SELECT 1 ...)` read no columns
+      // through their select lists.
+      const auto* exists = e.kind == ExprKind::Exists ? std::get_if<SelectAst>(&e.subquery->body) : nullptr;
+      const auto constant = [](const SelectItemAst& item) {
+        const auto k = item.expr.kind;
+        return k == ExprKind::Star || k == ExprKind::Number || k == ExprKind::String ||
+               k == ExprKind::Boolean || k == ExprKind::Null;
+      };
+      if (exists && e.subquery->ctes.empty() && std::ranges::all_of(exists->items, constant)) {
+        SelectAst body = *exists;
+        body.items.clear();
+        Select(body);
+        for (const auto& o : e.subquery->order_by) Expr(o.expr);
+      } else {
+        Query(*e.subquery);
+      }
+    }
+  }
+  void Ref(const TableRefAst& r) {
+    if (r.subquery) Query(*r.subquery);
+    for (const auto& row : r.values_rows) for (const auto& v : row) Expr(v);
+    for (const auto& a : r.func_args) Expr(a);
+    if (r.left) Ref(*r.left);
+    if (r.right) Ref(*r.right);
+    if (r.on) Expr(*r.on);
+    for (const auto& u : r.using_cols) names.insert(detail::FoldAscii(u));
+  }
+  void Select(const SelectAst& s) {
+    for (const auto& item : s.items) Expr(item.expr);
+    if (s.from) Ref(*s.from);
+    if (s.where) Expr(*s.where);
+    for (const auto& g : s.group_by) Expr(g);
+    if (s.having) Expr(*s.having);
+  }
+  void Query(const QueryAst& q) {
+    for (const auto& cte : q.ctes) if (cte.query) Query(*cte.query);
+    if (const auto* s = std::get_if<SelectAst>(&q.body)) Select(*s);
+    if (const auto* op = std::get_if<SetOpAst>(&q.body)) {
+      if (op->left) Query(*op->left);
+      if (op->right) Query(*op->right);
+    }
+    if (const auto* v = std::get_if<ValuesAst>(&q.body)) {
+      for (const auto& row : v->rows) for (const auto& e : row) Expr(e);
+    }
+    for (const auto& o : q.order_by) Expr(o.expr);
+  }
+};
+
 // Keeps the first use of each name and gives repeats the lowest free `_N` suffix.
 // Every name the query wrote is reserved first, so `x, x, x_1` becomes `x, x_2, x_1`.
 // Names compare without regard to ASCII case, as lookups do; display spelling is kept.
@@ -1082,6 +1244,15 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
                          const std::vector<OrderAst>& order_by,
                          std::optional<uint64_t> limit, uint64_t offset) {
   // 1. Plan FROM, pushing non-subquery WHERE conjuncts into contiguous inner/comma join regions ONLY.
+  ReferenceCollector refs;
+  refs.Select(sel);
+  for (const auto& o : order_by) refs.Expr(o.expr);
+  struct RestoreRefs {
+    PlannerState& st;
+    const std::set<std::string>* saved;
+    ~RestoreRefs() { st.referenced_columns = saved; }
+  } restore_refs{st, st.referenced_columns};
+  st.referenced_columns = refs.star ? nullptr : &refs.names;
   Relation rel = [&]() {
     if (sel.from && sel.where && IsContiguousInnerJoinTree(*sel.from)) {
       std::vector<const ExprAst*> wcs;

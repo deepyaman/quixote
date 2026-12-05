@@ -38,7 +38,14 @@ class ProfileCompletion {
   mutable std::mutex mutex_;
   std::shared_ptr<const QueryProfile> result_;
 };
+// A planning guess, never a bound: `rows` the query may return, and `base` the
+// unfiltered rows of its largest source, which approximates the distinct keys a
+// smaller relation's rows can match.
+struct RowEstimate {
+  double rows = 0, base = 0;
+};
 struct QueryAccess {
+  static RowEstimate Estimate(const Query&);
   static std::shared_ptr<ProfileCompletion> Completion(const ResultStream&);
   static Query SetOperation(const Query& left, const Query& right, SetKind);
   static Query SingleRow(const Query& query);

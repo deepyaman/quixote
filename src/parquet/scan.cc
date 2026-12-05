@@ -450,6 +450,11 @@ class Plan final : public ScanPlan {
     return observed;
   }
   const Schema& schema() const override { return metadata.schema; }
+  std::optional<uint64_t> RowCount() const override {
+    uint64_t rows = 0;
+    for (const auto& group : metadata.groups) rows += static_cast<uint64_t>(std::max<int64_t>(group.rows, 0));
+    return rows;
+  }
   std::optional<SinkProducerBound> SinkBound(const ScanProjection& projection, size_t contexts,
                                             uint64_t retained_rows, uint64_t cap) const override {
     if (projection.filtering || coverage || reuse || std::ranges::any_of(projection.outputs,
