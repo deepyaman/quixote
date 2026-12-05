@@ -148,9 +148,42 @@ void CorruptFileFailsCleanly(Session& s) {
   }
   CHECK(threw);
 }
+// Files written by Vortex's own Python package (tests/fixtures/vortex/README.md).
+void ReadsUpstreamFixture(const std::filesystem::path& fixtures) {
+  const auto read = Read((fixtures / "upstream_sample.vortex").string());
+  CHECK(read.num_rows() == 1000);
+  CHECK(read.schema().fields.size() == 4);
+  CHECK(read.schema().fields[3].type == Type::Date32);
+  const auto ids = Int64s(read, 0);
+  CHECK(ids.front() == Cell{0} && ids.back() == Cell{999});
+  const auto names = Strings(read, 1);
+  CHECK(!names[0] && names[7] == std::optional<std::string>{"red"} && names[13] == std::optional<std::string>{"violet"});
+  std::vector<double> prices;
+  std::vector<int32_t> days;
+  for (const auto& batch : read.batches()) {
+    const auto columns = detail::Columns(batch);
+    for (uint64_t r = 0; r < batch.num_rows(); ++r) {
+      double price;
+      int32_t day;
+      std::memcpy(&price, columns[2].values.data() + (columns[2].offset + r) * 8, 8);
+      std::memcpy(&day, columns[3].values.data() + (columns[3].offset + r) * 4, 4);
+      prices.push_back(price);
+      days.push_back(day);
+    }
+  }
+  CHECK(prices[999] == 499.5);
+  CHECK(days[0] == 18262 && days[999] == 18262 + 999);  // 2020-01-01 is day 18262.
+}
+
+void UnsupportedDtypeNamesColumn(const std::filesystem::path& fixtures) {
+  ExpectThrows([&] { (void)Read((fixtures / "upstream_unsupported.vortex").string()); },
+               ErrorCode::NotImplemented, "column pair");
+}
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  CHECK(argc == 2);
+  const std::filesystem::path fixtures = argv[1];
   auto runtime = MakeTestRuntime({2, 1, 256 << 20});
   Session session(runtime, 128 << 20);
   std::cout << "vortex wrapper tests passed\n";

@@ -17,12 +17,30 @@ Schema SchemaFromDtype(const SessionHandle& session, const vx_dtype* dtype, cons
   ErrorSlot error;
   if (vx_dtype_to_arrow_schema(session.get(), dtype, &arrow.value, error.out()) != 0)
     error.Check("read schema of Vortex file " + Quoted(path), ErrorCode::Type);
-  try {
-    if (!interop::NeedsNormalize(&arrow.value)) return interop::ReadSchema(&arrow.value);
+  auto read = [](ArrowSchema* schema) {
+    if (!interop::NeedsNormalize(schema)) return interop::ReadSchema(schema);
     interop::Owned<ArrowSchema> normalized;
-    interop::NormalizeSchema(&arrow.value, &normalized.value);
+    interop::NormalizeSchema(schema, &normalized.value);
     return interop::ReadSchema(&normalized.value);
+  };
+  try {
+    return read(&arrow.value);
   } catch (const EngineError& e) {
+    // Name the first column the engine cannot represent. The probe borrows
+    // each child; it owns nothing, so it has no release callback.
+    for (int64_t i = 0; i < arrow.value.n_children; ++i) {
+      ArrowSchema* child = arrow.value.children[i];
+      ArrowSchema probe{};
+      probe.format = "+s";
+      probe.n_children = 1;
+      probe.children = &child;
+      try {
+        (void)read(&probe);
+      } catch (const EngineError& column) {
+        throw EngineError(column.code(), "Vortex file " + Quoted(path) + " column " +
+                                             (child->name ? child->name : "?") + ": " + column.what());
+      }
+    }
     throw EngineError(e.code(), "Vortex file " + Quoted(path) + ": " + e.what());
   }
 }
