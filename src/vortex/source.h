@@ -46,7 +46,8 @@ class RangeReader {
   // [begin, end)); an empty list reads nothing.
   RangeReader(const SessionHandle& session, const FileSource& source,
               std::span<const std::string> columns, uint64_t begin, uint64_t end,
-              std::optional<std::span<const uint64_t>> rows = std::nullopt);
+              std::optional<std::span<const uint64_t>> rows = std::nullopt,
+              const vx_expression* filter = nullptr);
   RangeReader(RangeReader&&) noexcept;
   RangeReader& operator=(RangeReader&&) noexcept;
   ~RangeReader();

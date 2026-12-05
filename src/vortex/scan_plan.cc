@@ -11,6 +11,7 @@
 #include "quixote/vortex.h"
 #include "runtime.h"
 #include "sql/catalog.h"
+#include "vortex/pushdown.h"
 #include "vortex/source.h"
 
 namespace quixote::detail::vortex {
@@ -88,24 +89,34 @@ std::shared_ptr<const Files> OpenFiles(const std::vector<std::string>& paths,
 class State final : public ScanState {
  public:
   State(std::shared_ptr<const Files> files, const std::vector<Granule>& granules,
-        std::shared_ptr<QueryBudget> budget, const ScanProjection& projection, std::size_t contexts)
+        std::shared_ptr<QueryBudget> budget, const ScanProjection& projection, std::size_t contexts,
+        bool pushdown)
       : files_(std::move(files)), granules_(granules), budget_(std::move(budget)),
         resource_(std::make_shared<BudgetResource>(budget_)), filtering_(projection.filtering) {
+    // Push the stage's predicates into Vortex only when all of them translate.
+    if (pushdown && projection.filtering && !projection.predicates.empty()) {
+      std::vector<Field> filter_fields;
+      for (const auto column : projection.filters) filter_fields.push_back(files_->schema.fields[column]);
+      pushed_ = TranslatePredicates(projection.predicates, filter_fields);
+    }
     // Read the union of predicate and output columns once, in schema order.
-    std::vector<std::size_t> wanted(projection.filters.begin(), projection.filters.end());
-    wanted.insert(wanted.end(), projection.outputs.begin(), projection.outputs.end());
+    // A pushed filter is evaluated inside Vortex, so only outputs are read.
+    std::vector<std::size_t> wanted(projection.outputs.begin(), projection.outputs.end());
+    if (!pushed_) wanted.insert(wanted.end(), projection.filters.begin(), projection.filters.end());
     std::sort(wanted.begin(), wanted.end());
     wanted.erase(std::unique(wanted.begin(), wanted.end()), wanted.end());
     for (const auto column : wanted) read_names_.push_back(files_->schema.fields[column].name);
     auto position = [&](std::size_t column) {
       return std::size_t(std::lower_bound(wanted.begin(), wanted.end(), column) - wanted.begin());
     };
-    for (const auto column : projection.filters) filter_positions_.push_back(position(column));
+    if (!pushed_)
+      for (const auto column : projection.filters) filter_positions_.push_back(position(column));
     for (const auto column : projection.outputs) output_positions_.push_back(position(column));
     for (std::size_t i = 0; i < contexts; ++i) contexts_.push_back(std::make_unique<Context>());
   }
 
   ScanResult Next(QueryState& query, std::size_t index, uint64_t max_rows, ScanWork&) override {
+    if (pushed_) return NextPushed(query, index, max_rows);
     auto& c = *contexts_[index];
     for (;;) {
       if (c.held && c.held_position < c.held->num_rows()) return Slice(c, max_rows);
@@ -163,8 +174,9 @@ class State final : public ScanState {
     return std::span<const Column>(contexts_[index]->output);
   }
 
+  // A pushed slice's output already holds only its survivors.
   ScanOutput Hydrate(std::size_t index, uint32_t, std::span<const uint32_t>) override {
-    return {contexts_[index]->output, false};
+    return {contexts_[index]->output, pushed_.has_value()};
   }
 
  private:
@@ -182,9 +194,76 @@ class State final : public ScanState {
     std::mutex mutex;
     bool pending = false;  // A read was accepted and its result not yet consumed.
     std::optional<Fetch> fetched;
+    bool filtered = false;  // Pushed: Vortex returned all of the granule's survivors.
+    std::vector<uint32_t> positions;  // Pushed: 0..n-1 selection entries.
   };
 
   uint64_t Ordinal(const Context& c) const { return c.granule->ordinal + c.delivered; }
+
+  // Vortex filtered the granule, so its survivors' source positions are
+  // unknown. Survivors go out in order, each slice consuming as many source
+  // rows as it carries survivors; after the granule's last survivor, the
+  // remaining source rows are skipped. Totals, order and EOF stay exact (see
+  // the compacted-output rule in src/scan.h).
+  ScanResult NextPushed(QueryState& query, std::size_t index, uint64_t max_rows) {
+    auto& c = *contexts_[index];
+    for (;;) {
+      if (c.held && c.held_position < c.held->num_rows()) {
+        const uint64_t survivors = std::min(max_rows, c.held->num_rows() - c.held_position);
+        if (c.delivered + survivors > c.granule->rows())
+          throw EngineError(ErrorCode::Internal, "Vortex returned more filtered rows than the granule holds");
+        if (c.positions.size() < survivors) {
+          c.positions.resize(survivors);
+          for (std::size_t i = 0; i < survivors; ++i) c.positions[i] = static_cast<uint32_t>(i);
+        }
+        auto result = Slice(c, survivors);
+        result.columns = c.output;
+        result.selection = std::span<const uint32_t>(c.positions.data(), survivors);
+        return result;
+      }
+      c.held.reset();
+      if (!c.granule) {
+        const auto next = next_granule_.fetch_add(1, std::memory_order_relaxed);
+        if (next >= granules_.size()) return {ScanStatus::Finished, {}, 0};
+        c.granule = granules_[next];
+        c.delivered = 0;
+        c.filtered = false;
+      }
+      if (c.filtered) {
+        const uint64_t remaining = c.granule->rows() - c.delivered;
+        if (remaining == 0) {
+          c.granule.reset();
+          continue;
+        }
+        const uint64_t rows = std::min(max_rows, remaining);
+        const uint64_t ordinal = Ordinal(c);
+        c.delivered += rows;
+        return {ScanStatus::Skipped, {}, rows, ordinal};
+      }
+      Fetch fetched;
+      {
+        std::lock_guard lock(c.mutex);
+        if (c.pending && !c.fetched) return {ScanStatus::Waiting, {}, 0};
+        if (c.pending) {
+          fetched = std::move(*c.fetched);
+          c.fetched.reset();
+          c.pending = false;
+        }
+      }
+      if (fetched.batch) {
+        c.held = OwnSharedBuffers(budget_, resource_.get(), std::move(*fetched.batch), true);
+        c.held_position = 0;
+        continue;
+      }
+      if (fetched.eof) {
+        c.reader.reset();
+        c.filtered = true;
+        continue;
+      }
+      StartRead(query, index, c);
+      return {ScanStatus::Waiting, {}, 0};
+    }
+  }
 
   ScanResult Slice(Context& c, uint64_t max_rows) {
     const uint64_t rows = std::min(max_rows, c.held->num_rows() - c.held_position);
@@ -219,7 +298,8 @@ class State final : public ScanState {
         const auto& granule = *c.granule;
         std::optional<std::span<const uint64_t>> rows;
         if (granule.positions) rows = std::span<const uint64_t>(*granule.positions).subspan(granule.first, granule.count);
-        c.reader.emplace(*files_->session, files_->sources[granule.file], read_names_, granule.begin, granule.end, rows);
+        c.reader.emplace(*files_->session, files_->sources[granule.file], read_names_, granule.begin, granule.end, rows,
+                         pushed_ ? pushed_->get() : nullptr);
       }
       // Conversion storage is not charged to the budget; keep it within what remains.
       result.batch = c.reader->Next(budget_->state()->remaining.load(std::memory_order_relaxed));
@@ -238,21 +318,23 @@ class State final : public ScanState {
   std::vector<std::size_t> filter_positions_, output_positions_;
   std::vector<std::unique_ptr<Context>> contexts_;
   std::atomic<std::size_t> next_granule_{0};
+  std::optional<ExpressionHandle> pushed_;
 };
 
 class Plan final : public ScanPlan {
  public:
-  Plan(std::shared_ptr<const Files> files, std::vector<Granule> granules)
-      : files_(std::move(files)), granules_(std::move(granules)) {}
+  Plan(std::shared_ptr<const Files> files, std::vector<Granule> granules, bool pushdown = true)
+      : files_(std::move(files)), granules_(std::move(granules)), pushdown_(pushdown) {}
   const Schema& schema() const override { return files_->schema; }
   std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget> budget, const ScanProjection& projection,
                                   std::size_t contexts, std::span<const ScanKeyFilter>) const override {
-    return std::make_unique<State>(files_, granules_, std::move(budget), projection, contexts);
+    return std::make_unique<State>(files_, granules_, std::move(budget), projection, contexts, pushdown_);
   }
 
  private:
   std::shared_ptr<const Files> files_;
   std::vector<Granule> granules_;
+  bool pushdown_;
 };
 }  // namespace
 
@@ -262,7 +344,7 @@ std::shared_ptr<const VortexFiles> OpenVortexFiles(const std::vector<std::string
 }
 
 std::shared_ptr<ScanPlan> MakeVortexScan(std::vector<std::string> paths, std::optional<std::vector<std::string>> columns,
-                                         uint64_t granule_rows) {
+                                         uint64_t granule_rows, bool pushdown) {
   if (granule_rows == 0) throw EngineError(ErrorCode::Internal, "Vortex granule size must be positive");
   auto files = OpenFiles(paths, columns);
   std::vector<Granule> granules;
@@ -273,7 +355,7 @@ std::shared_ptr<ScanPlan> MakeVortexScan(std::vector<std::string> paths, std::op
       granules.push_back({f, begin, end, files->base[f] + begin});
     }
   }
-  return std::make_shared<Plan>(std::move(files), std::move(granules));
+  return std::make_shared<Plan>(std::move(files), std::move(granules), pushdown);
 }
 
 std::shared_ptr<ScanPlan> MakeVortexTake(std::shared_ptr<const VortexFiles> files, std::vector<uint64_t> positions,

@@ -67,6 +67,11 @@ class ScanState {
   // on the same context. Output is compacted to survivors, or retains source
   // positions with compacted=false when borrowing avoids materialization.
   // Both consume every source row, including when selection is empty.
+  // Compacted output is used by survivor count only. A scan that filtered a
+  // larger source window itself may therefore spread that window's survivors,
+  // in source order, across the slices covering it: each slice's selection
+  // length is its share, never more than its rows. Such a scan returns its own
+  // output from Next and skips survivor-free slices with Skipped.
   virtual ScanOutput Hydrate(std::size_t context, uint32_t rows,
                              std::span<const uint32_t> selection) = 0;
   // Additional charged storage after Open, including growth and lease overlap.

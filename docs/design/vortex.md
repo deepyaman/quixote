@@ -280,8 +280,8 @@ accounts for the whole granule's row count. The alternative is an upstream FFI
 addition that projects Vortex's row index next to the data. The builder picks
 one in E2's design note, with the seam change stated against `src/scan.h`.
 
-**E2 design note: pushdown without a seam change.** The existing `ScanResult`
-contract already carries what a pushed-down granule needs.
+**E2 design note: pushdown through a relaxed compacted-output rule.** The
+`ScanResult` contract carries almost everything a pushed-down granule needs.
 - `rows` counts source rows consumed, and `selection` lists the slice's
   survivors.
 - When the scan's `Hydrate` returns compacted output, the pipeline uses only
@@ -292,7 +292,12 @@ A granule that Vortex filtered is therefore delivered as consecutive slices.
 Each consumes at most `max_rows` source rows and carries at most that many
 survivors, in order, until the granule's source rows and its survivors are both
 exhausted. Ordinals, ordered output and EOF stay exact. The survivors' true
-positions inside the granule are not needed.
+positions inside the granule are not needed. A review found this misattributes
+survivors to slices, so `src/scan.h` now states the rule explicitly. Compacted
+output is used by survivor count only, so a scan that filtered a larger window
+itself may spread that window's survivors, in order, across the slices covering
+it. Survivor-free slices use `Skipped`. Vortex keeps refusing join runtime
+filters.
 
 Two rules keep this correct:
 - **All or nothing.** A selection tells the pipeline that every predicate has

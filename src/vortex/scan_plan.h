@@ -18,6 +18,8 @@ std::shared_ptr<ScanPlan> MakeVortexTake(std::shared_ptr<const VortexFiles> file
                                          uint64_t granule_rows = 65536);
 // Ordered scan of local Vortex files. Each file is split into row-range granules
 // that contexts claim in order; Quixote evaluates every predicate.
+// With `pushdown`, a stage's predicates go to Vortex when all of them translate
+// exactly (see vortex/pushdown.h); otherwise Quixote evaluates them.
 std::shared_ptr<ScanPlan> MakeVortexScan(std::vector<std::string> paths,
-    std::optional<std::vector<std::string>> columns, uint64_t granule_rows = 65536);
+    std::optional<std::vector<std::string>> columns, uint64_t granule_rows = 65536, bool pushdown = true);
 }  // namespace quixote::detail::vortex

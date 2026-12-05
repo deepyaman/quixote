@@ -1,0 +1,69 @@
+diff --git a/vortex-ffi/cinclude/vortex.h b/vortex-ffi/cinclude/vortex.h
+index da574f0..7aa5445 100644
+--- a/vortex-ffi/cinclude/vortex.h
++++ b/vortex-ffi/cinclude/vortex.h
+@@ -1167,6 +1167,17 @@ vx_expression *vx_expression_is_null(const vx_expression *child);
+  */
+ vx_expression *vx_expression_get_item(vx_view item, const vx_expression *child);
+ 
++/**
++ * Create a SQL LIKE expression: `child LIKE pattern`, where pattern is an
++ * expression producing the pattern string (usually a literal).
++ *
++ * `negated` gives NOT LIKE and `case_insensitive` gives ILIKE.
++ */
++vx_expression *vx_expression_like(const vx_expression *child,
++                                  const vx_expression *pattern,
++                                  bool negated,
++                                  bool case_insensitive);
++
+ /**
+  * Create an expression that checks if a value is contained in a list.
+  *
+diff --git a/vortex-ffi/src/expression.rs b/vortex-ffi/src/expression.rs
+index 970e81f..8617fee 100644
+--- a/vortex-ffi/src/expression.rs
++++ b/vortex-ffi/src/expression.rs
+@@ -11,10 +11,14 @@ use vortex::error::VortexExpect;
+ use vortex::expr::Expression;
+ use vortex::expr::and_collect;
+ use vortex::expr::get_item;
++use vortex::expr::ilike;
+ use vortex::expr::is_null;
++use vortex::expr::like;
+ use vortex::expr::list_contains;
+ use vortex::expr::lit;
+ use vortex::expr::not;
++use vortex::expr::not_ilike;
++use vortex::expr::not_like;
+ use vortex::expr::or_collect;
+ use vortex::expr::root;
+ use vortex::expr::select;
+@@ -293,6 +297,27 @@ pub unsafe extern "C" fn vx_expression_get_item(
+     vx_expression::new(get_item(item, vx_expression::as_ref(child).clone()))
+ }
+ 
++/// Create a SQL LIKE expression: `child LIKE pattern`, where pattern is an
++/// expression producing the pattern string (usually a literal).
++///
++/// `negated` gives NOT LIKE and `case_insensitive` gives ILIKE.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn vx_expression_like(
++    child: *const vx_expression,
++    pattern: *const vx_expression,
++    negated: bool,
++    case_insensitive: bool,
++) -> *mut vx_expression {
++    let child = vx_expression::as_ref(child).clone();
++    let pattern = vx_expression::as_ref(pattern).clone();
++    vx_expression::new(match (negated, case_insensitive) {
++        (false, false) => like(child, pattern),
++        (false, true) => ilike(child, pattern),
++        (true, false) => not_like(child, pattern),
++        (true, true) => not_ilike(child, pattern),
++    })
++}
++
+ /// Create an expression that checks if a value is contained in a list.
+ ///
+ /// Returns a boolean array indicating whether the value appears in each list.

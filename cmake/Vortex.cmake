@@ -24,9 +24,24 @@ if(NOT _quixote_vortex_head STREQUAL QUIXOTE_VORTEX_COMMIT)
   message(FATAL_ERROR "Vortex checkout ${QUIXOTE_VORTEX_SOURCE} is at ${_quixote_vortex_head}; "
     "Quixote requires ${QUIXOTE_VORTEX_VERSION} (${QUIXOTE_VORTEX_COMMIT})")
 endif()
-file(SHA256 "${QUIXOTE_VORTEX_SOURCE}/vortex-ffi/cinclude/vortex.h" _quixote_vortex_header)
-if(NOT _quixote_vortex_header STREQUAL QUIXOTE_VORTEX_HEADER_SHA256)
-  message(FATAL_ERROR "vortex.h in ${QUIXOTE_VORTEX_SOURCE} does not match Vortex ${QUIXOTE_VORTEX_VERSION}")
+# Research builds may apply exactly one recorded patch to the pinned release
+# (for example, benchmarks/vortex/patches/vortex-0.93.0-like.patch). Shipped
+# builds leave this empty and use the unmodified release.
+set(QUIXOTE_VORTEX_RESEARCH_PATCH "" CACHE FILEPATH "Research-only patch applied to the Vortex checkout")
+if(QUIXOTE_VORTEX_RESEARCH_PATCH)
+  execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${QUIXOTE_VORTEX_SOURCE}" diff
+    OUTPUT_VARIABLE _quixote_vortex_diff COMMAND_ERROR_IS_FATAL ANY)
+  string(SHA256 _quixote_vortex_diff_sha "${_quixote_vortex_diff}")
+  file(SHA256 "${QUIXOTE_VORTEX_RESEARCH_PATCH}" _quixote_vortex_patch_sha)
+  if(NOT _quixote_vortex_diff_sha STREQUAL _quixote_vortex_patch_sha)
+    message(FATAL_ERROR "the Vortex checkout's changes differ from ${QUIXOTE_VORTEX_RESEARCH_PATCH}")
+  endif()
+  message(WARNING "Research build: Vortex ${QUIXOTE_VORTEX_VERSION} with ${QUIXOTE_VORTEX_RESEARCH_PATCH}")
+else()
+  file(SHA256 "${QUIXOTE_VORTEX_SOURCE}/vortex-ffi/cinclude/vortex.h" _quixote_vortex_header)
+  if(NOT _quixote_vortex_header STREQUAL QUIXOTE_VORTEX_HEADER_SHA256)
+    message(FATAL_ERROR "vortex.h in ${QUIXOTE_VORTEX_SOURCE} does not match Vortex ${QUIXOTE_VORTEX_VERSION}")
+  endif()
 endif()
 
 # Call the pinned toolchain's binaries directly: the rustup proxy would install
@@ -66,11 +81,14 @@ add_subdirectory("${QUIXOTE_VORTEX_SOURCE}/vortex-ffi" "${CMAKE_BINARY_DIR}/vort
 set(BUILD_SHARED_LIBS ${_quixote_saved_shared})
 
 add_library(quixote_vortex STATIC src/vortex/ffi.cc src/vortex/source.cc src/vortex/file_sink.cc
-  src/vortex/scan_plan.cc src/vortex/publish.cc src/vortex/write.cc)
+  src/vortex/scan_plan.cc src/vortex/pushdown.cc src/vortex/publish.cc src/vortex/write.cc)
 add_library(Quixote::vortex ALIAS quixote_vortex)
 set_target_properties(quixote_vortex PROPERTIES EXPORT_NAME vortex POSITION_INDEPENDENT_CODE ON)
 target_include_directories(quixote_vortex PRIVATE src third_party/nanoarrow/include)
 target_link_libraries(quixote_vortex PUBLIC Quixote::core PRIVATE Quixote::interchange Vortex::ffi_static)
+if(QUIXOTE_VORTEX_RESEARCH_PATCH MATCHES "-like\\.patch$")
+  target_compile_definitions(quixote_vortex PUBLIC QUIXOTE_VORTEX_HAS_LIKE=1)
+endif()
 
 if(BUILD_TESTING)
   add_executable(vortex_ffi_test tests/native/vortex_ffi_test.cc)
@@ -112,6 +130,11 @@ if(BUILD_TESTING)
       set_tests_properties(vortex_fetch_probe PROPERTIES LABELS "vortex;benchmark" TIMEOUT 120)
     endif()
   endif()
+  add_executable(vortex_pushdown_test tests/native/vortex_pushdown_test.cc)
+  target_include_directories(vortex_pushdown_test PRIVATE src tests/support third_party/nanoarrow/include)
+  target_link_libraries(vortex_pushdown_test PRIVATE quixote_vortex Quixote::interchange Vortex::ffi_static)
+  add_test(NAME vortex_pushdown COMMAND vortex_pushdown_test)
+  set_tests_properties(vortex_pushdown PROPERTIES LABELS vortex TIMEOUT 120)
   add_executable(vortex_sql_test tests/native/vortex_sql_test.cc)
   target_include_directories(vortex_sql_test PRIVATE src tests/support third_party/nanoarrow/include)
   target_link_libraries(vortex_sql_test PRIVATE quixote_vortex Quixote::interchange Vortex::ffi_static)
