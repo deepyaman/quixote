@@ -2,6 +2,8 @@
 #pragma once
 // Private ownership and error handling for Vortex's C FFI. Quixote code above
 // src/vortex never sees vx_* handles or vx_error.
+#include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -69,8 +71,18 @@ class ErrorSlot {
   vx_error* error_ = nullptr;
 };
 
-// One Vortex session per plan or writer: sessions cache footers by path.
 SessionHandle NewSession();
+
+// Vortex 0.93 never fully frees a session that has run a scan (about 90 KB
+// each), so plans and writers share one session. Sessions cache footers by
+// path: when a path seen before now names a different file (device, inode,
+// size or modification time), later callers get a fresh session. Holders of
+// the previous session keep it alive.
+std::shared_ptr<const SessionHandle> SharedSession(std::span<const std::string> paths);
+
+// Vortex reads every path as a glob pattern. Returns the absolute, normalized
+// path, and rejects paths containing glob characters.
+std::string LiteralPath(const std::string& path);
 
 inline std::string_view View(vx_view value) noexcept { return {value.ptr, value.len}; }
 inline vx_view View(std::string_view value) noexcept { return {value.data(), value.size()}; }

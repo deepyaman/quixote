@@ -15,10 +15,10 @@
 
 namespace quixote::detail::vortex {
 namespace {
-// Planning state shared by every execution of a query. Each plan owns its own
-// Vortex session: sessions cache footers by path.
+// Planning state shared by every execution of a query.
 struct Files {
-  SessionHandle session;
+  std::shared_ptr<const SessionHandle> session;  // See SharedSession.
+  std::vector<std::string> paths;  // Literal, normalized paths.
   std::vector<FileSource> sources;
   std::vector<uint64_t> base;  // Source ordinal of each file's first row.
   Schema schema;               // Selected fields in output order.
@@ -34,11 +34,12 @@ std::string Quoted(const std::string& path) { return "'" + path + "'"; }
 std::shared_ptr<const Files> OpenFiles(const std::vector<std::string>& paths,
                                        const std::optional<std::vector<std::string>>& columns) {
   auto files = std::make_shared<Files>();
-  files->session = NewSession();
+  for (const auto& path : paths) files->paths.push_back(LiteralPath(path));
+  files->session = SharedSession(files->paths);
   std::vector<std::string> names;
   uint64_t ordinal = 0;
-  for (const auto& path : paths) {
-    auto source = FileSource::Open(files->session, path);
+  for (const auto& path : files->paths) {
+    auto source = FileSource::Open(*files->session, path);
     const auto& fields = source.schema().fields;
     auto find = [&](const std::string& name) {
       return std::find_if(fields.begin(), fields.end(), [&](const Field& f) { return f.name == name; });
@@ -212,7 +213,7 @@ class State final : public ScanState {
         if (query.IsTerminal()) throw EngineError(ErrorCode::Cancelled, "Vortex scan cancelled");
         if (!c.reader) {
           const auto& granule = *c.granule;
-          c.reader.emplace(files_->session, files_->sources[granule.file], read_names_, granule.begin, granule.end);
+          c.reader.emplace(*files_->session, files_->sources[granule.file], read_names_, granule.begin, granule.end);
         }
         result.batch = c.reader->Next();
         result.eof = !result.batch;

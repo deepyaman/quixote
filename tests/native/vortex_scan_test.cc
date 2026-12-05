@@ -120,6 +120,17 @@ void MissingColumnAndFile(const Session& s, const TempDir& dir) {
                "ScanVortex requires at least one path");
 }
 
+void PathsAreLiteral(const Session& s, const TempDir& dir) {
+  std::filesystem::create_directories(dir.path() / "sub");
+  const auto path = dir.File("literal.vortex");
+  Write(Ids(s, 3), path);
+  // Vortex treats paths as glob patterns; Quixote passes a normalized path.
+  const auto dotted = (dir.path() / "sub" / ".." / "literal.vortex").string();
+  CHECK(Int64s(ScanVortex(s, dotted).Collect(), 0) == Range(0, 3));
+  ExpectThrows([&] { (void)ScanVortex(s, dir.File("lit*.vortex")); }, ErrorCode::NotImplemented,
+               "glob characters");
+}
+
 void CountRowsWithoutColumns(const Session& s, const TempDir& dir) {
   const auto path = dir.File("count.vortex");
   Write(Ids(s, 12345), path);
@@ -210,6 +221,7 @@ int main() {
   EmptyFilesInList(session, dir);
   MultiFileTypeMismatch(session, dir);
   MissingColumnAndFile(session, dir);
+  PathsAreLiteral(session, dir);
   CountRowsWithoutColumns(session, dir);
   FilterAndProject(session, dir);
   Repeatable(session, dir);

@@ -35,7 +35,7 @@ Batch Publishable(const std::shared_ptr<QueryBudget>& budget, Batch batch) {
 class Writer final : public QuerySink {
  public:
   Writer(const Schema& schema, const std::string& path, bool overwrite)
-      : output_(path, overwrite), session_(NewSession()), sink_(session_, output_.path(), schema) {}
+      : output_(path, overwrite), session_(SharedSession({})), sink_(*session_, output_.path(), schema) {}
 
   void Bind(std::shared_ptr<QueryBudget> budget) { budget_ = std::move(budget); }
 
@@ -101,7 +101,7 @@ class Writer final : public QuerySink {
   }
   // Declared first so it is destroyed last: an aborted sink's file is removed.
   TemporaryPath output_;
-  SessionHandle session_;
+  std::shared_ptr<const SessionHandle> session_;
   FileSink sink_;
   std::shared_ptr<QueryBudget> budget_;
   std::mutex mutex_;
