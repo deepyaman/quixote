@@ -107,14 +107,25 @@ endif()
 # Installed SDK: the component archive, the Rust FFI archive under a Quixote name,
 # and a small file that recreates the FFI's imported target for consumers.
 get_target_property(_quixote_vortex_ffi vortex_ffi_static IMPORTED_LOCATION)
-get_target_property(_quixote_vortex_ffi_links vortex_ffi_static INTERFACE_LINK_LIBRARIES)
+get_target_property(_quixote_vortex_ffi_links_raw vortex_ffi_static INTERFACE_LINK_LIBRARIES)
+# Frameworks resolve on the consumer's SDK, not at this build's absolute paths.
+set(_quixote_vortex_ffi_links)
+foreach(_link IN LISTS _quixote_vortex_ffi_links_raw)
+  if(_link MATCHES "/([^/]+)\\.framework$")
+    list(APPEND _quixote_vortex_ffi_links "$<LINK_LIBRARY:FRAMEWORK,${CMAKE_MATCH_1}>")
+  else()
+    list(APPEND _quixote_vortex_ffi_links "${_link}")
+  endif()
+endforeach()
+# The package directory sits CMAKE_INSTALL_LIBDIR/cmake/Quixote below the prefix.
+file(RELATIVE_PATH _quixote_vortex_up "/prefix/${CMAKE_INSTALL_LIBDIR}/cmake/Quixote" "/prefix")
 set(_quixote_vortex_deps "${CMAKE_CURRENT_BINARY_DIR}/QuixoteVortexDependencies.cmake")
 file(CONFIGURE OUTPUT "${_quixote_vortex_deps}" CONTENT [=[
 # Generated: the Vortex FFI archive that Quixote::vortex links (Vortex @QUIXOTE_VORTEX_VERSION@).
 if(NOT TARGET vortex_ffi_static)
   include(CMakeFindDependencyMacro)
   find_dependency(Threads)
-  get_filename_component(_quixote_vortex_prefix "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
+  get_filename_component(_quixote_vortex_prefix "${CMAKE_CURRENT_LIST_DIR}/@_quixote_vortex_up@" ABSOLUTE)
   add_library(vortex_ffi_static STATIC IMPORTED)
   set_target_properties(vortex_ffi_static PROPERTIES
     IMPORTED_LOCATION "${_quixote_vortex_prefix}/@CMAKE_INSTALL_LIBDIR@/libquixote_vortex_ffi.a"
