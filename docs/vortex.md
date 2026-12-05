@@ -25,20 +25,25 @@ files. ADBC connections do not support Vortex.
 
 - Column selection, order and missing/duplicate-name errors follow `ScanParquet`.
   A multi-file scan requires the same type for each selected column in every
-  file. An empty column list counts rows from metadata without reading data.
+  file; selecting all columns also requires every file to have the same column
+  set. An empty column list counts rows from metadata without reading data.
 - Output keeps file order, and files are read in the given order. Directories
   expand to their `.vortex` files sorted by name.
 - Files must stay unchanged while a scan or a query derived from it exists.
   Queries share one Vortex session. When a path names a different file than
-  before (device, inode, size or modification time), later plans use a fresh
-  session, so a scan planned after an overwrite sees the new file.
-- Paths are taken literally: they are made absolute and normalized before
-  Vortex sees them, and names containing `*?[]{}` are rejected because Vortex
-  would read them as glob patterns.
+  before (device, inode, size, modification or change time), later plans use a
+  fresh session, so a scan planned after an overwrite sees the new file.
+- Paths are taken literally: they are resolved through the filesystem (so `..`
+  after a symlink follows the link) before Vortex sees them, and a resolved path
+  containing `*?[]{}`, including in the working directory, is rejected because
+  Vortex would read it as a glob pattern.
 - Every supported column type round-trips except the large forms: `LargeUtf8`,
   `LargeBinary` and `LargeList` read back as `Utf8`, `Binary` and `List`. Vortex
   does not distinguish them. Types the engine lacks, such as fixed-size lists,
-  fail at planning and name the column.
+  fail at planning and name the column; other columns of the file stay readable.
+- The writer refuses nested columns (struct, list, map) that contain string or
+  binary values. Vortex returns those values as Arrow views, which Quixote's
+  Arrow import converts only at the top level. Numeric nested columns work.
 - Writes go to a temporary file that replaces the target only after Vortex
   writes its footer. Without `overwrite`, an existing target fails and is left
   untouched. Failure or cancellation leaves no output. `COPY` rejects a
@@ -58,7 +63,11 @@ all filters; nothing but the column selection is pushed into Vortex yet.
   The shared session avoids this per query; each file replacement that forces a
   new session still retains one. Not yet reported upstream.
 - Memory Vortex allocates internally (decode scratch, read-ahead) is not charged
-  to the query budget. Only the copied batches are.
+  to the query budget. Only the copied batches are. Converting string views and
+  dictionaries also allocates before that copy; it is capped at the budget's
+  remaining bytes but not charged.
+- Nested columns with string or binary values (see Contracts).
+- Profiles label Vortex scans and writes as `ParquetScan` and `ParquetWrite`.
 - Vortex performs its own file reads, so they bypass Quixote's I/O scheduling.
   Decoding runs on the I/O worker that made the call.
 - No filter pushdown, statistics pruning or row-position fetch yet. These are the

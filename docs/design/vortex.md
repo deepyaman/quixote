@@ -134,7 +134,8 @@ never sees `vx_*` types.
   dtypes fail at planning, naming the column, as Parquet does.
 - An expression builder converts the subset of Quixote predicates with
   proven-equivalent Vortex semantics into Vortex expressions. The baseline scan
-  does not push filters. E2 uses the builder, and its tests run in the baseline.
+  does not push filters, so the builder and its tests arrive with E2.
+  *(Implementation ruling: the baseline milestone did not build it.)*
 - Row-range and row-index scans: open a scan over `[begin, end)` with a
   projection, or with a strictly increasing row-index selection, and pull either
   Arrow C Streams or `vx_array` chunks.
