@@ -11,6 +11,7 @@
 #include "sink.h"
 #include "vortex/file_sink.h"
 #include "vortex/publish.h"
+#include "vortex/write.h"
 
 namespace quixote::detail::vortex {
 namespace {
@@ -89,6 +90,8 @@ class Writer final : public QuerySink {
   std::atomic<bool> cancelled_{false};
 };
 
+}  // namespace
+
 SinkExecution StartWrite(const Query& query, const std::string& path, VortexWriteOptions options,
                          ExecutionOptions execution) {
   const auto& schema = QueryAccess::OutputSchema(query);
@@ -97,7 +100,6 @@ SinkExecution StartWrite(const Query& query, const std::string& path, VortexWrit
     return writer;
   }, 1, execution);
 }
-}  // namespace
 }  // namespace quixote::detail::vortex
 
 namespace quixote {

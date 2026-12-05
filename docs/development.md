@@ -458,6 +458,20 @@ never installs a toolchain elsewhere. Cargo downloads go to
 build output is `build/dev/vortex-ffi/cargo-target` and counts against the
 workspace budget. Supported hosts are Linux x86-64 and macOS arm64.
 
+For the Python package, build the editable install with the same checkout and
+run the Vortex tests explicitly:
+
+```sh
+uv pip install --no-build-isolation --no-deps -e . \
+  -C cmake.define.QUIXOTE_BUILD_VORTEX=ON \
+  -C cmake.define.QUIXOTE_VORTEX_SOURCE=$PWD/build/deps/vortex
+QUIXOTE_TEST_VORTEX=1 QUIXOTE_TEST_PARQUET=1 uv run --no-sync pytest
+```
+
+Without `QUIXOTE_TEST_VORTEX`, the Vortex Python tests are skipped except the
+one that checks a build without Vortex. Use `TMPDIR` on a disk with room for
+the Rust and C++ link temporaries if `/tmp` is small or quota-limited.
+
 To upgrade Vortex, change the pins in `cmake/Vortex.cmake` and this table
 together, then rerun the full `vortex` test label and the checks in
 [the design](design/vortex.md#verification).
