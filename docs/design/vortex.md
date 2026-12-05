@@ -109,8 +109,8 @@ The user chose approach 1.
 | Vortex scan/writer | `Quixote::vortex` (PIC static) | `Quixote::core`, `Quixote::interchange`, `Vortex::ffi_static` | Wrapper layer, `ScanVortex`, `WriteVortex`, `RegisterVortex`, `EnableVortexSql` |
 | Python | `quixote._native` | `Quixote::vortex` when built with it | `Session.scan_vortex`, `Query.sink_vortex` |
 
-- CMake option `QUIXOTE_BUILD_VORTEX`, off by default. The `dev` preset turns
-  it on once the dependency is set up. `QUIXOTE_VORTEX_SOURCE` names a local
+- CMake option `QUIXOTE_BUILD_VORTEX`, off by default. Developers turn it on
+  once in the cached `build/dev` configuration. `QUIXOTE_VORTEX_SOURCE` names a local
   checkout of the pinned Vortex release. CMake adds its `vortex-ffi` directory
   and links `Vortex::ffi_static`. Configuration fails with a clear message when
   the source is missing or not at the pinned commit. `docs/development.md`
