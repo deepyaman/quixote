@@ -1,0 +1,146 @@
+# E1: fetch k rows by position through the engine, Parquet (row_id IN list with
+# page-index pruning) against Vortex (take scan). See docs/design/vortex.md.
+# Inputs: benchmarks/vortex/prepare_e1.py writes the data; $e1_probe is a frozen
+# copy of vortex_fetch_probe. Each case pins the fetched rows and the checksum
+# of every fetched value, which must match across formats.
+[inputs]
+"$e1_probe"="$e1_probe_sha256"
+"$e1_data/lineitem_rowid.parquet"="a5bd41cad784d561f63100f7eda58ed1e069fe01737400aa6615ed99ed9730d0"
+"$e1_data/lineitem_rowid.vortex"="22003e96d4bc3b948f17e631bc36ee7ab34e82e31e97e3d0fe6c260654d3276f"
+
+[measure]
+blocks=7
+seed=202612050001
+timeout=120
+launch="$work/vortex-e1-launch"
+baseline="parquet"
+candidate="vortex"
+[measure.variants.parquet]
+image="$e1_probe"
+[measure.variants.parquet.expect]
+format="parquet"
+[measure.variants.vortex]
+image="$e1_probe"
+replace={"--format=parquet"="--format=vortex", "--file=$e1_data/lineitem_rowid.parquet"="--file=$e1_data/lineitem_rowid.vortex"}
+[measure.variants.vortex.expect]
+format="vortex"
+
+[[measure.cases]]
+name="reuse-clustered-1"
+argv=["--format=parquet", "--file=$e1_data/lineitem_rowid.parquet", "--mode=clustered", "--k=1", "--requests=400", "--seed=20261205", "--open=reuse", "--cpu=8", "--io=4"]
+[measure.cases.expect]
+mode="clustered"
+k=1
+open="reuse"
+rows=400
+checksum="9786a7a21871ddb4"
+
+[[measure.cases]]
+name="reuse-clustered-32"
+argv=["--format=parquet", "--file=$e1_data/lineitem_rowid.parquet", "--mode=clustered", "--k=32", "--requests=400", "--seed=20261205", "--open=reuse", "--cpu=8", "--io=4"]
+[measure.cases.expect]
+mode="clustered"
+k=32
+open="reuse"
+rows=12800
+checksum="0ffbfd15ba055c21"
+
+[[measure.cases]]
+name="reuse-clustered-1024"
+argv=["--format=parquet", "--file=$e1_data/lineitem_rowid.parquet", "--mode=clustered", "--k=1024", "--requests=200", "--seed=20261205", "--open=reuse", "--cpu=8", "--io=4"]
+[measure.cases.expect]
+mode="clustered"
+k=1024
+open="reuse"
+rows=204800
+checksum="020bd9dac96bb774"
+
+[[measure.cases]]
+name="reuse-scattered-1"
+argv=["--format=parquet", "--file=$e1_data/lineitem_rowid.parquet", "--mode=scattered", "--k=1", "--requests=400", "--seed=20261205", "--open=reuse", "--cpu=8", "--io=4"]
+[measure.cases.expect]
+mode="scattered"
+k=1
+open="reuse"
+rows=400
+checksum="9786a7a21871ddb4"
+
+[[measure.cases]]
+name="reuse-scattered-32"
+argv=["--format=parquet", "--file=$e1_data/lineitem_rowid.parquet", "--mode=scattered", "--k=32", "--requests=30", "--seed=20261205", "--open=reuse", "--cpu=8", "--io=4"]
+[measure.cases.expect]
+mode="scattered"
+k=32
+open="reuse"
+rows=960
+checksum="2755d75d819b2845"
+
+[[measure.cases]]
+name="reuse-scattered-1024"
+argv=["--format=parquet", "--file=$e1_data/lineitem_rowid.parquet", "--mode=scattered", "--k=1024", "--requests=3", "--seed=20261205", "--open=reuse", "--cpu=8", "--io=4"]
+[measure.cases.expect]
+mode="scattered"
+k=1024
+open="reuse"
+rows=3072
+checksum="58a0af80da51cf73"
+
+[[measure.cases]]
+name="fresh-clustered-1"
+argv=["--format=parquet", "--file=$e1_data/lineitem_rowid.parquet", "--mode=clustered", "--k=1", "--requests=400", "--seed=20261205", "--open=fresh", "--cpu=8", "--io=4"]
+[measure.cases.expect]
+mode="clustered"
+k=1
+open="fresh"
+rows=400
+checksum="9786a7a21871ddb4"
+
+[[measure.cases]]
+name="fresh-clustered-32"
+argv=["--format=parquet", "--file=$e1_data/lineitem_rowid.parquet", "--mode=clustered", "--k=32", "--requests=400", "--seed=20261205", "--open=fresh", "--cpu=8", "--io=4"]
+[measure.cases.expect]
+mode="clustered"
+k=32
+open="fresh"
+rows=12800
+checksum="0ffbfd15ba055c21"
+
+[[measure.cases]]
+name="fresh-clustered-1024"
+argv=["--format=parquet", "--file=$e1_data/lineitem_rowid.parquet", "--mode=clustered", "--k=1024", "--requests=200", "--seed=20261205", "--open=fresh", "--cpu=8", "--io=4"]
+[measure.cases.expect]
+mode="clustered"
+k=1024
+open="fresh"
+rows=204800
+checksum="020bd9dac96bb774"
+
+[[measure.cases]]
+name="fresh-scattered-1"
+argv=["--format=parquet", "--file=$e1_data/lineitem_rowid.parquet", "--mode=scattered", "--k=1", "--requests=400", "--seed=20261205", "--open=fresh", "--cpu=8", "--io=4"]
+[measure.cases.expect]
+mode="scattered"
+k=1
+open="fresh"
+rows=400
+checksum="9786a7a21871ddb4"
+
+[[measure.cases]]
+name="fresh-scattered-32"
+argv=["--format=parquet", "--file=$e1_data/lineitem_rowid.parquet", "--mode=scattered", "--k=32", "--requests=30", "--seed=20261205", "--open=fresh", "--cpu=8", "--io=4"]
+[measure.cases.expect]
+mode="scattered"
+k=32
+open="fresh"
+rows=960
+checksum="2755d75d819b2845"
+
+[[measure.cases]]
+name="fresh-scattered-1024"
+argv=["--format=parquet", "--file=$e1_data/lineitem_rowid.parquet", "--mode=scattered", "--k=1024", "--requests=3", "--seed=20261205", "--open=fresh", "--cpu=8", "--io=4"]
+[measure.cases.expect]
+mode="scattered"
+k=1024
+open="fresh"
+rows=3072
+checksum="58a0af80da51cf73"
