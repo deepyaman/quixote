@@ -110,6 +110,29 @@ void RangeReadsExactRows(Session& s) {
   for (int64_t i = 0; i < 10000; ++i) CHECK(all[i] == Cell{i});
 }
 
+std::vector<Cell> ReadPositions(const std::string& path, std::vector<uint64_t> positions) {
+  const std::vector<std::string> paths{LiteralPath(path)};
+  const auto shared = SharedSession(paths);
+  auto source = FileSource::Open(*shared, paths[0]);
+  const std::vector<std::string> names{"id"};
+  RangeReader reader(*shared, source, names, 0, source.rows(), positions);
+  std::vector<Batch> batches;
+  while (auto batch = reader.Next()) batches.push_back(std::move(*batch));
+  Schema schema{{source.Select("id")}, {}};
+  return Int64s(Table::FromBatches(schema, std::move(batches)), 0);
+}
+
+void RowPositionsReadExactly(Session& s) {
+  TempDir dir;
+  const auto path = dir.File("positions.vortex");
+  Write(Ids(s, 10000), path);
+  CHECK(ReadPositions(path, {0, 5, 4095, 4096, 9999}) == (std::vector<Cell>{0, 5, 4095, 4096, 9999}));
+  CHECK(ReadPositions(path, {}).empty());
+  ExpectThrows([&] { (void)ReadPositions(path, {5, 5}); }, ErrorCode::Invalid, "increasing");
+  ExpectThrows([&] { (void)ReadPositions(path, {9, 3}); }, ErrorCode::Invalid, "increasing");
+  ExpectThrows([&] { (void)ReadPositions(path, {10000}); }, ErrorCode::Invalid, "outside");
+}
+
 void ColumnSubsetAndZeroColumns(Session& s) {
   TempDir dir;
   const auto path = dir.File("ab.vortex");
@@ -198,6 +221,7 @@ int main(int argc, char** argv) {
   LargeTypesBecomeOrdinary(session);
   RangeReadsExactRows(session);
   ColumnSubsetAndZeroColumns(session);
+  RowPositionsReadExactly(session);
   ImportNormalizesDictionaryAndViews(session);
   CorruptFileFailsCleanly(session);
   ReadsUpstreamFixture(fixtures);
