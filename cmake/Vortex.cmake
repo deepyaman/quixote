@@ -66,7 +66,7 @@ add_subdirectory("${QUIXOTE_VORTEX_SOURCE}/vortex-ffi" "${CMAKE_BINARY_DIR}/vort
 set(BUILD_SHARED_LIBS ${_quixote_saved_shared})
 
 add_library(quixote_vortex STATIC src/vortex/ffi.cc src/vortex/source.cc src/vortex/file_sink.cc
-  src/vortex/scan_plan.cc)
+  src/vortex/scan_plan.cc src/vortex/publish.cc src/vortex/write.cc)
 add_library(Quixote::vortex ALIAS quixote_vortex)
 set_target_properties(quixote_vortex PROPERTIES EXPORT_NAME vortex POSITION_INDEPENDENT_CODE ON)
 target_include_directories(quixote_vortex PRIVATE src third_party/nanoarrow/include)
@@ -88,4 +88,9 @@ if(BUILD_TESTING)
   target_link_libraries(vortex_scan_test PRIVATE quixote_vortex Quixote::interchange Vortex::ffi_static)
   add_test(NAME vortex_scan COMMAND vortex_scan_test)
   set_tests_properties(vortex_scan PROPERTIES LABELS vortex TIMEOUT 120)
+  add_executable(vortex_write_test tests/native/vortex_write_test.cc)
+  target_include_directories(vortex_write_test PRIVATE src tests/support third_party/nanoarrow/include)
+  target_link_libraries(vortex_write_test PRIVATE quixote_vortex Quixote::interchange Vortex::ffi_static)
+  add_test(NAME vortex_write COMMAND vortex_write_test)
+  set_tests_properties(vortex_write PROPERTIES LABELS vortex TIMEOUT 120)
 endif()
