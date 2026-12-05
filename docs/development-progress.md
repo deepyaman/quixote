@@ -182,6 +182,31 @@ Still open at 64 cores:
   macOS. Parquet does not yet read or write non-microsecond timestamps, zones
   other than UTC or time-of-day types.
 
+## Vortex scan and writer (on `feature/vortex-scan`)
+
+- Optional `Quixote::vortex` component (`QUIXOTE_BUILD_VORTEX`, off by default)
+  wraps Vortex 0.93.0's C FFI (commit `c1439e6`, Rust 1.99.1). C++ `ScanVortex`,
+  `WriteVortex`, `EnableVortexSql`, `RegisterVortex`; Python `scan_vortex`,
+  `sink_vortex`; SQL `read_vortex` and `COPY ... (FORMAT VORTEX)`. Not in the
+  default wheel or ADBC. Design and research plan:
+  [docs/design/vortex.md](design/vortex.md); reference: [docs/vortex.md](vortex.md).
+- Verified on Linux x86-64 only: 57 native tests (5 Vortex), 1,817 Python tests
+  with Vortex and Parquet enabled, the GCC ASan/UBSan runner over all 5 Vortex
+  targets (`benchmarks/experiments/vortex_baseline/sanitize.toml`; Rust code not
+  instrumented), an installed-SDK consumer, a build with the component off, and
+  TPC-H Q01–Q22 at SF 1 returning identical results from Quixote-written Vortex
+  files and the original Parquet (`benchmarks/tpch/vortex_parity.py`).
+  macOS arm64 is not yet built or tested.
+- Sizes from the RelWithDebInfo development build: `libquixote_vortex.a` 8.3 MB,
+  Rust `libquixote_vortex_ffi.a` 155 MB (no Rust debug info), a linked test
+  executable about 149 MB. SF 1 tables: 253 MB as Vortex, 221 MB as Parquet.
+  No timing has been measured; the first scan pushes down only column selection.
+- Found while qualifying: Vortex 0.93 never fully frees a session that has run a
+  scan (about 90 KB, RSS +91 KB per scan over 2,000 scans with one session each).
+  Queries now share one session that rotates only when a scanned file is
+  replaced; RSS then stayed flat over 2,000 scan queries. Vortex also reads paths as globs, so Quixote normalizes paths and
+  rejects glob characters. Neither is reported upstream yet.
+
 ## Windows
 
 - clang-cl (LLVM 23.1.6) with the MSVC runtime builds core, Parquet, the ADBC

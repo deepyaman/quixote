@@ -138,8 +138,8 @@ never sees `vx_*` types.
 - Row-range and row-index scans: open a scan over `[begin, end)` with a
   projection, or with a strictly increasing row-index selection, and pull either
   Arrow C Streams or `vx_array` chunks.
-- Sessions are owned per plan (see Baseline scan). The worker-thread setting
-  is never touched.
+- One shared session (see Baseline scan). The worker-thread setting is never
+  touched.
 
 ### Baseline scan
 
@@ -165,11 +165,15 @@ Execution:
 
 - Files must remain unchanged while a scan or a query derived from it exists,
   the same contract as Parquet. Behavior after deletion or replacement under a
-  live plan is undefined but must not crash. Each plan opens its files with its
-  own `vx_session`, never a process-wide one. Vortex caches footers by path
-  within a session, so a shared session would let a new scan read stale
-  metadata after `sink_vortex(..., overwrite=True)` replaced the file.
-  *(Builder-check call: replaces the earlier "one process-wide session".)*
+  live plan is undefined but must not crash. Plans and writers share one
+  `vx_session`. Vortex caches footers by path within a session, so the shared
+  session records each scanned file's identity (device, inode, size and
+  modification time). When a path names a different file than before, for
+  example after `sink_vortex(..., overwrite=True)`, later plans get a fresh
+  session. *(Implementation ruling: per-plan sessions leaked about 90 KB per
+  query, because Vortex 0.93 never fully frees a session that has scanned.)*
+- Vortex reads paths as glob patterns. Paths are made absolute and normalized,
+  and paths containing glob characters are rejected.
 - Vortex does not distinguish `LargeUtf8`, `LargeBinary` or `LargeList` from
   their ordinary forms. The writer accepts the large types, and scans report
   the ordinary ones. Unlike Parquet, a Vortex round trip does not preserve that
