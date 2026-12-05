@@ -14,9 +14,8 @@
 #include "vortex/source.h"
 
 namespace quixote::detail::vortex {
-namespace {
-// Planning state shared by every execution of a query.
-struct Files {
+// Opened files shared by every plan and execution built from them.
+struct VortexFiles {
   std::shared_ptr<const SessionHandle> session;  // See SharedSession.
   std::vector<std::string> paths;  // Literal, normalized paths.
   std::vector<FileSource> sources;
@@ -24,15 +23,25 @@ struct Files {
   Schema schema;               // Selected fields in output order.
 };
 
+namespace {
+using Files = VortexFiles;
+
+// A unit of reading: a row range of one file, or a slice of explicit positions
+// in it. Ordinals continue from `ordinal`.
 struct Granule {
   std::size_t file;
   uint64_t begin, end;
+  uint64_t ordinal;
+  std::shared_ptr<const std::vector<uint64_t>> positions;
+  std::size_t first = 0, count = 0;
+  uint64_t rows() const { return positions ? count : end - begin; }
 };
 
 std::string Quoted(const std::string& path) { return "'" + path + "'"; }
 
 std::shared_ptr<const Files> OpenFiles(const std::vector<std::string>& paths,
                                        const std::optional<std::vector<std::string>>& columns) {
+  if (paths.empty()) throw EngineError(ErrorCode::Invalid, "ScanVortex requires at least one path");
   auto files = std::make_shared<Files>();
   for (const auto& path : paths) files->paths.push_back(LiteralPath(path));
   files->session = SharedSession(files->paths);
@@ -107,7 +116,7 @@ class State final : public ScanState {
         c.granule = granules_[next];
         c.delivered = 0;
       }
-      const uint64_t granule_rows = c.granule->end - c.granule->begin;
+      const uint64_t granule_rows = c.granule->rows();
       if (read_names_.empty()) {
         // Row counts come from metadata; no column data is read.
         if (c.delivered == granule_rows) {
@@ -175,9 +184,7 @@ class State final : public ScanState {
     std::optional<Fetch> fetched;
   };
 
-  uint64_t Ordinal(const Context& c) const {
-    return files_->base[c.granule->file] + c.granule->begin + c.delivered;
-  }
+  uint64_t Ordinal(const Context& c) const { return c.granule->ordinal + c.delivered; }
 
   ScanResult Slice(Context& c, uint64_t max_rows) {
     const uint64_t rows = std::min(max_rows, c.held->num_rows() - c.held_position);
@@ -210,7 +217,9 @@ class State final : public ScanState {
       Fetch result;
       if (!c.reader) {
         const auto& granule = *c.granule;
-        c.reader.emplace(*files_->session, files_->sources[granule.file], read_names_, granule.begin, granule.end);
+        std::optional<std::span<const uint64_t>> rows;
+        if (granule.positions) rows = std::span<const uint64_t>(*granule.positions).subspan(granule.first, granule.count);
+        c.reader.emplace(*files_->session, files_->sources[granule.file], read_names_, granule.begin, granule.end, rows);
       }
       // Conversion storage is not charged to the budget; keep it within what remains.
       result.batch = c.reader->Next(budget_->state()->remaining.load(std::memory_order_relaxed));
@@ -233,16 +242,8 @@ class State final : public ScanState {
 
 class Plan final : public ScanPlan {
  public:
-  Plan(const std::vector<std::string>& paths, const std::optional<std::vector<std::string>>& columns,
-       uint64_t granule_rows)
-      : files_(OpenFiles(paths, columns)) {
-    if (granule_rows == 0) throw EngineError(ErrorCode::Internal, "Vortex granule size must be positive");
-    for (std::size_t f = 0; f < files_->sources.size(); ++f) {
-      const uint64_t rows = files_->sources[f].rows();
-      for (uint64_t begin = 0; begin < rows; begin += std::min(granule_rows, rows - begin))
-        granules_.push_back({f, begin, begin + std::min(granule_rows, rows - begin)});
-    }
-  }
+  Plan(std::shared_ptr<const Files> files, std::vector<Granule> granules)
+      : files_(std::move(files)), granules_(std::move(granules)) {}
   const Schema& schema() const override { return files_->schema; }
   std::unique_ptr<ScanState> Open(std::shared_ptr<QueryBudget> budget, const ScanProjection& projection,
                                   std::size_t contexts, std::span<const ScanKeyFilter>) const override {
@@ -255,10 +256,45 @@ class Plan final : public ScanPlan {
 };
 }  // namespace
 
+std::shared_ptr<const VortexFiles> OpenVortexFiles(const std::vector<std::string>& paths,
+                                                   const std::optional<std::vector<std::string>>& columns) {
+  return OpenFiles(paths, columns);
+}
+
 std::shared_ptr<ScanPlan> MakeVortexScan(std::vector<std::string> paths, std::optional<std::vector<std::string>> columns,
                                          uint64_t granule_rows) {
-  if (paths.empty()) throw EngineError(ErrorCode::Invalid, "ScanVortex requires at least one path");
-  return std::make_shared<Plan>(paths, columns, granule_rows);
+  if (granule_rows == 0) throw EngineError(ErrorCode::Internal, "Vortex granule size must be positive");
+  auto files = OpenFiles(paths, columns);
+  std::vector<Granule> granules;
+  for (std::size_t f = 0; f < files->sources.size(); ++f) {
+    const uint64_t rows = files->sources[f].rows();
+    for (uint64_t begin = 0; begin < rows; begin += std::min(granule_rows, rows - begin)) {
+      const uint64_t end = begin + std::min(granule_rows, rows - begin);
+      granules.push_back({f, begin, end, files->base[f] + begin});
+    }
+  }
+  return std::make_shared<Plan>(std::move(files), std::move(granules));
+}
+
+std::shared_ptr<ScanPlan> MakeVortexTake(std::shared_ptr<const VortexFiles> files, std::vector<uint64_t> positions,
+                                         uint64_t granule_rows) {
+  if (granule_rows == 0) throw EngineError(ErrorCode::Internal, "Vortex granule size must be positive");
+  if (files->sources.size() != 1) throw EngineError(ErrorCode::Invalid, "a Vortex take reads exactly one file");
+  const uint64_t rows = files->sources[0].rows();
+  for (std::size_t i = 0; i < positions.size(); ++i) {
+    if (i && positions[i] <= positions[i - 1])
+      throw EngineError(ErrorCode::Invalid, "Vortex row positions must be strictly increasing");
+    if (positions[i] >= rows)
+      throw EngineError(ErrorCode::Invalid, "Vortex row position " + std::to_string(positions[i]) +
+                                                " is outside the file's rows");
+  }
+  auto shared = std::make_shared<const std::vector<uint64_t>>(std::move(positions));
+  std::vector<Granule> granules;
+  for (std::size_t first = 0; first < shared->size(); first += granule_rows) {
+    const std::size_t count = std::min<std::size_t>(granule_rows, shared->size() - first);
+    granules.push_back({0, 0, rows, first, shared, first, count});
+  }
+  return std::make_shared<Plan>(std::move(files), std::move(granules));
 }
 }  // namespace quixote::detail::vortex
 
