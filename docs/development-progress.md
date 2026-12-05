@@ -212,6 +212,54 @@ Still open at 64 cores:
   refuses them; Arrow import converts views only at the top level), and
   profiles label Vortex operations `ParquetScan`/`ParquetWrite`.
 
+### E1: fetching rows by position (on `feature/vortex-experiments`)
+
+The question: can Vortex fetch k rows by position much more cheaply than
+Quixote's best Parquet path, once every fetched value is consumed?
+- **Vortex side:** a private take scan reading Vortex's row-index selection.
+- **Parquet side:** a `row_id IN (...)` filter, which uses Quixote's page-index
+  pruning.
+- **Data:** TPC-H SF 1 `lineitem` plus `row_id`; 6.0 M rows, 17 columns.
+  Parquet is 161 MB, with 131,072-row groups, 8,192-row pages and page indexes.
+  Vortex is 178 MB, default layout: FastLanes bit-packing, dictionaries, FSST
+  for `l_comment`, and `row_id` as a computed sequence.
+
+Two independent seven-block series per condition ran on Linux x86-64
+(`benchmarks/experiments/vortex_fetch/`), with frozen evidence
+`build/experiment/vortex-e1-evidence.tar.zst`. Each run checked the row count
+and a checksum of every fetched value. Vortex is the candidate and the ratios
+are for seed 1 / seed 2. The host was shared: load averages were 12–21 on 128
+CPUs during the warm series and 36–43 during the cold ones.
+
+| Case (file reused) | Warm speed | Cold speed | Bytes read per request, Parquet → Vortex |
+| --- | ---: | ---: | --- |
+| 1 row | 2.31–2.43× | 1.19–1.41× | 0.25 → 4.5 MB warm; 0.54 → 6.6 MB from the device cold |
+| 1,024 clustered | 5.02–5.09× | 2.83–3.15× | 0.28 → 4.5 MB; 0.61 → 6.7 MB |
+| 32 scattered | 2.56–2.87× | 1.84–1.95× | 6.9 → 106 MB; 9.8 → 113 MB |
+| 1,024 scattered | 8.21–8.81× | 9.29–10.75× | 122 → 178 MB; 154 → 178 MB |
+
+Opening the file per request ("fresh") gave similar warm ratios: 2.1–3.0×
+below 1,024 rows and 4.5–8.5× at 1,024. Vortex used 10–47% of Parquet's CPU,
+except for 32 scattered rows (87–89%). Single-row cold wins were narrow:
+5–6 of 7 pairs, with similar p95.
+
+What this means:
+- The falsifier did not trigger. Through the C interface and the engine, on a
+  local NVMe drive, Vortex fetched rows faster than indexed Parquet in every
+  case.
+- The win comes from CPU efficiency and a few large reads, not from reading
+  less. To fetch one row, Vortex read about 12× the bytes Parquet did. For 32 or
+  more scattered rows it read nearly the whole file. The C-interface scan does
+  not prune I/O to the selected rows; Vortex's Rust benchmark uses a different
+  scanner. On bandwidth-limited storage, such as object stores, this would
+  likely reverse.
+- Quixote's Parquet point lookups have their own fixed cost: about 130 read
+  calls and 2.6 ms for one row. That is Parquet-side work worth doing whatever
+  happens with Vortex.
+- Decision: proceed to E3 (top-K late materialization) for local files. Before
+  any remote-storage claim, find out why the C path over-reads, upstream if
+  needed. Apple Silicon is not measured yet.
+
 ## Windows
 
 - clang-cl (LLVM 23.1.6) with the MSVC runtime builds core, Parquet, the ADBC

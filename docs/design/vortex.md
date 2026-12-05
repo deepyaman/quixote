@@ -280,6 +280,41 @@ accounts for the whole granule's row count. The alternative is an upstream FFI
 addition that projects Vortex's row index next to the data. The builder picks
 one in E2's design note, with the seam change stated against `src/scan.h`.
 
+**E2 design note: pushdown without a seam change.** The existing `ScanResult`
+contract already carries what a pushed-down granule needs.
+- `rows` counts source rows consumed, and `selection` lists the slice's
+  survivors.
+- When the scan's `Hydrate` returns compacted output, the pipeline uses only
+  the number of survivors, never their positions (`src/pipeline.cc`, the
+  `hydrated.compacted` branch).
+
+A granule that Vortex filtered is therefore delivered as consecutive slices.
+Each consumes at most `max_rows` source rows and carries at most that many
+survivors, in order, until the granule's source rows and its survivors are both
+exhausted. Ordinals, ordered output and EOF stay exact. The survivors' true
+positions inside the granule are not needed.
+
+Two rules keep this correct:
+- **All or nothing.** A selection tells the pipeline that every predicate has
+  been applied. The scan pushes a filter only when every bound predicate
+  translates exactly into a Vortex expression; otherwise it pushes none and
+  Quixote filters as before.
+- **Hydrate compacts.** `BorrowOutput` and the fused decimal and masked
+  reductions are bypassed for pushed-down slices. They already apply only
+  when there is no selection.
+
+Translation starts with string equality and inequality against a literal,
+`LIKE` without an escape character (local research patch), integer and date
+comparisons, and `AND`. Exactness is checked by differential tests: every
+query must return identical results with pushdown on and off, including nulls.
+
+**E1 result (Linux x86-64; see `docs/development-progress.md`).** Not falsified.
+Vortex fetched rows faster than indexed Parquet in every case, warm and cold:
+1.2–3.2× for small fetches and 8–11× for 1,024 scattered rows. It also read
+about 12× the bytes for one row, and nearly the whole file for scattered fetches
+of 32 or more rows. E3 goes ahead for local files. Understanding the over-read
+comes first for any remote-storage claim.
+
 **After E1/E2.** Decide from the measurements which to pursue:
 
 - E3: Top-K late materialization.
