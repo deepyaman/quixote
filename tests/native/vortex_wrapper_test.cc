@@ -15,7 +15,8 @@ using namespace quixote::detail::vortex;
 using namespace vortex_test;
 
 void Write(const Query& query, const std::string& path) {
-  auto session = NewSession();
+  const auto shared = SharedSession({});
+  const auto& session = *shared;
   FileSink sink(session, path, query.schema());
   const auto table = query.Collect();
   for (const auto& batch : table.batches()) sink.Push(batch);
@@ -24,8 +25,11 @@ void Write(const Query& query, const std::string& path) {
 
 Table Read(const std::string& path, std::optional<std::vector<std::string>> columns = std::nullopt,
            std::optional<std::pair<uint64_t, uint64_t>> range = std::nullopt) {
-  auto session = NewSession();
-  auto source = FileSource::Open(session, path);
+  // Register the path so a rewritten file is not read with an old footer.
+  const std::vector<std::string> paths{LiteralPath(path)};
+  const auto shared = SharedSession(paths);
+  const auto& session = *shared;
+  auto source = FileSource::Open(session, paths[0]);
   std::vector<std::string> names;
   if (columns) names = *columns;
   else for (const auto& field : source.schema().fields) names.push_back(field.name);

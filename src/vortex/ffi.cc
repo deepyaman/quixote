@@ -62,9 +62,12 @@ std::shared_ptr<const SessionHandle> SharedSession(std::span<const std::string> 
     std::mutex mutex;
     std::shared_ptr<const SessionHandle> current;
     std::unordered_map<std::string, FileIdentity> seen;
+    // Retired sessions stay referenced: Vortex 0.93 cannot free a session
+    // that has scanned, so releasing one would only strand its state.
+    std::vector<std::shared_ptr<const SessionHandle>> retired;
   };
   static State* const state = new State;
-  auto& [mutex, current, seen] = *state;
+  auto& [mutex, current, seen, retired] = *state;
   std::vector<std::pair<std::string, FileIdentity>> identities;
   for (const auto& path : paths)
     if (auto identity = Identify(path)) identities.emplace_back(path, *identity);
@@ -78,6 +81,7 @@ std::shared_ptr<const SessionHandle> SharedSession(std::span<const std::string> 
   // Vortex caches for them; each retired session keeps about 90 KB.
   constexpr std::size_t max_paths = 4096;
   if (!current || replaced || seen.size() + identities.size() > max_paths) {
+    if (current) retired.push_back(std::move(current));
     current = std::make_shared<const SessionHandle>(NewSession());
     seen.clear();
   }

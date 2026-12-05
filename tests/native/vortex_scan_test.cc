@@ -18,7 +18,8 @@ using namespace vortex_test;
 namespace vx = quixote::detail::vortex;
 
 void Write(const Query& query, const std::string& path) {
-  auto session = vx::NewSession();
+  const auto shared = vx::SharedSession({});
+  const auto& session = *shared;
   vx::FileSink sink(session, path, query.schema());
   const auto table = query.Collect();
   for (const auto& batch : table.batches()) sink.Push(batch);
