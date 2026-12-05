@@ -3,7 +3,9 @@
 // Vortex (take scan) or Parquet (row_id IN list with page-index pruning).
 // Prints one JSON object. Every fetched value feeds a checksum, so neither
 // format can skip decoding; the checksum must agree across formats.
+#include <fcntl.h>
 #include <sys/resource.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
@@ -53,17 +55,22 @@ double CpuSeconds() {
   return usage.ru_utime.tv_sec + usage.ru_stime.tv_sec + (usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1e6;
 }
 
-// rchar and syscr from /proc/self/io; zero where unavailable.
-std::pair<uint64_t, uint64_t> ReadCounters() {
+// From /proc/self/io: bytes read through read calls (rchar), read calls
+// (syscr), and bytes fetched from the device (read_bytes). Zero elsewhere.
+struct ReadCounts {
+  uint64_t bytes = 0, calls = 0, device = 0;
+};
+ReadCounts ReadCounters() {
   std::ifstream io("/proc/self/io");
-  uint64_t bytes = 0, calls = 0;
+  ReadCounts counts;
   std::string key;
   uint64_t value;
   while (io >> key >> value) {
-    if (key == "rchar:") bytes = value;
-    if (key == "syscr:") calls = value;
+    if (key == "rchar:") counts.bytes = value;
+    if (key == "syscr:") counts.calls = value;
+    if (key == "read_bytes:") counts.device = value;
   }
-  return {bytes, calls};
+  return counts;
 }
 
 uint64_t Mix(uint64_t hash, uint64_t value) {
@@ -114,6 +121,16 @@ uint64_t FileRows(const Session& session, const std::string& format, const std::
   return static_cast<uint64_t>(n);
 }
 
+// Drops the file's clean pages from the page cache, so the next request reads
+// from the device. Runs outside the timed region.
+void Evict(const std::string& path) {
+  const int fd = ::open(path.c_str(), O_RDONLY);
+  if (fd < 0) throw std::runtime_error("cannot open " + path + " to evict it");
+  const int error = ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+  ::close(fd);
+  if (error) throw std::runtime_error("posix_fadvise failed for " + path);
+}
+
 std::vector<uint64_t> Positions(std::mt19937_64& random, const std::string& mode, uint64_t k, uint64_t rows) {
   std::vector<uint64_t> positions;
   if (mode == "clustered") {
@@ -137,6 +154,9 @@ int main(int argc, char** argv) {
     const auto args = Args(argc, argv);
     const std::string format = Need(args, "format"), file = Need(args, "file"), mode = Need(args, "mode"),
                       open = Need(args, "open");
+    const bool cold = args.count("cache") && args.at("cache") == "cold";
+    if (args.count("cache") && args.at("cache") != "cold" && args.at("cache") != "warm")
+      throw std::runtime_error("cache must be warm or cold");
     const uint64_t k = std::stoull(Need(args, "k")), requests = std::stoull(Need(args, "requests")),
                    seed = std::stoull(Need(args, "seed"));
     const std::size_t cpu = std::stoul(Need(args, "cpu")), io = std::stoul(Need(args, "io"));
@@ -158,11 +178,12 @@ int main(int argc, char** argv) {
     std::mt19937_64 random(seed);
     std::vector<double> latencies;
     uint64_t fetched = 0, checksum = 0;
-    const auto [bytes_before, calls_before] = ReadCounters();
+    const auto before = ReadCounters();
     const double cpu_before = CpuSeconds();
-    const auto begin = Clock::now();
+    double timed = 0;
     for (uint64_t request = 0; request < requests; ++request) {
       auto positions = Positions(random, mode, k, rows);
+      if (cold) Evict(file);
       const auto start = Clock::now();
       Table table = [&] {
         if (format == "vortex") {
@@ -175,21 +196,24 @@ int main(int argc, char** argv) {
         return scan.Filter(Col("row_id").IsIn(std::move(in))).Collect();
       }();
       checksum = Mix(checksum, Checksum(table));
-      latencies.push_back(std::chrono::duration<double, std::micro>(Clock::now() - start).count());
+      const double elapsed = std::chrono::duration<double>(Clock::now() - start).count();
+      timed += elapsed;
+      latencies.push_back(elapsed * 1e6);
       fetched += table.num_rows();
     }
-    const double wall = std::chrono::duration<double>(Clock::now() - begin).count();
+    const double wall = timed;  // Request time only; eviction is excluded.
     const double cpu_s = CpuSeconds() - cpu_before;
-    const auto [bytes_after, calls_after] = ReadCounters();
+    const auto after = ReadCounters();
     std::sort(latencies.begin(), latencies.end());
     auto percentile = [&](double p) { return latencies[std::min(latencies.size() - 1, std::size_t(p * latencies.size()))]; };
     std::printf(
-        "{\"format\":\"%s\",\"mode\":\"%s\",\"open\":\"%s\",\"k\":%llu,\"requests\":%llu,\"rows\":%llu,"
+        "{\"format\":\"%s\",\"cache\":\"%s\",\"mode\":\"%s\",\"open\":\"%s\",\"k\":%llu,\"requests\":%llu,\"rows\":%llu,"
         "\"checksum\":\"%016llx\",\"cpu_s\":%.6f,\"long_elapsed_s\":%.6f,\"p50_us\":%.1f,\"p95_us\":%.1f,"
-        "\"read_bytes\":%llu,\"read_calls\":%llu,\"held_bytes\":0}\n",
-        format.c_str(), mode.c_str(), open.c_str(), (unsigned long long)k, (unsigned long long)requests,
+        "\"read_bytes\":%llu,\"read_calls\":%llu,\"device_bytes\":%llu,\"held_bytes\":0}\n",
+        format.c_str(), cold ? "cold" : "warm", mode.c_str(), open.c_str(), (unsigned long long)k, (unsigned long long)requests,
         (unsigned long long)fetched, (unsigned long long)checksum, cpu_s, wall, percentile(0.5), percentile(0.95),
-        (unsigned long long)(bytes_after - bytes_before), (unsigned long long)(calls_after - calls_before));
+        (unsigned long long)(after.bytes - before.bytes), (unsigned long long)(after.calls - before.calls),
+        (unsigned long long)(after.device - before.device));
     return 0;
   } catch (const std::exception& e) {
     std::fprintf(stderr, "fetch_probe: %s\n", e.what());

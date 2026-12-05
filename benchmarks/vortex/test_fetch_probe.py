@@ -26,13 +26,13 @@ with tempfile.TemporaryDirectory(prefix="fetch-probe-", dir=Path.cwd()) as direc
             source = session.from_arrow(session.from_arrow(table).collect())
             source.sink_parquet(parquet, row_group_rows=16384, page_rows=1024)
             source.sink_vortex(vortex)
-    for mode in ("clustered", "scattered"):
+    for mode, cache in (("clustered", "warm"), ("scattered", "warm"), ("scattered", "cold")):
         for open_mode in ("reuse", "fresh"):
             reports = {}
             for fmt, path in (("parquet", parquet), ("vortex", vortex)):
                 result = subprocess.run(
                     [probe, f"--format={fmt}", f"--file={path}", f"--mode={mode}", "--k=37", "--requests=5",
-                     "--seed=11", f"--open={open_mode}", "--cpu=2", "--io=1"],
+                     "--seed=11", f"--open={open_mode}", "--cpu=2", "--io=1", f"--cache={cache}"],
                     capture_output=True, text=True, check=True)
                 assert result.stderr == "", result.stderr
                 reports[fmt] = json.loads(result.stdout)
