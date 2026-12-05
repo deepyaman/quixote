@@ -701,78 +701,96 @@ Relation PlanInnerRegion(PlannerState& st, std::vector<Relation> leaves,
   std::vector<bool> used(leaves.size(), false);
   used[first] = true;
 
-  auto is_eq_between = [&](const PredInfo& pi, const std::set<size_t>& lhs_set, size_t rhs_idx,
+  auto all_in = [](const std::set<size_t>& sub, const std::set<size_t>& sup) {
+    for (size_t x : sub) if (!sup.count(x)) return false;
+    return true;
+  };
+  // An equality whose sides read only `lhs_set` and only `rhs_set`.
+  auto is_eq_between = [&](const PredInfo& pi, const std::set<size_t>& lhs_set, const std::set<size_t>& rhs_set,
                            ExprAst& out_l, ExprAst& out_r) -> bool {
     if (pi.ast.kind != ExprKind::Binary || pi.ast.text != "=" || pi.ast.args.size() != 2) return false;
     const auto& d0 = pi.lhs_deps;
     const auto& d1 = pi.rhs_deps;
     if (d0.empty() || d1.empty()) return false;
-    auto all_in = [](const std::set<size_t>& sub, const std::set<size_t>& sup) {
-      for (size_t x : sub) if (!sup.count(x)) return false;
-      return true;
-    };
-    if (all_in(d0, lhs_set) && d1.size() == 1 && *d1.begin() == rhs_idx) {
+    if (all_in(d0, lhs_set) && all_in(d1, rhs_set)) {
       out_l = pi.ast.args[0];
       out_r = pi.ast.args[1];
       return true;
     }
-    if (all_in(d1, lhs_set) && d0.size() == 1 && *d0.begin() == rhs_idx) {
+    if (all_in(d1, lhs_set) && all_in(d0, rhs_set)) {
       out_l = pi.ast.args[1];
       out_r = pi.ast.args[0];
       return true;
     }
     return false;
   };
+  auto has_edge = [&](const std::set<size_t>& lhs_set, size_t idx) {
+    return std::ranges::any_of(multi, [&](const PredInfo& pi) {
+      ExprAst l, r;
+      return !pi.consumed && is_eq_between(pi, lhs_set, {idx}, l, r);
+    });
+  };
+  // Joins `right_set` to `left_set`, consuming the equalities between them and
+  // every other predicate the union can now evaluate.
+  auto join_sets = [&](Relation left, const std::set<size_t>& left_set, Relation right,
+                       const std::set<size_t>& right_set) {
+    std::vector<std::pair<ExprAst, ExprAst>> eqs;
+    std::vector<ExprAst> residuals;
+    std::set<size_t> both = left_set;
+    both.insert(right_set.begin(), right_set.end());
+    for (auto& pi : multi) {
+      if (pi.consumed) continue;
+      ExprAst l, r;
+      if (is_eq_between(pi, left_set, right_set, l, r)) {
+        eqs.emplace_back(std::move(l), std::move(r));
+        pi.consumed = true;
+        continue;
+      }
+      if (pi.synthetic_key_only || !all_in(pi.deps, both)) continue;
+      residuals.push_back(pi.ast);
+      pi.consumed = true;
+    }
+    // The right input is the build side. Probe with the larger input.
+    if (!eqs.empty() && detail::QueryAccess::Estimate(right.query).rows > detail::QueryAccess::Estimate(left.query).rows) {
+      for (auto& [l, r] : eqs) std::swap(l, r);
+      return ExecuteInnerJoinPair(st, std::move(right), std::move(left), eqs, residuals);
+    }
+    return ExecuteInnerJoinPair(st, std::move(left), std::move(right), eqs, residuals);
+  };
 
-  for (size_t step = 1; step < leaves.size(); ++step) {
+  while (std::ranges::find(used, false) != used.end()) {
     // Pick the smallest unjoined leaf with an equality edge to `joined_set`.
     size_t best_leaf = leaves.size();
     bool best_connected = false;
     for (size_t cand = 0; cand < leaves.size(); ++cand) {
       if (used[cand]) continue;
-      bool connected = false;
-      for (const auto& pi : multi) {
-        ExprAst l, r;
-        if (!pi.consumed && is_eq_between(pi, joined_set, cand, l, r)) { connected = true; break; }
-      }
+      const bool connected = has_edge(joined_set, cand);
       if (best_leaf == leaves.size() || (connected && !best_connected) ||
           (connected == best_connected && leaf_rows[cand] < leaf_rows[best_leaf])) {
         best_leaf = cand;
         best_connected = connected;
       }
     }
-
-    std::vector<std::pair<ExprAst, ExprAst>> eqs;
-    std::vector<ExprAst> residuals;
-    std::set<size_t> next_set = joined_set;
-    next_set.insert(best_leaf);
-
-    for (auto& pi : multi) {
-      if (pi.consumed) continue;
-      ExprAst l, r;
-      if (is_eq_between(pi, joined_set, best_leaf, l, r)) {
-        eqs.emplace_back(std::move(l), std::move(r));
-        pi.consumed = true;
-        continue;
-      }
-      if (pi.synthetic_key_only) continue;
-      bool ready = true;
-      for (size_t d : pi.deps) if (!next_set.count(d)) { ready = false; break; }
-      if (ready) {
-        residuals.push_back(pi.ast);
-        pi.consumed = true;
-      }
-    }
-
-    // The right input is the build side. Probe with the leaf instead when it is larger.
-    if (!eqs.empty() && leaf_rows[best_leaf] > detail::QueryAccess::Estimate(current.query).rows) {
-      for (auto& [l, r] : eqs) std::swap(l, r);
-      current = ExecuteInnerJoinPair(st, std::move(leaves[best_leaf]), std::move(current), eqs, residuals);
-    } else {
-      current = ExecuteInnerJoinPair(st, std::move(current), std::move(leaves[best_leaf]), eqs, residuals);
-    }
-    joined_set = std::move(next_set);
     used[best_leaf] = true;
+    std::set<size_t> sub_set{best_leaf};
+    Relation sub = std::move(leaves[best_leaf]);
+    // Smaller tables that reach the joined set only through this one join it
+    // first, so the build side is already filtered (supplier by nation in Q21).
+    for (;;) {
+      size_t sat = leaves.size();
+      for (size_t cand = 0; cand < leaves.size(); ++cand) {
+        if (used[cand] || leaf_rows[cand] >= leaf_rows[best_leaf] || has_edge(joined_set, cand) ||
+            !has_edge(sub_set, cand))
+          continue;
+        if (sat == leaves.size() || leaf_rows[cand] < leaf_rows[sat]) sat = cand;
+      }
+      if (sat == leaves.size()) break;
+      used[sat] = true;
+      sub = join_sets(std::move(sub), sub_set, std::move(leaves[sat]), {sat});
+      sub_set.insert(sat);
+    }
+    current = join_sets(std::move(current), joined_set, std::move(sub), sub_set);
+    joined_set.insert(sub_set.begin(), sub_set.end());
   }
 
   for (const auto& pi : multi) {

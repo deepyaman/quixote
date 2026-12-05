@@ -159,22 +159,24 @@ Still open at 64 cores:
 - SQL planning: inner joins are ordered from row estimates (Parquet footer row
   counts, a fixed 0.25 selectivity per filter conjunct and a foreign-key rule
   for joins). The largest filtered table probes, each step joins the smallest
-  connected table, and the hash table is built from the smaller side. FROM items
-  keep only the columns their block names. An OR across tables also filters each
-  table that every arm restricts. Literal-only arithmetic and casts fold at
-  planning time, and an integer literal in decimal arithmetic keeps its own
-  digits (`1 - l_discount` is `decimal(16, 2)`, not `decimal(22, 2)`).
-- SQL TPC-H at SF 10 on kenn-beefly (shared host, load average about 35 of 128
-  CPUs; 32 threads, 6.4 GiB query budget, best of 3 warm runs): 21 of 22 queries
-  pass in 6.5 s. Before these changes 17 passed in 14.6 s; Q05, Q08, Q09, Q18
-  and Q21 exceeded the budget by building hash tables over `lineitem`. The
-  hand-written plans run all 22 in 1.7 s on the same host.
-- Limitation: Q21 still exceeds the query budget. Q04 (789 ms, hand-written
-  56 ms), Q17 (1387 ms, 72 ms), Q18 (520 ms, 56 ms), Q20 (587 ms, 85 ms) and Q13
-  (465 ms, 88 ms) remain slow: decorrelated EXISTS and IN build the larger side of
-  semi joins, and correlated aggregates group the whole table before joining.
-  Not yet measured at SF 100. Published benchmarks still use the hand-written
-  plans.
+  connected table together with smaller tables that reach the rest only through
+  it (supplier with nation), and the hash table is built from the smaller side.
+  FROM items keep only the columns their block names. An OR across tables also
+  filters each table that every arm restricts. Literal-only arithmetic and casts
+  fold at planning time, and an integer literal in decimal arithmetic keeps its
+  own digits (`1 - l_discount` is `decimal(16, 2)`, not `decimal(22, 2)`).
+  Decorrelated EXISTS, NOT EXISTS, IN and correlated aggregates first reduce a
+  subquery side estimated over 4 times larger than the outer relation to the
+  outer keys.
+- SQL TPC-H at SF 10 on kenn-beefly (shared host, load average 35–80 of 128
+  CPUs during the runs; 32 threads, 6.4 GiB query budget, best of 3 warm runs):
+  all 22 queries pass in 4.6 s; the hand-written plans took 1.8 s in the same
+  conditions. Before these changes 17 passed in 14.6 s; Q05, Q08, Q09, Q18 and
+  Q21 exceeded the budget by building hash tables over `lineitem`.
+- Limitation: the largest remaining gaps at SF 10 are Q21 (999 ms, hand-written
+  160 ms), Q18 (428 ms, 56 ms), Q13 (425 ms, 88 ms), Q10 (430 ms, 127 ms), Q09
+  (405 ms, 160 ms), Q04 (290 ms, 56 ms) and Q07 (290 ms, 98 ms). Not yet
+  measured at SF 100. Published benchmarks still use the hand-written plans.
 - ADBC 1.1 driver: `Quixote::adbc` (static) and `libquixote_adbc` (exports only
   `AdbcDriverInit` and `QuixoteAdbcDriverInit`; links no Arrow, Python or Parquet
   shared library), bundled in the Python package as `quixote.adbc`. Checked by C11

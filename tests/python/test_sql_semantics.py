@@ -180,6 +180,28 @@ def test_join_builds_the_smaller_input_whatever_the_from_order():
             assert pa.table(s.sql(sql).collect()).to_pylist() == [{"n": 10}]
 
 
+def test_subquery_against_a_larger_table_reads_only_matching_keys():
+    rng = random.Random(11)
+    keys = [rng.randrange(1 << 60) for _ in range(200_000)]
+    big = pa.table({"k": pa.array(keys, pa.int64()), "s": pa.array([1] * len(keys), pa.int64())})
+    # Three keys differ in `s`, two match it, five are absent from `big`.
+    outer_keys = keys[:5] + [rng.randrange(1 << 60) for _ in range(5)]
+    small = pa.table({"k": pa.array(outer_keys, pa.int64()), "s": pa.array([0, 0, 0, 1, 1] + [0] * 5, pa.int64())})
+    with make_runtime(cpu_threads=2, io_threads=1) as runtime, \
+            qe.Session(runtime, query_memory_limit="4 MiB") as s:
+        s.register("big", big)
+        s.register("small", small)
+        cases = {
+            "EXISTS (SELECT * FROM big WHERE big.k = small.k AND big.s <> small.s)": 3,
+            "NOT EXISTS (SELECT * FROM big WHERE big.k = small.k AND big.s <> small.s)": 7,
+            "k IN (SELECT k FROM big)": 5,
+            "s < (SELECT max(big.s) FROM big WHERE big.k = small.k)": 3,
+        }
+        for condition, expected in cases.items():
+            result = s.sql(f"SELECT count(*) AS n FROM small WHERE {condition}").collect()
+            assert pa.table(result).to_pylist() == [{"n": expected}], condition
+
+
 def test_in_matches_equality_or_chain(session):
     # Both candidates are NULL, so each comparison is NULL and masks the probe's error.
     session.register("n", pa.table({"x": ["bad"], "a": pa.array([None], pa.int32()), "b": pa.array([None], pa.int32())}))

@@ -1948,7 +1948,30 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
 // Subquery Decorrelation
 // ============================================================================
 
+// Decorrelate top-level EXISTS / NOT EXISTS conjunct, mutating `rel`.
+
 namespace {
+
+// Before a semi or anti join builds, or a correlated aggregate groups, a
+// subquery side much larger than the outer relation, keep only its rows whose
+// keys some outer row has. Rows with other keys can never match, so the answer
+// does not change; the outer relation is shared, not computed twice. TPC-H
+// Q21's EXISTS would otherwise build all of lineitem to probe a few hundred
+// thousand rows, and Q17 would average the quantity of every part.
+void ReduceToOuterKeys(PlannerState& st, Relation& inner, const Relation& rel,
+                       const std::vector<std::string>& outer_keys, const std::vector<std::string>& inner_keys) {
+  constexpr double kReduceRatio = 4;
+  if (outer_keys.empty()) return;
+  const double outer_rows = detail::QueryAccess::Estimate(rel.query).rows;
+  if (detail::QueryAccess::Estimate(inner.query).rows <= kReduceRatio * outer_rows) return;
+  std::vector<Expr> demand;
+  std::vector<std::string> names;
+  for (const auto& k : outer_keys) {
+    names.push_back(st.FreshCol("__dk"));
+    demand.push_back(Col(k).Alias(names.back()));
+  }
+  inner.query = inner.query.Join(rel.query.Select(std::move(demand)), inner_keys, names, JoinType::LeftSemi);
+}
 
 // Helper to project additional expressions onto a Relation's Query, preserving all existing columns.
 std::vector<std::string> AppendProjectedCols(PlannerState& st, Relation& rel,
@@ -2175,6 +2198,7 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
     if (post_having_ast) (void)BindExpr(st, *post_having_ast, combined_collect, &genv, nullptr, Type::Boolean);
 
     // 3. Group inner by correlation keys, computing raw aggregates.
+    ReduceToOuterKeys(st, inner, rel, outer_key_names, inner_key_names);
     std::vector<Expr> gb_keys;
     for (const auto& ik : inner_key_names) gb_keys.push_back(Col(ik));
     std::vector<Expr> gb_aggs;
@@ -2313,7 +2337,6 @@ ExprAst DecorrelateOneScalar(PlannerState& st, Relation& rel, const ExprAst& sq_
   return col_ast;
 }
 
-// Decorrelate top-level EXISTS / NOT EXISTS conjunct, mutating `rel`.
 // Returns optional residual ExprAst (e.g., for uncorrelated EXISTS) or std::nullopt if fully absorbed into `rel`.
 std::optional<ExprAst> DecorrelateExists(PlannerState& st, Relation& rel, const ExprAst& ex_ast) {
   const bool negated = ex_ast.flag;
@@ -2393,6 +2416,7 @@ std::optional<ExprAst> DecorrelateExists(PlannerState& st, Relation& rel, const 
     RestoreRelationCols(rel);
     return std::nullopt;
   }
+  ReduceToOuterKeys(st, inner, rel, outer_key_names, inner_key_names);
   rel.query = rel.query.Join(inner.query, outer_key_names, inner_key_names,
                              negated ? JoinType::LeftAnti : JoinType::LeftSemi, residual);
   RestoreRelationCols(rel);
@@ -2420,6 +2444,7 @@ std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, co
     auto inner_k = AppendProjectedCols(st, inner, {{std::move(yu.expr), yu.type}});
 
     if (!negated) {
+      ReduceToOuterKeys(st, inner, rel, outer_k, inner_k);
       rel.query = rel.query.Join(inner.query, outer_k, inner_k, JoinType::LeftSemi);
       RestoreRelationCols(rel);
       return std::nullopt;
@@ -2538,6 +2563,7 @@ std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, co
                          Type::Boolean, bound_res.pos);
       residual = std::move(rb.expr);
     }
+    ReduceToOuterKeys(st, inner, rel, all_outer_keys, all_inner_keys);
     rel.query = rel.query.Join(inner.query, all_outer_keys, all_inner_keys, JoinType::LeftSemi, residual);
     RestoreRelationCols(rel);
     return std::nullopt;

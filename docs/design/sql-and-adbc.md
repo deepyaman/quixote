@@ -240,8 +240,10 @@ Parquet helpers in `include/quixote/parquet.h`:
   per filter conjunct, and a foreign-key rule for equality joins). Start from the
   largest filtered table; at each step join the smallest table with an equality
   edge to the joined set (extracted equi-join predicates include equalities
-  common to all arms of a top-level `OR`, as in TPC-H Q19). The right input
-  builds the hash table, so the sides swap when the new table is larger.
+  common to all arms of a top-level `OR`, as in TPC-H Q19). Smaller tables with
+  no edge to the joined set that connect through the chosen table join it first,
+  so the build side is already filtered (supplier with nation). The right input
+  builds the hash table, so the sides swap when the new input is larger.
 - A top-level `OR` across tables also filters each table that every arm
   restricts: conjuncts shared by all arms, then the OR of the remaining
   per-table conjuncts. The original `OR` still runs after the join.
@@ -265,6 +267,12 @@ once. A name with any match in the inner scope (even an ambiguous one) is inner;
 otherwise it must resolve unambiguously in the outer scope, and it is bound to
 the outer physical column (an outer `struct.field` becomes `struct_field` on it).
 Later steps bind outer references by physical name only.
+
+When the subquery side of a correlated EXISTS / NOT EXISTS, a positive IN or a
+correlated aggregate is estimated over 4 times larger than the outer relation,
+it is first semi-joined to the outer keys. Rows with other keys cannot match,
+so results do not change; the engine evaluates the repeated outer subplan once.
+NOT IN keeps the full subquery, because its NULL handling counts every row.
 
 All subqueries are decorrelated only in top-level `WHERE` / `HAVING` conjunct
 positions (scalar subqueries also in `SELECT` expressions and comparison arms);

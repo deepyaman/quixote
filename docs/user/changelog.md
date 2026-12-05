@@ -12,8 +12,9 @@ published to PyPI.
 
 - SQL queries that join several tables use much less memory and run faster:
   the planner joins from the largest table, reads only the columns a query uses,
-  and pushes conditions from `OR` filters to each table. DuckDB's TPC-H Q05,
-  Q08, Q09 and Q18 no longer exceed the query memory limit.
+  and pushes conditions from `OR` filters to each table. Correlated subqueries
+  read only the rows whose keys the outer query has. DuckDB's TPC-H Q05, Q08,
+  Q09, Q18 and Q21 no longer exceed the query memory limit.
 - In SQL decimal arithmetic, an integer literal takes only its own digits, so
   `1 - d` for a `decimal(15, 2)` column is `decimal(16, 2)`.
 
