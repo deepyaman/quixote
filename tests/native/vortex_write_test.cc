@@ -2,6 +2,9 @@
 // WriteVortex publishes a complete file or nothing, charges the batch in flight
 // to the writing query, and never lets a later scan see a replaced file's footer.
 #include "quixote/vortex.h"
+#ifdef QUIXOTE_TEST_PARQUET
+#include "quixote/parquet.h"
+#endif
 #include "runtime_factory.h"
 #include "vortex_fixture.h"
 #include <fstream>
@@ -155,6 +158,21 @@ void SmallBudget() {
                ErrorCode::ResourceLimit);
   CHECK(OnlyFile(dir, ""));
 }
+#ifdef QUIXOTE_TEST_PARQUET
+// A Parquet scan feeding a sink keeps small decimals in private 8-byte storage;
+// the Vortex writer must publish them as decimal128.
+void ParquetDecimalsToVortex(const Session& s) {
+  TempDir dir;
+  const auto parquet = dir.File("prices.parquet"), vortex = dir.File("prices.vortex");
+  const auto source = Ids(s, 2000).Select({
+      Col("id"), NullEveryTenth(Col("id").Cast(Type::Decimal128(12, 2)), Type::Decimal128(12, 2)).Alias("price")});
+  WriteParquet(source, parquet);
+  WriteVortex(ScanParquet(s, parquet), vortex);
+  const auto read = ScanVortex(s, vortex);
+  CHECK(read.schema().fields[1].type == Type::Decimal128(12, 2));
+  CHECK(SameRows(read, source));
+}
+#endif
 }  // namespace
 
 int main() {
@@ -166,5 +184,8 @@ int main() {
   FailureLeavesNoFile(session);
   CancelLeavesNoFile();
   SmallBudget();
+#ifdef QUIXOTE_TEST_PARQUET
+  ParquetDecimalsToVortex(session);
+#endif
   std::cout << "vortex write tests passed\n";
 }
