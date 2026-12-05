@@ -12,6 +12,7 @@
 #endif
 #ifdef QUIXOTE_WITH_VORTEX
 #include "quixote/vortex.h"
+#include "sql/catalog.h"
 #include "vortex/write.h"
 #endif
 #include <filesystem>
@@ -208,6 +209,17 @@ bool VortexPaths(const std::vector<std::string>& paths) {
   return false;
 #endif
 }
+#ifdef QUIXOTE_WITH_VORTEX
+// Directories become their sorted .vortex files, as read_vortex does.
+std::vector<std::string> VortexFiles(const std::vector<std::string>& paths) {
+  std::vector<std::string> files;
+  for (const auto& path : paths) {
+    auto expanded = detail::CatalogAccess::ExpandFilePath(path, "vortex");
+    files.insert(files.end(), expanded.begin(), expanded.end());
+  }
+  return files;
+}
+#endif
 [[noreturn, maybe_unused]] void NoVortex() {
   throw EngineError(ErrorCode::NotImplemented, "Quixote was built without Vortex support");
 }
@@ -245,7 +257,7 @@ Query SqlSource(PySession& session, nb::handle source) {
 #ifdef QUIXOTE_WITH_VORTEX
     if (auto paths = FilePaths(source); VortexPaths(paths)) {
       WithoutGil unlock;
-      return ScanVortex(*session.value, paths);
+      return ScanVortex(*session.value, VortexFiles(paths));
     }
 #endif
 #ifdef QUIXOTE_WITH_PARQUET
@@ -291,8 +303,7 @@ void RegisterSource(PySession& session, std::string name, nb::handle source) {
 #ifdef QUIXOTE_WITH_VORTEX
     if (auto paths = FilePaths(source); VortexPaths(paths)) {
       WithoutGil unlock;
-      if (paths.size() == 1) RegisterVortex(*session.value, std::move(name), paths[0]);
-      else RegisterVortex(*session.value, std::move(name), paths);
+      RegisterVortex(*session.value, std::move(name), VortexFiles(paths));
       return;
     }
 #endif

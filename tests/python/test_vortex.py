@@ -93,3 +93,16 @@ def test_not_built_message(session, tmp_path):
         session.scan_vortex(tmp_path / "x.vortex")
     with pytest.raises(NotImplementedError, match="built without Vortex support"):
         session.from_arrow(sample()).sink_vortex(Path(tmp_path / "x.vortex"))
+
+
+@requires_vortex
+def test_sql_tables_accept_vortex_directories(session, tmp_path):
+    folder = tmp_path / "parts"
+    folder.mkdir()
+    session.from_arrow(pa.table({"id": pa.array([2, 3], pa.int64())})).sink_vortex(folder / "b.vortex")
+    session.from_arrow(pa.table({"id": pa.array([0, 1], pa.int64())})).sink_vortex(folder / "a.vortex")
+    rows = pa.table(session.sql("SELECT id FROM t", tables={"t": folder}).collect())
+    assert rows.column("id").to_pylist() == [0, 1, 2, 3]
+    session.register("listed", [folder, folder / "a.vortex"])
+    listed = pa.table(session.sql("SELECT id FROM listed").collect())
+    assert listed.column("id").to_pylist() == [0, 1, 2, 3, 0, 1]
