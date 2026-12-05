@@ -103,3 +103,30 @@ if(BUILD_TESTING)
   add_test(NAME vortex_sql COMMAND vortex_sql_test)
   set_tests_properties(vortex_sql PROPERTIES LABELS vortex TIMEOUT 60)
 endif()
+
+# Installed SDK: the component archive, the Rust FFI archive under a Quixote name,
+# and a small file that recreates the FFI's imported target for consumers.
+get_target_property(_quixote_vortex_ffi vortex_ffi_static IMPORTED_LOCATION)
+get_target_property(_quixote_vortex_ffi_links vortex_ffi_static INTERFACE_LINK_LIBRARIES)
+set(_quixote_vortex_deps "${CMAKE_CURRENT_BINARY_DIR}/QuixoteVortexDependencies.cmake")
+file(CONFIGURE OUTPUT "${_quixote_vortex_deps}" CONTENT [=[
+# Generated: the Vortex FFI archive that Quixote::vortex links (Vortex @QUIXOTE_VORTEX_VERSION@).
+if(NOT TARGET vortex_ffi_static)
+  include(CMakeFindDependencyMacro)
+  find_dependency(Threads)
+  get_filename_component(_quixote_vortex_prefix "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
+  add_library(vortex_ffi_static STATIC IMPORTED)
+  set_target_properties(vortex_ffi_static PROPERTIES
+    IMPORTED_LOCATION "${_quixote_vortex_prefix}/@CMAKE_INSTALL_LIBDIR@/libquixote_vortex_ffi.a"
+    INTERFACE_LINK_LIBRARIES "@_quixote_vortex_ffi_links@")
+endif()
+]=] @ONLY)
+install(TARGETS quixote_vortex EXPORT QuixoteVortexTargets
+  ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT Development)
+install(FILES "${_quixote_vortex_ffi}" DESTINATION ${CMAKE_INSTALL_LIBDIR}
+  RENAME libquixote_vortex_ffi.a COMPONENT Development)
+install(FILES "${_quixote_vortex_deps}" DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Quixote COMPONENT Development)
+install(EXPORT QuixoteVortexTargets NAMESPACE Quixote::
+  DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Quixote COMPONENT Development)
+install(FILES "${QUIXOTE_VORTEX_SOURCE}/LICENSE" DESTINATION ${CMAKE_INSTALL_DATADIR}/quixote/licenses
+  RENAME vortex-LICENSE.txt COMPONENT Development)
