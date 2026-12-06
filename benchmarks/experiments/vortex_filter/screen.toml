@@ -1,0 +1,73 @@
+# E2: string filters on ClickBench hits_0 (1 M rows) through the engine:
+# Quixote's Parquet scan, Vortex without pushdown, and Vortex with pushdown
+# (research build with benchmarks/vortex/patches/vortex-0.93.0-like.patch).
+# Each case pins the result checksum, which must match across all variants.
+[inputs]
+"$e2_probe"="$e2_probe_sha256"
+"$e2_data/hits.parquet"="1dd69cd0e3be100f11e9bcd49d21ee53ca9c6c2d8e69c558829116b4a6ce5710"
+"$e2_data/hits.vortex"="eb8df6b7407b09cd4b75dd463e1f9d2384c9fa4d136ee7bfecc870255cec6e32"
+
+[measure]
+blocks=7
+seed=202612050003
+timeout=120
+launch="$work/vortex-e2-launch"
+baseline="parquet"
+candidate="vortex_pushdown"
+[measure.variants.parquet]
+image="$e2_probe"
+[measure.variants.parquet.expect]
+format="parquet"
+pushdown="off"
+[measure.variants.vortex_scan]
+image="$e2_probe"
+replace={"--format=parquet"="--format=vortex", "--file=$e2_data/hits.parquet"="--file=$e2_data/hits.vortex"}
+[measure.variants.vortex_scan.expect]
+format="vortex"
+pushdown="off"
+[measure.variants.vortex_pushdown]
+image="$e2_probe"
+replace={"--format=parquet"="--format=vortex", "--file=$e2_data/hits.parquet"="--file=$e2_data/hits.vortex", "--pushdown=off"="--pushdown=on"}
+[measure.variants.vortex_pushdown.expect]
+format="vortex"
+pushdown="on"
+
+[[measure.cases]]
+name="url-like"
+argv=["--format=parquet", "--file=$e2_data/hits.parquet", "--query=url-like", "--pushdown=off", "--repeat=60", "--cpu=8", "--io=4"]
+[measure.cases.expect]
+query="url-like"
+rows=60
+checksum="16e2cb3f72a792bb"
+
+[[measure.cases]]
+name="url-like-project"
+argv=["--format=parquet", "--file=$e2_data/hits.parquet", "--query=url-like-project", "--pushdown=off", "--repeat=15", "--cpu=8", "--io=4"]
+[measure.cases.expect]
+query="url-like-project"
+rows=1425
+checksum="1e02a2890549734a"
+
+[[measure.cases]]
+name="url-eq"
+argv=["--format=parquet", "--file=$e2_data/hits.parquet", "--query=url-eq", "--pushdown=off", "--repeat=60", "--cpu=8", "--io=4"]
+[measure.cases.expect]
+query="url-eq"
+rows=60
+checksum="738634c2a1403db8"
+
+[[measure.cases]]
+name="title-like"
+argv=["--format=parquet", "--file=$e2_data/hits.parquet", "--query=title-like", "--pushdown=off", "--repeat=60", "--cpu=8", "--io=4"]
+[measure.cases.expect]
+query="title-like"
+rows=60
+checksum="8933f90ea0c13b4b"
+
+[[measure.cases]]
+name="search-like"
+argv=["--format=parquet", "--file=$e2_data/hits.parquet", "--query=search-like", "--pushdown=off", "--repeat=150", "--cpu=8", "--io=4"]
+[measure.cases.expect]
+query="search-like"
+rows=150
+checksum="56fc0e1988076133"
