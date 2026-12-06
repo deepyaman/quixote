@@ -35,7 +35,7 @@ cache="cold"
 mode="clustered"
 k=1
 rows=150
-checksum="0db087536753b4f5"
+checksum="481e7a280b9683a4"
 
 [[measure.cases]]
 name="cold-clustered-1024"
@@ -45,7 +45,7 @@ cache="cold"
 mode="clustered"
 k=1024
 rows=81920
-checksum="bd4bf2c6d7c09a6e"
+checksum="3816c55b54765531"
 
 [[measure.cases]]
 name="cold-scattered-1"
@@ -55,7 +55,7 @@ cache="cold"
 mode="scattered"
 k=1
 rows=150
-checksum="0db087536753b4f5"
+checksum="481e7a280b9683a4"
 
 [[measure.cases]]
 name="cold-scattered-32"
@@ -65,7 +65,7 @@ cache="cold"
 mode="scattered"
 k=32
 rows=480
-checksum="6dea12d8ba65e977"
+checksum="4d16dea809b23f8c"
 
 [[measure.cases]]
 name="cold-scattered-1024"
@@ -75,5 +75,5 @@ cache="cold"
 mode="scattered"
 k=1024
 rows=2048
-checksum="02c4d20b3bd7dfe2"
+checksum="827529f478189522"
 

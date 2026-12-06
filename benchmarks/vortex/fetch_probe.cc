@@ -137,15 +137,19 @@ void Evict(const std::string& path) {
 #endif
 }
 
+// std::uniform_int_distribution differs between standard libraries, so
+// positions come straight from mt19937_64, whose output the standard fixes;
+// every platform then fetches the same rows. The modulo bias is negligible.
+uint64_t Below(std::mt19937_64& random, uint64_t bound) { return random() % bound; }
+
 std::vector<uint64_t> Positions(std::mt19937_64& random, const std::string& mode, uint64_t k, uint64_t rows) {
   std::vector<uint64_t> positions;
   if (mode == "clustered") {
-    const uint64_t start = std::uniform_int_distribution<uint64_t>(0, rows - k)(random);
+    const uint64_t start = Below(random, rows - k + 1);
     for (uint64_t i = 0; i < k; ++i) positions.push_back(start + i);
   } else if (mode == "scattered") {
     std::set<uint64_t> chosen;
-    std::uniform_int_distribution<uint64_t> pick(0, rows - 1);
-    while (chosen.size() < k) chosen.insert(pick(random));
+    while (chosen.size() < k) chosen.insert(Below(random, rows));
     positions.assign(chosen.begin(), chosen.end());
   } else {
     throw std::runtime_error("mode must be clustered or scattered");

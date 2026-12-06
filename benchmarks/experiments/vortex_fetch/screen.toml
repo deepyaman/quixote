@@ -33,7 +33,7 @@ mode="clustered"
 k=1
 open="reuse"
 rows=400
-checksum="9786a7a21871ddb4"
+checksum="661d20cbba08c025"
 
 [[measure.cases]]
 name="reuse-clustered-32"
@@ -43,7 +43,7 @@ mode="clustered"
 k=32
 open="reuse"
 rows=12800
-checksum="0ffbfd15ba055c21"
+checksum="d686c67df77365bc"
 
 [[measure.cases]]
 name="reuse-clustered-1024"
@@ -53,7 +53,7 @@ mode="clustered"
 k=1024
 open="reuse"
 rows=204800
-checksum="020bd9dac96bb774"
+checksum="8e8e549a1d838ff9"
 
 [[measure.cases]]
 name="reuse-scattered-1"
@@ -63,7 +63,7 @@ mode="scattered"
 k=1
 open="reuse"
 rows=400
-checksum="9786a7a21871ddb4"
+checksum="661d20cbba08c025"
 
 [[measure.cases]]
 name="reuse-scattered-32"
@@ -73,7 +73,7 @@ mode="scattered"
 k=32
 open="reuse"
 rows=960
-checksum="2755d75d819b2845"
+checksum="b6f212802490ad55"
 
 [[measure.cases]]
 name="reuse-scattered-1024"
@@ -83,7 +83,7 @@ mode="scattered"
 k=1024
 open="reuse"
 rows=3072
-checksum="58a0af80da51cf73"
+checksum="0a7206379cc4c94f"
 
 [[measure.cases]]
 name="fresh-clustered-1"
@@ -93,7 +93,7 @@ mode="clustered"
 k=1
 open="fresh"
 rows=400
-checksum="9786a7a21871ddb4"
+checksum="661d20cbba08c025"
 
 [[measure.cases]]
 name="fresh-clustered-32"
@@ -103,7 +103,7 @@ mode="clustered"
 k=32
 open="fresh"
 rows=12800
-checksum="0ffbfd15ba055c21"
+checksum="d686c67df77365bc"
 
 [[measure.cases]]
 name="fresh-clustered-1024"
@@ -113,7 +113,7 @@ mode="clustered"
 k=1024
 open="fresh"
 rows=204800
-checksum="020bd9dac96bb774"
+checksum="8e8e549a1d838ff9"
 
 [[measure.cases]]
 name="fresh-scattered-1"
@@ -123,7 +123,7 @@ mode="scattered"
 k=1
 open="fresh"
 rows=400
-checksum="9786a7a21871ddb4"
+checksum="661d20cbba08c025"
 
 [[measure.cases]]
 name="fresh-scattered-32"
@@ -133,7 +133,7 @@ mode="scattered"
 k=32
 open="fresh"
 rows=960
-checksum="2755d75d819b2845"
+checksum="b6f212802490ad55"
 
 [[measure.cases]]
 name="fresh-scattered-1024"
@@ -143,4 +143,4 @@ mode="scattered"
 k=1024
 open="fresh"
 rows=3072
-checksum="58a0af80da51cf73"
+checksum="0a7206379cc4c94f"
