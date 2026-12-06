@@ -26,7 +26,8 @@ with tempfile.TemporaryDirectory(prefix="fetch-probe-", dir=Path.cwd()) as direc
             source = session.from_arrow(session.from_arrow(table).collect())
             source.sink_parquet(parquet, row_group_rows=16384, page_rows=1024)
             source.sink_vortex(vortex)
-    for mode, cache in (("clustered", "warm"), ("scattered", "warm"), ("scattered", "cold")):
+    caches = (("clustered", "warm"), ("scattered", "warm")) + ((("scattered", "cold"),) if sys.platform != "darwin" else ())
+    for mode, cache in caches:
         for open_mode in ("reuse", "fresh"):
             reports = {}
             for fmt, path in (("parquet", parquet), ("vortex", vortex)):

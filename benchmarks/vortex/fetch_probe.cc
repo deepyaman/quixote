@@ -124,11 +124,17 @@ uint64_t FileRows(const Session& session, const std::string& format, const std::
 // Drops the file's clean pages from the page cache, so the next request reads
 // from the device. Runs outside the timed region.
 void Evict(const std::string& path) {
+#if defined(__APPLE__)
+  // macOS has no unprivileged way to drop one file's cached pages.
+  (void)path;
+  throw std::runtime_error("cold reads are not supported on macOS");
+#else
   const int fd = ::open(path.c_str(), O_RDONLY);
   if (fd < 0) throw std::runtime_error("cannot open " + path + " to evict it");
   const int error = ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
   ::close(fd);
   if (error) throw std::runtime_error("posix_fadvise failed for " + path);
+#endif
 }
 
 std::vector<uint64_t> Positions(std::mt19937_64& random, const std::string& mode, uint64_t k, uint64_t rows) {
