@@ -260,6 +260,46 @@ What this means:
   any remote-storage claim, find out why the C path over-reads, upstream if
   needed. Apple Silicon is not measured yet.
 
+### E2: string filters with pushdown (on `feature/vortex-experiments`)
+
+The question: does filtering strings inside Vortex speed up whole queries over
+Quixote's Parquet path? E2 ran on one ClickBench partition, `hits_0`: 1 M rows
+of `URL`, `Title`, `Referer` and `SearchPhrase`, plus three integer columns.
+Parquet is 44.3 MB and Vortex 44.7 MB. Quixote's Parquet writer
+dictionary-encodes the strings. Vortex 0.93 stored them as dictionaries whose
+values use its `onpair` string encoding, not FSST, so this measures dictionary-
+and compressed-domain filtering inside Vortex.
+
+Each query was compared three ways: Quixote's Parquet scan, the Vortex scan
+without pushdown, and with pushdown. The pushdown run used a research build
+with the recorded `LIKE` patch. There were two seven-block series on Linux
+x86-64 (`benchmarks/experiments/vortex_filter/`), with evidence frozen in
+`build/experiment/vortex-e2-evidence.tar.zst`. Every run matched a checksum
+of all result values. The host load average was about 4–13 on 128 CPUs.
+
+| Query | Pushdown vs Parquet | CPU vs Parquet | No pushdown vs Parquet |
+| --- | ---: | ---: | ---: |
+| `URL LIKE '%google%'`, count (`URL`: 275 k distinct) | 1.42–1.46× | 0.54–0.55 | 1.06–1.08× |
+| same, returning the URLs | 14.9–15.1× | 0.24 | 1.16–1.19× |
+| `URL` equality | 2.26–2.27× | 0.37 | 1.03–1.07× |
+| `Title LIKE '%Google%'` | 2.32–2.37× | 0.35 | 0.65–0.67× |
+| `SearchPhrase LIKE '%google%'` | 1.53–1.57× | 0.39 | 0.62–0.63× |
+
+What this means:
+- The falsifier did not trigger. On the high-cardinality `URL` column, pushdown
+  improved both latency and CPU, and all 70 paired runs per comparison favored
+  pushdown.
+- The gain comes from filtering inside Vortex. Without pushdown, Vortex only
+  matched Parquet on `URL` and was a third slower on `Title` and `SearchPhrase`:
+  converting string views and copying into the budget costs more than Parquet's
+  own decode.
+- Much of the 15× projected case is a Quixote Parquet weakness. Returning the
+  95 matching URLs cost about 75 ms more than counting them, so the Parquet path
+  appears to decode far more of `URL` than the survivors. That is worth fixing
+  independently.
+- Shipped builds push only comparisons. `LIKE` needs Vortex to add the C
+  constructor; the 36-line patch is a candidate upstream change.
+
 ## Windows
 
 - clang-cl (LLVM 23.1.6) with the MSVC runtime builds core, Parquet, the ADBC

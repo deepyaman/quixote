@@ -320,6 +320,13 @@ about 12× the bytes for one row, and nearly the whole file for scattered fetche
 of 32 or more rows. E3 goes ahead for local files. Understanding the over-read
 comes first for any remote-storage claim.
 
+**E2 result (Linux x86-64).** Not falsified. With pushdown, string filters
+ran 1.4–2.4× faster than Quixote's Parquet path at 35–55% of its CPU, and
+15× when returning the matching values. Vortex 0.93 stored these strings as
+dictionary plus `onpair` values, not FSST. Without pushdown, Vortex was no
+faster than Parquet. Next: propose the `LIKE` constructor upstream (with the
+user's approval), and look into Parquet's projected-filter cost.
+
 **After E1/E2.** Decide from the measurements which to pursue:
 
 - E3: Top-K late materialization.
