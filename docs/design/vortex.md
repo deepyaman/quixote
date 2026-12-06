@@ -327,9 +327,18 @@ dictionary plus `onpair` values, not FSST. Without pushdown, Vortex was no
 faster than Parquet. Next: propose the `LIKE` constructor upstream (with the
 user's approval), and look into Parquet's projected-filter cost.
 
-**After E1/E2.** Decide from the measurements which to pursue:
+**E3 result (Linux x86-64 and Apple M4).** Not falsified. Ranking on
+`(l_extendedprice, row_id)` and then fetching the K rows by position was
+4.6–10.9× faster than eager top-K over Parquet, at 17–28% of its CPU, with
+rank order and ties unchanged. The same plan over Parquet, using a `row_id IN`
+fetch, matched Vortex at K=10 but fell to 1.07–1.21× of eager at K=10,000,
+most likely because scattered winners make that fetch decode nearly every page. Next: a
+late-materialization plan rewrite in the engine, for scans that can fetch by
+position.
 
-- E3: Top-K late materialization.
+**After E1–E3.** Decide from the measurements which to pursue:
+
+- Late materialization as an engine plan rewrite (E3's follow-on).
 - E4: join-survivor payload fetch driven by runtime filters.
 - E5: metadata and narrow-read cost on very wide tables.
 - Production FFI work: a pollable scan, Quixote-owned range reads, cancellation

@@ -314,6 +314,67 @@ What this means:
 - Shipped builds push only comparisons. `LIKE` needs a Vortex C constructor,
   now proposed upstream as vortex-data/vortex#12864.
 
+### E3: top-K late materialization (on `feature/vortex-experiments`)
+
+The question: can a top-K query rank rows on a narrow key and fetch only the
+K winning rows, and does Vortex's positional fetch make that pay where Parquet
+cannot? E3 used the E1 data: SF1 `lineitem` (6 M rows, 17 columns) plus
+`row_id`. It returns the K rows with the highest `l_extendedprice`, ties broken
+by `row_id`.
+
+- **Eager**: scan every column, sort and limit.
+- **Late**: rank `(l_extendedprice, row_id)` only, then fetch the K rows. Vortex
+  fetches them by position with a take scan. Parquet uses a `row_id IN (...)`
+  filter with page-index pruning, its best option today. The probe then
+  restores rank order.
+
+The late plan is written by hand in `benchmarks/vortex/topk_probe.cc`; the
+engine does not rewrite queries this way yet. Every run hashed all values of
+the K rows in rank order and matched one pinned checksum per K, across formats,
+strategies and hosts. Recipe: `benchmarks/experiments/vortex_topk/`. Each run
+is 5 queries. Two seven-block series per host (all 224 runs validated per host).
+Linux host load was about 15 on 128 CPUs.
+
+| K | Vortex late vs Parquet eager | CPU | Vortex late vs Parquet late | Parquet late vs Parquet eager |
+| ---: | ---: | ---: | ---: | ---: |
+| Linux x86-64 | | | | |
+| 10 | 10.7–10.9× | 0.17–0.18 | 1.04–1.07× | 10.1–10.3× |
+| 100 | 8.3–8.8× | 0.23–0.24 | 1.73–1.78× | 4.8–4.9× |
+| 1,000 | 7.0–7.1× | 0.25–0.26 | 4.5–4.6× | 1.53–1.54× |
+| 10,000 | 5.4–5.7× | 0.27–0.28 | 4.6–4.7× | 1.19–1.21× |
+| Apple M4 | | | | |
+| 10 | 8.6–8.8× | 0.17 | 1.10–1.12× | 7.8–8.0× |
+| 100 | 7.2–7.2× | 0.19–0.20 | 1.54× | 4.6–4.8× |
+| 1,000 | 6.1–6.3× | 0.21 | 4.3× | 1.43–1.46× |
+| 10,000 | 4.6–4.7× | 0.25 | 4.3–4.4× | 1.07× |
+
+Every one of the 7 pairs favored Vortex late in every comparison above.
+
+What this means:
+- The falsifier did not trigger. At small K the second pass costs little and
+  ties stay in order: on Linux at K=10, one late query took about 140 ms on
+  either format, against about 1.5 s for eager Parquet.
+- Late materialization is worth having for both formats. At K=10 it gave
+  Parquet the same 8–10× as Vortex. The first pass, a two-column scan and
+  top-K, dominates there.
+- Vortex keeps the gain as K grows; Parquet loses it. At K=10,000 Parquet late
+  was barely faster than eager, while Vortex late stayed 4.6–5.7× faster at a
+  quarter of the CPU. The likely cause, not yet profiled: page-index pruning on
+  `row_id` keeps every page that holds a winner, and 1,000 scattered winners
+  fall in nearly every page, so the fetch decodes most of the file. Vortex
+  also reads nearly the whole file for scattered fetches (E1), so its
+  advantage appears to be in decoding only the selected rows.
+- Eager Vortex was 1.2–1.5× faster than eager Parquet, but used 1.25–1.48× its
+  CPU.
+- The Apple probe was built in the E2 research tree, which carries the `LIKE`
+  patch; E3 does not use `LIKE`. Linux used the unpatched development tree.
+  Evidence: `build/experiment/vortex-e3-evidence.tar.zst` (Linux) and
+  `build/experiment/m4-vortex-e3-evidence.tar.zst` (Apple).
+- Decision: late materialization belongs in the engine, as a plan rewrite for
+  sort-and-limit over a scan that can fetch rows by position. Vortex provides
+  that today. Parquet would need a position-based fetch of its own to keep the
+  gain past small K.
+
 ## Windows
 
 - clang-cl (LLVM 23.1.6) with the MSVC runtime builds core, Parquet, the ADBC
