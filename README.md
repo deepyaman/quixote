@@ -24,6 +24,7 @@ commit, the exact command for every run and the CPUs it was bound to.
 | `tpch/sf100-scaling/sweep/` | The first core-scaling sweep on one socket of a dual AMD EPYC 7763 server: four engines at 64 down to 2 cores. Its Quixote runs predate the high-thread contention fix (`c9a3c4e`). |
 | `tpch/sf100-scaling/rerun/` | The same host and data after that fix: Quixote at every core count from 64 down to 1, plus the 1-core DuckDB and Acero runs the sweep had not reached. |
 | `tpch/sf100-scaling/2026-12-04-d6ed218/` | The first sweep with quiet-machine measurements and hashed reports, on the same server: four engines at 64 down to 2 cores, and Quixote at 1 core. Quixote is built from `d6ed218`, before the fixes for scaling past 32 cores (`ac770db`). The sweep was stopped before the other engines' 1-core runs. DataFusion timed out at 2 cores after 90 minutes. |
+| `tpch/sf100-scaling/2026-12-05-755d70a/` | Quiet-machine sweep on the same AMD EPYC 7763 server (one socket, pinned physical cores, other-process CPU <= 0.24%): Quixote (`755d70a`, after the scaling-past-32-cores and parallel join-build work), DuckDB 2.0.1 and Arrow Acero 26.0.0 from 64 down to 1 core, plus DataFusion 55.0.0 from 64 down to 4 cores (timed out at 2 cores after 90 minutes). Reusable as a verified `--baseline-dir` for subsequent same-host Quixote sweeps. |
 
 `sweep/` and `rerun/` are history, not publishable results. They were
 recorded before the suite measured what other processes used during a run and
