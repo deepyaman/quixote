@@ -1,0 +1,79 @@
+# E3: top-K over SF1 lineitem (6 M rows, 17 columns), ranked by
+# l_extendedprice DESC, row_id ASC. Eager scans every column, sorts and
+# limits. Late ranks on (l_extendedprice, row_id) only, then fetches the K
+# rows by position (Vortex take scan, or Parquet row_id IN list) and
+# restores rank order. The checksum covers every value of the K rows in rank
+# order and must match across all four variants.
+# Inputs: benchmarks/vortex/prepare_e1.py writes the data; $e3_probe is a
+# frozen copy of vortex_topk_probe.
+[inputs]
+"$e3_probe"="$e3_probe_sha256"
+"$e1_data/lineitem_rowid.parquet"="a5bd41cad784d561f63100f7eda58ed1e069fe01737400aa6615ed99ed9730d0"
+"$e1_data/lineitem_rowid.vortex"="22003e96d4bc3b948f17e631bc36ee7ab34e82e31e97e3d0fe6c260654d3276f"
+
+[measure]
+blocks=7
+seed=202612080001
+timeout=180
+launch="$work/vortex-e3-launch"
+baseline="parquet_eager"
+candidate="vortex_late"
+
+[measure.variants.parquet_eager]
+image="$e3_probe"
+[measure.variants.parquet_eager.expect]
+format="parquet"
+strategy="eager"
+
+[measure.variants.parquet_late]
+image="$e3_probe"
+replace={"--strategy=eager"="--strategy=late"}
+[measure.variants.parquet_late.expect]
+format="parquet"
+strategy="late"
+
+[measure.variants.vortex_eager]
+image="$e3_probe"
+replace={"--format=parquet"="--format=vortex", "--file=$e1_data/lineitem_rowid.parquet"="--file=$e1_data/lineitem_rowid.vortex"}
+[measure.variants.vortex_eager.expect]
+format="vortex"
+strategy="eager"
+
+[measure.variants.vortex_late]
+image="$e3_probe"
+replace={"--format=parquet"="--format=vortex", "--file=$e1_data/lineitem_rowid.parquet"="--file=$e1_data/lineitem_rowid.vortex", "--strategy=eager"="--strategy=late"}
+[measure.variants.vortex_late.expect]
+format="vortex"
+strategy="late"
+
+[[measure.cases]]
+name="k10"
+argv=["--format=parquet", "--file=$e1_data/lineitem_rowid.parquet", "--strategy=eager", "--k=10", "--repeat=5", "--cpu=8", "--io=4"]
+[measure.cases.expect]
+k=10
+rows=50
+checksum="f8d21981df2f6569"
+
+[[measure.cases]]
+name="k100"
+argv=["--format=parquet", "--file=$e1_data/lineitem_rowid.parquet", "--strategy=eager", "--k=100", "--repeat=5", "--cpu=8", "--io=4"]
+[measure.cases.expect]
+k=100
+rows=500
+checksum="7b51a83f8dea5804"
+
+[[measure.cases]]
+name="k1000"
+argv=["--format=parquet", "--file=$e1_data/lineitem_rowid.parquet", "--strategy=eager", "--k=1000", "--repeat=5", "--cpu=8", "--io=4"]
+[measure.cases.expect]
+k=1000
+rows=5000
+checksum="7868e9099c5d556d"
+
+[[measure.cases]]
+name="k10000"
+argv=["--format=parquet", "--file=$e1_data/lineitem_rowid.parquet", "--strategy=eager", "--k=10000", "--repeat=5", "--cpu=8", "--io=4"]
+[measure.cases.expect]
+k=10000
+rows=50000
+checksum="d4c1243b402b8759"
