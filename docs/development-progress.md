@@ -256,9 +256,18 @@ What this means:
 - Quixote's Parquet point lookups have their own fixed cost: about 130 read
   calls and 2.6 ms for one row. That is Parquet-side work worth doing whatever
   happens with Vortex.
+- Apple M4 (kenn-mini-01, warm cache only; macOS has no unprivileged per-file
+  cache eviction, and no read counters): two more seven-block series, all 168
+  runs validated against the same checksums as Linux. Vortex was faster in every
+  case and pair: 1.65–1.95× for 1 or 32 rows, at 27–43% of Parquet's CPU;
+  3.4–3.7× for 1,024 clustered rows; 8.5× for 1,024 scattered rows, at about 10%
+  of the CPU. Evidence: `build/experiment/m4-vortex-e1e2-evidence.tar.zst`. The
+  Apple runs used a probe that draws positions from `mt19937_64` directly
+  (`8f97744`), because `std::uniform_int_distribution` differs between
+  libstdc++ and libc++. The Linux series used the earlier draw.
 - Decision: proceed to E3 (top-K late materialization) for local files. Before
   any remote-storage claim, find out why the C path over-reads, upstream if
-  needed. Apple Silicon is not measured yet.
+  needed.
 
 ### E2: string filters with pushdown (on `feature/vortex-experiments`)
 
@@ -297,8 +306,13 @@ What this means:
   95 matching URLs cost about 75 ms more than counting them, so the Parquet path
   appears to decode far more of `URL` than the survivors. That is worth fixing
   independently.
-- Shipped builds push only comparisons. `LIKE` needs Vortex to add the C
-  constructor; the 36-line patch is a candidate upstream change.
+- Apple M4 (kenn-mini-01): two more seven-block series, all 210 runs validated.
+  Pushdown was faster still: 2.47–2.48× for the `URL LIKE` count, 13.1–13.3×
+  projected, 3.96–3.97× for `URL` equality, 3.61–3.65× for `Title LIKE` and
+  2.94–2.99× for `SearchPhrase LIKE`, at 15–26% of Parquet's CPU. Unlike Linux,
+  Vortex without pushdown was also faster on the `URL` queries (1.37–1.70×).
+- Shipped builds push only comparisons. `LIKE` needs a Vortex C constructor,
+  now proposed upstream as vortex-data/vortex#12864.
 
 ## Windows
 

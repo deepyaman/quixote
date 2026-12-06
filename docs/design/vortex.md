@@ -313,14 +313,14 @@ Translation starts with string equality and inequality against a literal,
 comparisons, and `AND`. Exactness is checked by differential tests: every
 query must return identical results with pushdown on and off, including nulls.
 
-**E1 result (Linux x86-64; see `docs/development-progress.md`).** Not falsified.
+**E1 result (Linux x86-64 and Apple M4; see `docs/development-progress.md`).** Not falsified.
 Vortex fetched rows faster than indexed Parquet in every case, warm and cold:
 1.2–3.2× for small fetches and 8–11× for 1,024 scattered rows. It also read
 about 12× the bytes for one row, and nearly the whole file for scattered fetches
 of 32 or more rows. E3 goes ahead for local files. Understanding the over-read
 comes first for any remote-storage claim.
 
-**E2 result (Linux x86-64).** Not falsified. With pushdown, string filters
+**E2 result (Linux x86-64 and Apple M4).** Not falsified; stronger on the M4 (2.5–4×, 13× projected). With pushdown, string filters
 ran 1.4–2.4× faster than Quixote's Parquet path at 35–55% of its CPU, and
 15× when returning the matching values. Vortex 0.93 stored these strings as
 dictionary plus `onpair` values, not FSST. Without pushdown, Vortex was no
