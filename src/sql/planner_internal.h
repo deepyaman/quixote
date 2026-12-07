@@ -31,9 +31,21 @@ struct ColumnRef {
   std::vector<size_t> untyped_params;
 };
 
+struct TopJoin;
 struct Relation {
   Query query;
   std::vector<ColumnRef> columns;
+  // Set while `query` is exactly the output of one equi-join, so that a GROUP BY directly
+  // above it can aggregate one input first (AggregateBelowJoin).
+  std::shared_ptr<const TopJoin> top_join;
+};
+
+// An equi-join without a residual condition. The inputs carry their key columns.
+struct TopJoin {
+  Relation left, right;
+  std::vector<std::string> left_keys, right_keys;
+  JoinType type;
+  Query built;
 };
 
 struct BoundVal {
@@ -172,6 +184,12 @@ Relation ExecuteInnerJoinPair(PlannerState& st, Relation left, Relation right,
                               const std::vector<std::pair<ExprAst, ExprAst>>& eqs,
                               const std::vector<ExprAst>& residuals);
 bool IsSubqueryCorrelated(PlannerState& st, const QueryAst& sub, const std::vector<ColumnRef>& outer_cols);
+// Aggregate one input of the join that produced `rel` before joining (aggregate_below_join.cc).
+// `grouped` is rel.query grouped by `keys` with `aggs`, or reduced by `aggs` when there are
+// no keys. Returns a query with the same output columns, or nothing when the rewrite does
+// not apply.
+std::optional<Query> AggregateBelowJoin(PlannerState& st, const Relation& rel, const std::vector<Expr>& keys,
+                                        const std::vector<AggBinding>& aggs, const Query& grouped);
 bool TryApplyUncorrelatedPositiveIn(PlannerState& st, Relation& rel, const ExprAst& probe_ast,
                                     Relation& inner, Position pos);
 

@@ -594,7 +594,12 @@ Relation ExecuteInnerJoinPair(PlannerState& st, Relation left, Relation right,
     for (const auto& c : combined) clean.push_back(Col(c.physical));
     joined = joined.Select(std::move(clean));
   }
-  return {std::move(joined), std::move(combined)};
+  Relation out{joined, std::move(combined), nullptr};
+  if (!left_keys.empty() && !res_expr) {
+    out.top_join = std::make_shared<TopJoin>(TopJoin{std::move(left), std::move(right), std::move(left_keys),
+                                                     std::move(right_keys), JoinType::Inner, std::move(joined)});
+  }
+  return out;
 }
 
 namespace {
@@ -928,7 +933,12 @@ Relation PlanOuterOrUsingJoin(PlannerState& st, const TableRefAst& ref) {
   std::vector<Expr> clean;
   clean.reserve(combined.size());
   for (const auto& c : combined) clean.push_back(Col(c.physical));
-  return {joined.Select(std::move(clean)), std::move(combined)};
+  Relation out{joined.Select(std::move(clean)), std::move(combined), nullptr};
+  if (!res_expr && (ref.join_type == JoinType::Left || ref.join_type == JoinType::Right)) {
+    out.top_join = std::make_shared<TopJoin>(TopJoin{std::move(left), std::move(right), std::move(lkeys),
+                                                     std::move(rkeys), ref.join_type, out.query});
+  }
+  return out;
 }
 
 Relation PlanSingleTableRef(PlannerState& st, const TableRefAst& ref) {
@@ -1288,9 +1298,13 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
         gb_aggs.push_back(CountRows().Alias(dummy_cnt));
         post_cols.push_back({"", "", dummy_cnt, detail::FoldAscii(dummy_cnt), dummy_cnt, Type::Int64, false, true});
       }
-      rel.query = rel.query.Select(std::move(gb_aggs));
+      Query grouped = rel.query.Select(std::move(gb_aggs));
+      auto below = AggregateBelowJoin(st, rel, gb_keys, genv.aggs, grouped);
+      rel.query = below ? std::move(*below) : std::move(grouped);
     } else {
-      rel.query = rel.query.GroupBy(std::move(gb_keys), std::move(gb_aggs));
+      Query grouped = rel.query.GroupBy(gb_keys, std::move(gb_aggs));
+      auto below = AggregateBelowJoin(st, rel, gb_keys, genv.aggs, grouped);
+      rel.query = below ? std::move(*below) : std::move(grouped);
     }
     // Keep pre-agg column list in `pre_cols` for matching column-based GROUP BY keys,
     // while `rel.columns` now reflects the post-aggregate relation!

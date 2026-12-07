@@ -87,7 +87,7 @@ add_library(quixote_core STATIC src/error.cc src/memory.cc src/batch.cc src/nest
   src/range_selection.cc src/simd_filter.cc src/selection.cc src/decimal_reduce.cc src/decimal_lanes.cc
   src/filtered_collect.cc src/masked_projection.cc src/masked_reduce.cc
   src/sql/catalog.cc src/sql/types.cc src/sql/parser.cc src/sql/cardinality.cc src/sql/join_order.cc
-  src/sql/decorrelate.cc src/sql/planner.cc)
+  src/sql/decorrelate.cc src/sql/planner.cc src/sql/aggregate_below_join.cc)
 add_library(Quixote::core ALIAS quixote_core)
 set_target_properties(quixote_core PROPERTIES EXPORT_NAME core)
 target_compile_features(quixote_core PUBLIC cxx_std_20)
