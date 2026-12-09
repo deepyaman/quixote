@@ -86,7 +86,7 @@ def main() -> None:
 
     data_dir = args.data_dir.resolve()
     queries = _load_tpch_queries()
-    settings = f"max_threads={args.threads}"
+    settings = f"max_threads={args.threads}, join_use_nulls=1"
 
     sess = chdb_session.Session()
     try:
@@ -114,6 +114,7 @@ def main() -> None:
         settings={
             "chdb_core": chdb.__version__,
             "max_threads": args.threads,
+            "join_use_nulls": 1,
             "q08_double_denominator": True,
         },
     )
