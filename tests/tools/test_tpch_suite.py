@@ -836,3 +836,48 @@ def test_polars_ungrouped_aggregates_return_sql_null_on_empty_qualifying_input(t
     q19_out = builders[19]().collect(engine="auto").to_arrow()
     # Part 1 Brand#23 qty=19 (in 10..20): 200*0.94=188; Part 2 Brand#12 qty=5 (in 1..11): 50*0.95=47.5
     assert q19_out.column("revenue").to_pylist() == [Decimal("235.5000")]
+
+
+def test_chdb_engine_command_and_scaling_overlay(tmp_path: Path):
+    import argparse
+    import xml.etree.ElementTree as ET
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    import render_benchmark_charts as charts
+    from benchmarks.tpch import run as bench_run, suite
+
+    args = argparse.Namespace(
+        data_dir=tmp_path / "data", runs=3, io_threads=8,
+        memory_limit="16 GiB", query_memory_limit="8 GiB", build_dir=tmp_path / "build",
+    )
+    cmd, env = suite.engine_command("chdb", args, 16, tmp_path / "out" / "chdb-16t.json")
+    assert "benchmarks/tpch/bench_chdb.py" in cmd
+    assert "--threads" in cmd and "16" in cmd
+    assert env == {}
+
+    competitors = _scaling_dir(
+        tmp_path, "competitors", "a" * 40, "AMD EPYC 7763 64-Core Processor",
+        [("duckdb", 8, 30.0), ("acero", 8, 90.0), ("datafusion", 8, 50.0)],
+    )
+    chdb_sweep = _scaling_dir(
+        tmp_path, "chdb_sweep", "b" * 40, "AMD EPYC 7763 64-Core Processor",
+        [("chdb", 8, 22.5)],
+    )
+    _edit_report(chdb_sweep, "chdb-8t.json", lambda r: r.update(version="4.5.1"))
+    primary = _scaling_dir(
+        tmp_path, "primary", "c" * 40, "AMD EPYC 7763 64-Core Processor",
+        [("quixote", 8, 12.0), ("quixote-sql", 8, 16.0)],
+    )
+
+    data = charts.load_scaling(primary, baseline_dir=[chdb_sweep, competitors])
+    assert set(data["totals"]) == {"quixote", "quixote-sql", "duckdb", "chdb", "acero", "datafusion"}
+    assert data["versions"]["chdb"] == "4.5.1"
+    for mode in ("light", "dark"):
+        svg = charts.render_scaling_svg(data, mode)
+        ET.fromstring(svg)
+        assert "chDB" in svg and "22.5s" in svg and "chDB 4.5.1" in svg
+        assert "Quixote SQL, DuckDB, chDB &amp; DataFusion: SQL" in svg
+
+    _rewrite(chdb_sweep / "suite.json", lambda m: m.update(data_scale="100"))
+    summary = bench_run.summarize(chdb_sweep)
+    assert "| Threads | chDB |" in summary
+    assert "| 8 | 22.50 |" in summary

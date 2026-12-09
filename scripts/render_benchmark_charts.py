@@ -35,6 +35,7 @@ PALETTES = {
         "quixote_sql_text": "#0369a1",
         "polars": "#7c3aed",
         "duckdb": "#475569",
+        "chdb": "#d97706",
         "acero": "#64748b",
         "datafusion": "#94a3b8",
         "pill_bg": "#ccfbf1",
@@ -54,6 +55,7 @@ PALETTES = {
         "quixote_sql_text": "#7dd3fc",
         "polars": "#a78bfa",
         "duckdb": "#94a3b8",
+        "chdb": "#f59e0b",
         "acero": "#7b8aa0",
         "datafusion": "#5b6b82",
         "pill_bg": "#134e4a",
@@ -250,6 +252,7 @@ SCALING_ENGINES = (
     ("quixote-sql", "Quixote SQL", "5,3", "ring"),
     ("polars", "Polars", "4,2", "hex"),
     ("duckdb", "DuckDB", "", "square"),
+    ("chdb", "chDB", "8,3", "plus"),
     ("acero", "Acero", "6,4", "diamond"),
     ("datafusion", "DataFusion", "2,3", "triangle"),
 )
@@ -459,6 +462,13 @@ def _marker(shape: str, x: float, y: float, color: str, ring: str) -> str:
         return f'<path d="{pts}" fill="{color}" stroke="{ring}" stroke-width="2"/>'
     if shape == "square":
         return f'<rect x="{x - r:.1f}" y="{y - r:.1f}" width="{2 * r}" height="{2 * r}" rx="1" fill="{color}" stroke="{ring}" stroke-width="2"/>'
+    if shape == "plus":
+        s = r * 1.15
+        return (
+            f'<g><circle cx="{x:.1f}" cy="{y:.1f}" r="{r + 0.6:.1f}" fill="{ring}"/>'
+            f'<path d="M{x - s:.1f} {y:.1f}H{x + s:.1f}M{x:.1f} {y - s:.1f}V{y + s:.1f}" '
+            f'stroke="{color}" stroke-width="2.2" stroke-linecap="round"/></g>'
+        )
     if shape == "diamond":
         d = r * 1.3
         return f'<path d="M{x:.1f} {y - d:.1f}L{x + d:.1f} {y:.1f}L{x:.1f} {y + d:.1f}L{x - d:.1f} {y:.1f}Z" fill="{color}" stroke="{ring}" stroke-width="2"/>'
@@ -499,7 +509,11 @@ def render_scaling_svg(data: dict, mode: str) -> str:
     plan_engines = [
         label for key, label in (("quixote", "Quixote"), ("polars", "Polars"), ("acero", "Acero")) if key in totals
     ]
-    sql_engines = [label for key, label in (("quixote-sql", "Quixote SQL"), ("duckdb", "DuckDB"), ("datafusion", "DataFusion")) if key in totals]
+    sql_engines = [
+        label
+        for key, label in (("quixote-sql", "Quixote SQL"), ("duckdb", "DuckDB"), ("chdb", "chDB"), ("datafusion", "DataFusion"))
+        if key in totals
+    ]
     def _join_names(names: list[str]) -> str:
         if len(names) <= 1:
             return "".join(names)
@@ -605,8 +619,10 @@ def render_scaling_svg(data: dict, mode: str) -> str:
     built_parts = [quixote_built]
     if "polars" in totals:
         built_parts.append(f'Polars {versions.get("polars", "?")}')
+    built_parts.append(f'DuckDB {versions.get("duckdb", "?")}')
+    if "chdb" in totals:
+        built_parts.append(f'chDB {versions.get("chdb", "?")}')
     built_parts.extend([
-        f'DuckDB {versions.get("duckdb", "?")}',
         f'Arrow Acero {versions.get("acero", "?")}',
         f'DataFusion {versions.get("datafusion", "?")}',
     ])
