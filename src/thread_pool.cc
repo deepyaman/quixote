@@ -17,6 +17,7 @@
 namespace quixote::detail {
 namespace {
 using Task = std::function<void()>;
+using ReadyCount = std::atomic<std::size_t>;
 
 struct alignas(64) TaskQueue {
   // The ring offset is at most one capacity past first.
@@ -25,16 +26,18 @@ struct alignas(64) TaskQueue {
     return index < slots.size() ? index : index - slots.size();
   }
 
-  bool Push(Task& task) {
+  bool Push(Task& task, ReadyCount& ready) {
     std::lock_guard lock(mutex);
     const auto size = count.load(std::memory_order_relaxed);
     if (size == slots.size()) return false;
     slots[Slot(size)].swap(task);
     count.store(size + 1, std::memory_order_release);
+    // Count the task before unlocking so a thief cannot remove it first.
+    ready.fetch_add(1, std::memory_order_seq_cst);
     return true;
   }
 
-  bool Pop(Task& task, bool prefer_newest) {
+  bool Pop(Task& task, bool prefer_newest, ReadyCount& ready) {
     if (!count.load(std::memory_order_acquire)) return false;
     std::lock_guard lock(mutex);
     const auto size = count.load(std::memory_order_relaxed);
@@ -45,6 +48,7 @@ struct alignas(64) TaskQueue {
     task.swap(slots[index]);
     if (!newest) first = Slot(1);
     oldest_due = newest && size > 1;
+    ready.fetch_sub(1, std::memory_order_relaxed);
     count.store(size - 1, std::memory_order_release);
     return true;
   }
@@ -59,8 +63,7 @@ struct alignas(64) TaskQueue {
 class ThreadPool final : public Executor {
  public:
   explicit ThreadPool(std::size_t count)
-      : locals_(count), workers_(std::make_unique<std::vector<std::thread>>()),
-        park_(std::make_unique<ParkState>()) {
+      : locals_(count), workers_(std::make_unique<std::vector<std::thread>>()) {
     if (count == 0) throw std::invalid_argument("pool capacity must be positive");
     injection_.slots.resize(count);
     for (auto& queue : locals_) queue.slots.resize(std::min<std::size_t>(4, count));
@@ -83,13 +86,16 @@ class ThreadPool final : public Executor {
     outstanding_.fetch_add(1);
     // A global slot is already reserved. A full local deque can always spill
     // into the injection queue, which holds the pool's entire queued capacity.
-    if (!IsWorker() || !locals_[worker_index_].Push(task)) injection_.Push(task);
-    // Publish after Push completes so a waking thread sees the queued task
-    // without locking queues under park_mutex_. Signed accounting handles an
-    // active worker stealing the task before this increment runs.
-    if (available_.fetch_add(1, std::memory_order_seq_cst) >= 0 && parked_.load(std::memory_order_seq_cst)) {
-      std::lock_guard lock(park_->mutex);
-      park_->ready.notify_one();
+    const bool local = IsWorker() && locals_[worker_index_].Push(task, ready_);
+    if (!local) injection_.Push(task, ready_);
+    if (parked_.load(std::memory_order_seq_cst)) {
+      // Injection already held the wait mutex during publication. For a
+      // local push, let a worker between its last check and wait finish
+      // entering the condition variable before we signal it.
+      if (local) {
+        std::lock_guard lock(injection_.mutex);
+      }
+      if (ready_.load(std::memory_order_relaxed)) wake_->notify_one();
     }
     return true;
   }
@@ -110,26 +116,31 @@ class ThreadPool final : public Executor {
   }
   void Close() override {
 #ifndef _WIN32
-    // A forked child does not inherit the parent's worker threads; abandon
-    // their handles and condition variable instead of joining or blocking in
-    // pthread_cond_destroy on dead parent waiters.
+    // A forked child does not inherit the parent's worker threads. Abandon
+    // their handles and the condition variable with its parent waiters.
     if (getpid() != owner_pid_) {
       (void)workers_.release();
-      (void)park_.release();
+      (void)wake_.release();
       return;
     }
 #endif
     if (IsWorker()) throw std::logic_error("a pool worker cannot close itself");
     std::call_once(close_, [&] {
-      {
-        std::lock_guard lock(park_->mutex);
-        queued_.fetch_or(closed_bit);
-        park_->ready.notify_all();
-      }
+      if (queued_.fetch_or(closed_bit) == 0) StopWorkers();
       for (auto& worker : *workers_) worker.join();
     });
   }
  private:
+  // queued_ includes submissions still publishing their task. Only Close on an
+  // empty pool or the last pop after Close can replace the count permanently.
+  void StopWorkers() {
+    {
+      std::lock_guard lock(injection_.mutex);
+      ready_.store(closed_bit, std::memory_order_release);
+    }
+    wake_->notify_all();
+  }
+
   struct WorkerSchedule {
     std::size_t index;
     std::size_t last_peer;
@@ -142,11 +153,11 @@ class ThreadPool final : public Executor {
     auto& first = worker.local_first ? local : injection_;
     auto& second = worker.local_first ? injection_ : local;
     // Alternate when both queues have work. A reserved local turn serves its oldest task.
-    if (first.Pop(task, false)) {
+    if (first.Pop(task, false, ready_)) {
       worker.local_first = !worker.local_first;
       return true;
     }
-    return second.Pop(task, !worker.local_first);
+    return second.Pop(task, !worker.local_first, ready_);
   }
 
   bool Steal(WorkerSchedule& worker, Task& task, std::size_t attempts) {
@@ -156,13 +167,12 @@ class ThreadPool final : public Executor {
     for (std::size_t i = 0; i < attempts; ++i) {
       worker.last_peer = next(worker.last_peer);
       if (worker.last_peer == worker.index) worker.last_peer = next(worker.index);
-      if (locals_[worker.last_peer].Pop(task, false)) return true;
+      if (locals_[worker.last_peer].Pop(task, false, ready_)) return true;
     }
     return false;
   }
 
   bool Take(WorkerSchedule& worker, Task& task) {
-    if (!(queued_.load(std::memory_order_acquire) & ~closed_bit)) return false;
     const auto peers = locals_.size() - 1;
     // Busy workers probe one peer per interval. Idle workers try every peer
     // before parking. Both advance the same cursor on hits and misses.
@@ -179,44 +189,34 @@ class ThreadPool final : public Executor {
         worker.nonsteal_pops = 0;
       }
     }
-    available_.fetch_sub(1, std::memory_order_relaxed);
-    queued_.fetch_sub(1, std::memory_order_acq_rel);
+    if (queued_.fetch_sub(1, std::memory_order_acq_rel) == closed_bit + 1) StopWorkers();
     return true;
   }
 
   void Run(std::size_t index) noexcept {
     current_ = this;
     worker_index_ = index;
-    bool just_ran = false;
     WorkerSchedule schedule{index, index};
     for (;;) {
-      Task task;
-      if (!Take(schedule, task) && just_ran) {
-        std::this_thread::yield();
-        Take(schedule, task);
-      }
-      if (!task) {
-        std::unique_lock lock(park_->mutex);
+      const auto ready = ready_.load(std::memory_order_acquire);
+      if (ready == closed_bit) break;
+      if (!ready) {
+        std::unique_lock lock(injection_.mutex);
+        // Pair with the local producer's publish-then-check above. Either
+        // it sees a parked worker or we see its work before sleeping.
         ++parked_;
-        park_->ready.wait(lock, [&] {
-          return available_.load(std::memory_order_seq_cst) > 0 ||
-                 (queued_.load(std::memory_order_seq_cst) & closed_bit) != 0;
-        });
+        wake_->wait(lock, [&] { return ready_.load(std::memory_order_seq_cst) != 0; });
         --parked_;
-        const bool closing = available_.load(std::memory_order_relaxed) <= 0 &&
-                             queued_.load(std::memory_order_relaxed) == closed_bit;
-        lock.unlock();
-        if (closing) break;
-        just_ran = false;
         continue;
       }
+      Task task;
+      if (!Take(schedule, task)) continue;
       QUIXOTE_TRACE(task_trace::WorkerScope trace_worker;)
       task();
       QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::body_end);)
       task = {};
       QUIXOTE_TRACE(task_trace::Mark(task_trace::Kind::captures_released);)
       if (outstanding_.fetch_sub(1) == 1) outstanding_.notify_all();
-      just_ran = true;
     }
     current_ = nullptr;
   }
@@ -230,14 +230,10 @@ class ThreadPool final : public Executor {
 #ifndef _WIN32
   pid_t owner_pid_ = getpid();
 #endif
-  struct ParkState {
-    std::mutex mutex;
-    std::condition_variable ready;
-  };
   alignas(64) std::atomic<std::size_t> queued_{0}, outstanding_{0};
-  alignas(64) std::atomic<int64_t> available_{0};
+  alignas(64) ReadyCount ready_{0};
   alignas(64) std::atomic<std::size_t> parked_{0};
-  std::unique_ptr<ParkState> park_;
+  std::unique_ptr<std::condition_variable> wake_ = std::make_unique<std::condition_variable>();
   std::once_flag close_;
 };
 thread_local ThreadPool* ThreadPool::current_ = nullptr;

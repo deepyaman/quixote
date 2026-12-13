@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: MIT
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <functional>
 #include <future>
 #include <iostream>
 #include <latch>
 #include <thread>
+#ifndef _WIN32
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 #include "check.h"
 #include "executor.h"
@@ -45,6 +50,61 @@ void CapacityAndSettlement(std::size_t workers) {
   CHECK(!pool->Submit([&] { rejected_ran = true; }));
   CHECK(!rejected_ran);
 }
+
+#ifndef QUIXOTE_TEST_TBB
+void WakeForLocalAndExternalWork() {
+  auto pool = quixote::detail::MakeThreadPool(4);
+  for (int round = 0; round < 4; ++round) {
+    std::latch started(1), entered(3), release(1);
+    std::atomic<int> calls{0};
+    auto child = [&] {
+      entered.count_down();
+      release.wait();
+      ++calls;
+    };
+    CHECK(pool->Submit([&] {
+      CHECK(pool->Submit(child));
+      CHECK(pool->Submit(child));
+      started.count_down();
+      release.wait();
+    }));
+    started.wait();
+    CHECK(pool->Submit(child));
+    // The owner cannot help. All three peers must wake before any can retire.
+    entered.wait();
+    release.count_down();
+    pool->Drain();
+    CHECK(calls == 3);
+  }
+  pool->Close();
+}
+
+#ifndef _WIN32
+void CloseInheritedPool() {
+  auto pool = quixote::detail::MakeThreadPool(2);
+  std::latch entered(1), release(1);
+  CHECK(pool->Submit([&] { entered.count_down(); release.wait(); }));
+  entered.wait();
+  const auto child = fork();
+  if (child == 0) {
+    pool.reset();
+    _exit(0);
+  }
+  int status = 0;
+  pid_t result = -1;
+  if (child > 0) {
+    do { result = waitpid(child, &status, 0); } while (result < 0 && errno == EINTR);
+  }
+  release.count_down();
+  pool->Drain();
+  CHECK(child > 0 && result == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  bool ran = false;
+  CHECK(pool->Submit([&] { ran = true; }));
+  pool->Close();
+  CHECK(ran);
+}
+#endif
+#endif
 
 void SmallCaptureSettlement() {
   auto pool = MakeTestExecutor(1);
@@ -186,6 +246,12 @@ int main() {
     SmallCaptureSettlement();
     CapacityAndSettlement(1);
     CapacityAndSettlement(2);
+#ifndef QUIXOTE_TEST_TBB
+    WakeForLocalAndExternalWork();
+#ifndef _WIN32
+    CloseInheritedPool();
+#endif
+#endif
     SuccessorAndCaptureSettlement();
     FinalCaptureSettlement();
     CloseWithQueuedWork();

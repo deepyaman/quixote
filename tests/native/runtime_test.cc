@@ -597,6 +597,40 @@ void BlockedIOAndFirstFailure() {
   CHECK(runtime->stats().working_live_bytes == 0);
 }
 
+void CancellationDrainsTheFullWorkingGrant() {
+  constexpr uint64_t limit = 4096;
+  auto runtime = MakeTestRuntime({2, 2, limit});
+  Session session(runtime, limit);
+  ControlledCall io;
+  std::byte observed{};
+  auto query = RuntimeAccess::Start(session, [&](QueryState& state, std::size_t index) {
+    auto buffer = MutableBuffer::Allocate(state.budget(), limit - runtime->stats().working_live_bytes);
+    buffer.data()[0] = std::byte{37};
+    state.StartIO(index, [&, data = std::move(buffer).Freeze()] {
+      io();
+      observed = data.data()[0];
+    });
+    return InvokeResult::Waiting;
+  });
+  io.entered.wait();
+  auto next = RuntimeAccess::Start(session, [](QueryState& state, std::size_t) {
+    // The context itself also takes working space.
+    MutableBuffer::Allocate(state.budget(), limit);
+    return InvokeResult::Finished;
+  });
+  query->Cancel();
+  const auto held = runtime->stats();
+  const bool early = query->WaitFor(0ms) || next->WaitFor(0ms);
+  io.release.count_down();
+  CHECK(!early && held.working_live_bytes == limit && held.active_reserved_bytes == limit);
+  CHECK(Failed(query, ErrorCode::Cancelled));
+  CHECK(observed == std::byte{37});
+  CHECK(Failed(next, ErrorCode::ResourceLimit));
+  const auto stats = runtime->stats();
+  CHECK(stats.peak_working_bytes == limit && stats.working_live_bytes == 0);
+  CHECK(stats.active_reserved_bytes == 0 && stats.held_bytes == 0);
+}
+
 void PendingIOCancellationAndSessionClose() {
   auto runtime = MakeTestRuntime({1, 1, MiB});
   Session first(runtime, 4096), second(runtime, 4096);
@@ -1375,6 +1409,7 @@ int main() {
     ConcurrentWakeAndDirectHandoffStress();
     OutstandingIOAcrossWordBoundary();
     BlockedIOAndFirstFailure();
+    CancellationDrainsTheFullWorkingGrant();
     PendingIOCancellationAndSessionClose();
     ContextFailureAndRuntimeDestruction();
     AcceptedQueuedTaskStillSettles();
