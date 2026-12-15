@@ -1,0 +1,720 @@
+{
+  "benchmark": "clickbench",
+  "engine": "quixote-sql",
+  "version": "0.5.0",
+  "dataset": "partitioned-100",
+  "rows": 99997497,
+  "partitions": 100,
+  "threads": 32,
+  "runs": 3,
+  "settings": {
+    "io_threads": 8,
+    "memory_limit": "64GiB",
+    "query_memory_limit": "16GiB",
+    "max_spill_bytes": "64GiB",
+    "warmup": true
+  },
+  "host": {
+    "platform": "Linux-7.0.0-48-generic-x86_64-with-glibc2.43",
+    "machine": "x86_64",
+    "cpu_model": "AMD EPYC 7763 64-Core Processor",
+    "visible_cpus": 32,
+    "python": "3.14.4"
+  },
+  "total_median_ms": 11990.227,
+  "summary": {
+    "passed": 43,
+    "failed": 0,
+    "total": 43
+  },
+  "queries": [
+    {
+      "query": "Q00",
+      "status": "pass",
+      "rows": 1,
+      "median_ms": 17.315,
+      "min_ms": 16.76,
+      "samples_ms": [
+        17.315,
+        16.76,
+        17.781
+      ],
+      "cpu_ms": 109.467,
+      "peak_working_bytes": 42768,
+      "peak_spilled_bytes": 0,
+      "total_spilled_bytes": 0
+    },
+    {
+      "query": "Q01",
+      "status": "pass",
+      "rows": 1,
+      "median_ms": 23.541,
+      "min_ms": 23.522,
+      "samples_ms": [
+        24.534,
+        23.541,
+        23.522
+      ],
+      "cpu_ms": 284.84,
+      "peak_working_bytes": 6924450,
+      "peak_spilled_bytes": 0,
+      "total_spilled_bytes": 0
+    },
+    {
+      "query": "Q02",
+      "status": "pass",
+      "rows": 1,
+      "median_ms": 35.15,
+      "min_ms": 33.703,
+      "samples_ms": [
+        35.15,
+        37.191,
+        33.703
+      ],
+      "cpu_ms": 563.356,
+      "peak_working_bytes": 8532816,
+      "peak_spilled_bytes": 0,
+      "total_spilled_bytes": 0
+    },
+    {
+      "query": "Q03",
+      "status": "pass",
+      "rows": 1,
+      "median_ms": 38.471,
+      "min_ms": 34.315,
+      "samples_ms": [
+        38.754,
+        38.471,
+        34.315
+      ],
+      "cpu_ms": 622.855,
+      "peak_working_bytes": 50004052,
+      "peak_spilled_bytes": 0,
+      "total_spilled_bytes": 0
+    },
+    {
+      "query": "Q04",
+      "status": "pass",
+      "rows": 1,
+      "median_ms": 159.83,
+      "min_ms": 158.259,
+      "samples_ms": [
+        166.519,
+        158.259,
+        159.83
+      ],
+      "cpu_ms": 3564.496,
+      "peak_working_bytes": 569242429,
+      "peak_spilled_bytes": 0,
+      "total_spilled_bytes": 0
+    },
+    {
+      "query": "Q05",
+      "status": "pass",
+      "rows": 1,
+      "median_ms": 300.53,
+      "min_ms": 296.811,
+      "samples_ms": [
+        300.53,
+        296.811,
+        304.359
+      ],
+      "cpu_ms": 7023.798,
+      "peak_working_bytes": 862356837,
+      "peak_spilled_bytes": 0,
+      "total_spilled_bytes": 0
+    },
+    {
+      "query": "Q06",
+      "status": "pass",
+      "rows": 1,
+      "median_ms": 23.319,
+      "min_ms": 23.056,
+      "samples_ms": [
+        23.319,
+        23.056,
+        25.66
+      ],
+      "cpu_ms": 267.082,
+      "peak_working_bytes": 5201578,
+      "peak_spilled_bytes": 0,
+      "total_spilled_bytes": 0
+    },
+    {
+      "query": "Q07",
+      "status": "pass",
+      "rows": 18,
+      "median_ms": 25.533,
+      "min_ms": 25.104,
+      "samples_ms": [
+        25.751,
+        25.533,
+        25.104
+      ],
+      "cpu_ms": 332.942,
+      "peak_working_bytes": 7224563,
+      "peak_spilled_bytes": 0,
+      "total_spilled_bytes": 0
+    },
+    {
+      "query": "Q08",
+      "status": "pass",
+      "rows": 10,
+      "median_ms": 205.934,
+      "min_ms": 196.502,
+      "samples_ms": [
+        211.359,
+        205.934,
+        196.502
+      ],
+      "cpu_ms": 4957.735,
+      "peak_working_bytes": 840950129,
+      "peak_spilled_bytes": 0,
+      "total_spilled_bytes": 0
+    },
+    {
+      "query": "Q09",
+      "status": "pass",
+      "rows": 10,
+      "median_ms": 265.505,
+      "min_ms": 261.97,
+      "samples_ms": [
+        261.97,
+        265.505,
+        266.831
+      ],
+      "cpu_ms": 6570.676,
+      "peak_working_bytes": 837415617,
+      "peak_spilled_bytes": 0,
+      "total_spilled_bytes": 0
+    },
+    {
+      "query": "Q10",
+      "status": "pass",
+      "rows": 10,
+      "median_ms": 79.762,
+      "min_ms": 78.369,
+      "samples_ms": [
+        79.762,
+        78.369,
+        85.077
+      ],
+      "cpu_ms": 1860.929,
+      "peak_working_bytes": 144021946,
+      "peak_spilled_bytes": 0,
+      "total_spilled_bytes": 0
+    },
+    {
+      "query": "Q11",
+      "status": "pass",
+      "rows": 10,
+      "median_ms": 92.943,
+      "min_ms": 92.234,
+      "samples_ms": [
+        92.943,
+        98.086,
+        92.234
+      ],
+      "cpu_ms": 2214.894,
+      "peak_working_bytes": 170518178,
+      "peak_spilled_bytes": 0,
+      "total_spilled_bytes": 0
+    },
+    {
+      "query": "Q12",
+      "status": "pass",
+      "rows": 10,
+      "median_ms": 227.917,
+      "min_ms": 223.417,
+      "samples_ms": [
+        227.917,
+        223.417,
+        231.257
+      ],
+      "cpu_ms": 4855.523,
+      "peak_working_bytes": 994724950,
+      "peak_spilled_bytes": 0,
+      "total_spilled_bytes": 0
+    },
+    {
+      "query": "Q13",
+      "status": "pass",
+      "rows": 10,
+      "median_ms": 351.05,
+      "min_ms": 347.747,
+      "samples_ms": [
+        347.747,
+        351.05,
+        357.584
+      ],
+      "cpu_ms": 9383.581,
+      "peak_working_bytes": 1408609096,
+      "peak_spilled_bytes": 0,
+      "total_spilled_bytes": 0
+    },
+    {
+      "query": "Q14",
+      "status": "pass",
+      "rows": 10,
+      "median_ms": 262.431,
+      "min_ms": 254.066,
+      "samples_ms": [
+        254.066,
+        262.431,
+        272.085
+      ],
+      "cpu_ms": 5848.183,
+      "peak_working_bytes": 1151877852,
+      "peak_spilled_bytes": 0,
+      "total_spilled_bytes": 0
+    },
+    {
+      "query": "Q15",
+      "status": "pass",
+      "rows": 10,
+      "median_ms": 317.885,
+      "min_ms": 299.216,
+      "samples_ms": [
+        317.885,
+        330.274,
+        299.216
+      ],
+      "cpu_ms": 7418.353,
+      "peak_working_bytes": 1279124808,
+      "peak_spilled_bytes": 0,
+      "total_spilled_bytes": 0
+    },
+    {
+      "query": "Q16",
+      "status": "pass",
+      "rows": 10,
+      "median_ms": 625.225,
+      "min_ms": 605.76,
+      "samples_ms": [
+        605.76,
+        625.225,
+        628.264
+      ],
+      "cpu_ms": 15272.321,
+      "peak_working_bytes": 2351762146,
+      "peak_spilled_bytes": 0,
+      "total_spilled_bytes": 0
+    },
+    {
+      "query": "Q17",
+      "status": "pass",
+      "rows": 10,
+      "median_ms": 733.955,
+      "min_ms": 727.794,
+      "samples_ms": [
+        733.955,
+        727.794,
+        737.606
+      ],
+      "cpu_ms": 14862.546,
+      "peak_working_bytes": 2347512018,
+      "peak_spilled_bytes": 0,
+      "total_spilled_bytes": 0
+    },
+    {
+      "query": "Q18",
+      "status": "pass",
+      "rows": 10,
+      "median_ms": 1144.369,
+      "min_ms": 1111.32,
+      "samples_ms": [
+        1111.32,
+        1144.369,
+        1144.718
+      ],
+      "cpu_ms": 23468.77,
+      "peak_working_bytes": 4506091980,
+      "peak_spilled_bytes": 0,
+      "total_spilled_bytes": 0
+    },
+    {
+      "query": "Q19",
+      "status": "pass",
+      "rows": 4,
+      "median_ms": 31.168,
+      "min_ms": 29.895,
+      "samples_ms": [
+        31.168,
+        29.895,
+        31.308
+      ],
+      "cpu_ms": 448.75,
+      "peak_working_bytes": 45144553,
+      "peak_spilled_bytes": 0,
+      "total_spilled_bytes": 0
+    },
+    {
+      "query": "Q20",
+      "status": "pass",
+      "rows": 1,
+      "median_ms": 260.31,
+      "min_ms": 250.544,
+      "samples_ms": [
+        250.544,
+        265.666,
+        260.31
+      ],
+      "cpu_ms": 5988.502,
+      "peak_working_bytes": 56606795,
+      "peak_spilled_bytes": 0,
+      "total_spilled_bytes": 0
+    },
+    {
+      "query": "Q21",
+      "status": "pass",
+      "rows": 10,
+      "median_ms": 286.499,
+      "min_ms": 282.523,
+      "samples_ms": [
+        282.523,
+        286.499,
+        352.781
+      ],
+      "cpu_ms": 6914.849,
+      "peak_working_bytes": 107679465,
+      "peak_spilled_bytes": 0,
+      "total_spilled_bytes": 0
+    },
+    {
+      "query": "Q22",
+      "status": "pass",
+      "rows": 10,
+      "median_ms": 295.701,
+      "min_ms": 292.597,
+      "samples_ms": [
+        295.701,
+        300.521,
+        292.597
+      ],
+      "cpu_ms": 7806.153,
+      "peak_working_bytes": 227070453,
+      "peak_spilled_bytes": 0,
+      "total_spilled_bytes": 0
+    },
+    {
+      "query": "Q23",
+      "status": "pass",
+      "rows": 10,
+      "median_ms": 296.933,
+      "min_ms": 286.273,
+      "samples_ms": [
+        286.273,
+        309.612,
+        296.933
+      ],
+      "cpu_ms": 6773.139,
+      "peak_working_bytes": 116708587,
+      "peak_spilled_bytes": 0,
+      "total_spilled_bytes": 0
+    },
+    {
+      "query": "Q24",
+      "status": "pass",
+      "rows": 10,
+      "median_ms": 101.956,
+      "min_ms": 100.957,
+      "samples_ms": [
+        101.956,
+        100.957,
+        102.336
+      ],
+      "cpu_ms": 2369.259,
+      "peak_working_bytes": 148150781,
+      "peak_spilled_bytes": 0,
+      "total_spilled_bytes": 0
+    },
+    {
+      "query": "Q25",
+      "status": "pass",
+      "rows": 10,
+      "median_ms": 73.802,
+      "min_ms": 72.9,
+      "samples_ms": [
+        81.045,
+        72.9,
+        73.802
+      ],
+      "cpu_ms": 1678.722,
+      "peak_working_bytes": 157587363,
+      "peak_spilled_bytes": 0,
+      "total_spilled_bytes": 0
+    },
+    {
+      "query": "Q26",
+      "status": "pass",
+      "rows": 10,
+      "median_ms": 95.404,
+      "min_ms": 94.046,
+      "samples_ms": [
+        100.966,
+        95.404,
+        94.046
+      ],
+      "cpu_ms": 2285.46,
+      "peak_working_bytes": 147587316,
+      "peak_spilled_bytes": 0,
+      "total_spilled_bytes": 0
+    },
+    {
+      "query": "Q27",
+      "status": "pass",
+      "rows": 25,
+      "median_ms": 331.38,
+      "min_ms": 324.579,
+      "samples_ms": [
+        331.38,
+        324.579,
+        370.904
+      ],
+      "cpu_ms": 8201.418,
+      "peak_working_bytes": 114162194,
+      "peak_spilled_bytes": 0,
+      "total_spilled_bytes": 0
+    },
+    {
+      "query": "Q28",
+      "status": "pass",
+      "rows": 25,
+      "median_ms": 882.585,
+      "min_ms": 877.679,
+      "samples_ms": [
+        877.679,
+        882.585,
+        885.016
+      ],
+      "cpu_ms": 24371.072,
+      "peak_working_bytes": 1985332532,
+      "peak_spilled_bytes": 0,
+      "total_spilled_bytes": 0
+    },
+    {
+      "query": "Q29",
+      "status": "pass",
+      "rows": 1,
+      "median_ms": 34.3,
+      "min_ms": 34.272,
+      "samples_ms": [
+        34.886,
+        34.3,
+        34.272
+      ],
+      "cpu_ms": 468.346,
+      "peak_working_bytes": 7904968,
+      "peak_spilled_bytes": 0,
+      "total_spilled_bytes": 0
+    },
+    {
+      "query": "Q30",
+      "status": "pass",
+      "rows": 10,
+      "median_ms": 203.223,
+      "min_ms": 195.185,
+      "samples_ms": [
+        203.223,
+        195.185,
+        213.377
+      ],
+      "cpu_ms": 4668.559,
+      "peak_working_bytes": 799137221,
+      "peak_spilled_bytes": 0,
+      "total_spilled_bytes": 0
+    },
+    {
+      "query": "Q31",
+      "status": "pass",
+      "rows": 10,
+      "median_ms": 221.444,
+      "min_ms": 206.591,
+      "samples_ms": [
+        221.556,
+        221.444,
+        206.591
+      ],
+      "cpu_ms": 4756.517,
+      "peak_working_bytes": 1192238248,
+      "peak_spilled_bytes": 0,
+      "total_spilled_bytes": 0
+    },
+    {
+      "query": "Q32",
+      "status": "pass",
+      "rows": 10,
+      "median_ms": 821.878,
+      "min_ms": 806.36,
+      "samples_ms": [
+        806.36,
+        821.878,
+        1068.588
+      ],
+      "cpu_ms": 17863.24,
+      "peak_working_bytes": 5327745776,
+      "peak_spilled_bytes": 0,
+      "total_spilled_bytes": 0
+    },
+    {
+      "query": "Q33",
+      "status": "pass",
+      "rows": 10,
+      "median_ms": 1323.071,
+      "min_ms": 1288.379,
+      "samples_ms": [
+        1346.172,
+        1288.379,
+        1323.071
+      ],
+      "cpu_ms": 26608.836,
+      "peak_working_bytes": 4956396596,
+      "peak_spilled_bytes": 0,
+      "total_spilled_bytes": 0
+    },
+    {
+      "query": "Q34",
+      "status": "pass",
+      "rows": 10,
+      "median_ms": 1267.086,
+      "min_ms": 1248.12,
+      "samples_ms": [
+        1267.086,
+        1248.12,
+        1308.987
+      ],
+      "cpu_ms": 26528.263,
+      "peak_working_bytes": 4958382001,
+      "peak_spilled_bytes": 0,
+      "total_spilled_bytes": 0
+    },
+    {
+      "query": "Q35",
+      "status": "pass",
+      "rows": 10,
+      "median_ms": 244.351,
+      "min_ms": 237.627,
+      "samples_ms": [
+        237.627,
+        244.351,
+        271.665
+      ],
+      "cpu_ms": 6131.986,
+      "peak_working_bytes": 755912394,
+      "peak_spilled_bytes": 0,
+      "total_spilled_bytes": 0
+    },
+    {
+      "query": "Q36",
+      "status": "pass",
+      "rows": 10,
+      "median_ms": 51.989,
+      "min_ms": 50.822,
+      "samples_ms": [
+        52.638,
+        50.822,
+        51.989
+      ],
+      "cpu_ms": 512.168,
+      "peak_working_bytes": 133736208,
+      "peak_spilled_bytes": 0,
+      "total_spilled_bytes": 0
+    },
+    {
+      "query": "Q37",
+      "status": "pass",
+      "rows": 10,
+      "median_ms": 33.718,
+      "min_ms": 30.856,
+      "samples_ms": [
+        30.856,
+        33.718,
+        34.245
+      ],
+      "cpu_ms": 178.149,
+      "peak_working_bytes": 47469266,
+      "peak_spilled_bytes": 0,
+      "total_spilled_bytes": 0
+    },
+    {
+      "query": "Q38",
+      "status": "pass",
+      "rows": 10,
+      "median_ms": 35.795,
+      "min_ms": 30.94,
+      "samples_ms": [
+        30.94,
+        35.795,
+        36.089
+      ],
+      "cpu_ms": 164.618,
+      "peak_working_bytes": 43549074,
+      "peak_spilled_bytes": 0,
+      "total_spilled_bytes": 0
+    },
+    {
+      "query": "Q39",
+      "status": "pass",
+      "rows": 10,
+      "median_ms": 105.113,
+      "min_ms": 100.771,
+      "samples_ms": [
+        100.771,
+        105.113,
+        116.263
+      ],
+      "cpu_ms": 1034.384,
+      "peak_working_bytes": 252592514,
+      "peak_spilled_bytes": 0,
+      "total_spilled_bytes": 0
+    },
+    {
+      "query": "Q40",
+      "status": "pass",
+      "rows": 10,
+      "median_ms": 21.972,
+      "min_ms": 20.805,
+      "samples_ms": [
+        22.575,
+        21.972,
+        20.805
+      ],
+      "cpu_ms": 99.737,
+      "peak_working_bytes": 44946491,
+      "peak_spilled_bytes": 0,
+      "total_spilled_bytes": 0
+    },
+    {
+      "query": "Q41",
+      "status": "pass",
+      "rows": 10,
+      "median_ms": 19.884,
+      "min_ms": 19.099,
+      "samples_ms": [
+        19.884,
+        19.099,
+        21.664
+      ],
+      "cpu_ms": 77.313,
+      "peak_working_bytes": 30085720,
+      "peak_spilled_bytes": 0,
+      "total_spilled_bytes": 0
+    },
+    {
+      "query": "Q42",
+      "status": "pass",
+      "rows": 10,
+      "median_ms": 20.0,
+      "min_ms": 19.106,
+      "samples_ms": [
+        20.0,
+        21.969,
+        19.106
+      ],
+      "cpu_ms": 77.148,
+      "peak_working_bytes": 24825466,
+      "peak_spilled_bytes": 0,
+      "total_spilled_bytes": 0
+    }
+  ]
+}
