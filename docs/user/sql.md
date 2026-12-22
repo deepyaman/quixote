@@ -420,15 +420,24 @@ is refused too.
 
 ### Joins and common table expressions
 
+- `ON` takes any comparison for every kind of join. Without an equality between
+  the two tables, a join tests every pair of rows, so its time grows with the
+  product of their row counts. It keeps one of the tables in memory and does not
+  spill. An outer join keeps the one it estimates to be smaller.
+- `NATURAL JOIN` joins on every column name the two tables share. When they share
+  none it is an error, as in DuckDB, where PostgreSQL returns every pair. `*` shows
+  the shared columns first, as `USING` does and as PostgreSQL does. DuckDB leaves
+  them in their place in the left table.
 - `FROM t, LATERAL (SELECT ...) l` evaluates the subquery for each row of the
   tables to its left. `LEFT JOIN LATERAL (...) l ON true` also keeps a row for
   which it finds nothing. The subquery can do what a correlated subquery can.
   Write `LATERAL`, as PostgreSQL requires. DuckDB also accepts such a subquery
   without the word.
 
-Not supported yet: `WITH RECURSIVE`, `NATURAL JOIN`, `ASOF JOIN`,
-`POSITIONAL JOIN`, and outer joins without an equality condition. `LATERAL` cannot
-have `USING`, or a `RIGHT` or `FULL JOIN` behind it after a comma.
+Not supported yet: `WITH RECURSIVE`, `ASOF JOIN`, `POSITIONAL JOIN`, a subquery in
+the `ON` of an outer join, and an equality between two lists or structs in `ON`.
+`LATERAL` cannot have `USING` or `NATURAL`, or a `RIGHT` or `FULL JOIN` behind it
+after a comma.
 
 ## Query optimizer
 

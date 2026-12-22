@@ -1192,10 +1192,10 @@ class Parser {
       CountChain(links, Peek().pos);
       const Position p = Peek().pos;
       std::optional<JoinType> jt;
-      if (MatchKw("natural")) Fail(p, "NATURAL JOIN is not supported", ErrorCode::NotImplemented);
+      const bool natural = MatchKw("natural");
       if (AtAsofOrPositionalJoin())
         Fail(p, AtKw("asof") ? "ASOF JOIN is not supported" : "POSITIONAL JOIN is not supported", ErrorCode::NotImplemented);
-      if (MatchKw("cross")) {
+      if (!natural && MatchKw("cross")) {
         ExpectKw("join");
         jt = JoinType::Cross;
       } else if (MatchKw("inner")) {
@@ -1221,6 +1221,8 @@ class Parser {
       } else if (MatchKw("anti")) {
         ExpectKw("join");
         jt = JoinType::LeftAnti;
+      } else if (natural) {
+        Fail(Peek().pos, "expected JOIN after NATURAL");
       } else {
         break;
       }
@@ -1232,7 +1234,8 @@ class Parser {
       j->left = std::move(left);
       j->right = std::move(right);
       FinalizeJoin(*j);
-      if (*jt != JoinType::Cross) {
+      j->natural = natural;
+      if (*jt != JoinType::Cross && !natural) {
         if (MatchKw("on")) {
           j->on = ParseExpr();
         } else if (MatchKw("using")) {

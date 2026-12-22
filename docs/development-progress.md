@@ -1058,6 +1058,16 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   threads, `755d70a`) showed the same pattern as the SF 100 failures: Q01
   84 ms (hand-written 29 ms), Q03 183 ms (37 ms), Q07 860 ms (39 ms), Q18
   869 ms (21 ms), Q19 860 ms (32 ms).
+- **Joins of any kind on any condition:** a join without an equality is a nested
+  loop, the hash join with no keys and the condition as its filter. A range of
+  probe rows now covers about a million pairs. It was 1,024 rows, so a smaller
+  probe side ran on one thread. At SF 10 and 32 threads on a dual 64-core EPYC 7763
+  host, 40 customers joined to 15M orders on `o_totalprice > c_acctbal * 50` went
+  from 37.2 s to 1.7 to 1.8 s. The same join as `LEFT`, `RIGHT` or `FULL` takes 1.2
+  to 1.3 s. 20,000 orders joined to themselves on two inequalities take 1.3 to
+  1.6 s for each kind. The tables were in memory, and the joins added at most 22 MiB.
+  DuckDB 2.0.1 took 0.11 to 0.14 s and 0.29 to 0.33 s. It sorts both sides on an
+  inequality, which is the next step here.
 - **Scalar subqueries anywhere in an expression:** `v > (SELECT avg(w) FROM u) OR
   k = 1` and the same under `NOT` and `CASE` join the value to the outer rows as
   a comparison in a `WHERE` conjunct does. A subquery with a second row is an
