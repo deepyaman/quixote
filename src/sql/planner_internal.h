@@ -30,6 +30,10 @@ struct ColumnRef {
   bool untyped_null = false;     // bare NULL select item; set operations give it the other arm's type
   // Parameter indices flowing through an unconstrained untyped-null column during inference.
   std::vector<size_t> untyped_params;
+  bool renamed = false;          // repeats an earlier output name, so `name` has a suffix
+  // For a column that JOIN ... USING merged: the physical names of the columns behind it,
+  // which stay in the relation, hidden.
+  std::vector<std::string> merged_from;
 };
 
 // A declared primary key of one table reference, by physical column name: rows
@@ -237,6 +241,9 @@ bool ContainsWindow(const ExprAst& ast);
 bool ContainsSubquery(const ExprAst& ast);
 bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b);
 std::string ExprDefaultName(const ExprAst& ast, const std::vector<ColumnRef>& cols);
+// Replaces each star with the columns it selects, after EXCLUDE and REPLACE.
+std::vector<SelectItemAst> ExpandSelectStars(const std::vector<SelectItemAst>& items,
+                                             const std::vector<ColumnRef>& cols);
 
 // Split top-level AND conjuncts / OR disjuncts into flat lists.
 void SplitConjuncts(const ExprAst& ast, std::vector<const ExprAst*>& out);
