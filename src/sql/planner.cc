@@ -1597,6 +1597,11 @@ std::optional<Query> FetchRankedGroups(PlannerState& st, const GroupLookup& look
 // stays below the grouping, unless that filter already computed the
 // groups. And nothing moves when the keys hold a key that is still unique:
 // each group is then one row.
+//
+// The join order can put that filtered table below lookups of its own:
+// lineitem JOIN (orders JOIN customer), with the IN on orders. Each of those
+// lookups finds at most one row and drops the rows that find none, so they
+// give the same rows after the groups are joined to the filtered table.
 std::optional<Query> GroupBelowKeyJoins(PlannerState& st, const Relation& rel, const std::vector<ExprAst>& group_by,
                                         const GroupEnv& genv, uint64_t limit, std::optional<GroupLookup>& late) {
   if (st.inferred_params || !rel.key_join || group_by.empty()) return std::nullopt;
@@ -1620,6 +1625,7 @@ std::optional<Query> GroupBelowKeyJoins(PlannerState& st, const Relation& rel, c
     const Query& table;
   };
   std::vector<Lookup> lookups;
+  std::optional<KeyJoin> direct;  // from the grouped rows to a filtered table found below other lookups
   std::optional<Query> grouped;
   for (const Relation* rows = &rel; rows->key_join;) {
     const KeyJoin& join = *rows->key_join;
@@ -1632,6 +1638,26 @@ std::optional<Query> GroupBelowKeyJoins(PlannerState& st, const Relation& rel, c
           return looked_up && (looked_up->type.is_floating() || looked_up->type.is_nested());
         })) break;
     grouped = ReuseGroups(join, needed, genv);
+    if (!grouped) {
+      std::vector<Lookup> later;
+      for (const Relation* table = &join.dim; !grouped && table->key_join;) {
+        const KeyJoin& below = *table->key_join;
+        if (!SameQuery(below.joined, table->query) || !KeepsItsRows(below.dim) ||
+            !std::ranges::all_of(join.on, [&](const auto& pair) { return column(below.fact, pair.second) != nullptr; }))
+          break;
+        later.push_back({below, below.dim.query});
+        table = &below.fact;
+        direct.emplace(KeyJoin{join.fact, *table, join.on, join.joined});
+        grouped = ReuseGroups(*direct, needed, genv);
+      }
+      if (grouped) {
+        std::ranges::move(later, std::back_inserter(lookups));
+        lookups.push_back({*direct, direct->dim.group_filter->before});
+        std::erase_if(needed, [&](const auto& name) { return column(join.fact, name) == nullptr; });
+        for (const auto& pair : join.on) needed.insert(pair.first);
+        break;
+      }
+    }
     if (!grouped && !KeepsItsRows(join.dim)) break;
     std::erase_if(needed, [&](const auto& name) { return column(join.fact, name) == nullptr; });
     for (const auto& pair : join.on) needed.insert(pair.first);
