@@ -1183,8 +1183,8 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   | Inner, `partsupp` build | 256 MiB | 635 / 630 ms | 602 / 596 ms |
   | Inner, in memory (control) | 8 GiB | 162 / 163 ms | 161 / 162 ms |
 
-  - CPU time rises by 1% to 7%, and peak memory by up to 6 MiB at the 480 MiB
-    limit.
+  - CPU time rises by 1% to 7%, or by 8% to 10% at the 64 MiB limit with the
+    default I/O threads. Peak memory rises by up to 6 MiB at the 480 MiB limit.
   - With as many I/O threads as CPU threads, the default, the inner joins took
     3% and 12% less time at 4 threads and 8% and 12% less at 8 (four pairs).
   - A first version also shared a flush with one or two I/O threads. At 4 CPU
