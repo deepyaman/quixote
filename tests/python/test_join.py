@@ -2,6 +2,7 @@
 import sys
 
 import pyarrow as pa
+import pyarrow.compute
 import pytest
 
 import quixote as qe
@@ -1263,6 +1264,37 @@ def test_spilled_join_order_with_parallel_writes(tmp_path, how):
             stats = rt.stats()
             assert stats["total_spilled_bytes"] > 0 and stats["spilled_bytes"] == 0
             assert stats["peak_working_bytes"] <= 64 << 20 and not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("limit", [16, 64])
+@pytest.mark.parametrize("how", ["right", "full", "right_semi", "right_anti"])
+def test_spilled_join_emits_build_rows_on_several_contexts(tmp_path, how, limit):
+    n = 12500 * limit  # Enough build rows to spill.
+    build = pa.table({"k": [None if i % 509 == 0 else i for i in range(n)],
+                      "v": [None if i % 13 == 0 else f"build-{i}-" + "x" * 20 for i in range(n)]})
+    # Some long runs of build rows match, some do not, and one key repeats.
+    probe = pa.table({"k": [None if i % 211 == 0 else 7 if i % 1009 == 0 else i * 3 % (n * 3 // 4) for i in range(n)]})
+    matched = set(probe["k"].to_pylist()) - {None}
+    keys = build["k"].to_pylist()
+    kept = [i for i, k in enumerate(keys) if (k in matched) == (how == "right_semi")]
+    previous = None
+    for workers in (1, 8):
+        with make_runtime(cpu_threads=workers, io_threads=4, spill_directory=tmp_path.resolve()) as rt, \
+                qe.Session(rt) as s:
+            left, right = s.from_arrow(probe), s.from_arrow(build.append_column("id", pa.array(range(n))))
+            query = left.join(right, "k", how=how)
+            names = ["id", "v"] if how.startswith("right_") else ["k", "id", "v"]
+            actual = pa.table(query.select(*names).stream(memory_limit=f"{limit} MiB"))
+            rows = actual if how.startswith("right_") else actual.filter(pa.compute.is_null(actual["k"]))
+            rows = rows.filter(pa.compute.is_valid(rows["id"])).sort_by("id")
+            assert rows["id"].to_pylist() == kept
+            assert rows["v"].to_pylist() == build["v"].take(kept).to_pylist()
+            if limit == 64:
+                assert previous is None or actual.equals(previous)
+                previous = actual
+            stats = rt.stats()
+            assert stats["total_spilled_bytes"] > 0 and stats["spilled_bytes"] == 0
+            assert stats["peak_working_bytes"] <= limit << 20 and not list(tmp_path.iterdir())
 
 
 @pytest.mark.parametrize("keys", [["i"], ["s"], ["i", "s"]], ids=["int32", "string", "two_keys"])
