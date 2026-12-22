@@ -344,6 +344,10 @@ specification under `QUALIFY`.
   selected.
 - `bool_and(x)` and `bool_or(x)` are supported without PostgreSQL's `every(x)`
   alias, following DuckDB 2.0.1.
+- `bit_and(x)`, `bit_or(x)` and `bit_xor(x)` take integers and return their type.
+- `count_if(condition)` (alias `countif`) counts the rows where a boolean
+  condition is true. It is zero when there are none; DuckDB returns null if every
+  condition is null.
 - `SELECT DISTINCT ON (keys) ...` follows DuckDB: `ORDER BY` need not start with
   the `DISTINCT ON` keys, and omitting `ORDER BY` keeps one arbitrary row per
   key.
