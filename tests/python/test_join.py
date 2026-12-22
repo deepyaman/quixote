@@ -1154,6 +1154,43 @@ def test_grace_replay_order_across_workers(tmp_path, how):
             assert stats["peak_working_bytes"] <= 16 << 20 and not list(tmp_path.iterdir())
 
 
+def test_spilled_join_filters_parquet_probe_before_spill(tmp_path):
+    import os
+
+    if not os.environ.get("QUIXOTE_TEST_PARQUET"):
+        pytest.skip("Parquet component")
+    import pyarrow.parquet as pq
+
+    path = tmp_path / "probe.parquet"
+    pq.write_table(pa.table({"k": range(300000)}), path)
+    build = pa.table({"id": [i % 32 for i in range(180000)]})
+    directory = tmp_path / "spill"
+    with make_runtime(cpu_threads=8, spill_directory=directory, max_spill_bytes="2 MiB") as rt, qe.Session(rt) as s:
+        query = s.scan_parquet(path).join(s.from_arrow(build), left_on="k", right_on="id", how="semi")
+        result = pa.table(query.stream(memory_limit="16 MiB"))
+        assert sorted(result["k"].to_pylist()) == list(range(32))
+        assert rt.stats()["total_spilled_bytes"] > 0 and rt.stats()["spilled_bytes"] == 0
+        assert not list(directory.iterdir())
+
+
+def test_spilled_filter_keeps_unsampled_probe_key(tmp_path):
+    import os
+
+    if not os.environ.get("QUIXOTE_TEST_PARQUET"):
+        pytest.skip("Parquet component")
+    import pyarrow.parquet as pq
+
+    groups = [list(range(8 * i, 8 * i + 8)) for i in range(64)]
+    groups[1][3] = -3000
+    path = tmp_path / "probe.parquet"
+    pq.write_table(pa.table({"k": [v for group in groups for v in group]}), path, row_group_size=8)
+    build = pa.table({"k": [None, 0, -3000, 511] * 45000})
+    with make_runtime(cpu_threads=8, spill_directory=tmp_path / "spill") as rt, qe.Session(rt) as s:
+        q = s.scan_parquet(path).join(s.from_arrow(build), "k", how="semi")
+        assert sorted(pa.table(q.stream(memory_limit="16 MiB"))["k"].to_pylist()) == [-3000, 0, 511]
+        assert rt.stats()["total_spilled_bytes"] > 0 and rt.stats()["spilled_bytes"] == 0
+
+
 def spill_write_tables():
     # Partitions flush many times, with uneven sizes, nulls and strings.
     n = 800000
@@ -1224,43 +1261,6 @@ def test_cancel_parallel_spill_writes(tmp_path, side):
         stats = rt.stats()
         assert stats["spilled_bytes"] == stats["working_live_bytes"] == stats["active_reserved_bytes"] == 0
         assert not list(tmp_path.iterdir())
-
-
-def test_spilled_join_filters_parquet_probe_before_spill(tmp_path):
-    import os
-
-    if not os.environ.get("QUIXOTE_TEST_PARQUET"):
-        pytest.skip("Parquet component")
-    import pyarrow.parquet as pq
-
-    path = tmp_path / "probe.parquet"
-    pq.write_table(pa.table({"k": range(300000)}), path)
-    build = pa.table({"id": [i % 32 for i in range(180000)]})
-    directory = tmp_path / "spill"
-    with make_runtime(cpu_threads=8, spill_directory=directory, max_spill_bytes="2 MiB") as rt, qe.Session(rt) as s:
-        query = s.scan_parquet(path).join(s.from_arrow(build), left_on="k", right_on="id", how="semi")
-        result = pa.table(query.stream(memory_limit="16 MiB"))
-        assert sorted(result["k"].to_pylist()) == list(range(32))
-        assert rt.stats()["total_spilled_bytes"] > 0 and rt.stats()["spilled_bytes"] == 0
-        assert not list(directory.iterdir())
-
-
-def test_spilled_filter_keeps_unsampled_probe_key(tmp_path):
-    import os
-
-    if not os.environ.get("QUIXOTE_TEST_PARQUET"):
-        pytest.skip("Parquet component")
-    import pyarrow.parquet as pq
-
-    groups = [list(range(8 * i, 8 * i + 8)) for i in range(64)]
-    groups[1][3] = -3000
-    path = tmp_path / "probe.parquet"
-    pq.write_table(pa.table({"k": [v for group in groups for v in group]}), path, row_group_size=8)
-    build = pa.table({"k": [None, 0, -3000, 511] * 45000})
-    with make_runtime(cpu_threads=8, spill_directory=tmp_path / "spill") as rt, qe.Session(rt) as s:
-        q = s.scan_parquet(path).join(s.from_arrow(build), "k", how="semi")
-        assert sorted(pa.table(q.stream(memory_limit="16 MiB"))["k"].to_pylist()) == [-3000, 0, 511]
-        assert rt.stats()["total_spilled_bytes"] > 0 and rt.stats()["spilled_bytes"] == 0
 
 
 @pytest.mark.parametrize("workers", [1, 8])
