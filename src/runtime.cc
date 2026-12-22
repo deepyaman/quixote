@@ -834,6 +834,8 @@ bool QueryState::HasOutstandingIO(std::size_t index) const {
   return word.load(std::memory_order_acquire) & (uint64_t{1} << (index % 64));
 }
 
+std::size_t QueryState::io_threads() const noexcept { return runtime_->options.io_threads; }
+
 bool QueryState::IsForkedChild() const noexcept { return runtime_->IsForkedChild(); }
 
 void QueryState::Cancel() noexcept {

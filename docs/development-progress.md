@@ -1162,6 +1162,36 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   the voluntary context switches per run rose from about 29,000 to about
   36,000, because 32 contexts now feed the consumer after the probe where one
   did; a join that spilled still emits these rows from one context.
+- **Several I/O threads write the partitions of a spilled join (#151):** one
+  I/O task gathered and wrote all 17 partitions of a flush in turn, 188 ms per
+  run of the inner join below. Up to four contexts now share a flush. Each
+  partition has its own file and only one flush is live, so rows keep their
+  order. Partitioning keeps a context and scans keep an I/O thread. With fewer
+  than three I/O threads, or a query limit below 64 MiB, one task writes as
+  before.
+
+  Apple M1 Pro, `-O2`, `8550e50` before and after, SF 10, 8 CPU and 4 I/O
+  threads, two series of seven alternating pairs, medians of series 1 /
+  series 2. `lineitem` with `l_quantity < 10` probes 15M `orders` rows, except
+  in the `partsupp` join:
+
+  | Join | Limit | Before | After |
+  | --- | ---: | ---: | ---: |
+  | Inner | 480 MiB | 713 / 713 ms | 652 / 656 ms |
+  | Right | 480 MiB | 837 / 840 ms | 780 / 784 ms |
+  | Inner | 64 MiB | 1,943 / 1,945 ms | 1,696 / 1,711 ms |
+  | Inner, `partsupp` build | 256 MiB | 635 / 630 ms | 602 / 596 ms |
+  | Inner, in memory (control) | 8 GiB | 162 / 163 ms | 161 / 162 ms |
+
+  - CPU time rises by 1% to 7%, and peak memory by up to 6 MiB at the 480 MiB
+    limit.
+  - With as many I/O threads as CPU threads, the default, the inner joins took
+    3% and 12% less time at 4 threads and 8% and 12% less at 8 (four pairs).
+  - A first version also shared a flush with one or two I/O threads. At 4 CPU
+    threads that made the inner join 1% and 4% slower, since the writers took
+    the I/O threads the scans needed.
+  - Rows are still assigned to partitions by one thread, under the join's
+    lock: 149 ms per run. Not measured on Linux or on a slow disk.
 - **A large build that becomes a scan filter is filled on every context:** a
   semi join, or an inner join that needs no column of its build side and has
   unique build keys, is settled by an exact bitmap of the build keys that the
