@@ -483,6 +483,18 @@ void ColumnReader::FinishPage(Page page) {
         }
       }
     }
+    if (type_.integer_bits() && type_.integer_bits() < 32 && physical_.bytes == 4 && !physical_.big_endian &&
+        std::endian::native == std::endian::little) {
+      const int bits = type_.integer_bits();
+      const int64_t minimum = type_.is_unsigned_integer() ? 0 : -(int64_t{1} << (bits - 1));
+      const int64_t maximum = minimum + (int64_t{1} << bits) - 1;
+      dictionary_fits_ = true;
+      for (uint32_t i = 0; i < dictionary_size_; ++i) {
+        int32_t value;
+        std::memcpy(&value, dictionary_.data() + size_t{i} * 4, 4);
+        dictionary_fits_ &= value >= minimum && value <= maximum;
+      }
+    }
     seen_dictionary_ = true;
     return;
   }
@@ -627,7 +639,7 @@ void ColumnReader::ReadValues(Word* out, int count) {
       const auto n = std::min<int>(count, indices.size());
       if (const auto id = indices_.ReadRepeated(n)) {
         if (*id >= dictionary_size_) Invalid("Parquet dictionary index out of bounds");
-        std::fill_n(out, n, decode(dictionary + *id * width));
+        FillRun(out, n, decode(dictionary + *id * width));
       } else {
         ReadIndices(std::span(indices).first(n));
 #if defined(QUIXOTE_HAS_RLE_AVX2)
@@ -636,7 +648,24 @@ void ColumnReader::ReadValues(Word* out, int count) {
           GatherAvx2(dictionary, indices.data(), reinterpret_cast<std::byte*>(out), n, sizeof(Word));
         else
 #endif
+        if constexpr (sizeof(Word) < 4) {
+          if (dictionary_fits_) {
+            // The page's IDs and the dictionary's values are both checked.
+            // Local pointers keep the loop from reloading `out` after each store.
+            auto* dest = out;
+            const auto* ids = indices.data();
+            const auto* entries = dictionary;
+            for (const auto* end = ids + n; ids != end; ++ids, ++dest) {
+              int32_t value;
+              std::memcpy(&value, entries + size_t{*ids} * 4, 4);
+              *dest = static_cast<Word>(value);
+            }
+          } else {
+            for (int i = 0; i < n; ++i) out[i] = decode(dictionary + indices[i] * width);
+          }
+        } else {
           for (int i = 0; i < n; ++i) out[i] = decode(dictionary + indices[i] * width);
+        }
       }
       out += n;
       count -= n;
