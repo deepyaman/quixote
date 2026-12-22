@@ -115,6 +115,10 @@ uint64_t ReductionWorkingBytes(const BoundPlan& plan, uint64_t scan_bytes,
       rows * (sizeof(int64_t) + sizeof(Int128) + sizeof(std::string_view)) + 2 * ((rows + 7) / 8));
   const auto slot_cap = limit / slot_bytes + 1;
   uint64_t slots = 0;
+  // The columns of all keys are needed at once.
+  WorkingBound keys(slot_cap);
+  for (const auto& key : plan.keys) keys.Add(ScratchSlots(*key, slot_cap));
+  slots = keys.bytes();
   for (const auto& predicate : plan.predicates)
     slots = std::max(slots, ScratchSlots(*predicate, slot_cap));
   for (const auto& value : plan.values)
@@ -216,9 +220,25 @@ struct GroupSpill {
     }
   }
 
+  static uint64_t LongestString(const Column& column, uint64_t begin, uint64_t end) {
+    const auto longest = [&]<class Offset>(Offset) {
+      const auto* offsets = column.offsets.data();
+      Offset previous = LoadOffset<Offset>(offsets, column.offset + begin), most = 0;
+      for (uint64_t row = begin; row < end; ++row) {
+        const auto next = LoadOffset<Offset>(offsets, column.offset + row + 1);
+        most = std::max<Offset>(most, next - previous);
+        previous = next;
+      }
+      return static_cast<uint64_t>(most);
+    };
+    return column.offset_width == 8 ? longest(int64_t{}) : longest(int32_t{});
+  }
+
   // Foreign Arrow buffers may exceed the query budget. Use physical offsets
   // to bound the bytes a morsel could copy into its group and extrema arenas.
-  size_t BoundRows(std::span<const Column> columns, size_t begin, size_t rows, Selection selection) {
+  // If the table is `large` and a string is too long for it, no row is taken
+  // before a flush, which needs room for copies of its longest key.
+  size_t BoundRows(std::span<const Column> columns, size_t begin, size_t rows, Selection selection, bool large) {
     auto count = selection ? selection->size() : rows;
     while (count) {
       const auto first = begin + (selection ? selection->front() : 0);
@@ -240,29 +260,19 @@ struct GroupSpill {
       if (fits || count == 1) {
         // An oversized single key must still have the budget to itself at flush.
         // Only scan individual row lengths when the whole morsel exceeds the
-        // per-key parallel flush threshold.
-        if (parallel_key_bytes && !oversized_keys.load(std::memory_order_relaxed)) {
+        // length that a key may have.
+        if (long_key_bytes && !oversized_keys.load(std::memory_order_relaxed)) {
           if (!fits) {
             oversized_keys.store(true, std::memory_order_relaxed);
-          } else if (growth.bytes() > parallel_key_bytes) {
-            bool oversized = false;
-            for (const auto& column : columns) {
-              if (column.children || !column.offsets.size()) continue;
-              const auto span = uint64_t(StringOffset(column, column.offset + end) -
-                                         StringOffset(column, column.offset + first));
-              if (span <= parallel_key_bytes) continue;
-              for (uint64_t r = first; r < end; ++r) {
-                const auto len = uint64_t(StringOffset(column, column.offset + r + 1) -
-                                          StringOffset(column, column.offset + r));
-                if (len > parallel_key_bytes) {
-                  oversized = true;
-                  break;
-                }
-              }
-              if (oversized) break;
-            }
-            if (oversized) oversized_keys.store(true, std::memory_order_relaxed);
+          } else if (growth.bytes() > long_key_bytes && std::ranges::any_of(columns, [&](const auto& column) {
+                return !column.children && column.offsets.size() && LongestString(column, first, end) > long_key_bytes;
+              })) {
+            oversized_keys.store(true, std::memory_order_relaxed);
           }
+        }
+        if (large && oversized_keys.load(std::memory_order_relaxed)) {
+          flush_first = true;
+          return 0;
         }
         break;
       }
@@ -378,8 +388,11 @@ struct GroupSpill {
   std::array<std::mutex, max_fanout> file_locks;
   size_t flushed_sources = 0;
   bool parallel_flush = false;
-  uint64_t parallel_key_bytes = 0;
+  // Sets oversized_keys if a key is longer. Zero does not look.
+  uint64_t long_key_bytes = 0;
   std::atomic<bool> oversized_keys{false};
+  // Set by BoundRows for the only context, which clears it before it goes on.
+  bool flush_first = false;
   std::pmr::vector<std::shared_ptr<GroupState>> deferred_bitmaps;
   std::pmr::vector<const BoundExpr*> nested_values;
   const uint64_t input_bytes;
@@ -607,10 +620,11 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
             return !e->type.has_byte_offsets() && !e->type.is_nested();
           })) {
         // Even repeated copies of a direct key fit inside half a flush frame.
-        spill_->parallel_key_bytes = std::min<uint64_t>(8 << 20, per_context / 64) / 2 /
+        spill_->long_key_bytes = std::min<uint64_t>(8 << 20, per_context / 64) / 2 /
             std::max<size_t>(1, variable_keys);
       }
-      spill_->parallel_flush = !has_distinct_ && contexts > 1 && (!has_variable_groups_ || spill_->parallel_key_bytes) &&
+      BindLargeTable(projection);
+      spill_->parallel_flush = !has_distinct_ && contexts > 1 && (!has_variable_groups_ || spill_->long_key_bytes) &&
           per_context >= (4u << 20) &&
           std::ranges::none_of(plan_->values, [](const auto& expr) {
             return expr->left && expr->left->type.is_floating();
@@ -1116,7 +1130,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       } else if (survivors) output_->scan_op->Output(survivors);
     }
     if (scan_ && spillable) {
-      const auto n = spill_->BoundRows(columns, begin, count, selection);
+      const auto n = spill_->BoundRows(columns, begin, count, selection, large_table_reserve_ && LargeInputTable());
       if (n < (selection ? selection->size() : count)) {
         // Scan views and selection indices live until Next on this context.
         // Consume the tail after a flush without advancing the scan cursor.
@@ -1158,12 +1172,13 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       if (n) output_->op->Input(n);
     }
     std::optional<Batch> result;
+    const bool flush_first = spillable && groups_.size() == 1 && std::exchange(spill_->flush_first, false);
     if (choice_) {
       ProfileScope choose(output_->op, "GroupBy.Choose", ProfilePhase::Build);
       choose.rows = selection ? selection->size() : count;
       selection = choice_->Select(index, local.scratch, columns, begin, count, selection);
     }
-    if (!reduced && !(choice_ && selection && selection->empty())) {
+    if (!reduced && !flush_first && !(choice_ && selection && selection->empty())) {
       if (!groups_.empty()) {
         // A context that took this batch before the partitions were made
         // still adds it to its own groups, which it has not handed over.
@@ -1275,7 +1290,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         bool pressure = false;
         const uint64_t flush_override =
             NumericPartitionHooks().flush_bytes.load(std::memory_order_relaxed);
-        if (flush_override && (!spill_->numeric.empty() || spill_->spilled)) {
+        if (flush_first) {
+          pressure = true;
+        } else if (flush_override && (!spill_->numeric.empty() || spill_->spilled)) {
           const auto& state = *budget_->state();
           pressure = state.used.load(std::memory_order_relaxed) >= flush_override;
         } else if (!spill_->numeric.empty()) {
@@ -1289,8 +1306,9 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         } else if (!groups_.empty() && (spill_->deferred_bitmaps[index] ||
             (groups_[index].state && groups_[index].state->size() &&
              (&groups_[index].state->plan != plan_.get() ||
-              GroupMemoryPressure(*groups_[index].state, groups_.size() > 1, false,
-                                  spill_->context_memory[index].size()))))) {
+              (groups_.size() > 1 ? GroupMemoryPressure(*groups_[index].state, true, false,
+                                                        spill_->context_memory[index].size())
+                                  : InputTableMustSpill()))))) {
           pressure = true;
         }
         if (pressure) {
@@ -1818,7 +1836,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     }
     if (eof_) return {};
     auto count = std::min<uint64_t>(spillable ? remaining : 32768, current_->num_rows() - position_);
-    if constexpr (spillable) count = spill_->BoundRows(Columns(*current_), position_, count, {});
+    if constexpr (spillable) count = spill_->BoundRows(Columns(*current_), position_, count, {},
+                                                       large_table_reserve_ && LargeInputTable());
     Work work{*current_, position_, count};
     position_ += count;
     return work;
@@ -2498,6 +2517,79 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     if (has_variable_groups_) return used >= free / 3;
     // Growing tables can hold an old vector and its double-sized replacement at once.
     return used >= free / 2;
+  }
+
+  // The share that GroupMemoryPressure allows leaves room to copy the whole
+  // table, and for whatever else the query may need. Text never moves, so a
+  // table that is mostly text could hold far more. That is safe only if what
+  // else the query needs has a bound. The only context reads its input itself. A
+  // top-K without ties takes at most 128 groups at the end. No expression builds
+  // strings, and no string that is stored has been long. The file tells what a
+  // scan holds of its pages, and the plan what its expressions do. Decoded text
+  // can be longer, up to 2 GiB in a page or a batch with 32-bit offsets. There
+  // are up to three such copies: a page or a dictionary, the column, and its
+  // selected rows.
+  void BindLargeTable(const ScanProjection& projection) {
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+    if (groups_.size() != 1 || !GroupLimit() || GroupLimit()->keep_ties ||
+        !(input_->scan || input_->source || input_->table) || has_distinct_ || prefix_ || moment_bytes_per_group_) return;
+    const auto texts = std::ranges::count_if(plan_->keys, [](const auto& key) { return key->type.has_byte_offsets(); });
+    const auto builds = [](const auto& self, const BoundExpr& e) -> bool {
+      if (e.op != Op::Column && e.op != Op::Literal && (e.type.has_byte_offsets() || e.type.is_nested())) return true;
+      const auto operand = [&](const auto& child) { return child && self(self, *child); };
+      return operand(e.left) || operand(e.right) || operand(e.otherwise) || std::ranges::any_of(e.fields, operand);
+    };
+    const auto simple = [&](const auto& e) { return !builds(builds, *e); };
+    if (!texts || !std::ranges::all_of(plan_->values, simple) || !std::ranges::all_of(plan_->predicates, simple) ||
+        !std::ranges::all_of(plan_->keys, [&](const auto& key) {
+          return key->type.has_byte_offsets() ? key->op == Op::Column : simple(key);
+        })) return;
+    std::vector<bool> read(input_->schema.fields.size());
+    if (input_->scan) {
+      for (const auto c : projection.outputs) read[c] = true;
+      for (const auto c : projection.filters) read[c] = true;
+    } else {
+      for (const auto* list : {&plan_->keys, &plan_->values, &plan_->predicates})
+        for (const auto& e : *list) VisitColumnRefs(*e, [&](size_t c) { read[c] = true; });
+    }
+    uint64_t columns = 0;
+    for (size_t c = 0; c < read.size(); ++c) {
+      const auto type = input_->schema.fields[c].type;
+      if (!read[c] || (!type.has_byte_offsets() && !type.is_nested())) continue;
+      if (type.is_nested() || type.offset_width() != 4) return;
+      ++columns;
+    }
+    const auto limit = budget_->state()->limit;
+    const auto pages = input_->scan ? input_->scan->LargestReadBytes(projection, limit) : std::optional<uint64_t>(0);
+    if (!pages) return;
+    WorkingBound reserve(limit);
+    reserve.Add(columns, LargestTextBatch().load(std::memory_order_relaxed));
+    reserve.Add(detail::ReductionWorkingBytes(*plan_, *pages, 1, limit));
+    reserve.Add(spill_->input_bytes);
+    if (reserve.bytes() >= limit) return;
+    large_table_reserve_ = std::max(reserve.bytes(), limit / 4);
+    spill_->long_key_bytes = std::max<uint64_t>(1, std::min<uint64_t>(16 << 10, limit / 1024) / texts);
+#endif
+  }
+
+  // Whether the only context has a table that takes its share of the memory.
+  bool LargeInputTable() const {
+    return groups_[0].state && groups_[0].state->size() && GroupMemoryPressure(*groups_[0].state);
+  }
+
+  bool InputTableMustSpill() const {
+    if (!LargeInputTable()) return false;
+#if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
+    if (!large_table_reserve_ || spill_->oversized_keys.load(std::memory_order_relaxed)) return true;
+    const auto growth = groups_[0].state->GrowthBytes(spill_->input_rows);
+    if (!growth) return true;
+    // A flush and the groups of the top-K need far less than the reserve, and
+    // come when the scan holds no batch.
+    const uint64_t used = budget_->state()->used.load(std::memory_order_relaxed), table = spill_->memory.size();
+    return GroupHeadroom() < *growth + std::max<uint64_t>(large_table_reserve_, used > table ? used - table : 0);
+#else
+    return true;
+#endif
   }
 
   bool RadixMemoryPressure() const {
@@ -3509,6 +3601,8 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
   std::shared_ptr<OutputState> output_;
   bool collect_;
   size_t moment_bytes_per_group_ = 0;
+  // What must stay free beside a table that takes more than its share, or zero.
+  uint64_t large_table_reserve_ = 0;
   // Together, to save their padding: a sink must fit an 8 KiB grant.
   bool has_variable_groups_ = false, prune_ranges_ = false, masked_reduction_ = false;
   bool has_decimal_sums_ = false, has_distinct_ = false;
