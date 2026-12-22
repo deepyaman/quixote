@@ -994,18 +994,28 @@ Column ColumnReader::ReadSelectedTyped(uint32_t count, std::span<const uint32_t>
       }
       return;
     }
+    // Rebuilding a delta value needs every value before it, so decode a block
+    // at a time and take the selected values from it.
+    std::array<std::conditional_t<sizeof(Word) <= 8, Word, int64_t>, 1024> block;
+    uint32_t block_begin = 0;
+    auto delta_value = [&](uint32_t packed) {
+      while (packed >= consumed) {
+        const auto n = std::min<uint32_t>(present - consumed, block.size());
+        if (packed >= consumed + n) delta_.Skip(n);
+        else delta_.Read(std::span(block).first(n));
+        block_begin = consumed;
+        consumed += n;
+      }
+      return static_cast<Word>(block[packed - block_begin]);
+    };
     std::size_t selected = 0;
     auto gather = [&](uint32_t row, int packed, bool valid) {
       if (selected == selection.size() || selection[selected] != row) return;
       Word value = 0;
       if (valid) {
         if (plain_) value = decode(reinterpret_cast<const std::byte*>(plain_) + std::size_t(packed) * encoding_.bytes);
-        else if (delta_active_) {
-          delta_.Skip(packed - consumed);
-          if constexpr (sizeof(Word) <= 8) delta_.Read({&value, 1});
-          else Invalid("Parquet delta encoding requires integer storage");
-          consumed = packed + 1;
-        } else value = decode(dictionary + std::size_t(indices[packed]) * encoding_.bytes);
+        else if (delta_active_) value = delta_value(packed);
+        else value = decode(dictionary + std::size_t(indices[packed]) * encoding_.bytes);
         if (has_nulls) valid_bits[selected / 8] |= std::byte(1U << (selected % 8));
       }
       decoded[selected++] = value;

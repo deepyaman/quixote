@@ -2377,6 +2377,37 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
 DELTA_BINARY_PACKED or DELTA_LENGTH_BYTE_ARRAY instead of PLAIN, and every
 column chunk is one page.
 
+### Integers in DELTA_BINARY_PACKED
+
+Reading one value at a time took half to two thirds of the CPU of scanning such
+a column. The decoder now unpacks eight values at a time, with AVX2 where the
+CPU has it, and adds the deltas in a second pass. A selective read decodes
+blocks of 1,024 values, because every delta before a value must be added anyway.
+
+`69e9213d` against the same commit with only this change (`f7335ffe`), on the
+same host and in the same way as the strings below. The change to the strings is
+in neither build:
+
+| | Files | Before | After |
+| --- | --- | ---: | ---: |
+| 32 threads: TPC-H SF 10, 22 queries | V2 | 1.82 s (1.80 to 1.84) | 1.25 s (1.25 to 1.25) |
+| 32 threads: TPC-H SF 10, 22 queries | current | 1.77 s (1.76 to 1.77) | 1.76 s (1.76 to 1.77) |
+| 32 threads: ClickBench, 43 queries | V2 | 18.51 s (18.38 to 18.67) | 18.07 s (18.03 to 18.08) |
+| 32 threads: ClickBench, 43 queries | current | 11.33 s (11.32 to 11.43) | 11.34 s (11.30 to 11.38) |
+| One thread: seven TPC-H queries | V2 | 14.17 s (14.14 to 14.22) | 6.58 s (6.56 to 6.59) |
+| One thread: seven TPC-H queries | current | 13.55 s (13.53 to 13.57) | 13.59 s (13.57 to 13.71) |
+| One thread: six ClickBench queries | V2 | 9.32 s (9.29 to 9.35) | 8.56 s (8.55 to 8.67) |
+| One thread: six ClickBench queries | current | 8.34 s (8.33 to 8.34) | 8.38 s (8.32 to 8.39) |
+
+The one-thread TPC-H queries are Q1, Q3, Q6, Q9, Q13, Q14 and Q18. The
+ClickBench ones are Q2, Q7, Q12, Q30, Q36 and Q38, counted from zero. Those
+rounds ran each query once. CPU time for all of TPC-H on the V2 files at 32
+threads fell from 45.4 to 23.0 s. ClickBench gains little because its V2 cost is
+in long strings.
+
+ARM64 unpacks with NEON and keeps a scalar running sum. Its speed is not
+measured on Apple Silicon.
+
 ### Strings in DELTA_LENGTH_BYTE_ARRAY
 
 The reader decoded such a page into new buffers and copied each batch out of
