@@ -2472,8 +2472,8 @@ class GraceJoin {
     // Leave a context to go on partitioning and an I/O thread for the scans. A
     // tight budget has no room for several gathers at once.
     flush_helpers_ = 0;
-    if (budget_->state()->limit >= (64 << 20) && q.io_threads() > 2)
-      flush_helpers_ = std::min<size_t>({contexts_ - 1, q.io_threads() - 2, 3});
+    if (budget_->state()->limit >= (64 << 20) && q.io_threads() > 2 && contexts_ > 2)
+      flush_helpers_ = std::min<size_t>({contexts_ - 2, q.io_threads() - 2, 3});
     unwritten_ = flush_.buckets.size();
     next_bucket_ = 0;
     q.StartIO(index, [this, &q] { WriteBuckets(q); });
