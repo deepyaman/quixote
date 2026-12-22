@@ -16,6 +16,7 @@
 #include <numbers>
 #include <ranges>
 #include <sstream>
+#include <tuple>
 #include <unordered_set>
 
 namespace quixote::sql {
@@ -735,6 +736,56 @@ bool ReferencesAny(const ExprAst& ast, const std::vector<ColumnRef>& target_cols
 }
 
 }  // namespace
+
+void SettleOnNames(PlannerState& st, ExprAst& condition, const std::vector<Relation>& leaves,
+                   const std::vector<size_t>& starts) {
+  // The columns that `name` could mean in the scope at `level` of `starts`, or none if it means nothing
+  // there.
+  const auto named = [&](const ExprAst& name, size_t level) {
+    const auto fq = detail::FoldAscii(name.qualifier), fn = detail::FoldAscii(name.text);
+    const size_t end = level + 1 < starts.size() ? starts[level + 1] : leaves.size();
+    std::vector<ColumnRef> columns, parents;  // for s.f: f of the table s, or else each column s
+    for (size_t i = starts[level]; i < end; ++i) {
+      for (const auto& c : leaves[i].columns) {
+        if (c.folded_name == fn && (fq.empty() || c.folded_qualifier == fq)) columns.push_back(c);
+        else if (!fq.empty() && c.folded_name == fq) parents.push_back(c);
+      }
+    }
+    if (!columns.empty() || parents.empty()) return columns;
+    (void)ResolveColumn(parents, "", name.qualifier, name.pos);  // fails for two, even if only one has fields
+    if (!ScopeHas(parents, name)) parents.clear();
+    return parents;
+  };
+  const auto settle_name = [&](ExprAst& e) {
+    for (size_t level = starts.size(); level-- > 0;) {
+      const auto columns = named(e, level);
+      if (!columns.empty()) return BindOuterRefsToPhysical(e, {}, columns);
+      // Without parentheses these look like a column, and a later step could take them for one.
+      if (IsNiladicCurrentDate(e) || IsNiladicCurrentTimestamp(e)) {
+        e.text = IsNiladicCurrentDate(e) ? "current_date" : "now";
+        e.kind = ExprKind::Call;
+        return;
+      }
+    }
+    RefuseOuterRead(st, e, {});
+    (void)ResolveColumn({}, e.qualifier, e.text, e.pos);  // fails
+  };
+  const auto settle = [&](auto& self, ExprAst& e) -> void {
+    if (e.kind == ExprKind::Column && e.physical.empty()) return settle_name(e);
+    for (auto& a : e.args) self(self, a);
+    if (!e.subquery) return;
+    auto scope = std::make_shared<OnScope>();
+    scope->parsed = e.subquery;
+    for (size_t i = 0; i < leaves.size(); ++i) {
+      auto& columns = i < starts.back() ? scope->before : scope->join;
+      columns.insert(columns.end(), leaves[i].columns.begin(), leaves[i].columns.end());
+    }
+    auto subquery = std::make_shared<QueryAst>(*e.subquery);
+    subquery->on_scope = std::move(scope);
+    e.subquery = std::move(subquery);
+  };
+  settle(settle, condition);
+}
 
 bool IsAggregateCall(const ExprAst& ast) {
   return ast.kind == ExprKind::Call && !ast.window && IsAggregateName(detail::FoldAscii(ast.text));
@@ -3696,14 +3747,40 @@ bool JoinsByEquality(const QueryAst& sub, const SelectAst& sel, const std::vecto
          (!sel.having || own_rows(*sel.having));
 }
 
+// While a subquery in ON is planned: the columns of `rel` that are not in that join have no name.
+class OnlyNames {
+ public:
+  OnlyNames(Relation& rel, const OnScope* scope) : rel_(rel) {
+    if (!scope) return;
+    for (auto& c : rel.columns) {
+      if (std::ranges::find(scope->join, c.physical, &ColumnRef::physical) != scope->join.end()) continue;
+      names_.emplace(c.physical, std::pair(std::move(c.folded_name), std::move(c.folded_qualifier)));
+      c.folded_name.clear();
+      c.folded_qualifier.clear();
+    }
+  }
+  ~OnlyNames() {
+    for (auto& c : rel_.columns) {
+      const auto it = names_.find(c.physical);
+      if (it != names_.end()) std::tie(c.folded_name, c.folded_qualifier) = std::move(it->second);
+    }
+  }
+  OnlyNames(const OnlyNames&) = delete;
+  OnlyNames& operator=(const OnlyNames&) = delete;
+
+ private:
+  Relation& rel_;
+  std::map<std::string, std::pair<std::string, std::string>> names_;
+};
+
 // A subquery in a form that the functions below can join: itself if it reads no outer column or
 // joins by equality, and otherwise its rows for every combination of the outer columns it reads.
 class JoinableSubquery {
  public:
   JoinableSubquery(PlannerState& st, Relation& rel, const std::shared_ptr<QueryAst>& subquery, SubqueryUse use)
-      : st_(st), sub_(*subquery), scope_(st, rel.columns, sub_) {
+      : st_(st), names_(rel, subquery->on_scope.get()), sub_(*subquery), scope_(st, rel.columns, sub_) {
     if (!std::holds_alternative<SelectAst>(sub_.body)) return;
-    auto& from = st.subquery_facts[subquery].from;
+    auto& from = st.FactsOf(subquery).from;
     const auto find_reads = [&] { return FindOuterReads(st, sub_, *from, rel.columns); };
     if (from && find_reads().columns.empty()) return;
     const CteScope ctes = scope_.PlanCtes(sub_);
@@ -3743,6 +3820,7 @@ class JoinableSubquery {
 
  private:
   PlannerState& st_;
+  OnlyNames names_;
   const QueryAst& sub_;
   OuterScope scope_;
   std::optional<Unnested> unnested_;
@@ -5443,7 +5521,7 @@ bool IsSubqueryCorrelated(PlannerState& st, const std::shared_ptr<QueryAst>& sub
   const auto& sub = *subquery;
   if (!std::holds_alternative<SelectAst>(sub.body)) return false;
   OuterScope scope(st, outer_cols, sub);
-  auto& from = st.subquery_facts[subquery].from;
+  auto& from = st.FactsOf(subquery).from;
   if (!from) {
     const CteScope ctes = scope.PlanCtes(sub);
     auto planned = scope.PlanFrom(sub);
