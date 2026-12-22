@@ -955,6 +955,38 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   `1 + 10`-style constants, and a syntactic check treated any arithmetic as
   able to fail, which disabled `OR` filter extraction; the check now runs on
   the bound, constant-folded expression. The other 21 plans are unchanged.
+- **References to one file in a statement share its scan (#119):** each table
+  reference opened the file and parsed its footer again, on one thread. One
+  `lineitem` reference costs about 40 ms at SF 100. Planning opened that file
+  four times for Q21, three for Q18 and twice for Q4, Q17 and Q20. A statement
+  now opens each file once, and every reference gets its own query node over the
+  shared metadata. All 66 SQL plans (22 queries at SF 1, 10 and 100) are
+  unchanged.
+
+  Planning time, Apple M1 Pro, `-O2`, `1c91c98` before and after, two series of
+  seven alternating pairs, medians of series 1 / series 2:
+
+  | SF 100 | Before | After |
+  | --- | ---: | ---: |
+  | Q04 | 94 / 92 ms | 52 / 50 ms |
+  | Q17 | 104 / 104 ms | 59 / 58 ms |
+  | Q18 | 153 / 152 ms | 67 / 66 ms |
+  | Q20 | 112 / 113 ms | 66 / 65 ms |
+  | Q21 | 195 / 194 ms | 71 / 69 ms |
+  | Q06, one reference | 41 / 41 ms | 40 / 40 ms |
+  | All 22 | 1,303 / 1,298 ms | 937 / 926 ms |
+
+  - At SF 10 all 22 fall from 124 / 116 to 90 / 88 ms.
+  - Whole-query timing was inconclusive. Other work on the desktop (load
+    averages of 4 to 18) moved the unchanged Q06 and Q12 by -43% to +51%
+    between pairs, and the total of seven queries was faster in 3 of 7 pairs
+    in both series.
+  - Only the plan holds a shared scan, so a file that planning reads and then
+    drops is closed before the statement runs. Q20 opens `partsupp` twice for
+    that reason: the first query over it is discarded.
+  - A second statement still parses the footer again. Sharing it between
+    statements needs a rule for files that change and for the memory held.
+  - Not measured on Linux.
 - **Right and full outer joins probe on every context (#149):** a join that
   keeps the unmatched rows of its build side records which build rows matched.
   Each probe context recorded its matches while holding the join's lock, so
