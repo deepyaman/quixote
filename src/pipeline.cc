@@ -677,6 +677,14 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
         if (pos == projection.filters.end()) projection.filters.push_back(binding.source_column);
       }
     }
+    if (direct_unordered_ && output_->accepts_gathered &&
+        (projection.filtering || !plan_->predicates.empty() || !payload_filters_.empty()) &&
+        budget_->state()->limit / contexts >= (64u << 20) &&
+        std::ranges::none_of(plan_->schema.fields, [](const auto& field) { return field.type.is_nested(); })) {
+      gathered_ = std::make_unique<std::pmr::vector<Gathered>>(resource_.get());
+      gathered_->reserve(contexts);
+      for (std::size_t i = 0; i < contexts; ++i) gathered_->emplace_back(resource_.get());
+    }
     // Too small a budget for the choice still has room to group and spill.
     const auto share = budget_->state()->limit / contexts;
     if (Page() && !Page()->complete && Page()->rows * GroupChoice::kGroupBytes <= share / 16 &&
@@ -1388,12 +1396,16 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
 
   InvokeResult InvokeDirectUnordered(QueryState& query, std::size_t index,
                                      uint64_t& remaining, ScanWork& scan_work) {
+    auto& local = locals_[index];
+    auto* const gathered = gathered_ ? &(*gathered_)[index] : nullptr;
     if (output_->stopped.load(std::memory_order_acquire)) {
       ordered_.DirectSlot(index).reset();
+      if (gathered) gathered->Clear();
       return InvokeResult::Finished;
     }
     if (output_->failed.load(std::memory_order_acquire)) {
       ordered_.DirectSlot(index).reset();
+      if (gathered) gathered->Clear();
       return InvokeResult::Cancelled;
     }
     if (!scan_) {
@@ -1405,7 +1417,6 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       }
       return InvokeResult::Finished;
     }
-    auto& local = locals_[index];
     local.scratch.query = &query;
     auto& pending = ordered_.DirectSlot(index);
     if (pending) {
@@ -1421,6 +1432,11 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       pending.reset();
       output_->Notify();
       return InvokeResult::Ready;
+    }
+    if (gathered && gathered->publishing) {
+      const auto result = PublishGathered(*gathered);
+      if (result != InvokeResult::Ready || !gathered->ended) return result;
+      return FinishDirectInput(local);
     }
     if (local.finished) {
       if (finished_inputs_.load(std::memory_order_acquire) < locals_.size()) return InvokeResult::Waiting;
@@ -1460,19 +1476,11 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     }
     if (next.status != ScanStatus::Ready) {
       if (next.status == ScanStatus::Finished) {
-        local.finished = true;
-        if (finished_inputs_.fetch_add(1, std::memory_order_acq_rel) + 1 == locals_.size()) {
-          std::lock_guard output_lock(output_->mutex);
-          if (output_->failed) return InvokeResult::Cancelled;
-          if (output_->batch) {
-            output_->producer_blocked = true;
-            return InvokeResult::OutputBlocked;
-          }
-          output_->finished = true;
-          output_->Notify();
-          return InvokeResult::Finished;
+        if (gathered && !gathered->batches.empty()) {
+          gathered->ended = true;
+          if (const auto result = PublishGathered(*gathered); result != InvokeResult::Ready) return result;
         }
-        return InvokeResult::Waiting;
+        return FinishDirectInput(local);
       }
       if (next.status == ScanStatus::Yield) {
         scan_work.read_bytes = 0;
@@ -1524,6 +1532,20 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
       row_positions.emplace(MakePositionColumn(next.ordinal, count, source_rows, hydrated_compacted, selection));
     auto result = Project(budget_, resource_.get(), local.scratch, *plan_, columns,
                           0, count, selection, output_->internal_sink, std::move(row_positions));
+    if (gathered && result.num_rows() < Gathered::small_batch) {
+      uint64_t bytes = 0;
+      // A batch that lost no row to the filter can be a view of its page, and keeps all of it.
+      for (const auto& c : Columns(result)) bytes += c.values.capacity() + c.offsets.capacity() + c.validity.capacity();
+      if (bytes < Gathered::max_bytes) {
+        gathered->rows += result.num_rows();
+        gathered->bytes += bytes;
+        gathered->batches.push_back(std::move(result));
+        if (gathered->batches.size() < gathered->wanted && gathered->rows < Gathered::max_rows &&
+            gathered->bytes < Gathered::max_bytes) return InvokeResult::Ready;
+        gathered->wanted = std::min(2 * gathered->wanted, Gathered::max_batches);
+        return PublishGathered(*gathered);
+      }
+    }
     std::lock_guard output_lock(output_->mutex);
     if (output_->failed) return InvokeResult::Cancelled;
     if (output_->Full()) {
@@ -1546,6 +1568,79 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     std::pmr::vector<DecimalSum> decimals;
     bool finished = false, pruning = false;
   };
+
+  // A filter can leave a few rows of every page. Handed on as they are, each of
+  // those batches takes the lock of every join and grouping after the scan. A
+  // context gathers them and hands them on as one, once it has max_rows,
+  // max_bytes or the number of batches it waits for. That number is one at first
+  // and doubles each time, so a query that can stop early reads at most about
+  // twice what it needed.
+  struct Gathered {
+    static constexpr uint64_t small_batch = 2048, max_rows = 4096, max_bytes = 1 << 20;
+    static constexpr size_t max_batches = 64;
+    explicit Gathered(std::pmr::memory_resource* resource) : batches(resource) {}
+    void Clear() {
+      batches.clear();
+      rows = bytes = published = 0;
+      publishing = false;
+    }
+    std::pmr::vector<Batch> batches;
+    uint64_t rows = 0, bytes = 0;
+    size_t published = 0, wanted = 1;
+    // The context is handing its batches on, and its input has ended.
+    bool publishing = false, ended = false;
+  };
+
+  InvokeResult PublishGathered(Gathered& gathered) {
+    ProfileScope publish(output_->op);
+    if (!gathered.publishing) {
+      gathered.publishing = true;
+      if (gathered.batches.size() > 1) {
+        try {
+          std::pmr::vector<SortRow> rows(resource_.get());
+          rows.reserve(gathered.rows);
+          for (size_t b = 0; b < gathered.batches.size(); ++b)
+            for (uint64_t row = 0; row < gathered.batches[b].num_rows(); ++row) rows.push_back({b, row});
+          auto combined = MaterializeRows(budget_, resource_.get(), plan_->schema, gathered.batches, rows, true);
+          gathered.batches.clear();
+          gathered.batches.push_back(std::move(combined));
+        } catch (const EngineError& error) {
+          // Without room for the copy, hand the batches on as they are.
+          if (error.code() != ErrorCode::ResourceLimit) throw;
+        }
+      }
+    }
+    {
+      std::lock_guard output_lock(output_->mutex);
+      if (!output_->failed) {
+        for (; gathered.published < gathered.batches.size(); ++gathered.published) {
+          if (output_->Full()) return output_->BlockProducer();
+          auto& batch = gathered.batches[gathered.published];
+          output_->CountOutput(batch.num_rows());
+          output_->PushBatch(std::move(batch));
+          output_->Notify();
+        }
+      }
+    }
+    const bool failed = output_->failed.load(std::memory_order_acquire);
+    gathered.Clear();
+    return failed ? InvokeResult::Cancelled : InvokeResult::Ready;
+  }
+
+  InvokeResult FinishDirectInput(Local& local) {
+    local.finished = true;
+    if (finished_inputs_.fetch_add(1, std::memory_order_acq_rel) + 1 < locals_.size()) return InvokeResult::Waiting;
+    std::lock_guard output_lock(output_->mutex);
+    if (output_->failed) return InvokeResult::Cancelled;
+    if (output_->batch) {
+      output_->producer_blocked = true;
+      return InvokeResult::OutputBlocked;
+    }
+    output_->finished = true;
+    output_->Notify();
+    return InvokeResult::Finished;
+  }
+
   Column MakePositionColumn(uint64_t slice_ordinal, uint64_t count,
                             std::optional<std::span<const uint32_t>> source_rows,
                             bool hydrated_compacted, Selection selection) const {
@@ -3439,6 +3534,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     if (has_decimal_sums_ && local.decimals.empty()) local.decimals.resize(plan_->values.size());
   }
   std::pmr::vector<Local> locals_;
+  std::unique_ptr<std::pmr::vector<Gathered>> gathered_;  // null unless the scan gathers small batches
   std::shared_ptr<GroupSpill> spill_;
   // Declared after distinct_plan_ and spill_, so that it is destroyed before them: its
   // sets allocate from the spill's memory and read the plan's operands.
@@ -4525,6 +4621,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     auto left = Channel(output->profiler), right = Channel(output->profiler), joined = forward ? output : Channel(output->profiler);
     joined->ordered_output = ordered;
     left->ordered_output = ordered;
+    left->accepts_gathered = !ordered;
     // Allow multiple batches in flight on internal channels when the budget
     // gives each context headroom. Row caps keep memory bounded for wide full
     // batches while absorbing dozens of small filtered batches without stalling.
@@ -4608,6 +4705,7 @@ void AppendStages(std::vector<Stage>& stages, std::shared_ptr<Input> input,
     auto destination = last ? output : Channel(output->profiler);
     if (!last) {
       destination->ordered_output = stage_order[std::distance(it, plans.rend()) - 1];
+      destination->accepts_gathered = next != plans.rend() && (*next)->aggregate;
       if (!filters && next != plans.rend() && std::next(next) != plans.rend() && FusesTopK(**next, **std::next(next)))
         destination->cutoff = BindCutoff(*input, *stage, **next);
       // A multi-context scan feeding a sort or top-K directly can deliver
