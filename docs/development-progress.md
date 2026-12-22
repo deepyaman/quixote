@@ -1131,8 +1131,9 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
 
   Apple M1 Pro, `-O2`, `30b1a5f` before and after, SF 10, 8 threads, two series
   of seven alternating pairs, medians of series 1 / series 2. `lineitem` with
-  `l_quantity < 10` probes 15M `orders` rows under a 480 MiB limit. The last
-  two rows have four matches per probe row, and no spilling:
+  `l_quantity < 10` probes 15M `orders` rows under a 480 MiB limit. The
+  `partsupp` join has four matches per probe row, and the control does not
+  spill:
 
   | Join | Before | After | Context switches |
   | --- | ---: | ---: | ---: |
