@@ -883,6 +883,12 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   threads, `755d70a`) showed the same pattern as the SF 100 failures: Q01
   84 ms (hand-written 29 ms), Q03 183 ms (37 ms), Q07 860 ms (39 ms), Q18
   869 ms (21 ms), Q19 860 ms (32 ms).
+- **Scalar subqueries anywhere in an expression:** `v > (SELECT avg(w) FROM u) OR
+  k = 1` and the same under `NOT` and `CASE` join the value to the outer rows as
+  a comparison in a `WHERE` conjunct does. A subquery with a second row is an
+  error even if no row needs its value, as in DuckDB 2.0.1. 4,200 random
+  statements gave no value that differs from DuckDB. The 65 TPC-H and ClickBench
+  plans are unchanged.
 - **Correlated aggregates read only demanded keys:** a correlated scalar
   aggregate is decorrelated into a `GROUP BY` over the subquery's correlation
   keys. When the outer relation is estimated to have fewer rows than that

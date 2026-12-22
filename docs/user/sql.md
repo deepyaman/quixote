@@ -344,10 +344,16 @@ Not supported yet: `first()` (use `any_value()`), `GROUPING(...)` inside `IN (SE
   three-valued logic, matching `(a, b) IN (SELECT ...)`, rather than DuckDB's
   struct comparison on null fields.
 
-Not supported yet: scalar subqueries inside `OR`, `NOT` or `CASE`, a correlated
-`IN` over an aggregate that uses `HAVING` or a non-equality correlation, and an
-aggregate in a correlated subquery that reads a column of the outer query, such
-as `sum(o2.amount * customer.rate)`.
+- A scalar subquery that finds no row is NULL, and one that finds two is an
+  error. As in DuckDB, that error does not depend on `CASE` or `OR`: it is raised
+  even if no row needs the value. PostgreSQL raises it only for a row that does.
+  Another `AND` condition in `WHERE`, `HAVING` or `QUALIFY` removes rows before a
+  correlated subquery is checked for them. Add `LIMIT 1` or use an aggregate to
+  read one row.
+
+Not supported yet: a correlated `IN` over an aggregate that uses `HAVING` or a
+non-equality correlation, and an aggregate in a correlated subquery that reads a
+column of the outer query, such as `sum(o2.amount * customer.rate)`.
 
 ### Joins and common table expressions
 

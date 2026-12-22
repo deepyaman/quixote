@@ -695,8 +695,12 @@ bool ReferencesAny(const ExprAst& ast, const std::vector<ColumnRef>& target_cols
 
 }  // namespace
 
+bool IsAggregateCall(const ExprAst& ast) {
+  return ast.kind == ExprKind::Call && !ast.window && IsAggregateName(detail::FoldAscii(ast.text));
+}
+
 bool ContainsAggregate(const ExprAst& ast) {
-  if (ast.kind == ExprKind::Call && !ast.window && IsAggregateName(detail::FoldAscii(ast.text))) return true;
+  if (IsAggregateCall(ast)) return true;
   if (ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists) {
     return false;
   }
@@ -3702,15 +3706,15 @@ std::optional<ExprAst> DecorrelateExists(PlannerState& st, Relation& rel, const 
   return std::nullopt;
 }
 
-ExprAst DecorrelateInMark(PlannerState& st, Relation& rel, const ExprAst& in_ast, bool allow_scalars);
+ExprAst DecorrelateInMark(PlannerState& st, Relation& rel, const ExprAst& in_ast);
 
 ExprAst RewriteScalarsInExpr(PlannerState& st, Relation& rel, const ExprAst& expr,
-                             const ExprAst* top_conjunct, bool allow_subqueries);
+                             const ExprAst* top_conjunct);
 
 // Decorrelate tuple (x1, ..., xk) IN / NOT IN (SELECT y1, ..., yk ...) into a nullable Boolean
 // mark column on `rel`, with exact SQL-standard partial-null three-valued logic (matching DuckDB
 // 2.0.1 for uncorrelated subqueries and PostgreSQL/SQL-standard 3VL for correlated subqueries).
-ExprAst DecorrelateTupleInMark(PlannerState& st, Relation& rel, const ExprAst& in_ast, bool allow_scalars) {
+ExprAst DecorrelateTupleInMark(PlannerState& st, Relation& rel, const ExprAst& in_ast) {
   const bool negated = in_ast.flag;
   const auto& sub = *in_ast.subquery;
   const auto& raw_tuple = in_ast.args[0].args;
@@ -3718,7 +3722,7 @@ ExprAst DecorrelateTupleInMark(PlannerState& st, Relation& rel, const ExprAst& i
   std::vector<ExprAst> probe_elems;
   probe_elems.reserve(arity);
   for (const auto& elem : raw_tuple) {
-    probe_elems.push_back(RewriteScalarsInExpr(st, rel, elem, nullptr, allow_scalars));
+    probe_elems.push_back(RewriteScalarsInExpr(st, rel, elem, nullptr));
   }
 
   auto finish_mark = [&](Expr mark_expr) -> ExprAst {
@@ -4001,7 +4005,7 @@ std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, co
   const bool negated = in_ast.flag;
   const auto& sub = *in_ast.subquery;
   if (in_ast.args[0].kind == ExprKind::Tuple) {
-    if (negated) return DecorrelateTupleInMark(st, rel, in_ast, true);
+    if (negated) return DecorrelateTupleInMark(st, rel, in_ast);
     const auto& raw_tuple = in_ast.args[0].args;
     const size_t arity = raw_tuple.size();
     std::vector<ExprAst> probe_elems;
@@ -4234,7 +4238,7 @@ std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, co
   if (negated && !split.corr_other.empty()) {
     ExprAst mark_in = in_ast;
     mark_in.args[0] = std::move(probe_ast);
-    return DecorrelateInMark(st, rel, mark_in, true);
+    return DecorrelateInMark(st, rel, mark_in);
   }
   // Replan the inner FROM with its inner-only predicates so they become join keys
   // and scan filters instead of a filter over a cross product (TPC-H Q02).
@@ -4320,7 +4324,7 @@ std::optional<ExprAst> DecorrelateInSubquery(PlannerState& st, Relation& rel, co
 }
 
 ExprAst RewriteScalarsInExpr(PlannerState& st, Relation& rel, const ExprAst& expr,
-                             const ExprAst* top_conjunct, bool allow_subqueries);
+                             const ExprAst* top_conjunct);
 
 ExprAst MakeMarkColAst(Relation& rel, std::string mark_phys, bool nullable, Position pos) {
   rel.columns.push_back({"", "", mark_phys, detail::FoldAscii(mark_phys), mark_phys, Type::Boolean, nullable, true});
@@ -4482,10 +4486,10 @@ ExprAst DecorrelateExistsMark(PlannerState& st, Relation& rel, const ExprAst& ex
 
 // Decorrelate IN / NOT IN subquery in expression context (OR / NOT / CASE / SELECT / HAVING)
 // with exact SQL three-valued logic by attaching a nullable Boolean mark column to `rel`.
-ExprAst DecorrelateInMark(PlannerState& st, Relation& rel, const ExprAst& in_ast, bool allow_scalars) {
+ExprAst DecorrelateInMark(PlannerState& st, Relation& rel, const ExprAst& in_ast) {
   const bool negated = in_ast.flag;
   const auto& sub = *in_ast.subquery;
-  ExprAst probe_ast = RewriteScalarsInExpr(st, rel, in_ast.args[0], nullptr, allow_scalars);
+  ExprAst probe_ast = RewriteScalarsInExpr(st, rel, in_ast.args[0], nullptr);
   std::optional<Relation> cached_uncorr;
   for (auto it = st.cached_uncorr_in.begin(); it != st.cached_uncorr_in.end(); ++it) {
     if (it->first == in_ast.subquery.get()) {
@@ -4813,7 +4817,7 @@ Expr BuildQuantifiedMinMaxMark(const Expr& probe, const Expr& cnt, const Expr& n
 
 // Decorrelate x <op> ANY/SOME/ALL (subquery) into a nullable Boolean mark column on `rel`,
 // with exact SQL three-valued logic matching DuckDB 2.0.1.
-ExprAst DecorrelateQuantifiedMark(PlannerState& st, Relation& rel, const ExprAst& q_ast, bool allow_scalars) {
+ExprAst DecorrelateQuantifiedMark(PlannerState& st, Relation& rel, const ExprAst& q_ast) {
   const std::string& op = q_ast.text;
   const bool is_all = q_ast.flag;
   const bool is_in_equiv = (op == "=" && !is_all) || (op == "!=" && is_all);
@@ -4822,7 +4826,7 @@ ExprAst DecorrelateQuantifiedMark(PlannerState& st, Relation& rel, const ExprAst
   const bool need_max = !is_in_equiv &&
       (op == "=" || op == "!=" || (is_all ? (op == ">" || op == ">=") : (op == "<" || op == "<=")));
   const auto& sub = *q_ast.subquery;
-  ExprAst probe_ast = RewriteScalarsInExpr(st, rel, q_ast.args[0], nullptr, allow_scalars);
+  ExprAst probe_ast = RewriteScalarsInExpr(st, rel, q_ast.args[0], nullptr);
 
   auto finish_mark = [&](Expr mark_expr) -> ExprAst {
     const std::string mark_p = st.FreshCol("__mk");
@@ -5141,11 +5145,8 @@ ExprAst DecorrelateQuantifiedMark(PlannerState& st, Relation& rel, const ExprAst
 }
 
 ExprAst RewriteScalarsInExpr(PlannerState& st, Relation& rel, const ExprAst& expr,
-                             const ExprAst* top_conjunct, bool allow_subqueries) {
+                             const ExprAst* top_conjunct) {
   if (expr.kind == ExprKind::ScalarSubquery) {
-    if (!allow_subqueries) {
-      Fail(expr.pos, "scalar subquery inside OR/NOT/CASE is not supported", ErrorCode::NotImplemented);
-    }
     const bool strict = top_conjunct && IsStrictNullRejectingConjunct(*top_conjunct, &expr);
     return DecorrelateOneScalar(st, rel, expr, strict);
   }
@@ -5154,30 +5155,26 @@ ExprAst RewriteScalarsInExpr(PlannerState& st, Relation& rel, const ExprAst& exp
   }
   if (expr.kind == ExprKind::InSubquery) {
     if (!expr.args.empty() && expr.args[0].kind == ExprKind::Tuple) {
-      return DecorrelateTupleInMark(st, rel, expr, allow_subqueries);
+      return DecorrelateTupleInMark(st, rel, expr);
     }
-    return DecorrelateInMark(st, rel, expr, allow_subqueries);
+    return DecorrelateInMark(st, rel, expr);
   }
   if (expr.kind == ExprKind::QuantifiedSubquery) {
-    return DecorrelateQuantifiedMark(st, rel, expr, allow_subqueries);
+    return DecorrelateQuantifiedMark(st, rel, expr);
   }
   ExprAst out = expr;
-  const bool child_allow = allow_subqueries &&
-                           !(expr.kind == ExprKind::Binary && expr.text == "or") &&
-                           !(expr.kind == ExprKind::Unary && expr.text == "not") &&
-                           expr.kind != ExprKind::Case;
   for (size_t i = 0; i < expr.args.size(); ++i) {
     // Only pass top_conjunct when we are directly at the top conjunct level.
     const ExprAst* pass_top = (top_conjunct == &expr) ? top_conjunct : nullptr;
-    out.args[i] = RewriteScalarsInExpr(st, rel, expr.args[i], pass_top, child_allow);
+    out.args[i] = RewriteScalarsInExpr(st, rel, expr.args[i], pass_top);
   }
   if (expr.filter) {
-    out.filter = std::make_shared<ExprAst>(RewriteScalarsInExpr(st, rel, *expr.filter, nullptr, false));
+    out.filter = std::make_shared<ExprAst>(RewriteScalarsInExpr(st, rel, *expr.filter, nullptr));
   }
   if (expr.window) {
     auto win = std::make_shared<WindowAst>(*expr.window);
-    for (auto& p : win->partition_by) p = RewriteScalarsInExpr(st, rel, p, nullptr, child_allow);
-    for (auto& o : win->order_by) o.expr = RewriteScalarsInExpr(st, rel, o.expr, nullptr, child_allow);
+    for (auto& p : win->partition_by) p = RewriteScalarsInExpr(st, rel, p, nullptr);
+    for (auto& o : win->order_by) o.expr = RewriteScalarsInExpr(st, rel, o.expr, nullptr);
     out.window = std::move(win);
   }
   return out;
@@ -5187,13 +5184,13 @@ ExprAst RewriteScalarsInExpr(PlannerState& st, Relation& rel, const ExprAst& exp
 
 ExprAst DecorrelateScalarSubqueries(PlannerState& st, Relation& rel, const ExprAst& expr) {
   if (!ContainsSubquery(expr)) return expr;
-  return RewriteScalarsInExpr(st, rel, expr, nullptr, true);
+  return RewriteScalarsInExpr(st, rel, expr, nullptr);
 }
 
 ExprAst DecorrelatePredicate(PlannerState& st, Relation& rel, const ExprAst& pred, bool is_top_level_filter) {
   if (!ContainsSubquery(pred)) return pred;
   if (!is_top_level_filter) {
-    return RewriteScalarsInExpr(st, rel, pred, nullptr, true);
+    return RewriteScalarsInExpr(st, rel, pred, nullptr);
   }
   std::vector<const ExprAst*> conjuncts;
   SplitConjuncts(pred, conjuncts);
@@ -5218,7 +5215,7 @@ ExprAst DecorrelatePredicate(PlannerState& st, Relation& rel, const ExprAst& pre
         as_in.flag = false;
         if (auto r = DecorrelateInSubquery(st, rel, as_in)) remaining.push_back(std::move(*r));
       } else {
-        remaining.push_back(DecorrelateQuantifiedMark(st, rel, *c, true));
+        remaining.push_back(DecorrelateQuantifiedMark(st, rel, *c));
       }
       continue;
     }
@@ -5235,7 +5232,7 @@ ExprAst DecorrelatePredicate(PlannerState& st, Relation& rel, const ExprAst& pre
       continue;
     }
     // Scalar subquery inside conjunct (e.g. a = (SELECT ...))
-    remaining.push_back(RewriteScalarsInExpr(st, rel, *c, c, true));
+    remaining.push_back(RewriteScalarsInExpr(st, rel, *c, c));
   }
   if (remaining.empty()) {
     ExprAst tr;
