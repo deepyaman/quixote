@@ -1502,13 +1502,45 @@ measured on Apple Silicon.
   the voluntary context switches per run rose from about 29,000 to about
   36,000, because 32 contexts now feed the consumer after the probe where one
   did; a join that spilled still emits these rows from one context.
+- **Every context assigns rows to the partitions of a spilled join (#151):**
+  one context at a time hashed the rows and listed them by partition, under the
+  join's lock. That took about 157 ms per run of the inner join below, and
+  about 310 ms at the 64 MiB limit. A context now takes a slice of up to 32,768
+  rows under the lock and assigns its rows outside it. Each slice has its own
+  row lists, read in slice order, so rows keep their input order. A flush waits
+  for the slices taken before it. A join with room for only one context keeps
+  the lock.
+
+  Apple M1 Pro, `-O2`, `8d82b4bf` before and after, SF 10, 8 CPU and 8 I/O
+  threads, two series of seven alternating pairs, medians of series 1 /
+  series 2. `lineitem` with `l_quantity < 10` probes 15M `orders` rows:
+
+  | Join | Limit | Before | After | Median change per pair |
+  | --- | ---: | ---: | ---: | ---: |
+  | Inner | 480 MiB | 576 / 589 ms | 512 / 503 ms | −11.6% / −14.6% |
+  | Right | 480 MiB | 699 / 685 ms | 642 / 633 ms | −8.9% / −7.7% |
+  | Inner | 64 MiB | 1,699 / 1,697 ms | 1,663 / 1,672 ms | −1.5% / −1.4% |
+  | Inner, in memory (control) | 8 GiB | 170 / 173 ms | 171 / 165 ms | −0.5% / −4.1% |
+
+  - Fewer pairs: a left join took 8% less time and a join with four matches per
+    row 5% less at 8 threads (five pairs). The inner join took 6% less at 4
+    threads and 1% less at 2 (four pairs), and was unchanged at 1 (+0.7%, seven
+    pairs).
+  - The 64 MiB limit gains little: a flush there holds one or two slices, so few
+    contexts can work at once. Its CPU time rises by about 5%. At 480 MiB, CPU
+    time falls by about 2% and context switches by 7% to 9%.
+  - A first version woke the other contexts after every slice. At the 64 MiB
+    limit that gained nothing (between 0% and 2% slower).
+  - An earlier pair of series ran beside other work and is not used: its control
+    moved between −31% and +64% per pair.
+  - Not measured on Linux or above 8 threads.
 - **Several I/O threads write the partitions of a spilled join (#151):** one
   I/O task gathered and wrote all 17 partitions of a flush in turn, 188 ms per
   run of the inner join below. Up to four contexts now share a flush. Each
   partition has its own file and only one flush is live, so rows keep their
-  order. Partitioning keeps a context and scans keep an I/O thread. With fewer
-  than three I/O threads, or a query limit below 64 MiB, one task writes as
-  before.
+  order. Partitioning keeps a context and scans keep an I/O thread. With one or
+  two contexts, fewer than three I/O threads, or a query limit below 64 MiB,
+  one task writes as before.
 
   Apple M1 Pro, `-O2`, `8550e50` before and after, SF 10, 8 CPU and 4 I/O
   threads, two series of seven alternating pairs, medians of series 1 /
@@ -1530,8 +1562,8 @@ measured on Apple Silicon.
   - A first version also shared a flush with one or two I/O threads. At 4 CPU
     threads that made the inner join 1% and 4% slower, since the writers took
     the I/O threads the scans needed.
-  - Rows are still assigned to partitions by one thread, under the join's
-    lock: 149 ms per run. Not measured on Linux or on a slow disk.
+  - One thread still assigned rows to partitions here, under the join's lock;
+    the entry above changes that. Not measured on a slow disk.
 - **A large build that becomes a scan filter is filled on every context:** a
   semi join, or an inner join that needs no column of its build side and has
   unique build keys, is settled by an exact bitmap of the build keys that the
