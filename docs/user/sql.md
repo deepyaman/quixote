@@ -314,9 +314,25 @@ Not supported yet: an outer query's alias inside a subquery, as in
 - `percent_rank()`, `cume_dist()`, and `ntile(n)` are supported in SQL. Constant
   non-positive `ntile` counts fail at plan time even on empty input; dynamic
   non-positive counts fail at evaluation time on surviving rows.
+- `ROWS`, `RANGE` and `GROUPS` frames take any bounds and `EXCLUDE`. A `RANGE`
+  distance is a number, or an `INTERVAL` for dates, timestamps and times. Integer
+  and decimal keys take only integer and decimal distances, so write `0.5` and
+  not `5e-1`. DuckDB compares those keys in floating point instead. As in
+  PostgreSQL, a distance may be larger than the key's type can hold, where DuckDB
+  raises an error, and `REAL` keys measure distances in `DOUBLE`.
+- Window aggregates accept `FILTER (WHERE ...)`, and `count`, `sum` and `avg`
+  accept `DISTINCT`. Write `IGNORE NULLS` inside the parentheses, as in
+  `last_value(price IGNORE NULLS)`.
 
-Not supported yet: custom window frames, correlated subqueries that use
-`QUALIFY` or `WINDOW`, and subqueries inside a window function or its
+Run `examples/sql_window_frames.py` for a moving average, a weekly total and a
+value carried forward over nulls:
+
+```python
+--8<-- "examples/sql_window_frames.py"
+```
+
+Not supported yet: frame offsets that vary by row, correlated subqueries that
+use `QUALIFY` or `WINDOW`, and subqueries inside a window function or its
 specification under `QUALIFY`.
 
 ### Grouping and aggregates

@@ -30,7 +30,8 @@ bool IsAggregateName(std::string_view fn) {
 
 bool IsWindowOnlyName(std::string_view fn) {
   return fn == "row_number" || fn == "rank" || fn == "dense_rank" || fn == "lag" || fn == "lead" ||
-         fn == "percent_rank" || fn == "cume_dist" || fn == "ntile";
+         fn == "percent_rank" || fn == "cume_dist" || fn == "ntile" ||
+         fn == "first_value" || fn == "last_value" || fn == "nth_value";
 }
 
 // Convert LIKE pattern with custom ESCAPE character into an anchored RE2 regex.
@@ -110,6 +111,13 @@ std::string AstSignature(const ExprAst& a) {
     for (const auto& p : a.window->partition_by) out << AstSignature(p) << ",";
     out << ";";
     for (const auto& o : a.window->order_by) out << AstSignature(o.expr) << o.descending << o.nulls_first << ",";
+    if (const auto& frame = a.window->frame) {
+      out << ";" << int(frame->unit) << int(frame->exclude);
+      for (const auto* bound : {&frame->start, &frame->end}) {
+        out << "," << int(bound->kind);
+        if (bound->offset) out << AstSignature(*bound->offset);
+      }
+    }
   }
   out << ")";
   return out.str();
@@ -706,6 +714,7 @@ bool ContainsAggregate(const ExprAst& ast) {
   }
   for (const auto& a : ast.args) if (ContainsAggregate(a)) return true;
   if (ast.window) {
+    if (ast.filter && ContainsAggregate(*ast.filter)) return true;
     for (const auto& p : ast.window->partition_by) if (ContainsAggregate(p)) return true;
     for (const auto& o : ast.window->order_by) if (ContainsAggregate(o.expr)) return true;
   }
@@ -767,6 +776,17 @@ bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b) {
       if (oa.descending != ob.descending || oa.nulls_first != ob.nulls_first) return false;
       if (!AstStructurallyEqual(oa.expr, ob.expr)) return false;
     }
+    if (wa.frame.has_value() != wb.frame.has_value()) return false;
+    if (wa.frame) {
+      const auto same_bound = [](const FrameBoundAst& x, const FrameBoundAst& y) {
+        return x.kind == y.kind && x.offset.has_value() == y.offset.has_value() &&
+               (!x.offset || AstStructurallyEqual(*x.offset, *y.offset));
+      };
+      if (wa.frame->unit != wb.frame->unit || wa.frame->exclude != wb.frame->exclude ||
+          !same_bound(wa.frame->start, wb.frame->start) || !same_bound(wa.frame->end, wb.frame->end)) {
+        return false;
+      }
+    }
   }
   for (size_t i = 0; i < a.args.size(); ++i) {
     if (!AstStructurallyEqual(a.args[i], b.args[i])) return false;
@@ -807,6 +827,7 @@ bool AggregateReadsOuter(const ExprAst& ast, const std::vector<ColumnRef>& inner
     return true;
   }
   if (ast.window) {
+    if (ast.filter && AggregateReadsOuter(*ast.filter, inner_cols, outer_cols)) return true;
     for (const auto& p : ast.window->partition_by) {
       if (AggregateReadsOuter(p, inner_cols, outer_cols)) return true;
     }
@@ -1408,12 +1429,36 @@ std::optional<Type> UnifyComparisonList(PlannerState& st, BoundVal& probe, std::
   return *typed;
 }
 
+// The value of a constant integer expression, or nullopt for NULL.
+std::optional<int64_t> BindConstInt(PlannerState& st, const ExprAst& ast, const std::string& what) {
+  const auto value = CoerceTo(st, BindExpr(st, ast, {}, nullptr, nullptr, Type::Int64), Type::Int64, ast.pos);
+  if (st.inferred_params && st.params.empty() && value.has_param) return 1;
+  const auto& node = detail::ExprAccess::Get(value.expr);
+  if (node.op == detail::Op::TypedNull) return std::nullopt;
+  if (node.op != detail::Op::Literal) Fail(ast.pos, what + " must be a constant integer");
+  return node.value;
+}
+
 BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols,
                         GroupEnv* group_env, std::vector<WindowBinding>& windows,
                         std::optional<Type> expected_type = std::nullopt) {
   const std::string fn = detail::FoldAscii(ast.text);
-  if (ast.flag) Fail(ast.pos, "DISTINCT inside window function is not supported", ErrorCode::NotImplemented);
-  if (ast.filter) Fail(ast.pos, "FILTER inside window function is not supported", ErrorCode::NotImplemented);
+  const bool reads_row = fn == "first" || fn == "last" || fn == "first_value" || fn == "last_value" ||
+                         fn == "nth_value" || fn == "lag" || fn == "lead";
+  if (reads_row || !IsAggregateName(fn)) {
+    if (ast.flag) Fail(ast.pos, "DISTINCT is not supported for the window function " + fn, ErrorCode::NotImplemented);
+    if (ast.filter) Fail(ast.pos, "FILTER is not supported for the window function " + fn, ErrorCode::NotImplemented);
+  }
+  const bool ignore_nulls = ast.flag2;
+  if (ignore_nulls && !reads_row) Fail(ast.pos, "IGNORE NULLS is not supported for the window function " + fn);
+  std::optional<Expr> filter;
+  if (ast.filter) {
+    filter = CoerceTo(st, BindExpr(st, *ast.filter, cols, group_env, nullptr, Type::Boolean), Type::Boolean,
+                      ast.filter->pos).expr;
+  }
+  const auto filtered = [&](BoundVal val) {
+    return filter ? IfElse(*filter, std::move(val.expr), LitNull(val.type)) : std::move(val.expr);
+  };
 
   Expr raw_win = RowNumber();
   Type result_type = Type::Int64;
@@ -1505,7 +1550,11 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
     if (ast.args.empty() || ast.args.size() > 3) Fail(ast.pos, fn + " requires 1 to 3 arguments");
     auto val = BindExpr(st, ast.args[0], cols, group_env, nullptr, expected_type);
     int64_t offset = 1;
-    if (ast.args.size() >= 2) offset = RequireConstInt(ast.args[1], fn + " offset");
+    if (ast.args.size() >= 2) {
+      const auto constant = BindConstInt(st, ast.args[1], fn + " offset");
+      if (!constant) Fail(ast.args[1].pos, fn + " offset must not be null");
+      offset = *constant;
+    }
     std::optional<Expr> fallback;
     if (ast.args.size() == 3) {
       auto fb = BindExpr(st, ast.args[2], cols, group_env, nullptr,
@@ -1543,15 +1592,38 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
         val = DefaultUntypedNull(st, std::move(val), Type::Int32);
       }
     }
-    raw_win = (fn == "lag") ? val.expr.Lag(offset, fallback) : val.expr.Lead(offset, fallback);
+    // A negative offset looks the other way.
+    const bool lag = (fn == "lag") == (offset >= 0);
+    if (offset < 0) offset = NegateIntervalCount(offset, ast.args[1].pos);
+    raw_win = lag ? val.expr.Lag(offset, fallback, ignore_nulls) : val.expr.Lead(offset, fallback, ignore_nulls);
     result_type = val.type;
+  } else if (reads_row) {
+    const bool nth = fn == "nth_value";
+    if (ast.args.size() != (nth ? 2 : 1)) Fail(ast.pos, fn + (nth ? " requires 2 arguments" : " requires 1 argument"));
+    auto val = BindExpr(st, ast.args[0], cols, group_env, nullptr, expected_type);
+    if (val.is_untyped_null && expected_type) {
+      val = CoerceTo(st, std::move(val), *expected_type, ast.args[0].pos);
+    } else if (val.is_untyped_null) {
+      defer_type = st.inferred_params && st.params.empty();
+      if (defer_type) CollectUntypedParams(val, untyped_params);
+      val = DefaultUntypedNull(st, std::move(val), Type::Int32);
+    }
+    if (nth) {
+      // No row has a position before the first, or a null one.
+      const auto n = BindConstInt(st, ast.args[1], "nth_value position").value_or(0);
+      raw_win = n < 1 ? LitNull(val.type).FirstValue() : val.expr.NthValue(n, ignore_nulls);
+    } else {
+      raw_win = fn.starts_with("first") ? val.expr.FirstValue(ignore_nulls) : val.expr.LastValue(ignore_nulls);
+    }
   } else if (fn == "count") {
     if (ast.args.size() == 1 && ast.args[0].kind == ExprKind::Star) {
-      raw_win = CountRows();
+      if (ast.flag) Fail(ast.pos, "COUNT(DISTINCT *) is invalid");
+      raw_win = filter ? filtered({Lit(int64_t{1}), Type::Int64}).Count() : CountRows();
     } else if (ast.args.size() == 1) {
       auto val = BindExpr(st, ast.args[0], cols, group_env, nullptr);
       if (val.is_untyped_null) val = DefaultUntypedNull(st, std::move(val), Type::Int64);
-      raw_win = val.expr.Count();
+      auto value = filtered(std::move(val));
+      raw_win = ast.flag ? value.CountDistinct() : value.Count();
     } else {
       Fail(ast.pos, "COUNT requires 1 argument");
     }
@@ -1564,10 +1636,14 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
     } else if (val.type != Type::Boolean) {
       Fail(ast.args[0].pos, fn + " requires a boolean argument", ErrorCode::Type);
     }
-    raw_win = (fn == "bool_and") ? val.expr.Min() : val.expr.Max();
-  } else if (fn == "sum" || fn == "avg" || fn == "min" || fn == "max") {
+    auto value = filtered(std::move(val));
+    raw_win = (fn == "bool_and") ? value.Min() : value.Max();
+  } else if (IsAggregateName(fn)) {
     if (ast.args.size() != 1) Fail(ast.pos, fn + " requires 1 argument");
-    const bool numeric_win = fn == "sum" || fn == "avg";
+    // Only a sum, average or count depends on how often a value occurs.
+    const bool numeric_win = fn != "min" && fn != "max" && fn != "any_value";
+    if (ast.flag && numeric_win && fn != "sum" && fn != "avg")
+      Fail(ast.pos, fn + "(DISTINCT ...) is not supported", ErrorCode::NotImplemented);
     auto val = BindExpr(st, ast.args[0], cols, group_env, nullptr, numeric_win ? std::nullopt : expected_type);
     if (val.is_untyped_null) {
       if (numeric_win) {
@@ -1580,10 +1656,16 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
         val = DefaultUntypedNull(st, std::move(val), Type::Float64);
       }
     }
-    if (fn == "sum") raw_win = val.expr.Sum();
-    else if (fn == "avg") raw_win = val.expr.Avg();
-    else if (fn == "min") raw_win = val.expr.Min();
-    else raw_win = val.expr.Max();
+    auto value = filtered(std::move(val));
+    if (fn == "sum") raw_win = ast.flag ? detail::ExprAccess::SumDistinct(std::move(value)) : value.Sum();
+    else if (fn == "avg") raw_win = ast.flag ? detail::ExprAccess::AvgDistinct(std::move(value)) : value.Avg();
+    else if (fn == "min") raw_win = value.Min();
+    else if (fn == "max") raw_win = value.Max();
+    else if (fn == "any_value") raw_win = value.AnyValue();
+    else if (fn == "stddev_pop") raw_win = value.StddevPop();
+    else if (fn == "var_pop") raw_win = value.VarPop();
+    else if (fn == "variance" || fn == "var_samp") raw_win = value.VarSamp();
+    else raw_win = value.StddevSamp();
   } else {
     Fail(ast.pos, "unsupported window function: " + fn, ErrorCode::NotImplemented);
   }
@@ -1610,6 +1692,65 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
   return {Col(phys), result_type, defer_type, nullptr, std::move(untyped_params)};
 }
 
+// One end of a frame as a signed literal offset, or unbounded.
+FrameBound BindFrameBound(PlannerState& st, const FrameBoundAst& ast, WindowFrame::Unit unit,
+                          const std::vector<ColumnRef>& cols, std::optional<Type> order_type) {
+  if (ast.kind == FrameBoundAst::CurrentRow) return 0;
+  if (!ast.offset) return std::nullopt;
+  const bool preceding = ast.kind == FrameBoundAst::Preceding;
+  const auto pos = ast.offset->pos;
+  const auto check_sign = [&](bool negative) {
+    if (negative) Fail(pos, "window frame offset must not be negative");
+  };
+  if (ast.offset->kind == ExprKind::Interval) {
+    if (unit != WindowFrame::Unit::Range) Fail(pos, "an interval offset requires a RANGE frame", ErrorCode::Type);
+    const auto count = ParseSqlInt64(ast.offset->extra, pos);
+    check_sign(count < 0);
+    return {preceding ? -count : count, NormalizeIntervalUnit(ast.offset->text, pos, "interval")};
+  }
+  const bool counts = unit != WindowFrame::Unit::Range;
+  const bool numeric_key = order_type && (order_type->integer_bits() || order_type->is_floating() ||
+                                          order_type->id() == TypeId::Decimal128);
+  const Type expected = counts || !numeric_key ? Type(Type::Int64) : *order_type;
+  auto offset = BindExpr(st, *ast.offset, cols, nullptr, nullptr, expected);
+  if (counts || offset.is_untyped_null) offset = CoerceTo(st, std::move(offset), expected, pos);
+  if (st.inferred_params && st.params.empty() && offset.has_param) return 0;
+  const auto& node = detail::ExprAccess::Get(offset.expr);
+  if (node.op == detail::Op::TypedNull) Fail(pos, "window frame offset must not be null");
+  if (node.op != detail::Op::Literal)
+    Fail(pos, "window frame offsets must be constants", ErrorCode::NotImplemented);
+  // Every integer type, signed or not, becomes a signed 64-bit or a decimal distance.
+  if (node.type.is_floating()) {
+    const double distance = detail::FloatValue(node.value, node.type);
+    check_sign(!(distance >= 0));
+    return node.type == Type::Float32 ? LitFloat32(static_cast<float>(preceding ? -distance : distance))
+                                      : Lit(preceding ? -distance : distance);
+  }
+  const bool decimal = node.type.id() == TypeId::Decimal128;
+  if (!decimal && !node.type.integer_bits())
+    Fail(pos, "window frame offset must be a number or an interval", ErrorCode::Type);
+  auto distance = decimal ? node.decimal
+      : node.type == Type::UInt64 ? detail::Int128(static_cast<uint64_t>(node.value)) : detail::Int128(node.value);
+  check_sign(distance < 0);
+  if (preceding) distance = -distance;
+  // Dates count whole days, and none are 2^63 apart.
+  if (!decimal && !numeric_key) distance = std::clamp<detail::Int128>(distance, INT64_MIN, INT64_MAX);
+  if (!decimal && distance >= INT64_MIN && distance <= INT64_MAX) return Lit(static_cast<int64_t>(distance));
+  detail::ExprNode exact{detail::Op::Literal, {}, 0, decimal ? node.type : Type::Decimal128(38, 0)};
+  exact.decimal = distance;
+  return detail::ExprAccess::Make(std::move(exact));
+}
+}  // namespace
+
+WindowFrame BindWindowFrame(PlannerState& st, const WindowAst& spec, const std::vector<ColumnRef>& cols,
+                            std::optional<Type> order_type) {
+  if (!spec.frame) return {};
+  const auto& frame = *spec.frame;
+  return {frame.unit, BindFrameBound(st, frame.start, frame.unit, cols, order_type),
+          BindFrameBound(st, frame.end, frame.unit, cols, order_type), frame.exclude};
+}
+
+namespace {
 BoundVal BindColumnRef(PlannerState& st, const ColumnRef& c, std::optional<Type> expected_type) {
   if (c.untyped_null && st.inferred_params && st.params.empty()) {
     ++st.param_refs_seen;
