@@ -749,7 +749,15 @@ bool ContainsSubquery(const ExprAst& ast) {
   return false;
 }
 
-bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b) {
+bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b, const std::vector<ColumnRef>* cols) {
+  if (cols && a.kind == ExprKind::Column && b.kind == ExprKind::Column) {
+    auto physical = [&](const ExprAst& c) {
+      if (!c.physical.empty()) return c.physical;
+      const auto* found = ResolveColumn(*cols, c.qualifier, c.text, c.pos, true);
+      return found ? found->physical : std::string();
+    };
+    if (const auto name = physical(a); !name.empty() && name == physical(b)) return true;
+  }
   const bool same_flag = a.kind == ExprKind::Column ? true : (a.flag == b.flag);
   if (a.kind != b.kind || !same_flag || a.flag2 != b.flag2 || a.param_index != b.param_index ||
       a.args.size() != b.args.size() || a.physical != b.physical || a.extra != b.extra ||
@@ -763,7 +771,7 @@ bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b) {
     if (detail::FoldAscii(a.qualifier) != detail::FoldAscii(b.qualifier)) return false;
   }
   if (static_cast<bool>(a.filter) != static_cast<bool>(b.filter)) return false;
-  if (a.filter && !AstStructurallyEqual(*a.filter, *b.filter)) return false;
+  if (a.filter && !AstStructurallyEqual(*a.filter, *b.filter, cols)) return false;
   // Subqueries are not compared structurally; only the same node is equal.
   if (a.subquery != b.subquery) return false;
   if (static_cast<bool>(a.window) != static_cast<bool>(b.window)) return false;
@@ -773,19 +781,19 @@ bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b) {
     if (detail::FoldAscii(wa.ref_name) != detail::FoldAscii(wb.ref_name)) return false;
     if (wa.partition_by.size() != wb.partition_by.size() || wa.order_by.size() != wb.order_by.size()) return false;
     for (size_t i = 0; i < wa.partition_by.size(); ++i) {
-      if (!AstStructurallyEqual(wa.partition_by[i], wb.partition_by[i])) return false;
+      if (!AstStructurallyEqual(wa.partition_by[i], wb.partition_by[i], cols)) return false;
     }
     for (size_t i = 0; i < wa.order_by.size(); ++i) {
       const auto& oa = wa.order_by[i];
       const auto& ob = wb.order_by[i];
       if (oa.descending != ob.descending || oa.nulls_first != ob.nulls_first) return false;
-      if (!AstStructurallyEqual(oa.expr, ob.expr)) return false;
+      if (!AstStructurallyEqual(oa.expr, ob.expr, cols)) return false;
     }
     if (wa.frame.has_value() != wb.frame.has_value()) return false;
     if (wa.frame) {
-      const auto same_bound = [](const FrameBoundAst& x, const FrameBoundAst& y) {
+      const auto same_bound = [&](const FrameBoundAst& x, const FrameBoundAst& y) {
         return x.kind == y.kind && x.offset.has_value() == y.offset.has_value() &&
-               (!x.offset || AstStructurallyEqual(*x.offset, *y.offset));
+               (!x.offset || AstStructurallyEqual(*x.offset, *y.offset, cols));
       };
       if (wa.frame->unit != wb.frame->unit || wa.frame->exclude != wb.frame->exclude ||
           !same_bound(wa.frame->start, wb.frame->start) || !same_bound(wa.frame->end, wb.frame->end)) {
@@ -794,7 +802,7 @@ bool AstStructurallyEqual(const ExprAst& a, const ExprAst& b) {
     }
   }
   for (size_t i = 0; i < a.args.size(); ++i) {
-    if (!AstStructurallyEqual(a.args[i], b.args[i])) return false;
+    if (!AstStructurallyEqual(a.args[i], b.args[i], cols)) return false;
   }
   return true;
 }

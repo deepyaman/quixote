@@ -293,8 +293,14 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
 - As in DuckDB, an input column wins over an alias of the same name. Two places
   differ. `ORDER BY name` or `DISTINCT ON (name)` alone means the output column,
   and `HAVING` reads `name` as an alias unless it is one of the grouped columns.
-- An alias that two items share is an error in these clauses, where DuckDB takes
-  the last one. `ORDER BY name` or `DISTINCT ON (name)` alone takes the first.
+- An alias that two different outputs share is an error in all of these clauses
+  and in `GROUP BY`. `ORDER BY name` and `DISTINCT ON (name)` alone also refuse a
+  name that outputs have without an alias. Both `SELECT a AS x, b AS x FROM t
+  ORDER BY x` and `SELECT * FROM t JOIN u ON t.k = u.k ORDER BY k` fail, as in
+  PostgreSQL; DuckDB runs the first and sorts by the last `x`. Use a position,
+  `ORDER BY 1`, or give the outputs different names. Outputs that repeat one
+  expression can share a name, except in an `ORDER BY` after a set operation or a
+  query in parentheses.
 - An alias stands for its expression, so using it repeats the work.
 
 Not supported yet: an outer query's alias inside a subquery, as in
