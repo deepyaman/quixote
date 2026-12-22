@@ -2261,6 +2261,47 @@ All results matched DuckDB. These diagnostics cover only this host and plan.
   yet read or write non-microsecond timestamps, zones other than UTC or
   time-of-day types.
 
+## Parquet files with V2 encodings
+
+`benchmarks/prepare_parquet.py` rewrites the benchmark datasets with DuckDB's
+`PARQUET_VERSION V2`. Columns that do not fit a dictionary then use
+DELTA_BINARY_PACKED or DELTA_LENGTH_BYTE_ARRAY instead of PLAIN, and every
+column chunk is one page.
+
+### Strings in DELTA_LENGTH_BYTE_ARRAY
+
+The reader decoded such a page into new buffers and copied each batch out of
+them, and it could not filter on the page. It now decodes lengths batch by
+batch, copies each batch once and filters on the page.
+
+`69e9213d` against the same commit with only this change (`6b5d5514`), on one
+socket of a quiet dual 64-core EPYC 7763 host, `-O2`, warm page cache, all
+answers verified. Each round sums the
+per-query medians of three runs. The table gives the median of three alternating
+rounds, with the lowest and highest:
+
+| 32 threads | Files | Before | After |
+| --- | --- | ---: | ---: |
+| ClickBench, 43 queries | V2 | 18.51 s (18.38 to 18.67) | 14.93 s (14.78 to 15.00) |
+| ClickBench, 43 queries | current | 11.33 s (11.32 to 11.43) | 11.28 s (11.23 to 11.34) |
+| TPC-H SF 10, 22 queries | V2 | 1.82 s (1.80 to 1.84) | 1.77 s (1.77 to 1.78) |
+| TPC-H SF 10, 22 queries | current | 1.77 s (1.76 to 1.77) | 1.75 s (1.74 to 1.77) |
+
+Eight ClickBench queries scan all of `URL` or `Referer` (Q20 to Q23, Q27, Q28,
+Q33, Q34). On one thread they took 159.1 s on the V2 files and now take 132.8 s.
+On the current files they take 118.8 s with either build.
+
+Decoding was not the main cost at 64 threads. Before this change, the V2 files
+added 40 s of work to these queries on one thread, which 64 threads could share
+in under a second, but they added 5.2 s of wall time. Much of the difference is
+page faults. DuckDB writes one page for each row group, and each `URL` page of
+about 34 MB is unpacked into a fresh buffer. V1 files from DuckDB have the same
+problem, and this change does not solve it.
+
+Borrowing the bytes from the page measured the same as copying them once, and a
+`LIMIT 100` result would have kept the whole page. Not measured on Apple
+Silicon.
+
 ## Vortex scan and writer
 
 - Optional `Quixote::vortex` component (`QUIXOTE_BUILD_VORTEX`, off by default)
