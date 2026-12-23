@@ -1435,11 +1435,59 @@ measured on Apple Silicon.
     of CPU on one thread. Not built or measured.
   - On one thread Parquet scans are 83% of the operator CPU of the 22 queries
     (326 of 393 s).
-- **A spill directory makes Q21 six times slower (open):** at SF 100 with 64
-  threads and an 8 GiB query limit, Q21 through SQL takes 1.7 to 1.8 s without a
-  spill directory and 10.5 to 11.0 s with one. It writes 2.28 GB, although it
-  peaks at 0.96 GB without one. Q18 does not change. The TPC-H suite sets no
-  spill directory. The cause is not confirmed.
+- **A spill directory made Q21 several times slower:** a join counts 56 bytes of
+  index for each build row and spills when they no longer fit beside the rest of
+  the query. Q21 joins on 73 million orders, but it needs no index: a bitmap of
+  their keys lets the probe scan drop every row without a partner. Without a spill
+  directory the join finds that out after its last build row. With one, it had
+  written its rows to disk by then.
+
+  A join that can end this way now keeps its build rows until the last one, up to
+  an eighth of the query limit, and then fills the bitmap or spills. These are semi
+  joins, and inner joins that need no column of the build side, on one integer key,
+  with a scan as the probe side. If the keys seen so far are already too far apart
+  for a bitmap, the join spills at once, as before. All other joins keep their rule.
+
+  One socket of a dual 64-core EPYC 7763 host, 8 I/O threads, 32 CPU threads, SF 100,
+  a spill directory and an 8 GiB query limit: Q21 takes 2.32 s, before 5.81 s, and
+  writes nothing, before 725 MiB (`de5af6dd` before and after, medians of three
+  alternating rounds). Without a directory it takes 1.82 s either way. The other 21
+  queries spill nothing and take 14.95 s in total either way.
+
+  For the joins below, 11M filtered `lineitem` rows of SF 10 probe the 15M keys of
+  `orders`. Both rules ran in turn in one process, on top of #437: the median change
+  of 18 pairs, and twice its standard error.
+
+  | Semi join | Limit | 8 threads | 32 threads |
+  | --- | ---: | ---: | ---: |
+  | The bitmap settles it | 1,400 MiB | 945 → 282 ms, −71% ± 2 | 1,177 → 166 ms, −86% ± 1 |
+  | Spills, known from the first row | 1,400 MiB | +0% ± 3 | +1% ± 1 |
+  | Spills, known from the first row | 480 MiB | −3% ± 5 | −2% ± 4 |
+  | Spills, known only from the last row | 1,400 MiB | +7% ± 4 | +3% ± 3 |
+  | Spills, known only from the last row | 480 MiB | +1% ± 4 | +0% ± 4 |
+
+  - **What got worse.** A join that learns only from its last rows that it has to
+    spill has read its build side before it writes, so the two no longer overlap.
+    That costs up to 7%.
+  - **Near the memory limit.** Of 7,680 runs of semi joins that a bitmap may settle,
+    at limits around what they need, 34 worked only before and 22 only after the
+    change. Repeated ten times, those that had failed after it work as often with it
+    as without. No answer differed. Other random joins came out even too, but few of
+    them take this path. A first version failed here: with 1.2 to 1.5 MiB for the whole
+    query, a sort or window after the join no longer had enough beside the scan that
+    goes on. So a join waits only if there are at least 4 MiB for each thread.
+  - **What is left.** With a directory, Q21 is still 27% slower than without
+    one. A join that may spill takes in its build rows one batch at a time,
+    and it does not read keys on several threads. Below about 5 GiB, Q21 still spills,
+    because its build rows take more than an eighth of the limit. Filling the bitmap
+    while the rows arrive would avoid keeping them. At tight limits, most joins and
+    groupings of TPC-H at SF 1 that spill although they would fit still do so.
+  - **What did not work.** A wider rule also estimated the other compact forms of the
+    index, such as consecutive keys. It saved little more, and queries near their
+    limit failed that had spilled before. Reserves of different sizes moved that
+    problem, but did not remove it.
+  - Separate processes of the same binary differed by 10% to 20% in the joins that
+    spill. That hides changes of this size, hence the comparison in one process.
 - **Joins of any kind on any condition:** a join without an equality is a nested
   loop, the hash join with no keys and the condition as its filter. A range of
   probe rows now covers about a million pairs. It was 1,024 rows, so a smaller
