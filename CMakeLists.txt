@@ -88,7 +88,7 @@ add_library(quixote_core STATIC src/error.cc src/stack_guard.cc src/memory.cc sr
   src/digest.cc src/sql/text_functions.cc
   src/iterate.cc src/range_selection.cc src/simd_filter.cc src/selection.cc src/decimal_reduce.cc src/decimal_lanes.cc
   src/cast_text.cc
-  src/filtered_collect.cc src/masked_projection.cc src/masked_reduce.cc
+  src/filtered_collect.cc src/page_heap.cc src/masked_projection.cc src/masked_reduce.cc
   src/sql/catalog.cc src/sql/types.cc src/sql/parser.cc src/sql/cardinality.cc src/sql/join_order.cc
   src/sql/select_names.cc src/sql/decorrelate.cc src/sql/planner.cc src/sql/unnest.cc)
 add_library(Quixote::core ALIAS quixote_core)
@@ -865,6 +865,11 @@ if(BUILD_TESTING)
   target_link_libraries(memory_test PRIVATE Quixote::core Threads::Threads)
   add_test(NAME memory COMMAND memory_test)
   set_tests_properties(memory PROPERTIES LABELS core TIMEOUT 15 PROCESSORS 4)
+  add_executable(page_heap_test tests/native/page_heap_test.cc)
+  target_include_directories(page_heap_test PRIVATE src tests/support)
+  target_link_libraries(page_heap_test PRIVATE Quixote::core Threads::Threads)
+  add_test(NAME page_heap COMMAND page_heap_test)
+  set_tests_properties(page_heap PROPERTIES LABELS core TIMEOUT 60 PROCESSORS 4)
   add_executable(error_test tests/native/error_test.cc)
   target_include_directories(error_test PRIVATE tests/support)
   target_link_libraries(error_test PRIVATE Quixote::core)
