@@ -1720,6 +1720,41 @@ class BuildStore {
 
   size_t row_count() const { return rows_.size(); }
 
+  // The end of a run of build rows from `begin`, with at most `most` rows and
+  // at most `bytes` bytes unless it is a single row. Each row counts `extra`
+  // bytes beside its columns. `used` receives the bytes of the run.
+  size_t FitRows(size_t begin, size_t most, uint64_t bytes, uint64_t extra, uint64_t& used) const {
+    const auto stop = std::min<size_t>(rows_.size(), begin + most);
+    auto end = begin;
+    used = 0;
+    while (end < stop) {
+      const auto ref = rows_[static_cast<uint32_t>(end)];
+      const auto& batch = batches_[ref.batch];
+      const auto size = [&](uint64_t count) {
+        uint64_t total = used + count * extra;
+        for (size_t c = 0; c < Columns(batch).size(); ++c)
+          total += ColumnRangeBytes(batch.schema().fields[c].type, Columns(batch)[c], ref.offset, count);
+        return total;
+      };
+      const auto whole = std::min<uint64_t>(stop - end, batch.num_rows() - ref.offset);
+      if (const auto total = size(whole); total <= bytes) {
+        used = total;
+        end += whole;
+        continue;
+      }
+      uint64_t fits = 0, exceeds = whole;
+      while (exceeds - fits > 1) {
+        const auto count = fits + (exceeds - fits) / 2;
+        (size(count) <= bytes ? fits : exceeds) = count;
+      }
+      if (end == begin) fits = std::max<uint64_t>(fits, 1);
+      used = size(fits);
+      end += fits;
+      break;
+    }
+    return end;
+  }
+
   // The build rows in [begin, end) that `matched` selects, as one batch. The
   // range may cross retained build batches, so the output does not depend on
   // how the build arrived.
@@ -2034,6 +2069,7 @@ struct ProbeContext {
   // of `left`, and emits the rows of it that the join keeps.
   bool tail = false;
   size_t tail_begin = 0, tail_end = 0;
+  uint64_t tail_bytes = 0;
 };
 
 // One frame fits both gather and decode scratch. A partition that still exceeds
@@ -2829,6 +2865,7 @@ class GraceJoin {
         out.Notify();
       }
       p.tail = false;
+      tail_bytes_ -= p.tail_bytes;
       tail_published_ = p.tail_end;
       if (tail_published_ == right_hits_.size()) emitting_ = false;
       q.Wake();
@@ -2838,15 +2875,24 @@ class GraceJoin {
     // Gathering a few thousand narrow rows costs less than handing them over.
     // Every context can hold a range, so bound them by the limit. A row takes
     // its build columns, a null for each left column, and gathering scratch.
-    const auto width = build_width_ + null_width_ + sizeof(Pair) + sizeof(uint32_t);
-    const auto rows = std::clamp<uint64_t>(budget_->state()->limit / 16 / contexts_ / width, 1, kEmitRows);
-    p.tail = true;
+    // Go by the bytes of these rows: one long value must not shorten the
+    // ranges of all the others.
+    const auto limit = budget_->state()->limit / 16;
+    uint64_t bytes;
+    const auto end = chunk_->FitRows(tail_, kEmitRows, limit / contexts_,
+                                     null_width_ + sizeof(Pair) + sizeof(uint32_t), bytes);
+    // A single row can exceed the share of a context. Then they take turns.
+    if (tail_bytes_ && tail_bytes_ + bytes > limit) return InvokeResult::Waiting;
+    tail_bytes_ += p.tail_bytes = bytes;
     p.tail_begin = tail_;
-    p.tail_end = tail_ = std::min<size_t>(right_hits_.size(), tail_ + rows);
+    p.tail_end = tail_ = end;
     if (contexts_ > 1) lock.unlock();
     ProfileScope probe(out.op, "HashJoin.Probe", ProfilePhase::Probe);
     p.pending = chunk_->GatherBuildRange(budget_, *r_, [&](size_t i) { return right_hits_.Test(i); },
         plan_.type == JoinType::RightSemi, p.tail_begin, p.tail_end, p.candidates);
+    // Not before: all executor contexts can share `p`, and another one must
+    // not take a range whose gather failed for one without rows.
+    p.tail = true;
     return InvokeResult::Ready;
   }
 
@@ -2889,7 +2935,9 @@ class GraceJoin {
   bool splitting_build_ = true;
   size_t partition_base_ = 0;
   // Build rows up to tail_ are taken by a context, and up to tail_published_ emitted.
+  // The ranges between them hold tail_bytes_.
   size_t tail_ = 0, tail_published_ = 0;
+  uint64_t tail_bytes_ = 0;
   bool emitting_ = false;
   std::optional<BuildStore> chunk_;
   std::optional<Batch> frame_;
