@@ -430,8 +430,9 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
   }
 }
 
-Batch ReduceGroups(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
-    const BoundPlan& plan, const GroupState& groups, std::size_t begin, std::size_t count) {
+namespace {
+std::pmr::vector<Column> ReduceKeys(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
+                                    const BoundPlan& plan, const GroupState& groups, size_t begin, size_t count) {
   std::pmr::vector<Column> columns(resource);
   columns.reserve(plan.schema.fields.size());
   for (std::size_t c = 0; c < plan.keys.size(); ++c) {
@@ -461,6 +462,25 @@ Batch ReduceGroups(const std::shared_ptr<QueryBudget>& budget, BudgetResource* r
     }
     columns.push_back(output.Finish());
   }
+  return columns;
+}
+}  // namespace
+
+Batch ReduceTuples(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
+                   const BoundPlan& count_plan, const GroupState& tuples, size_t begin, size_t count) {
+  auto columns = ReduceKeys(budget, resource, count_plan, tuples, begin, count);
+  const auto counted = CountedKey(count_plan);
+  OutputColumn output(budget, count_plan.schema.fields.back(), count);
+  Write(output, Type::Int64, count, [](auto r) { return r; },
+        [&](auto r) { return int64_t{counted == SIZE_MAX || tuples.Valid(begin + r)[counted]}; },
+        [](auto) { return true; });
+  columns.push_back(output.Finish());
+  return MakeBatch(budget, count_plan.schema, count, columns);
+}
+
+Batch ReduceGroups(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
+    const BoundPlan& plan, const GroupState& groups, std::size_t begin, std::size_t count) {
+  auto columns = ReduceKeys(budget, resource, plan, groups, begin, count);
   const auto aggregates = plan.values.size();
   for (std::size_t c = 0; c < aggregates; ++c) {
     const auto& field = plan.schema.fields[plan.keys.size() + c];

@@ -252,6 +252,94 @@ for n in 64 8; do
 done
 ```
 
+### Distinct counts of skewed keys
+
+`COUNT(DISTINCT v)` by `k` first finds the distinct pairs `(k, v)` and then
+counts the pairs of each `k`. If `v` was declared without nulls, one stage did
+both. It split the pairs by `k` alone, so that one context owned each key and
+could count it. If one key has most of the pairs, that context works while the
+others wait. In ClickBench Q10 one of 165 phone models has 92% of the pairs.
+With nulls allowed, two stages ran instead and had no such limit. So Q10 took
+four times as long at 64 threads on files that declare their columns required as
+on files that do not (#418).
+
+The plan depended on nulls only because the binder writes `COUNT(v)` as
+`COUNT(*)` where `v` cannot be null, and the shortcut knew just that form. Now
+both take the shortcut, and no context has to own a key. The first stage may
+return several partial counts for a key, and the next one adds them up:
+
+- **At the end of input** the pairs still split by key. A sample of 128 pairs
+  for each context finds the keys that have more pairs than a partition should
+  hold. Only their pairs split by key and value. If there is no such key, every
+  count is complete, and the next stage passes the rows on as they come.
+- **With many pairs** the first stage now uses the same hash partitions as any
+  other grouping, by key and value. Each partition counts its pairs by key before
+  it hands them on, if that saves the next stage at least a quarter of its rows.
+  The first pairs of a partition tell: Chao's estimator takes the number of keys
+  from those seen once and twice.
+- **After a spill** the pairs of a partition go to the next stage as they are. A
+  second pass over the disk to count them is gone.
+
+One socket of a quiet dual 64-core EPYC 7763 host, `-O2` builds of `669f62b0` and
+this change, so before #416 and #422. With 64 threads: range of nine runs in three
+alternating rounds. With 32 threads: median of two runs. With 8 threads: one run.
+DuckDB wrote the ClickBench files, as Parquet V2, and declared every column
+required.
+
+| Query, required columns | 64 threads | 32 threads | 8 threads |
+| --- | ---: | ---: | ---: |
+| ClickBench Q10: users by phone model | 262–290 → 65–80 ms | 277 → 76 ms | 316 → 165 ms |
+| ClickBench Q11: users by phone and model | 236–263 → 70–81 ms | 251 → 85 ms | 322 → 181 ms |
+| ClickBench Q13: users by search phrase | 266–285 → 280–304 ms | 475 → 344 ms | 1,350 → 1,015 ms |
+| `URL`s by `RegionID` | 3.00–3.29 → 1.74–1.92 s | 3.28 → 2.20 s | 6.32 → 4.48 s |
+| Regions by search phrase | 325–405 → 300–310 ms | 499 → 379 ms | 1,354 → 1,264 ms |
+| TPC-H Q16, SF 10 | 50–80 → 50–58 ms | 48 → 47 ms | 108 → 38 ms |
+| TPC-H Q16, SF 100 | 128–159 → 129–139 ms | 156 → 151 ms | |
+
+On the published ClickBench files, whose columns allow nulls, `URL`s by `RegionID`
+took 5% less at 64 threads, and the other queries stayed within 2%. At 32 threads
+the 43 ClickBench queries went from 10,321 to 10,327 ms and the 22 TPC-H SQL
+queries at SF 10 from 1,746 to 1,750 ms, as sums of medians over three alternating
+rounds, with every answer checked.
+
+Q10, Q11 and Q13 ran again on `8d82b4bf`, nine times each. Q10 and Q11 gained the
+same. Q13 is the query that gets slower:
+
+| Q13 | 64 threads | 32 threads |
+| --- | ---: | ---: |
+| Required columns | 276 → 287 ms | 442 → 337 ms |
+| Nullable columns | 275 → 289 ms | 316 → 330 ms |
+
+It has 10.7 million pairs with 6.0 million keys, and no key is large. For required
+columns the old plan merged by key, so its counts were final. The partitions split
+by key and value, so nearly all pairs go through a second grouping. In return no
+pair is held twice, and with 8 or 32 threads that saves more than the second
+grouping costs. For nullable columns the second grouping was there before. It
+counted rows then, and now it adds up a number for each.
+
+Memory. The smallest limit without a spill directory was compared for about 260
+random queries. In sum it fell by 21%. A count of distinct texts by a required
+key, with 150,000 rows on four contexts, needed 40 MiB and now 16, because pairs
+whose values are mostly new texts are no longer packed into words. That made each
+context store every text and the merge store it again. Small inputs can need
+more: up to 1.8 times as much with 60,000 to 200,000 rows on eight contexts, for
+example 38 instead of 22 MiB. The difference is gone at 3.2 million rows.
+
+Random queries were compared with exact counts while the change was built, about
+40,000 in all and 2,600 with the final code. They used spills, limits from 8 MiB
+and, in part, a build with lower thresholds. The final code had no wrong count.
+
+Tried and dropped:
+
+- No partitions at all for these counts, only the merge at the end of input. Q13
+  at 8 threads held 70% more memory. It took 23% longer in a quick test on
+  another, busier machine.
+- The general merge for pairs that were not packed. It held every pair twice, and
+  four of the random queries no longer fitted in 24 MiB.
+- Counting in every partition. In Q13 most phrases occur once, so it saved the
+  next stage 7% of its rows and cost 5% more time and 20% more memory. The share
+  of pairs that repeat a key did not show this, because a few phrases are common.
+
 ### Group merge on more than eight contexts
 
 A `GROUP BY` with many groups merges each context's groups into shared tables
@@ -673,8 +761,8 @@ after. These counts exclude waits inside the system allocator. This check
 did not measure elapsed time or repeat the Apple Silicon runs.
 
 A context keeps a partition it takes back for the rest of the query, even
-when a short run of rows filled the queue. Groupings with a nested key,
-a distinct prefix or a filter on their sums do not use partitioning. A
+when a short run of rows filled the queue. Groupings with a nested key
+or a filter on their sums do not use partitioning. A
 grouping that spills writes the partitions to disk and continues as before.
 
 #### Repeated keys in partitioned grouping
