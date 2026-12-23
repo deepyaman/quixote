@@ -662,7 +662,7 @@ void SpillEmitsBuildRowsInOrder(JoinType type) {
   CHECK(mkdtemp(directory.data()));
   const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, false, {}}}, {}};
   // Every third build row has a match, unless its key is NULL.
-  constexpr int64_t rows = 150000, batch = 15000;
+  constexpr int64_t rows = 180000, batch = 18000;
   std::vector<Batch> batches;
   std::vector<Cell> kept;
   for (int64_t start = 0; start < rows; start += batch) {
