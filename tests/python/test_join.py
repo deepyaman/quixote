@@ -1297,6 +1297,33 @@ def test_spilled_join_emits_build_rows_on_several_contexts(tmp_path, how, limit)
             assert stats["peak_working_bytes"] <= limit << 20 and not list(tmp_path.iterdir())
 
 
+@pytest.mark.parametrize("workers", [1, 8])
+@pytest.mark.parametrize("how", ["right", "full"])
+@pytest.mark.parametrize("kind", ["int64", "string", "list"])
+def test_spilled_join_emits_narrow_build_rows_with_wide_nulls(tmp_path, kind, how, workers):
+    # Each kept build row also writes a null for every column of the other side.
+    n, wide = 400000, 240
+    value = {"int64": pa.array([1, 2], pa.int64()), "string": pa.array(["a", "b"]),
+             "list": pa.array([[1], [2]], pa.list_(pa.int64()))}[kind]
+    probe = pa.table({"k": pa.array([5, n + 5], pa.int64()), **{f"c{i}": value for i in range(wide)}})
+    build = pa.table({"k": pa.array(range(n), pa.int64()), "id": pa.array(range(n), pa.int64())})
+    with make_runtime(cpu_threads=workers, io_threads=4, spill_directory=tmp_path.resolve()) as rt, \
+            qe.Session(rt) as s:
+        query = s.from_arrow(probe).join(s.from_arrow(build), "k", how=how)
+        ids, matched, rows = [], 0, 0
+        for batch in query.stream(memory_limit="16 MiB"):
+            batch = pa.record_batch(batch)
+            rows += batch.num_rows
+            matched += batch.num_rows - batch.column("c0").null_count
+            assert batch.column(f"c{wide - 1}").null_count == batch.column("c0").null_count
+            ids += batch.column("id").drop_null().to_pylist()
+        assert sorted(ids) == list(range(n))
+        assert (rows, matched) == ((n + 1, 2) if how == "full" else (n, 1))
+        stats = rt.stats()
+        assert stats["total_spilled_bytes"] > 0 and stats["spilled_bytes"] == 0
+        assert stats["peak_working_bytes"] <= 16 << 20 and not list(tmp_path.iterdir())
+
+
 @pytest.mark.parametrize("keys", [["i"], ["s"], ["i", "s"]], ids=["int32", "string", "two_keys"])
 @pytest.mark.parametrize("how", ["inner", "full", "anti"])
 def test_spilled_join_assigns_rows_on_several_contexts(tmp_path, how, keys):

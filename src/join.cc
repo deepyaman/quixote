@@ -2070,7 +2070,13 @@ class GraceJoin {
       : plan_(plan), budget_(budget), r_(r),
         contexts_(budget->state()->limit / contexts >= (2 << 20) ? contexts : 1),
         roomy_(budget->state()->limit / contexts >= (4 << 20)), staged_(r),
-        buffer_(r), flush_(r), parts_(r), left_hits_(r), read_hits_(r), right_hits_(r) {}
+        buffer_(r), flush_(r), parts_(r), left_hits_(r), read_hits_(r), right_hits_(r) {
+    if (!TrackMatchedRight(plan.type) || RightOnly(plan.type)) return;
+    const auto nleft = plan.left.plan->schema.fields.size();
+    for (size_t out = 0; out < plan.schema.fields.size(); ++out)
+      if ((plan.output_columns.empty() ? out : plan.output_columns[out]) < nleft)
+        null_width_ += NullBytes(plan.schema.fields[out].type);
+  }
 
   bool spilled() const { return spilled_; }
   bool settled() const { return settled_; }
@@ -2651,6 +2657,15 @@ class GraceJoin {
     }
   }
 
+  // The most bytes NullColumn takes for one row of a long column.
+  static uint64_t NullBytes(const Type& type) {
+    if (type.has_byte_offsets() || type.has_list_offsets()) return 1 + type.offset_width();
+    if (!type.is_nested()) return 1 + (ValueBitWidth(type) + 7) / 8;
+    uint64_t width = 1;
+    for (const auto& field : type.fields()) width += NullBytes(field.type);
+    return width;
+  }
+
   static uint64_t MaxRowBytes(const Batch& batch) {
     uint64_t width = 0;
     for (size_t c = 0; c < Columns(batch).size(); ++c) {
@@ -2821,8 +2836,10 @@ class GraceJoin {
     }
     if (tail_ == right_hits_.size()) return InvokeResult::Waiting;
     // Gathering a few thousand narrow rows costs less than handing them over.
-    // Every context can hold a range, so bound them by the limit.
-    const auto rows = std::clamp<uint64_t>(budget_->state()->limit / 16 / contexts_ / build_width_, 1, kEmitRows);
+    // Every context can hold a range, so bound them by the limit. A row takes
+    // its build columns, a null for each left column, and gathering scratch.
+    const auto width = build_width_ + null_width_ + sizeof(Pair) + sizeof(uint32_t);
+    const auto rows = std::clamp<uint64_t>(budget_->state()->limit / 16 / contexts_ / width, 1, kEmitRows);
     p.tail = true;
     p.tail_begin = tail_;
     p.tail_end = tail_ = std::min<size_t>(right_hits_.size(), tail_ + rows);
@@ -2862,7 +2879,7 @@ class GraceJoin {
   uint64_t staged_bytes_ = 0;
   KeyRange range_;  // of the first ranged_ staged batches, which have keys_ keys
   size_t ranged_ = 0, keys_ = 0;
-  uint64_t build_width_ = 0, max_pairs_ = kPairs;
+  uint64_t build_width_ = 0, null_width_ = 0, max_pairs_ = kPairs;
   bool chunk_ready_ = false, probe_done_ = false;
   std::atomic<bool> io_{false};
   // Pop in bucket order. At most one fan-out per recursion level is live.
