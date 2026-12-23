@@ -44,6 +44,17 @@ returns null when there are none. `list_agg(order_by=...)` collects every value,
 nulls included, into a list. Without `order_by` the values can come in any
 order, and it can change between runs. Rows that tie come in any order too.
 
+`first(order_by=...)` returns the value in the first row of a group, which can
+be null. Without `order_by` it is any row. `arg_max(by)` and `arg_min(by)` return
+the value in the row where `by` is greatest or least, leaving out rows where
+either is null. Where rows tie, the result can be that of any of them.
+
+`y.corr(x)`, `y.covar_pop(x)`, `y.covar_samp(x)` and `y.regr_slope(x)` return a
+Float64 over the rows where both numbers are present, or null if there are none.
+`covar_samp` of one row is null. An infinity or NaN gives NaN. `corr` is NaN if either number never changes, and
+`regr_slope` is NaN if `x` never does. On several threads the last digits can
+differ between runs.
+
 A group keeps all the values that quantiles, `string_agg()` and `list_agg()`
 need until the end. Groups can spill to disk, but the values of each one must
 fit the query budget together with its result, or the query raises

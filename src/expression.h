@@ -131,6 +131,15 @@ enum class Op {
   AnyValue,
   // All values of a group as one binary value, and the aggregates that read it; see collected.h.
   Collect,
+  // The one row of a group that comes first in an order, and its value.
+  KeepFirst,
+  FirstKept,
+  // Means and sums of products of a group's number pairs, and the statistics they give.
+  CoMoments,
+  Corr,
+  CovarPop,
+  CovarSamp,
+  RegrSlope,
   QuantileCont,
   QuantileDisc,
   StringAgg,
@@ -256,11 +265,18 @@ struct ExprAccess {
   static Expr SumDistinct(Expr value);
   static Expr AvgDistinct(Expr value);
   static Expr Quantile(Expr value, Op op, Int128 numerator, int scale, int64_t flags);
-  static Expr Collect(Expr value);
+  // An aggregate that stores bytes. `order` is that of the keys KeepFirst compares.
+  static Expr Store(Op op, Expr operand, Int128 order);
   struct OrderKey { Expr value; bool descending = false, nulls_first = false; };
-  // string_agg or list of `value` over the rows where `condition`, if any, is true.
+  // string_agg, list or the first `value` over the rows where `condition`, if any, is true. `option` is
+  // whether to take each value once, or for FirstKept how many of the value and keys must not be null.
   static Expr OrderedAggregate(Op op, Expr value, std::vector<OrderKey> order, std::string separator = {},
-                               bool distinct = false, std::optional<Expr> condition = {});
+                               int64_t option = 0, std::optional<Expr> condition = {});
+  // The value at the least or greatest `by`, over rows where both are present. `ties` orders equal ones.
+  static Expr ArgExtreme(Expr value, Expr by, bool max, std::optional<Expr> condition = {},
+                         std::vector<OrderKey> ties = {});
+  // A statistic of the rows where `y`, `x` and any condition are present and true.
+  static Expr PairAggregate(Op op, Expr y, Expr x, std::optional<Expr> condition = {});
 };
 struct RegexProgram;
 struct BoundExpr {

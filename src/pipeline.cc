@@ -213,7 +213,7 @@ struct GroupSpill {
       distinct_runs.emplace_back();
     }
     for (const auto& value : plan.values) {
-      const bool nested = value->op == Op::Collect
+      const bool nested = value->op == Op::Collect || value->op == Op::KeepFirst
           ? std::ranges::any_of(value->left->fields, [](const auto& field) { return field->type.is_nested(); })
           : value->op == Op::AnyValue && value->type.is_nested();
       if (nested) nested_values.push_back(value->left.get());

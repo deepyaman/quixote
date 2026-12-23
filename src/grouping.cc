@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "grouping.h"
+#include "collected.h"
 #include "distinct_group.h"
 #include "text_hash.h"
 #include "group_probe.h"
@@ -2232,8 +2233,8 @@ void GroupState::MergePartialPayload(size_t id, std::string_view record, uint8_t
     if ((expr.type.has_byte_offsets() || expr.type.is_nested()) && acc.count) {
       auto& target = accumulators_[id * aggregate_count_ + c];
       auto bytes = TakeText(record, width);
-      if (expr.op == Op::Collect) {
-        MergeCollected(target, aggregate_storage, bytes, acc.count);
+      if (StoresBytes(expr.op)) {
+        MergeCollected(expr, target, aggregate_storage, bytes, acc.count);
       } else if (expr.type.is_nested()) {
         if (!target.count) {
           target.sum = aggregate_storage.strings.size();

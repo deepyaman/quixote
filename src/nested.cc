@@ -326,7 +326,7 @@ Vector EvaluateNested(KernelScratch& scratch, size_t slot, const BoundExpr& expr
     }
     return result;
   }
-  if (expr.op == Op::ListAgg) {
+  if (expr.op == Op::ListAgg || expr.op == Op::FirstKept) {
     const auto collected = operand(*expr.left);
     auto& out = scratch.slots[slot];
     out.ResetBuilt();

@@ -128,13 +128,20 @@ Expr detail::ExprAccess::SumDistinct(Expr value) {
 Expr detail::ExprAccess::AvgDistinct(Expr value) {
   return Make({Op::AvgDistinct, {}, 0, Type::Float64, value.node_});
 }
-Expr detail::ExprAccess::Collect(Expr value) {
-  return Make({Op::Collect, {}, 0, Type::LargeBinary(), value.node_});
+Expr detail::ExprAccess::Store(Op op, Expr operand, Int128 order) {
+  ExprNode node{op, {}, 0, Type::LargeBinary(), operand.node_};
+  node.decimal = order;
+  return Make(std::move(node));
+}
+Expr detail::ExprAccess::PairAggregate(Op op, Expr y, Expr x, std::optional<Expr> condition) {
+  ExprNode node{op, {}, 0, Type::Float64, y.node_, x.node_};
+  if (condition) node.otherwise = condition->node_;
+  return Make(std::move(node));
 }
 Expr detail::ExprAccess::OrderedAggregate(Op op, Expr value, std::vector<OrderKey> order, std::string separator,
-                                          bool distinct, std::optional<Expr> condition) {
+                                          int64_t option, std::optional<Expr> condition) {
   if (order.size() > 32) throw EngineError(ErrorCode::Invalid, "an aggregate takes at most 32 ordering keys");
-  ExprNode node{op, std::move(separator), distinct, Type::Int64, value.node_};
+  ExprNode node{op, std::move(separator), option, Type::Int64, value.node_};
   if (condition) node.otherwise = condition->node_;
   for (size_t k = 0; k < order.size(); ++k) {
     node.decimal |= Int128((order[k].descending ? 1 : 0) + (order[k].nulls_first ? 2 : 0)) << (2 * k);
@@ -155,6 +162,21 @@ Expr Expr::StringAgg(std::string separator, std::vector<SortKey> order_by) const
 Expr Expr::ListAgg(std::vector<SortKey> order_by) const {
   return detail::ExprAccess::OrderedAggregate(detail::Op::ListAgg, *this, OrderKeys(order_by));
 }
+Expr Expr::First(std::vector<SortKey> order_by) const {
+  return detail::ExprAccess::OrderedAggregate(detail::Op::FirstKept, *this, OrderKeys(order_by), "first");
+}
+Expr Expr::ArgMin(Expr by) const { return detail::ExprAccess::ArgExtreme(*this, std::move(by), false); }
+Expr Expr::ArgMax(Expr by) const { return detail::ExprAccess::ArgExtreme(*this, std::move(by), true); }
+Expr detail::ExprAccess::ArgExtreme(Expr value, Expr by, bool max, std::optional<Expr> condition,
+                                    std::vector<OrderKey> ties) {
+  ties.insert(ties.begin(), {std::move(by), max});
+  return OrderedAggregate(Op::FirstKept, std::move(value), std::move(ties), max ? "arg_max" : "arg_min", 2,
+                          std::move(condition));
+}
+Expr Expr::Corr(Expr x) const { return detail::ExprAccess::PairAggregate(detail::Op::Corr, *this, std::move(x)); }
+Expr Expr::CovarPop(Expr x) const { return detail::ExprAccess::PairAggregate(detail::Op::CovarPop, *this, std::move(x)); }
+Expr Expr::CovarSamp(Expr x) const { return detail::ExprAccess::PairAggregate(detail::Op::CovarSamp, *this, std::move(x)); }
+Expr Expr::RegrSlope(Expr x) const { return detail::ExprAccess::PairAggregate(detail::Op::RegrSlope, *this, std::move(x)); }
 Expr Expr::Add(Expr other) const {
   return detail::ExprAccess::Make({detail::Op::Add, {}, 0, Type::Int64, node_, other.node_});
 }
@@ -610,7 +632,7 @@ Type ConditionalType(Binding& yes, Binding& no) {
 
 bool IsAggregate(Op op) {
   return IsVariance(op) || IsBitwiseAggregate(op) || op == Op::AnyValue || op == Op::Avg || op == Op::Min || op == Op::Max || op == Op::Sum ||
-         op == Op::Count || op == Op::CountRows || op == Op::Collect || IsDistinctAggregate(op) || ReadsCollected(op);
+         op == Op::Count || op == Op::CountRows || StoresBytes(op) || IsDistinctAggregate(op) || ReadsCollected(op);
 }
 
 using BindReduction = std::function<Binding(const ExprNode&)>;
@@ -670,8 +692,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     else {
       auto child = Bind(*node.left, input, false);
       if (child.field.type.is_nested() && node.op != Op::Count && node.op != Op::AnyValue &&
-          node.op != Op::Collect && node.op != Op::ListAgg)
-        throw EngineError(ErrorCode::Type, "nested aggregation supports count, any_value and list");
+          !StoresBytes(node.op) && node.op != Op::ListAgg && node.op != Op::FirstKept)
+        throw EngineError(ErrorCode::Type, "nested aggregation supports count, any_value, first, arg_min, arg_max and list");
       if ((IsVariance(node.op) || node.op == Op::Avg || node.op == Op::Sum) && !Numeric(child.field.type)) {
         throw EngineError(ErrorCode::Type, "aggregate requires numeric input");
       }
@@ -699,7 +721,7 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       if (OrdersCollected(node.op)) {
         if (node.op == Op::StringAgg && !child.field.type.has_byte_offsets())
           throw EngineError(ErrorCode::Type, "string_agg requires string or binary input");
-        if (node.value && child.field.type.is_nested())
+        if (node.op != Op::FirstKept && node.value && child.field.type.is_nested())
           throw EngineError(ErrorCode::Type, "nested distinct values are unsupported");
         result->type = binding.field.type =
             node.op == Op::ListAgg ? Type::List(child.field.type) : child.field.type;
@@ -714,7 +736,18 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         if (node.otherwise && Bind(*node.otherwise, input, false).field.type != Type::Boolean)
           throw EngineError(ErrorCode::Type, "an aggregate's condition must be boolean");
       }
-      if (node.op == Op::Collect) result->type = binding.field.type = Type::LargeBinary();
+      if (IsPairStatistic(node.op)) {
+        const auto x = Bind(*node.right, input, false);
+        if (!Numeric(child.field.type) || !Numeric(x.field.type))
+          throw EngineError(ErrorCode::Type, "a statistic of pairs requires numeric input");
+        if (node.otherwise && Bind(*node.otherwise, input, false).field.type != Type::Boolean)
+          throw EngineError(ErrorCode::Type, "an aggregate's condition must be boolean");
+        result->type = binding.field.type = Type::Float64;
+      }
+      if (StoresBytes(node.op)) {
+        result->type = binding.field.type = Type::LargeBinary();
+        result->decimal = node.decimal;
+      }
       const char* name;
       switch (node.op) {
         case Op::Collect: name = "collect"; break;
@@ -727,6 +760,12 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         case Op::QuantileDisc: name = "quantile_disc"; break;
         case Op::StringAgg: name = "string_agg"; break;
         case Op::ListAgg: name = "list"; break;
+        case Op::FirstKept: name = node.name.c_str(); break;
+        case Op::Corr: name = "corr"; break;
+        case Op::CovarPop: name = "covar_pop"; break;
+        case Op::CovarSamp: name = "covar_samp"; break;
+        case Op::RegrSlope: name = "regr_slope"; break;
+        case Op::KeepFirst: case Op::CoMoments:
         case Op::Sum: name = "sum"; break;
         case Op::Min: name = "min"; break;
         case Op::Max: name = "max"; break;
@@ -1895,7 +1934,7 @@ BoundPlan BindWindow(const BoundPlan& input, const std::vector<std::string>& par
     const auto& node = *alias.left;
     if (ReadsCollected(node.op))
       throw EngineError(ErrorCode::NotImplemented,
-                        "quantiles, string_agg and list_agg are not supported as window functions");
+                        "quantiles and aggregates that order or pair their rows are not supported as window functions");
     if (IsBitwiseAggregate(node.op))
       throw EngineError(ErrorCode::NotImplemented, "bitwise aggregates are not supported as window functions");
     WindowFunction fn{node.op};
@@ -1968,20 +2007,26 @@ BoundPlan BindWindow(const BoundPlan& input, const std::vector<std::string>& par
 }
 
 namespace {
-// What Op::Collect gathers for an aggregate: the value alone for a quantile, and a struct of
-// the condition, the value and the ordering keys for string_agg and list. A row that the
-// filter excludes has nulls for the others, so an expression that fails there does no harm.
+// What is stored for an aggregate: the value alone for a quantile, a struct of the condition,
+// the value and the ordering keys for an ordered aggregate, or of the condition and both
+// numbers of a pair. A row that the filter excludes has nulls for the others, so an
+// expression that fails there does no harm.
 Expr CollectedOperand(const ExprNode& node, const BoundPlan& input) {
   auto value = ExprAccess::Make(*node.left);
-  if (!OrdersCollected(node.op)) return value;
+  if (IsQuantile(node.op)) return value;
   auto condition = node.otherwise ? ExprAccess::Make(*node.otherwise) : Lit(true);
   const auto guard = [&, filter = condition](const Expr& expr) {
     return node.otherwise ? IfElse(filter, expr, LitNull(Bind(ExprAccess::Get(expr), input, false).field.type)) : expr;
   };
   value = guard(value);
-  if (node.op == Op::StringAgg) condition = condition.And(value.IsNotNull());
+  if (IsPairStatistic(node.op)) {
+    const auto x = guard(ExprAccess::Make(*node.right));
+    return StructPack({{"condition", condition.And(value.IsNotNull()).And(x.IsNotNull())}, {"y", value}, {"x", x}});
+  }
   std::vector<std::pair<std::string, Expr>> fields{{"condition", condition}, {"value", value}};
   for (const auto& [name, key] : node.fields) fields.emplace_back("key" + std::to_string(fields.size()), guard(key));
+  const auto required = node.op == Op::StringAgg ? 1 : node.op == Op::FirstKept ? node.value : 0;
+  for (int64_t f = 1; f <= required; ++f) fields[0].second = fields[0].second.And(fields[f].second.IsNotNull());
   return StructPack(std::move(fields));
 }
 
@@ -1996,9 +2041,15 @@ BoundPlan BindCollected(const BoundPlan& input, const std::vector<Expr>& keys, c
   };
   std::vector<Output> outputs;
   std::vector<Expr> reductions;
-  std::vector<std::pair<std::shared_ptr<const BoundExpr>, size_t>> collected;
-  // What is collected needs names that no key or other output has.
-  std::string prefix = "__collected";
+  struct Stored {
+    Op op;
+    Int128 order;  // Of the row to keep. Collected rows are put in order later.
+    std::shared_ptr<const BoundExpr> operand;
+    size_t reduction;
+  };
+  std::vector<Stored> stored;
+  // What is stored needs names that no key or other output has.
+  std::string prefix = "__stored";
   const auto taken = [&](const Expr& expr) { return ExprAccess::Get(expr).name.starts_with(prefix); };
   while (std::ranges::any_of(keys, taken) || std::ranges::any_of(expressions, taken)) prefix += "_";
   bool distinct = false;
@@ -2016,14 +2067,18 @@ BoundPlan BindCollected(const BoundPlan& input, const std::vector<Expr>& keys, c
     while (node->op == Op::Alias) node = node->left.get();
     const auto operand = CollectedOperand(*node, input);
     auto bound = Bind(ExprAccess::Get(operand), input, false).expr;
-    const auto known = std::ranges::find_if(collected, [&](const auto& c) { return BoundExprEqual(c.first, bound); });
-    if (known != collected.end()) {
-      outputs.push_back({known->second, std::move(reader)});
+    const auto op = StoredAggregate(node->op);
+    const auto order = op == Op::KeepFirst ? node->decimal : Int128{0};
+    const auto known = std::ranges::find_if(stored, [&](const Stored& s) {
+      return s.op == op && s.order == order && BoundExprEqual(s.operand, bound);
+    });
+    if (known != stored.end()) {
+      outputs.push_back({known->reduction, std::move(reader)});
       continue;
     }
-    collected.emplace_back(std::move(bound), reductions.size());
+    stored.push_back({op, order, std::move(bound), reductions.size()});
     outputs.push_back({reductions.size(), std::move(reader)});
-    reductions.push_back(ExprAccess::Collect(operand).Alias(prefix + std::to_string(collected.size())));
+    reductions.push_back(ExprAccess::Store(op, operand, order).Alias(prefix + std::to_string(stored.size())));
   }
   const auto groups = keys.empty() && !distinct ? BindSelect(input, reductions) : BindGroupBy(input, keys, reductions);
   auto plan = StageInput(groups);

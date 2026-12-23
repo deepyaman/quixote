@@ -30,6 +30,11 @@ bool IsStringAggName(std::string_view fn) { return fn == "string_agg" || fn == "
 bool IsListAggName(std::string_view fn) { return fn == "list" || fn == "array_agg"; }
 bool IsBitwiseName(std::string_view fn) { return fn == "bit_and" || fn == "bit_or" || fn == "bit_xor"; }
 bool IsCountIfName(std::string_view fn) { return fn == "count_if" || fn == "countif"; }
+bool IsArgMaxName(std::string_view fn) { return fn == "arg_max" || fn == "argmax" || fn == "max_by"; }
+bool IsArgMinName(std::string_view fn) { return fn == "arg_min" || fn == "argmin" || fn == "min_by"; }
+bool IsPairName(std::string_view fn) {
+  return fn == "corr" || fn == "covar_pop" || fn == "covar_samp" || fn == "regr_slope";
+}
 }  // namespace
 
 bool IsAggregateName(std::string_view fn) {
@@ -37,7 +42,8 @@ bool IsAggregateName(std::string_view fn) {
          fn == "bool_and" || fn == "bool_or" ||
          fn == "stddev" || fn == "stddev_samp" || fn == "stddev_pop" ||
          fn == "var_samp" || fn == "variance" || fn == "var_pop" ||
-         fn == "any_value" || fn == "first" || IsBitwiseName(fn) || IsCountIfName(fn) ||
+         fn == "any_value" || fn == "first" || fn == "last" || IsBitwiseName(fn) || IsCountIfName(fn) ||
+         IsArgMaxName(fn) || IsArgMinName(fn) || IsPairName(fn) ||
          IsQuantileName(fn) || IsStringAggName(fn) || IsListAggName(fn);
 }
 
@@ -1412,18 +1418,18 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
   if (quantile && !within_group && !ast.order_flags.empty())
     Fail(ast.pos, "ORDER BY is not supported for " + fn + ". Use percentile_cont or percentile_disc WITHIN GROUP",
          ErrorCode::NotImplemented);
-  const bool ordered = IsStringAggName(fn) || IsListAggName(fn);
-  if (!within_group && !ordered && !ast.order_flags.empty()) {
-    if (fn == "first" || fn == "any_value")
-      Fail(ast.pos, "ORDER BY is not supported for " + fn, ErrorCode::NotImplemented);
+  const bool first = fn == "first" || fn == "last" || (fn == "any_value" && !ast.order_flags.empty());
+  const bool ordered = IsStringAggName(fn) || IsListAggName(fn) || first;
+  const bool extreme = IsArgMaxName(fn) || IsArgMinName(fn);
+  const size_t arguments = ast.args.size() - ast.order_flags.size();
+  if (!within_group && !ordered && !extreme && !ast.order_flags.empty()) {
     // Floating-point numbers can round or overflow differently when they are added in another order.
-    const bool variance = fn.starts_with("stddev") || fn.starts_with("var");
-    if (variance || ((fn == "sum" || fn == "avg") && bind_arg(ast.args[0]).type.is_floating()))
+    const bool moments = fn.starts_with("stddev") || fn.starts_with("var") || IsPairName(fn);
+    if (moments || ((fn == "sum" || fn == "avg") && bind_arg(ast.args[0]).type.is_floating()))
       Fail(ast.pos, "ORDER BY is not supported for " + fn + " where it can change a floating-point result",
            ErrorCode::NotImplemented);
     // No other result depends on the order of the rows.
     ExprAst unordered = ast;
-    const size_t arguments = ast.args.size() - ast.order_flags.size();
     for (size_t i = arguments; i < ast.args.size(); ++i) (void)bind_arg(ast.args[i]);
     unordered.args.resize(arguments);
     unordered.order_flags.clear();
@@ -1443,11 +1449,30 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
     return filter_cond ? IfElse(*filter_cond, std::move(v.expr), LitNull(Type::Boolean)) : std::move(v.expr);
   };
 
+  const auto bind_order = [&] {
+    std::vector<detail::ExprAccess::OrderKey> order;
+    for (size_t k = 0; k < ast.order_flags.size(); ++k) {
+      auto key = bind_arg(ast.args[arguments + k]);
+      if (key.is_untyped_null) key = DefaultUntypedNull(st, std::move(key), Type::Int32);
+      // The last row is the first one in the opposite order.
+      const int flags = (ast.order_flags[k] - '0') ^ (fn == "last" ? 3 : 0);
+      order.push_back({std::move(key.expr), (flags & 1) != 0, (flags & 2) != 0});
+    }
+    return order;
+  };
+
   Expr raw_agg = CountRows();
   Type result_type = Type::Int64;
   bool is_count = false;
   bool defer_type = false;
   std::vector<size_t> untyped_params;
+  // An untyped argument that the aggregate returns takes its type from where the result is used.
+  const auto type_returned = [&](BoundVal& v) {
+    if (!v.is_untyped_null) return;
+    defer_type = st.inferred_params && st.params.empty();
+    if (defer_type) CollectUntypedParams(v, untyped_params);
+    v = DefaultUntypedNull(st, std::move(v), Type::Int32);
+  };
 
   if (fn == "count") {
     is_count = true;
@@ -1478,29 +1503,49 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
     raw_agg = (fn == "bool_and") ? inner.Min() : inner.Max();
     result_type = Type::Boolean;
   } else if (ordered) {
-    const size_t arguments = ast.args.size() - ast.order_flags.size();
     const bool text = IsStringAggName(fn);
+    if (fn == "last" && ast.order_flags.empty())
+      Fail(ast.pos, "last() requires an ORDER BY, because rows have no order of their own", ErrorCode::NotImplemented);
+    if (first && ast.flag) Fail(ast.pos, fn + "(DISTINCT ...) is not supported", ErrorCode::NotImplemented);
     if (arguments < 1 || arguments > (text ? 2 : 1))
       Fail(ast.pos, fn + (text ? " requires 1 or 2 arguments" : " requires 1 argument"));
     auto v = bind_arg(ast.args[0]);
+    if (first) type_returned(v);
     if (v.is_untyped_null) v = DefaultUntypedNull(st, std::move(v), text ? Type(Type::Utf8) : Type(Type::Int32));
     if (text && !v.type.has_byte_offsets()) v = CoerceTo(st, std::move(v), Type::Utf8, ast.args[0].pos);
     std::string separator = ",";
     if (arguments == 2) separator = BindSeparator(st, ast.args[1], fn);
-    std::vector<detail::ExprAccess::OrderKey> order;
-    for (size_t k = 0; k < ast.order_flags.size(); ++k) {
-      auto key = bind_arg(ast.args[arguments + k]);
-      if (key.is_untyped_null) key = DefaultUntypedNull(st, std::move(key), Type::Int32);
-      const int flags = ast.order_flags[k] - '0';
-      order.push_back({std::move(key.expr), (flags & 1) != 0, (flags & 2) != 0});
-    }
-    raw_agg = detail::ExprAccess::OrderedAggregate(text ? detail::Op::StringAgg : detail::Op::ListAgg,
-                                                   std::move(v.expr), std::move(order), std::move(separator),
-                                                   ast.flag, filter_cond);
+    auto order = bind_order();
+    const auto op = first ? detail::Op::FirstKept : text ? detail::Op::StringAgg : detail::Op::ListAgg;
+    raw_agg = detail::ExprAccess::OrderedAggregate(op, std::move(v.expr), std::move(order),
+                                                   first ? fn : std::move(separator),
+                                                   first ? fn == "any_value" : ast.flag, filter_cond);
     Schema sc;
     sc.fields.reserve(cols.size());
     for (const auto& c : cols) sc.fields.push_back({c.physical, c.type, c.nullable, {}});
     result_type = detail::BindSelect(detail::BindInput(sc), {raw_agg}).schema.fields.front().type;
+  } else if (extreme || IsPairName(fn)) {
+    const bool pair = !extreme;
+    if (arguments != 2)
+      Fail(ast.pos, fn + " requires 2 arguments", extreme && arguments == 3 ? ErrorCode::NotImplemented : ErrorCode::Invalid);
+    if (pair && ast.flag) Fail(ast.pos, fn + "(DISTINCT ...) is not supported", ErrorCode::NotImplemented);
+    auto a = bind_arg(ast.args[0]), b = bind_arg(ast.args[1]);
+    if (extreme) type_returned(a);
+    for (auto* v : {&a, &b})
+      if (v->is_untyped_null) *v = DefaultUntypedNull(st, std::move(*v), pair ? Type(Type::Float64) : Type(Type::Int32));
+    if (pair) {
+      const auto op = fn == "corr" ? detail::Op::Corr : fn == "covar_pop" ? detail::Op::CovarPop
+                    : fn == "covar_samp" ? detail::Op::CovarSamp : detail::Op::RegrSlope;
+      raw_agg = detail::ExprAccess::PairAggregate(op, std::move(a.expr), std::move(b.expr), filter_cond);
+      result_type = Type::Float64;
+    } else {
+      result_type = a.type;
+      raw_agg = detail::ExprAccess::ArgExtreme(std::move(a.expr), std::move(b.expr), IsArgMaxName(fn), filter_cond, bind_order());
+    }
+    Schema sc;
+    sc.fields.reserve(cols.size());
+    for (const auto& c : cols) sc.fields.push_back({c.physical, c.type, c.nullable, {}});
+    (void)detail::BindSelect(detail::BindInput(sc), {raw_agg});  // Reports arguments of the wrong type.
   } else {
     // Repeating a value changes neither its AND nor its OR.
     if (ast.flag && fn != "sum" && fn != "avg" && fn != "bit_and" && fn != "bit_or" && !quantile) {
@@ -1516,9 +1561,7 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
       if (numeric_agg || IsBitwiseName(fn)) {
         v = CoerceTo(st, std::move(v), numeric_agg ? Type::Float64 : Type::Int64, value_ast.pos);
       } else {
-        defer_type = st.inferred_params && st.params.empty();
-        if (defer_type) CollectUntypedParams(v, untyped_params);
-        v = DefaultUntypedNull(st, std::move(v), Type::Int32);
+        type_returned(v);
       }
     }
     Expr inner = filter_cond ? IfElse(*filter_cond, std::move(v.expr), LitNull(v.type)) : std::move(v.expr);
@@ -1535,10 +1578,6 @@ BoundVal BindAggregateCall(PlannerState& st, const ExprAst& ast, const std::vect
     else if (fn == "bit_and") raw_agg = inner.BitAnd();
     else if (fn == "bit_or") raw_agg = inner.BitOr();
     else if (fn == "bit_xor") raw_agg = inner.BitXor();
-    else if (fn == "first") {
-      // any_value() skips NULLs, so it cannot stand in for null-preserving first().
-      Fail(ast.pos, "first() is not supported; use any_value()", ErrorCode::NotImplemented);
-    }
     else Fail(ast.pos, "unsupported aggregate function: " + fn, ErrorCode::NotImplemented);
 
     // Infer exact Quixote reduction output type using BindSelect/BindGroupBy on input schema.
@@ -1669,7 +1708,8 @@ BoundVal BindWindowCall(PlannerState& st, const ExprAst& ast, const std::vector<
   const std::string fn = detail::FoldAscii(ast.text);
   const bool reads_row = fn == "first" || fn == "last" || fn == "first_value" || fn == "last_value" ||
                          fn == "nth_value" || fn == "lag" || fn == "lead";
-  if (IsQuantileName(fn) || IsStringAggName(fn) || IsListAggName(fn))
+  if (IsQuantileName(fn) || IsStringAggName(fn) || IsListAggName(fn) || IsArgMaxName(fn) || IsArgMinName(fn) ||
+      IsPairName(fn))
     Fail(ast.pos, "unsupported window function: " + fn, ErrorCode::NotImplemented);
   if (reads_row || !IsAggregateName(fn)) {
     if (ast.flag) Fail(ast.pos, "DISTINCT is not supported for the window function " + fn, ErrorCode::NotImplemented);

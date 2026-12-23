@@ -15,6 +15,7 @@
 #include "test_platform.h"
 
 #include "array_fixture.h"
+#include "collected.h"
 #include "controlled_source.h"
 #include "decimal.h"
 #include "grouping.h"
@@ -1703,6 +1704,53 @@ void QuantilesOfGroups() {
   }
 }
 
+void KeptRowsAndPairStatistics() {
+  const Schema schema{{{"k", Type::Int64, true, {}}, {"v", Type::Int64, true, {}}}, {}};
+  auto runtime = MakeTestRuntime({1, 1, 8 << 20});
+  Session session(runtime, 4 << 20);
+  auto query = session.FromTable(Table::FromBatches(schema, {
+      FixtureBatch(schema, {{1, 1, 2, {}, 1}, {9, 1, {}, 4, 2}}, 3, true),
+      FixtureBatch(schema, {{1, {}, 1, 3, 3}, {7, 8, {}, 5, 6}}, 1, true)}));
+  const auto v = Col("v");
+  const auto twice = v.Multiply(Lit(int64_t{2}));
+  auto result = query.GroupBy({Col("k")}, {v.First({{"v", true, true}}).Alias("null_first"), v.First({{"v"}}).Alias("least"),
+                                          twice.ArgMax(v).Alias("top"), twice.ArgMin(v).Alias("low"),
+                                          twice.RegrSlope(v).Alias("slope"), v.CovarSamp(v).Alias("samp")})
+                    .Select({Col("k"), Col("null_first"), Col("least"), Col("top"), Col("low"),
+                             Col("slope").Cast(Type::Int64), Col("samp").Multiply(Lit(10.0)).Round().Cast(Type::Int64).Alias("samp")})
+                    .Sort({{"k"}}).Collect();
+  CHECK(Values(result, 0) == (std::vector<Cell>{1, 2, 3, {}}));
+  CHECK(Values(result, 1) == (std::vector<Cell>{{}, {}, 6, 8}));
+  CHECK(Values(result, 2) == (std::vector<Cell>{1, {}, 5, 4}));
+  CHECK(Values(result, 3) == (std::vector<Cell>{18, {}, 12, 16}));
+  CHECK(Values(result, 4) == (std::vector<Cell>{2, {}, 10, 8}));
+  CHECK(Values(result, 5) == (std::vector<Cell>{2, {}, 2, 2}));
+  CHECK(Values(result, 6) == (std::vector<Cell>{149, {}, 5, 80}));
+  result = query.Select({v.CovarPop(v).Alias("pop"), v.Corr(twice).Alias("corr")})
+               .Select({Col("pop").Round().Cast(Type::Int64),
+                        Col("corr").Multiply(Lit(1000.0)).Round().Cast(Type::Int64)}).Collect();
+  CHECK(Values(result, 0) == (std::vector<Cell>{7}));
+  CHECK(Values(result, 1) == (std::vector<Cell>{1000}));
+}
+
+// Two partial states of one pair each. The product of their differences exceeds a double, half of it does not.
+void MergedPairTotalsKeepLargeNumbers() {
+  using namespace quixote::detail;
+  struct Totals { uint64_t count; double mean_y, mean_x, yy, xx, yx; };
+  const auto bytes = [](double value) {
+    const Totals totals{1, value, value, 0, 0, 0};
+    return std::string(reinterpret_cast<const char*>(&totals), sizeof(totals));
+  };
+  const BoundExpr aggregate{Op::CoMoments, Type::LargeBinary(), true};
+  std::pmr::string state(bytes(0));
+  MergeStored(aggregate, bytes(1.5e154), state);
+  Totals merged;
+  CHECK(state.size() == sizeof(merged));
+  std::memcpy(&merged, state.data(), sizeof(merged));
+  CHECK(merged.count == 2 && merged.mean_y == 7.5e153 && merged.mean_x == 7.5e153);
+  for (const double total : {merged.yy, merged.xx, merged.yx}) CHECK(std::abs(total / 1.125e308 - 1) < 1e-12);
+}
+
 // One group can hold every row, and reading it takes one call. A cancelled query stops inside it.
 void CancelledAggregateStops() {
   using namespace quixote::detail;
@@ -2910,6 +2958,8 @@ int main() {
     BooleanLogicAndCheckedErrors();
     AggregateStages();
     QuantilesOfGroups();
+    KeptRowsAndPairStatistics();
+    MergedPairTotalsKeepLargeNumbers();
     CancelledAggregateStops();
     StringFlushWriters();
     ParallelSpillPublishRetryPreservesSource();

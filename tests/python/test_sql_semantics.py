@@ -164,7 +164,7 @@ def test_outer_column_beside_an_aggregate_in_a_correlated_subquery(session):
 
 @pytest.mark.parametrize(("sql", "error"), [
     ("SELECT 1 WHERE missing_identifier > 0", ValueError),
-    ("SELECT first(v) FROM (VALUES (1)) t(v)", NotImplementedError),
+    ("SELECT first(DISTINCT v ORDER BY v) FROM (VALUES (1)) t(v)", NotImplementedError),
     ("SELECT " + "NOT " * 129 + "TRUE", ValueError),
     ("SELECT " + " OR ".join(["TRUE"] * 1002), ValueError),
     ("SELECT k FROM o WHERE EXISTS (SELECT count(*) FROM i WHERE i.k = o.k AND missing_column)", ValueError),

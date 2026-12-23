@@ -61,6 +61,16 @@ class QUIXOTE_EXPORT Expr {
   // Without an order the values can come in any.
   Expr StringAgg(std::string separator = ",", std::vector<SortKey> order_by = {}) const;
   Expr ListAgg(std::vector<SortKey> order_by = {}) const;
+  // The value in the first row of a group, which can be null. Without an order it is any row.
+  Expr First(std::vector<SortKey> order_by = {}) const;
+  // The value in the row where `by` is least or greatest. Rows where either is null do not count.
+  Expr ArgMin(Expr by) const;
+  Expr ArgMax(Expr by) const;
+  // Statistics of the pairs where this value, y, and `x` are both present.
+  Expr Corr(Expr x) const;
+  Expr CovarPop(Expr x) const;
+  Expr CovarSamp(Expr x) const;
+  Expr RegrSlope(Expr x) const;
   Expr Greater(Expr other) const;
   Expr GreaterEqual(Expr other) const;
   Expr Multiply(Expr other) const;

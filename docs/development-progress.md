@@ -2647,6 +2647,90 @@ measured on Apple Silicon.
       `string_agg(repeat(s, 100), ',')`, can exceed a small budget before the
       grouping spills. `GROUP BY` and `max` over such a string do that too.
     - `median(x) OVER (...)` and a list of quantiles are not supported.
+    - A Parquet or Vortex scan reads lengths in place of text for
+      `median(octet_length(s))`, but not for `list(octet_length(s))`. An
+      aggregate with an order or a condition of its own takes a struct, and the
+      rule for lengths looks only at a plain operand. Results are the same.
+
+  Milliseconds at SF 10 on one socket of a quiet dual 64-core EPYC 7763 host,
+  32 threads on 32 pinned cores. Separate processes alternated between an `-O2`
+  build of `61a84211` and DuckDB 2.0.1 with its metadata cache. A value is the
+  median of three rounds with the lowest and highest, and a round the median of
+  three runs after a warm-up. Footers stayed in memory in both, no keys were
+  declared, and all answers agreed. DuckDB's own client was within 20% of these
+  times. DuckDB 2.0.1 wrote the v1 files, and a 2.1 development build rewrote
+  them as v2:
+
+  | Statement | Quixote, v1 | DuckDB, v1 | Quixote, v2 | DuckDB, v2 |
+  | --- | ---: | ---: | ---: | ---: |
+  | median of all orders | 393 (370–403) | 268 (265–292) | 389 (382–401) | 270 (254–278) |
+  | 0.9 quantile of an integer column | 382 (333–385) | 211 (182–217) | 365 (332–376) | 202 (185–228) |
+  | median by order status, 3 groups | 392 (391–396) | 172 (162–178) | 403 (393–419) | 157 (156–157) |
+  | median and sum by order date, 2,406 groups | 181 (149–193) | 288 (287–289) | 180 (176–181) | 287 (286–296) |
+  | median by supplier, 100,000 groups of 600 | 312 (311–317) | 542 (523–569) | 264 (264–265) | 494 (480–512) |
+  | median by customer, 1 million groups of 15 | 161 (160–164) | 217 (196–223) | 154 (152–157) | 202 (179–207) |
+  | three quantiles by customer | 176 (176–177) | 501 (493–510) | 167 (166–168) | 473 (458–502) |
+
+  How the rows are spread over groups matters more than how many there are.
+  With many groups every thread works on groups of its own. The three quantiles
+  by customer read one collected set of values, so they cost little more than
+  one median. With one group or three, a single thread joins the values that the
+  others collected and selects from them. In a profile of 15 million values the
+  selection alone took about 150 ms. Several threads could select from one large
+  group together. That has not been tried.
+
+- **`arg_max`, ordered `first` and `last`, `corr`, the covariances and
+  `regr_slope`:** these use the path above with a state that does not grow with the
+  rows of a group. `arg_max(x, y)` and `first(x ORDER BY y)` keep one row, the first
+  in their order. `arg_max` puts `y` before the keys of its own `ORDER BY`, so
+  that those decide between rows that tie. The statistics keep a count, two
+  means and three sums of products, and add up partial groups with Chan's
+  method.
+
+  Milliseconds, measured like the table above, with this change on `61a84211`:
+
+  | Statement | Quixote, v1 | DuckDB, v1 | Quixote, v2 | DuckDB, v2 |
+  | --- | ---: | ---: | ---: | ---: |
+  | `first`, newest order by customer, 1 million groups | 390 (383–413) | 127 (121–138) | 387 (378–397) | 106 (103–119) |
+  | the same through `row_number` | 360 (349–371) | 216 (214–216) | 372 (358–375) | 199 (197–202) |
+  | `arg_max(o_clerk, o_orderkey)` by customer | 484 (431–484) | 126 (125–126) | 466 (433–485) | 108 (105–111) |
+  | `first`, earliest line by supplier, 100,000 groups of 600 | 351 (349–370) | 288 (283–290) | 327 (327–330) | 250 (245–250) |
+  | `first`, clerk of the largest order by status, 3 groups | 52 (47–55) | 53 (51–53) | 41 (35–42) | 34 (34–36) |
+  | the same through `arg_max` with an `ORDER BY` for ties | 50 (49–55) | 1,212 (1,200–1,225) | 38 (37–38) | 1,222 (1,204–1,257) |
+  | `corr` of price and quantity, all lines | 123 (122–132) | 78 (73–95) | 102 (101–102) | 67 (55–85) |
+  | `regr_slope` by supplier, 100,000 groups of 600 | 344 (344–348) | 255 (253–255) | 319 (318–325) | 217 (209–220) |
+  | `regr_slope` by return flag and status, 4 groups | 131 (131–135) | 97 (95–98) | 114 (110–114) | 71 (70–71) |
+
+  With few groups the two engines are close, and what is left is the cost of
+  one row. With a million groups of 15 rows DuckDB needs a third of the time,
+  and `row_number` in Quixote is slightly faster than `first`. Almost every
+  thread meets almost every group there, so 32 partial states of a group are
+  merged at the end. Quixote has a grouping that avoids this by sending each key
+  to one partition. It refuses every aggregate whose operand is a struct, which
+  also covers `list` and `string_agg`. On another host `median` over a million
+  groups took it and needed 114 ms, `list` 304 ms and `arg_max` 356 ms. Carrying
+  the stored bytes of one row through the partitions is the next step.
+
+  DuckDB turns `first(x ORDER BY y)` into a running comparison, but it keeps the
+  general form of an ordered aggregate for `arg_max(x, y ORDER BY z)`, which
+  sorts the rows of each group. So the same question takes it 53 or 1,212 ms.
+  Quixote plans both in one way.
+
+  Fetching the stored bytes of a group ahead of time took the two statements
+  over 100,000 groups from 805 and 690 ms to 402 and 344 ms in earlier runs of
+  the v1 files. Each row needs three loads that depend on each other: the
+  accumulator, its string and the bytes.
+
+    - Every row is compared with the kept one through its stored bytes. Reading
+      them into the cell that nested values use took up to a third of the time
+      of `first` over 10,000 groups on one thread. A smaller struct replaced it.
+    - Casting both numbers of a pair to `DOUBLE` in the batch, before the
+      aggregate, was tried and dropped. It took 57% more instructions than
+      converting them in the aggregate, because the cast converts each value
+      through 128 bits.
+    - At one thread TPC-H at SF 1 took as many user instructions as `61a84211`,
+      and ClickBench over three of its files 0.25% more.
+    - `arg_max(x, y, n)` and these aggregates with `OVER` are not supported.
 
 - **`bit_and`, `bit_or`, `bit_xor` and `count_if`:** the bitwise aggregates keep
   one 64-bit word in the accumulator that `sum` uses. `count_if` is a count of a

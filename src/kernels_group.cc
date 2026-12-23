@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "collected.h"
 #include "kernels_visit.h"
 #include "nested.h"
 #include "kernels_output.h"
@@ -37,13 +38,14 @@ void VisitGroupKey(GroupState& groups, KernelScratch& scratch, const BoundExpr& 
     return expr.type == Type::Float32 ? FloatKey(Float32Value(lane)) : FloatKey(FloatValue(lane, expr.type));
   }, [&](uint64_t row) { return IsValid(v, row); });
 }
+// From this many groups on, a grouping no longer fits the nearest caches.
+constexpr size_t kLargeGrouping = 4096;
 }  // namespace
 
 #if !defined(QUIXOTE_EXPERIMENTAL_ACERO_GROUPING)
 namespace {
-// Once a grouping no longer fits the nearest caches, load the slot of a later
-// row, and a little later the group it names.
-constexpr size_t kLargeGrouping = 4096, kSlotAhead = 32, kGroupAhead = 16;
+// Of a large grouping, load the slot of a later row, and a little later the group it names.
+constexpr size_t kSlotAhead = 32, kGroupAhead = 16;
 
 // Interns a string column into every `stride`-th entry of `ids` and `valid`.
 // Input is often sorted or clustered, and a string that repeats the one before
@@ -377,7 +379,16 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
       if (const auto row = FirstError(v, {}, count, selection, false))
         ThrowFailure(scratch, *expr.left, input, begin, count, *row);
       const bool wide = WideAggregate(expr);
+      // The bytes that a group stores are three loads away. Each step is fetched for a later row.
+      const bool prefetch = StoresBytes(expr.op) && groups.size() >= kLargeGrouping;
+      const auto& stored = groups.aggregate_storage.strings;
+      const auto ahead = [&](size_t row) { return &state[size_t(ids[std::min<size_t>(row, rows - 1)]) * aggregates + c]; };
       for (size_t r = 0; r < rows; ++r) {
+        if (prefetch) {
+          __builtin_prefetch(ahead(r + 24), 1, 1);
+          if (const auto* a = ahead(r + 16); a->count) __builtin_prefetch(&stored[a->sum], 1, 1);
+          if (const auto* a = ahead(r + 8); a->count) __builtin_prefetch(stored[a->sum].data(), 1, 1);
+        }
         auto id = ids[r];
         AccumulateExtended(expr,v,selection ? (*selection)[r] : r,state[size_t(id)*aggregates+c],
                            wide ? &groups.Decimal(id,c) : nullptr, groups.aggregate_storage,

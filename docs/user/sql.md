@@ -383,9 +383,20 @@ specification under `QUALIFY`.
   `ORDER BY` the values can come in any order. With `DISTINCT` you can order by
   any expression, and the first of equal values stays; DuckDB allows only the
   value itself.
+- `arg_max(x, y)` and `arg_min(x, y)` (aliases `max_by` and `min_by`) return `x`
+  from the row with the greatest or least `y`, ignoring rows where either is
+  null. Where rows tie, `arg_max(x, y ORDER BY z)` takes the first of them;
+  without the `ORDER BY` it takes any.
+- `first(x ORDER BY y)` and `last(x ORDER BY y)` can return a null, and
+  `any_value(x ORDER BY y)` skips nulls. `first(x)` alone takes any row, and
+  `last` requires an `ORDER BY`.
+- `corr(y, x)`, `covar_pop`, `covar_samp` and `regr_slope` use the rows where both
+  numbers are present. An infinity or a `NaN` among them gives `NaN`. `corr` of a
+  number that never changes is `NaN`, and so is `regr_slope` where `x` never
+  does, as in DuckDB; PostgreSQL returns null.
 - `ORDER BY` inside other aggregates has no effect where the order cannot matter.
-  It is an error in a floating-point `sum` or `avg` and in the variance
-  functions, where it can change the result.
+  It is an error in a floating-point `sum` or `avg`, in the variance functions and
+  in those of two numbers such as `corr`, where it can change the result.
 - `bit_and(x)`, `bit_or(x)` and `bit_xor(x)` take integers and return their type.
 - `count_if(condition)` (alias `countif`) counts the rows where a boolean
   condition is true. It is zero when there are none; DuckDB returns null if every
@@ -398,9 +409,9 @@ specification under `QUALIFY`.
   Grouping sets expand up to 1,024 sets, read their input once per set, and are
   not supported inside correlated subqueries.
 
-Not supported yet: `first()` (use `any_value()`), `median`, quantiles,
-`string_agg` and `list` with `OVER`, `GROUPING(...)` inside `IN (SELECT ...)`,
-and subqueries in grouping-set keys.
+Not supported yet: `arg_max(x, y, n)`; `median`, quantiles, `string_agg`,
+`list`, `arg_max`, `arg_min` and the statistics of two numbers with `OVER`;
+`GROUPING(...)` inside `IN (SELECT ...)`; and subqueries in grouping-set keys.
 
 ### Subqueries
 
