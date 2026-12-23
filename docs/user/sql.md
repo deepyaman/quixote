@@ -319,7 +319,10 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
   `ORDER BY 1`, or give the outputs different names. Outputs that repeat one
   expression can share a name, except in an `ORDER BY` after a set operation or a
   query in parentheses.
-- An alias stands for its expression, so using it repeats the work.
+- An alias stands for its expression, so using it repeats the work. The same holds
+  for a view. A statement in which nested subqueries or views give more than 20,000
+  `SELECT`s this way is an error. Store the result of an inner one in a temporary
+  table.
 
 Not supported yet: an outer query's alias inside a subquery, as in
 `SELECT k AS a, (SELECT max(w) FROM u WHERE u.k = a) FROM t`.

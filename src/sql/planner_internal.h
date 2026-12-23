@@ -26,6 +26,8 @@ class ScanPlan;
 namespace quixote::sql {
 
 constexpr size_t kMaxExpansionDepth = 32;
+// Each use of a view or an alias plans the subquery it stands for, so nesting such uses multiplies them.
+constexpr size_t kMaxPlannedSelects = 20'000;
 
 struct ColumnRef {
   std::string qualifier;         // display table/alias name
@@ -224,6 +226,8 @@ struct PlannerState {
   };
   std::vector<OuterColumns> outer_scopes;
   const PlannedSelect* select = nullptr;  // the innermost SELECT being planned
+  size_t planned_selects = 0;  // how many so far, each time one is planned
+  void CountSelect(Position pos);  // fails for one too many
   // What the planner learned about a subquery the first time it planned it. Finding this out again
   // would plan the subqueries inside it twice, and so double the work with each level.
   struct SubqueryFacts {

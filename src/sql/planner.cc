@@ -1260,6 +1260,12 @@ Relation PlanFromWhere(PlannerState& st, const TableRefAst& from, const WhereCon
   return r;
 }
 
+void PlannerState::CountSelect(Position pos) {
+  if (++planned_selects <= kMaxPlannedSelects) return;
+  Fail(pos, "the statement has more than " + std::to_string(kMaxPlannedSelects) + " SELECTs to plan; each use of a view, "
+            "or of an alias for a subquery, repeats it, so store the result of an inner one in a temporary table");
+}
+
 Relation PlanFromWithPredicates(PlannerState& st, const TableRefAst& from, std::vector<ExprAst> preds) {
   return PlanFromWhere(st, from, [&](const std::vector<ColumnRef>&) { return preds; });  // can be asked twice
 }
@@ -2045,6 +2051,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
                          std::optional<uint64_t> limit, uint64_t offset, const Relation* aggregate_parent,
                          DomainRows* rows = nullptr) {
   PlannedSelect planned(st, sel);
+  st.CountSelect(sel.pos);
   // 1. Plan FROM, pushing non-subquery WHERE conjuncts into contiguous inner/comma join regions ONLY.
   Relation rel = [&]() {
     auto where_conjuncts = [&](const std::vector<ColumnRef>& input) {

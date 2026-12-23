@@ -3853,6 +3853,7 @@ class JoinableSubquery {
   // column. FROM is planned with them so that they become join keys and scan filters, and not a
   // filter over a cross product (TPC-H Q02).
   Relation PlanRows(const std::vector<ExprAst>& conditions) {
+    if (!unnested_) st_.CountSelect(std::get<SelectAst>(sub_.body).pos);  // no other step plans this one
     const auto& table = std::get<SelectAst>(query().body).from;
     if (!conditions.empty() && table) return PlanFromWithPredicates(st_, *table, conditions);
     Relation rows = from_ ? std::move(*from_) : scope_.PlanFrom(query());
