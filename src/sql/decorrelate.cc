@@ -430,6 +430,7 @@ bool IsAbsentGroupGuaranteedNull(const ExprAst& expr) {
         return expr.args.size() == 2 &&
                (IsAbsentGroupGuaranteedNull(expr.args[0]) || IsAbsentGroupGuaranteedNull(expr.args[1]));
       }
+      if (IsMathName(fn)) return std::ranges::any_of(expr.args, IsAbsentGroupGuaranteedNull);
       if (fn == "log") {
         if (expr.args.size() == 1) return IsAbsentGroupGuaranteedNull(expr.args[0]);
         if (expr.args.size() == 2) {
@@ -442,7 +443,8 @@ bool IsAbsentGroupGuaranteedNull(const ExprAst& expr) {
       return !expr.args.empty() && IsAbsentGroupGuaranteedNull(expr.args[0]);
     case ExprKind::Binary:
       if (expr.text == "+" || expr.text == "-" || expr.text == "*" || expr.text == "/" ||
-          expr.text == "//" || expr.text == "%") {
+          expr.text == "//" || expr.text == "%" || expr.text == "^" || expr.text == "&" || expr.text == "|" ||
+          expr.text == "<<" || expr.text == ">>") {
         return expr.args.size() == 2 &&
                (IsAbsentGroupGuaranteedNull(expr.args[0]) || IsAbsentGroupGuaranteedNull(expr.args[1]));
       }
@@ -1071,6 +1073,19 @@ bool IsFoldableScalar(const detail::ExprNode& n) {
     case Op::Log2:
     case Op::Exp:
     case Op::Sign:
+    case Op::MathFunction:
+    case Op::Atan2:
+    case Op::IsNan:
+    case Op::IsInfinite:
+    case Op::IsFinite:
+    case Op::Gcd:
+    case Op::Lcm:
+    case Op::BitwiseAnd:
+    case Op::BitwiseOr:
+    case Op::BitwiseXor:
+    case Op::BitwiseNot:
+    case Op::ShiftLeft:
+    case Op::ShiftRight:
     case Op::ParseFloat32:
     case Op::FormatFloat32:
     case Op::ParseInteger:
@@ -1103,12 +1118,16 @@ BoundVal FoldConstantVal(PlannerState& st, BoundVal val) {
   return val;
 }
 
+}  // namespace
+
 bool IsSqlIntegerLiteral(const ExprAst* ast) {
   if (!ast) return false;
   if (ast->kind == ExprKind::Number && !ast->flag) return true;
   return ast->kind == ExprKind::Unary && ast->text == "-" && ast->args.size() == 1 &&
          ast->args[0].kind == ExprKind::Number && !ast->args[0].flag;
 }
+
+namespace {
 
 // Compare at the probe's width only if every integer literal fits. A mixed
 // list or an out-of-range bound still goes through normal type resolution.
@@ -2265,6 +2284,12 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         }
         return {v.expr.Negate(), v.type, false, nullptr};
       }
+      if (ast.text == "~") {
+        auto v = BindExpr(st, ast.args[0], cols, group_env, windows, Type::Int64);
+        if (v.is_untyped_null) v = CoerceTo(st, std::move(v), Type::Int64, ast.pos);
+        if (!v.type.integer_bits()) Fail(ast.pos, "operator ~ requires an integer", ErrorCode::Type);
+        return {v.expr.BitwiseNot(), v.type, false, nullptr};
+      }
       Fail(ast.pos, "unsupported unary operator: " + ast.text);
     }();
 
@@ -2398,6 +2423,9 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
                                                    op == "is_not_distinct_from"),
                 Type::Boolean, false, nullptr};
       }();
+      if (op == "&" || op == "|" || op == "<<" || op == ">>")
+        return BindBitOperator(st, op, std::move(l), std::move(r), ast.pos);
+      if (op == "^") return BindPower(st, "operator ^", std::move(l), std::move(r), ast.pos);
       // Arithmetic on decimals: avoid pre-widening both to identical scale if multiplication would overflow scale,
       // and keep exact decimal precision/scale rules from Quixote's Bind().
       if (op == "+" || op == "-" || op == "*" || op == "/" || op == "//" || op == "%")
@@ -2855,6 +2883,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
       }
       if (ast.filter) Fail(ast.pos, "FILTER is only valid on aggregate functions");
       if (auto bound = BindDateFunction(st, fn, ast, cols, group_env, windows)) return std::move(*bound);
+      if (auto bound = BindMathFunction(st, fn, ast, cols, group_env, windows)) return std::move(*bound);
 
       // Conditional & null functions
       if (fn == "coalesce" || fn == "ifnull" || fn == "nvl" || fn == "greatest" || fn == "least")
@@ -3081,9 +3110,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
         if (ast.args.size() != 2) Fail(ast.pos, fn + " requires 2 arguments");
         auto base = BindExpr(st, ast.args[0], cols, group_env, windows);
         auto exp = BindExpr(st, ast.args[1], cols, group_env, windows);
-        if (base.is_untyped_null) base = CoerceTo(st, std::move(base), Type::Float64, ast.pos);
-        if (exp.is_untyped_null) exp = CoerceTo(st, std::move(exp), Type::Float64, ast.pos);
-        return {base.expr.Power(exp.expr), Type::Float64, false, nullptr};
+        return BindPower(st, fn, std::move(base), std::move(exp), ast.pos);
       }();
       if (fn == "mod") return [&]() QUIXOTE_OWN_FRAME -> BoundVal {
         if (ast.args.size() != 2) Fail(ast.pos, "MOD requires 2 arguments");
