@@ -19,6 +19,7 @@
 #endif
 #include <filesystem>
 #include <charconv>
+#include <cstdlib>
 #include <limits>
 #include <string_view>
 #include <nanobind/stl/string.h>
@@ -1370,5 +1371,9 @@ void Bind(nb::module_& module) {
 NB_MODULE(_native, module) {
   module.doc() = "Quixote native bindings.";
   module.attr("__version__") = QUIXOTE_VERSION;
+  // A generator at module level refers to the module's variables. A query over it, or a batch from
+  // it, keeps it alive inside C++, where Python's garbage collector cannot see it, so Python does not
+  // release them at the end. That is normal, but nanobind would report it as our mistake.
+  nanobind::set_leak_warnings(std::getenv("QUIXOTE_TEST_LEAK_WARNINGS") != nullptr);
   quixote::python::Bind(module);
 }
