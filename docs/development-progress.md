@@ -4052,7 +4052,8 @@ Silicon.
 
   Each context evaluates one range of complete partitions at a time.
   The last partition in a sorted batch travels with the next range.
-  Completed ranges wait their turn to publish, which costs some memory.
+  Completed ranges wait their turn to publish, which costs some memory. The
+  next note says how.
   Short batches, a partition spanning an entire batch or insufficient
   room for the pending results switch the remaining input to one reader.
   Unpartitioned windows, variable-width or nested columns and budgets below
@@ -4077,6 +4078,56 @@ Silicon.
   queries and the SIMD audit passed in four runs. Suite totals varied
   with load (3.93 to 3.78 s and 3.75 to 3.07 s). Quiet-host and Apple
   Silicon measurements remain open.
+
+- **Window ranges leave in order without holding up their threads.** A context
+  that finished its range used to wait until all earlier ranges were published,
+  and only then took another. So each range waited for one sleeping thread to
+  wake up. After the sort 4 to 6 threads were busy, with 16 threads or with 32.
+  Finished ranges now wait in a list, and their context goes on. Whoever finishes
+  the range that is due publishes it and every finished one after it.
+
+  Median of three alternating processes in milliseconds, each the mean of five
+  runs. 15M orders at SF 10, by customer, one socket of a quiet dual 64-core EPYC
+  7763 host, `-O2`, against `b216cbcc`:
+
+  | Window | 8 threads | 16 | 32 | 64 |
+  | --- | ---: | ---: | ---: | ---: |
+  | `sum`, `ROWS 5 PRECEDING` | 533 → 459 | 440 → 304 | 614 → 245 | 785 → 304 |
+  | `avg` of `DOUBLE`, `ROWS 5 PRECEDING` | 494 → 473 | 401 → 325 | 361 → 261 | 459 → 264 |
+
+  At 32 threads the moving sum took 4.4 s of CPU time where it took 9.0 s, and
+  24,000 voluntary context switches where it took 203,000. Waking every context
+  after each batch was suspected first. A trial without those wake-ups removed
+  three quarters of the switches at 16 threads, but the moving sum took 8%
+  longer.
+
+  The windows of #372 beside DuckDB 2.0.1, with `benchmarks/compare_sql.py` on the
+  same host and data. No declared keys, no spill directory, median of three
+  rounds in milliseconds. Quixote is `51cea564` with this change, so the numbers
+  also contain the parallel start of the sort (#448) and the kept buffer of
+  distinct windows (#447):
+
+  | Window at 32 threads | Quixote, v1 | DuckDB, v1 | Quixote, v2 | DuckDB, v2 |
+  | --- | ---: | ---: | ---: | ---: |
+  | `sum`, `ROWS 5 PRECEDING`, by customer | 169 | 372 | 166 | 350 |
+  | `avg` of `DOUBLE`, `ROWS 5 PRECEDING`, by customer | 193 | 373 | 207 | 352 |
+  | `min`, three rows either side, by customer | 159 | 373 | 164 | 351 |
+  | `sum`, `RANGE INTERVAL 30 DAY PRECEDING`, by customer | 157 | 399 | 166 | 389 |
+  | `first_value` by customer | 159 | 257 | 164 | 233 |
+  | `count(DISTINCT)` by customer | 127 | 159 | 132 | 139 |
+  | `sum`, `ROWS 100 PRECEDING`, no partition | 1,593 | 187 | 1,687 | 181 |
+  | `avg` of `DOUBLE`, `ROWS 1000 PRECEDING`, no partition | 1,612 | 231 | 1,568 | 194 |
+
+  A window without a partition runs on one thread and does not change here. That
+  is now the largest gap.
+
+  At most one range for each context is unpublished, as before, so a slow first
+  range stops the others after a while. A query with 24 results for each of 3M
+  rows and a first range that takes longest ran on a 128-CPU Threadripper host
+  with 16 threads. Its peak was 358 MiB before and at most 342 MiB after, under limits
+  of 1 to 4 GiB, and it went from 645 to 157 ms. Under smaller limits, and with
+  half of all rows in one partition, one thread evaluates the windows in both
+  versions, with the same peak.
 
 - **Less serial work in radix sorts (#197).** The 15M-row date and key
   sort took 40% and 48% less time in two series of seven randomized
