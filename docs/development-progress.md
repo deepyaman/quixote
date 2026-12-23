@@ -1823,23 +1823,46 @@ measured on Apple Silicon.
       ms of filter CPU. Ordering conditions by cost is not done.
     - Measured on Linux x86-64 only, on a host too busy to resolve
       differences under about 5%.
-- **Parquet string dictionaries must be valid UTF-8.** A STRING column with the
+- **Text read from Parquet must be valid UTF-8.** A STRING column with the
   bytes `ff fe` used to be read without an error, and the result was not valid
-  Arrow text. Every dictionary entry is now checked once, when its page is
-  decoded. The error names the column. Text in pages without a dictionary is not
-  checked, nor is text from Arrow or Vortex inputs.
+  Arrow text. A dictionary is now checked once, when its page is decoded. A
+  string from any other page is checked when it leaves the reader, which covers
+  results, keys, expressions, late reads and nested leaves. The error names the
+  column and the file. Limitations:
+    - A filter or `octet_length` that works on the page itself does not check
+      the text, so damage that only such a query reads raises no error. DuckDB
+      reports it. With the check there, ClickBench Q20–Q22 took 8 to 14%
+      longer and a search in `Title` 21% (three rounds, 32 threads).
+    - Text from Arrow and Vortex inputs is not checked.
+    - Apple Silicon timings are unmeasured.
 
-  The check copies about 8 KiB of entries at a time, puts zeros in place of the
-  lengths between them and runs a vector kernel over the block. The zeros also
-  separate a character that is split across two entries. On one core the kernel
-  checks ASCII at about 70 GB/s and Russian text at 16 GB/s.
+  A check costs less if it covers many strings. The four bytes of a PLAIN length
+  below 128 are ASCII, so one check can run across them into the next string: a
+  string that ends inside a character is an error next to ASCII anyway. Only a
+  length with a high bit in one of its bytes ends the run. On blocks of 64 URLs
+  in the cache of one Zen 3 core this reaches 34 GB/s, against 7 GB/s for one string
+  at a time. In a scan the gain was smaller than that suggests. Mispredicted
+  branches, which a benchmark on repeated blocks hides, are the likely reason.
+  String dictionaries are checked this way, without the copy they needed before.
 
-  Against `451fb34e` on a quiet dual 64-core EPYC 7763 host, `-O2`, one thread,
-  one round: queries that only scan ClickBench's `URL`, whose dictionaries are
-  large, take 2.4 to 3.9% longer (`"URL" <> ''` 5,278 and 5,484 ms, `max("URL")`
-  7,768 and 7,956 ms). Scans of other text columns move by -0.5 to +1.7%, and
-  TPC-H SF 10 takes 40.7 and 40.8 s. At 32 threads no scan changes by more than
-  2.5%. Apple Silicon timings are unmeasured.
+  Against `8d82b4bf` on a quiet dual 64-core EPYC 7763 host, one socket, `-O2`,
+  best runs of three alternating rounds:
+
+  | Query | Threads | Before | After |
+  | --- | ---: | ---: | ---: |
+  | `max("Title")` | 1 | 6,998–7,132 ms | 7,875–7,912 ms |
+  | `max("Title")` | 32 | 260–266 ms | 289–291 ms |
+  | `max("URL")` | 1 | 7,853–8,308 ms | 8,301–8,354 ms |
+  | `max("URL")` | 32 | 303–310 ms | 324–331 ms |
+  | `max("SearchPhrase")` | 32 | 115–116 ms | 118–121 ms |
+  | `max(l_comment)` | 32 | 120–122 ms | 126–132 ms |
+  | `count(*)` where `"URL" LIKE '%google%'` | 32 | 232 ms | 233–238 ms |
+  | ClickBench, 43 queries | 32 | 10.29–10.44 s | 10.29–10.41 s |
+  | ClickBench, CPU time | 32 | 224.0–224.8 s | 225.5–226.2 s |
+  | TPC-H SF 10, 22 queries | 32 | 1.73–1.74 s | 1.73–1.75 s |
+
+  `Title` costs most. Almost every 64 bytes of it contain Cyrillic text, so the
+  check can hardly ever take its shorter path for ASCII.
 - **Parquet scans search strings before copying them.** A literal substring
   filter on PLAIN pages keeps the byte offset of each surviving value until
   the scan needs its contents. For a single literal without nulls the scan

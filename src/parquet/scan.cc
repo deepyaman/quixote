@@ -56,7 +56,7 @@ class LocalFile final : public VectoredFile {
   };
   const Version& version() const { return version_; }
 
-  explicit LocalFile(const std::string& path) {
+  explicit LocalFile(const std::string& path) : path_(path) {
     // Overlapped reads take explicit offsets, so concurrent readers share no file position.
     file_ = CreateFileW(win32::Widen(path).c_str(), GENERIC_READ,
                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
@@ -83,6 +83,7 @@ class LocalFile final : public VectoredFile {
   }
   ~LocalFile() override { CloseHandle(file_); }
   int64_t size() const override { return size_; }
+  std::string_view path() const override { return path_; }
   bool CanReadAvailable() const noexcept override { return false; }
   std::size_t ReadAvailable(int64_t, std::span<std::byte>) const override { return 0; }
   void Read(int64_t offset, std::span<std::byte> bytes) const override {
@@ -111,6 +112,7 @@ class LocalFile final : public VectoredFile {
   Version version_;
   bool regular_;
   HANDLE file_;
+  std::string path_;
   int64_t size_;
 };
 #else
@@ -126,7 +128,7 @@ class LocalFile final : public VectoredFile {
   };
   const Version& version() const { return version_; }
 
-  explicit LocalFile(const std::string& path) {
+  explicit LocalFile(const std::string& path) : path_(path) {
     fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd_ < 0) IOError();
     struct stat stat;
@@ -147,6 +149,7 @@ class LocalFile final : public VectoredFile {
   }
   ~LocalFile() override { ::close(fd_); }
   int64_t size() const override { return size_; }
+  std::string_view path() const override { return path_; }
   bool CanReadAvailable() const noexcept override {
 #if defined(__linux__)
     return true;
@@ -211,6 +214,7 @@ class LocalFile final : public VectoredFile {
   Version version_;
   bool regular_;
   int fd_;
+  std::string path_;
   int64_t size_;
 };
 #endif
@@ -1493,12 +1497,14 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
         chunk_limit = std::min<uint64_t>(512U << 10, share / 8 / eager_columns_);
     }
     for (auto c : selected_) {
+      // Without a column to read, a scan of several files opens none of them.
+      const auto path = plan_.file ? plan_.file->path() : std::string_view(context.partition->path);
       const auto& column = group.columns[c];
       const auto& field = layout.schema.fields[c];
       if (field.type.is_nested()) {
         ColumnReader reader(budget_, context.decoder, field.type, field.nullable, group.rows, Codec::Uncompressed, {});
         reader.SetNestedReader(std::allocate_shared<NestedReader>(std::pmr::polymorphic_allocator<NestedReader>(&resource_),
-            budget_, context.decoder, field, group.rows, layout.leaves[c], group.nested[c], layout.footer_start));
+            budget_, context.decoder, field, group.rows, layout.leaves[c], group.nested[c], layout.footer_start, path));
         context.columns.push_back({PageInput(budget_, 0, 0), std::move(reader)});
         continue;
       }
@@ -1513,7 +1519,7 @@ ScanResult State::Next(QueryState& query, std::size_t index, uint64_t max_rows,
           ColumnReader(budget_, context.decoder, layout.schema.fields[c].type,
               layout.schema.fields[c].nullable,
               group.rows, column.codec, layout.encodings[c], cache, cache && plan_.save_pages)});
-      context.columns.back().reader.SetName(field.name);
+      context.columns.back().reader.SetSource(field.name, path);
       if (context.begin) context.columns.back().reader.StartAt(context.begin);
       const auto slot = context.columns.size() - 1;
       // A filter that reads decoded text needs the dictionary's bytes. One the
