@@ -2308,7 +2308,8 @@ measured on Apple Silicon.
       that size as noise.
     - The 10% to 11% left to the hand-written plan at SF 100 is not diagnosed.
     - It needs the declared keys. The other tables must keep nearly all their
-      rows: a filter on `customer` turns the reuse off for this join order.
+      rows: for this join order, a filter on `customer` turns the reuse off
+      when the planner estimates that it drops more than 10% of the rows.
 - **A correlated aggregate over the outer query's own rows reads the table
   once:** Q17 keeps the lines of a few parts whose quantity is below a
   fraction of that part's average. The planner cut the subquery down to the
