@@ -334,6 +334,38 @@ void GreatestLeastTests() {
   CHECK(threw);
 }
 
+void DateFunctionTests() {
+  auto runtime = MakeTestRuntime({2, 1, 64ULL << 20});
+  Session session(runtime, 16ULL << 20);
+  Schema schema{{{"y", Type::Int64, true}, {"d", Type::Int64, false}}};
+  auto query = session.FromTable(Table::FromBatches(schema, {FixtureBatch(schema, {{2024, 1969, {}}, {29, 28, 1}})}));
+  const auto date = MakeDate(Col("y"), Lit(int64_t{2}), Col("d"));
+  const auto stamp = MakeTimestamp(Col("y"), Lit(int64_t{2}), Col("d"), Lit(int64_t{23}), Lit(int64_t{59}), Lit(60.0));
+  const auto time = MakeTime(Col("d").Modulo(Lit(int64_t{24})), Lit(int64_t{1}), Lit(2.5));
+  const std::string iso = "%Y-%m-%d";
+  auto result = query.Select({
+      date.Strftime(iso).Equal(LitUtf8("2024-02-29")).Alias("formatted"),
+      // 60 seconds after 23:59 on the last day of February is the first of March.
+      stamp.Strftime("%j %H").Alias("text").Equal(LitUtf8("061 00")).Alias("rolled"),
+      date.Strftime(iso).Strptime(iso).Cast(Type::Date32).Equal(date).Alias("parsed"),
+      LitUtf8("x").TryStrptime(iso).IsNull().Alias("no_match"),
+      time.DateDiff("millisecond", LitTicks(0, Type::Time(TimeUnit::Micro))).Alias("millis"),
+  }).Collect();
+  CHECK(Values(result, 0) == (std::vector<Cell>{1, 0, {}}));
+  CHECK(Values(result, 1) == (std::vector<Cell>{1, 0, {}}));
+  CHECK(Values(result, 2) == (std::vector<Cell>{1, 1, {}}));
+  CHECK(Values(result, 3) == (std::vector<Cell>{1, 1, 1}));
+  CHECK(Values(result, 4) == (std::vector<Cell>{18062500, 14462500, 3662500}));
+  const auto fails = [&](auto&& build) {
+    try { (void)query.Select({build()}).Collect(); } catch (const EngineError& e) { return e.code() == ErrorCode::Invalid; }
+    return false;
+  };
+  CHECK(fails([] { return Col("y").Cast(Type::Date32).Strftime("%Q"); }));
+  CHECK(fails([] { return LitUtf8("x").Strptime("%Y"); }));
+  CHECK(fails([] { return MakeDate(Lit(int64_t{2023}), Lit(int64_t{2}), Lit(int64_t{29})); }));
+  CHECK(fails([] { return MakeTime(Lit(int64_t{24}), Lit(int64_t{0}), Lit(0.0)); }));
+}
+
 void TryCastTests() {
   using namespace quixote::detail;
   auto runtime = MakeTestRuntime({2, 1, 64ULL << 20});
@@ -2953,6 +2985,7 @@ int main() {
     DecimalQueries();
     MathKernelTests();
     GreatestLeastTests();
+    DateFunctionTests();
     TryCastTests();
     SubtractionAndInequality();
     BooleanLogicAndCheckedErrors();

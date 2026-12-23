@@ -384,6 +384,10 @@ BoundVal BindExpr(PlannerState& st, const ExprAst& ast, const std::vector<Column
                   GroupEnv* group_env = nullptr,
                   std::vector<WindowBinding>* windows = nullptr,
                   std::optional<Type> expected_type = std::nullopt);
+// The functions of date_functions.cc, or nothing when `fn` is not one of them.
+std::optional<BoundVal> BindDateFunction(PlannerState& st, const std::string& fn, const ExprAst& ast,
+                                         const std::vector<ColumnRef>& cols, GroupEnv* group_env,
+                                         std::vector<WindowBinding>* windows);
 // Gives a parameter a type for the case that nothing else in the statement does.
 void RecordParamDefault(PlannerState& st, const BoundVal& val, Type target);
 // The position in s[position], substr and their kind: an integer that can be negative.

@@ -252,16 +252,27 @@ Not supported yet: `* RENAME`, `* EXCEPT (a)`, `* LIKE` and `COLUMNS(...)`.
   `extract`, `date_part`, and `date_trunc` accept plural unit names, and
   `date_trunc` on a `DATE` input returns a `DATE` (DuckDB returns a
   `TIMESTAMP`). Calendar parts and truncation are computed in UTC.
-- `INTERVAL` addition and subtraction support single-unit integer intervals of
-  `year`, `quarter`, `month`, `week`, `day`, `hour`, `minute`, `second`,
-  `millisecond`, and `microsecond` (singular or plural) on both `DATE` and
-  `TIMESTAMP` columns and constants, with month-end clamping in UTC.
+- `strftime(ts, format)`, `strptime(text, format)` and `try_strptime` take a
+  constant [format](semantics.md#values-and-reductions) with DuckDB's specifiers.
+  `dayname`, `monthname`, `last_day`, `make_date`, `make_time`,
+  `make_timestamp`, `date_add` and `datepart` (`date_part`) are also supported.
+- `to_timestamp(seconds)` returns a UTC `TIMESTAMPTZ`. `epoch_ms(n)` turns
+  milliseconds into a `TIMESTAMP`, and `epoch_ms(ts)` turns a timestamp into
+  milliseconds. It rounds down, as other conversions do; DuckDB rounds a
+  timestamp to the nearest millisecond.
+- `time_bucket(INTERVAL '15 minutes', ts)` returns the start of the bucket. As in
+  DuckDB, buckets of months count from January 2000 and all others from Monday,
+  3 January 2000. A third argument for the origin is not supported.
+- `INTERVAL` can be added to and subtracted from `DATE` and `TIMESTAMP` columns
+  and constants. The text form takes several parts and the usual abbreviations:
+  `INTERVAL '1 year 2 months'`, `'1 day 02:03:04'`, `'1h30m'`, `'2 weeks ago'`.
+  Months are added first, then days, then time, with month-end clamping in UTC.
   `DATE +/- INTERVAL` with day, week, month, quarter, or year units returns a
   `DATE` (DuckDB returns a `TIMESTAMP`); sub-day units on a `DATE` return a
   microsecond `TIMESTAMP`. `TIMESTAMP(s/ms/ns) +/- INTERVAL` keeps or widens
-  its unit rather than converting `s`/`ms` to `us`. Compound, fractional,
-  abbreviated (`mon`, `hr`, `us`), and non-literal `INTERVAL (expr)` forms are
-  not supported yet.
+  its unit rather than converting `s`/`ms` to `us`. A fraction of a week or a
+  smaller unit is supported in the text form, and one of a month or longer is
+  not. `INTERVAL (expr) DAY` with a column is not supported yet.
 - `date_diff(unit, start, end)` (and `datediff`) supports the same ten units
   across dates, timestamps (including mixed date/timestamp inputs), and times
   (for sub-day units). It counts UTC unit boundary crossings (with `week`

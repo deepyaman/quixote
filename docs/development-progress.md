@@ -1487,6 +1487,15 @@ measured on Apple Silicon.
     `FROM '...'` / `DESCRIBE '...'` literals) expand `*`, `?`, `[...]`, and `**`
     globs, and `read_parquet(?)` supports bound string parameters in ADBC
     prepared statements (#112).
+- **Date functions in SQL.** `strftime`, `strptime`, `make_date` and `make_time`
+  are engine operations with Python and C++ spellings. `dayname`, `last_day`,
+  `epoch_ms`, `to_timestamp`, `time_bucket` and compound intervals are built from
+  them and from existing operations. On 600,000 random timestamps between the
+  years 1 and 9999, every format specifier, bucket width and interval tried gave
+  DuckDB 2.0.1's answer. `time_bucket` with a width of one calendar unit is
+  planned as `date_trunc`. Limitations: `strptime` refuses week numbers and time
+  zone names, `time_bucket` takes no origin, and `INTERVAL (column) DAY`, `age()`
+  and `ts - ts` are still missing. The last two need an interval column type.
 - **Cost-based planning (#136, #139):** joins are ordered from metadata-only
   cardinality estimates, unused columns are pruned through the whole plan, and
   a cross-table `OR` also filters each table that every arm restricts.

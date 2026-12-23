@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "expression.h"
+#include "time_format.h"
 #include "regex_engine.h"
 #include "window_frame.h"
 #include "collected.h"
@@ -344,6 +345,33 @@ Expr Expr::DateDiff(std::string unit, Expr start) const {
   if (it == std::end(units)) throw EngineError(ErrorCode::Invalid, "invalid date_diff unit: " + unit);
   return detail::ExprAccess::Make(
       {detail::Op::DateDiff, std::move(unit), it - units, Type::Int64, node_, start.node_});
+}
+Expr Expr::Strftime(std::string format) const {
+  (void)detail::TimeFormat::ForFormatting(format);
+  return detail::ExprAccess::Make({detail::Op::Strftime, std::move(format), 0, Type::Utf8, node_});
+}
+Expr Expr::Strptime(std::string format) const {
+  const Type type = detail::TimeFormat::ForParsing(format)->parsed_type();
+  return detail::ExprAccess::Make({detail::Op::Strptime, std::move(format), 0, type, node_});
+}
+Expr Expr::TryStrptime(std::string format) const {
+  const Type type = detail::TimeFormat::ForParsing(format)->parsed_type();
+  return detail::ExprAccess::Make({detail::Op::Strptime, std::move(format), 1, type, node_});
+}
+Expr MakeDate(Expr year, Expr month, Expr day) {
+  return detail::ExprAccess::Make(
+      {detail::Op::MakeDate, {}, 0, Type::Date32, year.node_, month.node_, 0, day.node_});
+}
+Expr MakeTime(Expr hour, Expr minute, Expr second) {
+  return detail::ExprAccess::Make(
+      {detail::Op::MakeTime, {}, 0, Type::Time(TimeUnit::Micro), hour.node_, minute.node_, 0, second.node_});
+}
+Expr MakeTimestamp(Expr year, Expr month, Expr day, Expr hour, Expr minute, Expr second) {
+  // The end of a day, 24:00:00, is a point in time but not a time of day, so this takes
+  // the microseconds since midnight as an integer.
+  auto micros = detail::ExprAccess::Make(
+      {detail::Op::MakeTime, {}, 0, Type::Int64, hour.node_, minute.node_, 0, second.node_});
+  return MakeDate(std::move(year), std::move(month), std::move(day)).DateAddInterval("microsecond", std::move(micros));
 }
 Expr Expr::Length() const {
   return detail::ExprAccess::Make({detail::Op::Length, {}, 0, Type::Int64, node_});
@@ -1200,6 +1228,22 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         result->type = Type::Int64;
         break;
       }
+      case Op::Strftime:
+        name = "strftime";
+        if (!type.is_date() && type.id() != TypeId::Timestamp)
+          throw EngineError(ErrorCode::Type, "strftime requires Date32, Date64 or Timestamp");
+        result->time_format = TimeFormat::ForFormatting(node.name);
+        break;
+      case Op::Strptime:
+        name = node.value ? "try_strptime" : "strptime";
+        if (!type.is_text()) throw EngineError(ErrorCode::Type, name + " requires UTF-8");
+        result->time_format = TimeFormat::ForParsing(node.name);
+        result->nullable |= node.value != 0;
+        break;
+      case Op::MakeDate: case Op::MakeTime:
+        name = node.op == Op::MakeDate ? "make_date" : "make_time";
+        if (!type.integer_bits()) throw EngineError(ErrorCode::Type, name + " requires integers");
+        break;
       case Op::Month: name = "month"; break;
       case Op::Day: name = "day"; break;
       case Op::DateAddDays: result->type = type; name = "date_add_days"; break;
@@ -1297,7 +1341,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
       result->regex = CompileRegex(node.name, node.right ? std::optional<std::string_view>(node.right->name) : std::nullopt);
     }
     if (regex || node.op == Op::Replace || node.op == Op::SplitPart ||
-        node.op == Op::DateAddInterval || node.op == Op::DateDiff)
+        node.op == Op::DateAddInterval || node.op == Op::DateDiff || node.op == Op::Strftime ||
+        node.op == Op::Strptime)
       arguments += ", '" + LiteralName(node.name) + "'";
     if (node.op == Op::SplitPart || node.op == Op::RegexpExtract) arguments += ", " + std::to_string(node.value);
     if (node.right) {
@@ -1317,6 +1362,8 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
         if (lhs_time && static_cast<IntervalUnit>(node.value) < IntervalUnit::Hour)
           throw EngineError(ErrorCode::Invalid, "invalid time date_diff unit: " + node.name);
       }
+      if ((node.op == Op::MakeDate || node.op == Op::MakeTime) && !rhs.integer_bits())
+        throw EngineError(ErrorCode::Type, name + " requires integers");
       if (node.op == Op::Concat && !rhs.is_text())
         throw EngineError(ErrorCode::Type, "concat requires UTF-8");
       if (node.op == Op::Power && !Numeric(rhs))
@@ -1351,6 +1398,10 @@ Binding Bind(const ExprNode& node, const BoundPlan& input, bool reduction,
     }
     if (node.otherwise) {
       auto other = Bind(*node.otherwise, input, false, extract);
+      if (node.op == Op::MakeDate && !other.field.type.integer_bits())
+        throw EngineError(ErrorCode::Type, "make_date requires integers");
+      if (node.op == Op::MakeTime && !Numeric(other.field.type))
+        throw EngineError(ErrorCode::Type, "make_time requires a number of seconds");
       if ((node.op == Op::LPad || node.op == Op::RPad) && !other.field.type.is_text())
         throw EngineError(ErrorCode::Type, name + " requires UTF-8 padding");
       if ((node.op == Op::Substr || node.op == Op::Slice) && !other.field.type.integer_bits())

@@ -212,6 +212,35 @@ flooring to the target unit) across dates, timestamps, or compatible times.
 Calendar interval shifts and `date_diff` compute calendar fields in UTC while
 keeping the input timezone. These date operations propagate nulls and check overflow.
 
+`d.strftime(format)` formats a Date32, Date64 or Timestamp in UTC as Utf8, and
+`s.strptime(format)` parses text into a microsecond Timestamp. Both take the
+specifiers that DuckDB has:
+
+| Specifier | Meaning |
+| --- | --- |
+| `%Y` `%y` `%m` `%d` `%j` | year, year in two digits, month, day, day of the year |
+| `%H` `%I` `%p` `%M` `%S` | hour 00 to 23, hour 01 to 12, AM or PM, minute, second |
+| `%g` `%f` `%n` | the fraction of a second in 3, 6 or 9 digits |
+| `%a` `%A` `%b` `%B` | weekday and month names in English, short and long |
+| `%w` `%u` | weekday from Sunday as 0, weekday from Monday as 1 |
+| `%U` `%W` `%V` `%G` | week from Sunday, week from Monday, ISO week, ISO year |
+| `%z` `%Z` | UTC offset, time zone name |
+| `%x` `%X` `%c` `%%` | `%Y-%m-%d`, `%H:%M:%S`, both of them, a percent sign |
+
+`%-d` and the like leave out leading zeros. The whole text must match the
+format, apart from space around it, and names match in any case. Fields that the
+format lacks come from 1900-01-01 00:00:00. With `%z` the result is a UTC
+timestamp, and with `%n` it has nanoseconds. Parsing does not support `%U`, `%W`,
+`%V`, `%G` or `%Z`, and does not compare a weekday with the date. Text that does
+not match is an error; `try_strptime(format)` returns null for it.
+
+`make_date(year, month, day)`, `make_time(hour, minute, second)` and
+`make_timestamp(year, month, day, hour, minute, second)` build Date32, Time64 and
+Timestamp values in microseconds from integers. Seconds may have a fraction and
+round to a microsecond, and 60 seconds count as the next minute. A row with a
+null part is null, and one with a part out of range is an error, as is a time of
+24:00.
+
 For integer, string, binary, date and timestamp columns, `is_in(values)` returns null for null inputs.
 A missing value returns null if the list contains null, and false otherwise.
 

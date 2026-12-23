@@ -829,6 +829,9 @@ void Bind(nb::module_& module) {
     .def("date_diff", [](const Expr& self, std::string unit, nb::handle start) {
       return self.DateDiff(std::move(unit), Expression(start));
     }, "unit"_a, "start"_a)
+    .def("strftime", &Expr::Strftime, "format"_a)
+    .def("strptime", &Expr::Strptime, "format"_a)
+    .def("try_strptime", &Expr::TryStrptime, "format"_a)
     .def("struct_field", &Expr::StructField, "name"_a)
     .def("map_keys", &Expr::MapKeys)
     .def("map_values", &Expr::MapValues)
@@ -1020,6 +1023,18 @@ void Bind(nb::module_& module) {
     for (auto [name, value] : fields) values.emplace_back(nb::cast<std::string>(name), Expression(value));
     return StructPack(std::move(values));
   });
+  module.def("make_date", [](nb::handle year, nb::handle month, nb::handle day) {
+    return MakeDate(Expression(year), Expression(month), Expression(day));
+  }, "year"_a, "month"_a, "day"_a, "Build a Date32 from integers; a row out of range is an error.");
+  module.def("make_time", [](nb::handle hour, nb::handle minute, nb::handle second) {
+    return MakeTime(Expression(hour), Expression(minute), Expression(second));
+  }, "hour"_a, "minute"_a, "second"_a, "Build a microsecond time of day; seconds may have a fraction.");
+  module.def("make_timestamp", [](nb::handle year, nb::handle month, nb::handle day, nb::handle hour,
+                                  nb::handle minute, nb::handle second) {
+    return MakeTimestamp(Expression(year), Expression(month), Expression(day), Expression(hour),
+                         Expression(minute), Expression(second));
+  }, "year"_a, "month"_a, "day"_a, "hour"_a, "minute"_a, "second"_a,
+     "Build a microsecond timestamp; seconds may have a fraction.");
   module.def("null_if", [](nb::handle a, nb::handle b) {
     return NullIf(Expression(a), Expression(b));
   }, "a"_a, "b"_a);
