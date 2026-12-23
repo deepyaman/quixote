@@ -74,6 +74,11 @@ uv pip install --no-build-isolation --no-deps -e .
 QUIXOTE_TEST_PARQUET=1 uv run --no-sync pytest
 ```
 
+After a change to how the SQL planner looks up names, also run
+`uv run --no-sync python scripts/compare_name_lookup.py`. It compares about 260,000
+statements with DuckDB in one or two minutes, and fails if Quixote gives an answer that
+DuckDB does not give. The normal tests run one in a hundred of them.
+
 The lock includes build dependencies and optional Arrow/Polars test consumers.
 The package itself has no Python runtime dependencies. Native configuration uses
 the venv's Python and installed nanobind; it never downloads dependencies.

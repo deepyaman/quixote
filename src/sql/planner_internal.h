@@ -451,9 +451,10 @@ class CteScope {
 
 // Correlated subqueries (names in decorrelate.cc, rewrite in unnest.cc).
 
-// Whether `ast` names something in `cols`: any column with that name (even an ambiguous one) or, for
-// qualifier.name, a struct column named by the qualifier. Such a reference belongs to that scope. An
-// ambiguous one is reported when it is bound there.
+// Whether `ast` names something in `cols`: any column with that name (even an ambiguous one), a table
+// with that name, whose rows it then means, or, for qualifier.name, a struct column named by the
+// qualifier. Such a reference belongs to that scope. An ambiguous one, and a row, which is not
+// supported, are reported when they are bound there.
 bool ScopeHas(const std::vector<ColumnRef>& cols, const ExprAst& ast);
 
 // Settles the names in one condition of the ON of a join, before the tables after it are collected.
@@ -462,9 +463,13 @@ bool ScopeHas(const std::vector<ColumnRef>& cols, const ExprAst& ast);
 // before it, which a comma or parentheses separate from the join. A subquery gets its OnScope.
 void SettleOnNames(PlannerState& st, ExprAst& condition, const std::vector<Relation>& leaves,
                    const std::vector<size_t>& starts);
+// The same for an outer, semi or anti join, whose condition reads only the columns of its two sides.
+void SettleOnNames(ExprAst& condition, const std::vector<ColumnRef>& columns);
 
 // Fails if a query around this one, and not `own`, has the column that `ast` names. It is out of reach.
 void RefuseOuterRead(const PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& own);
+// Reports a name in a grouped SELECT that is no group key.
+[[noreturn]] void FailUngrouped(const PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols);
 
 // While a subquery is planned: the columns of the query around it, for the error above.
 class OuterScope {

@@ -473,12 +473,25 @@ bool ScopeHas(const std::vector<ColumnRef>& cols, const ExprAst& ast) {
   for (const auto& c : cols) {
     if (c.folded_name == fn && (fq.empty() || c.folded_qualifier == fq)) return true;
   }
-  if (!fq.empty()) {
-    for (const auto& c : cols) {
-      if (c.folded_name == fq && c.type.id() == TypeId::kStruct) return true;
-    }
+  for (const auto& c : cols) {
+    if (fq.empty() ? c.folded_qualifier == fn : c.folded_name == fq && c.type.id() == TypeId::kStruct) return true;
   }
   return false;
+}
+
+// Reports why `ast` names no column of `cols`.
+static void FailToResolve(const std::vector<ColumnRef>& cols, const ExprAst& ast) {
+  const auto fq = detail::FoldAscii(ast.qualifier), fn = detail::FoldAscii(ast.text);
+  if (std::ranges::none_of(cols, [&](const ColumnRef& c) {
+        return c.folded_name == fn && (fq.empty() || c.folded_qualifier == fq);
+      })) {
+    if (fq.empty() && std::ranges::find(cols, fn, &ColumnRef::folded_qualifier) != cols.end())
+      Fail(ast.pos, "'" + ast.text + "' is a table here, and a row of a table cannot be used as a value",
+           ErrorCode::NotImplemented);
+    if (!fq.empty() && std::ranges::find(cols, fq, &ColumnRef::folded_name) != cols.end())
+      (void)ResolveColumn(cols, "", ast.qualifier, ast.pos);  // s.f where two columns are called s
+  }
+  (void)ResolveColumn(cols, ast.qualifier, ast.text, ast.pos);
 }
 
 void RefuseOuterRead(const PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& own) {
@@ -493,6 +506,16 @@ void RefuseOuterRead(const PlannerState& st, const ExprAst& ast, const std::vect
                       "' " + (reader.empty() ? "from more than one query further out" : std::string(reader)),
          ErrorCode::NotImplemented);
   }
+}
+
+void FailUngrouped(const PlannerState& st, const ExprAst& ast, const std::vector<ColumnRef>& cols) {
+  RefuseOuterRead(st, ast, cols);
+  if (ast.physical.empty() && !ResolveColumn(cols, ast.qualifier, ast.text, ast.pos, true)) {
+    const auto* parent = ast.qualifier.empty() ? nullptr : ResolveColumn(cols, "", ast.qualifier, ast.pos, true);
+    if (!parent || parent->type.id() != TypeId::kStruct) FailToResolve(cols, ast);
+  }
+  Fail(ast.pos, "column '" + (ast.qualifier.empty() ? ast.text : ast.qualifier + "." + ast.text) +
+                    "' must appear in the GROUP BY clause or be used in an aggregate function");
 }
 
 namespace {
@@ -537,7 +560,7 @@ void BindOuterRefsToPhysical(ExprAst& ast, const std::vector<ColumnRef>& inner_c
         return;
       }
     }
-    (void)ResolveColumn(outer_cols, ast.qualifier, ast.text, ast.pos, false);  // ambiguous in the outer scope
+    FailToResolve(outer_cols, ast);  // ambiguous in the outer scope
     return;
   }
   for (auto& a : ast.args) BindOuterRefsToPhysical(a, inner_cols, outer_cols);
@@ -745,14 +768,15 @@ void SettleOnNames(PlannerState& st, ExprAst& condition, const std::vector<Relat
   const auto named = [&](const ExprAst& name, size_t level) {
     const auto fq = detail::FoldAscii(name.qualifier), fn = detail::FoldAscii(name.text);
     const size_t end = level + 1 < starts.size() ? starts[level + 1] : leaves.size();
-    std::vector<ColumnRef> columns, parents;  // for s.f: f of the table s, or else each column s
+    std::vector<ColumnRef> columns, parents;  // for s.f: f of the table s, or else each column s; for n: the table n
     for (size_t i = starts[level]; i < end; ++i) {
       for (const auto& c : leaves[i].columns) {
         if (c.folded_name == fn && (fq.empty() || c.folded_qualifier == fq)) columns.push_back(c);
-        else if (!fq.empty() && c.folded_name == fq) parents.push_back(c);
+        else if (fq.empty() ? c.folded_qualifier == fn : c.folded_name == fq) parents.push_back(c);
       }
     }
     if (!columns.empty() || parents.empty()) return columns;
+    if (fq.empty()) FailToResolve(parents, name);
     (void)ResolveColumn(parents, "", name.qualifier, name.pos);  // fails for two, even if only one has fields
     if (!ScopeHas(parents, name)) parents.clear();
     return parents;
@@ -787,6 +811,10 @@ void SettleOnNames(PlannerState& st, ExprAst& condition, const std::vector<Relat
     e.subquery = std::move(subquery);
   };
   settle(settle, condition);
+}
+
+void SettleOnNames(ExprAst& condition, const std::vector<ColumnRef>& columns) {
+  BindOuterRefsToPhysical(condition, {}, columns);
 }
 
 bool IsAggregateCall(const ExprAst& ast) {
@@ -2103,10 +2131,8 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
           if (IsNiladicCurrentDate(ast)) return {Lit(st.StatementDate()), Type::Date32, false, nullptr};
           if (IsNiladicCurrentTimestamp(ast))
             return {LitTicks(st.statement_time_us, Type::TimestampUtc()), Type::TimestampUtc(), false, nullptr};
-          RefuseOuterRead(st, ast, cols);
         }
-        Fail(ast.pos, "column '" + (ast.qualifier.empty() ? ast.text : ast.qualifier + "." + ast.text) +
-                          "' must appear in the GROUP BY clause or be used in an aggregate function");
+        FailUngrouped(st, ast, cols);
       }
       const auto* c = ResolveColumn(cols, ast.qualifier, ast.text, ast.pos, true);
       if (!c && !ast.qualifier.empty()) {
@@ -2129,7 +2155,7 @@ BoundVal BindExprNode(PlannerState& st, const ExprAst& ast, const std::vector<Co
           return {LitTicks(st.statement_time_us, Type::TimestampUtc()), Type::TimestampUtc(), false, nullptr};
         RefuseOuterRead(st, ast, cols);
         // Trigger exact diagnostic (ambiguous vs unknown).
-        (void)ResolveColumn(cols, ast.qualifier, ast.text, ast.pos, false);
+        FailToResolve(cols, ast);
       }
       return BindColumnRef(st, *c, expected_type);
     }();

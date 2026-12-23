@@ -637,20 +637,23 @@ void CollectLeafDeps(const ExprAst& ast, const std::vector<Relation>& leaves, st
     // is bound against the combined scope and reports the ambiguity.
     const auto fq = detail::FoldAscii(ast.qualifier);
     const auto fn = detail::FoldAscii(ast.text);
-    const size_t before = deps.size();
+    bool matched = false;
     for (size_t i = 0; i < leaves.size(); ++i) {
       for (const auto& c : leaves[i].columns) {
         if (c.folded_name == fn && (fq.empty() || c.folded_qualifier == fq)) {
           deps.insert(i);
+          matched = true;
           break;
         }
       }
     }
     // Mirror BindExpr's struct-field fallback (struct_col.field) when no table-qualified column matched.
-    if (deps.size() == before && !fq.empty()) {
+    // A column of that name without fields counts as well: with one that has them it is ambiguous.
+    // A plain name can mean a table, which is refused where that table is.
+    if (!matched) {
       for (size_t i = 0; i < leaves.size(); ++i) {
         for (const auto& c : leaves[i].columns) {
-          if (c.folded_name == fq && c.type.id() == TypeId::kStruct) {
+          if (fq.empty() ? c.folded_qualifier == fn : c.folded_name == fq) {
             deps.insert(i);
             break;
           }
@@ -1060,8 +1063,13 @@ Relation PlanOuterOrUsingJoin(PlannerState& st, const TableRefAst& ref) {
   std::vector<std::pair<ExprAst, ExprAst>> eqs;
   std::vector<ExprAst> residuals;
   if (ref.on) {
+    // A name that both sides have is ambiguous, so settle the names before a side gets a condition.
+    std::vector<ColumnRef> both = left.columns;
+    both.insert(both.end(), right.columns.begin(), right.columns.end());
+    auto on = *ref.on;
+    SettleOnNames(on, both);
     std::vector<const ExprAst*> cs;
-    SplitConjuncts(*ref.on, cs);
+    SplitConjuncts(on, cs);
     for (const ExprAst* c : cs) {
       const bool touches_l = ReferencesInner(*c, left.columns);
       const bool touches_r = ReferencesInner(*c, right.columns);
@@ -2723,9 +2731,7 @@ Relation PlanSelectQuery(PlannerState& st, const SelectAst& sel,
             return;
           }
         }
-        RefuseOuterRead(st, ast, pre_cols);
-        Fail(ast.pos, "column '" + (ast.qualifier.empty() ? ast.text : ast.qualifier + "." + ast.text) +
-                          "' must appear in the GROUP BY clause or be used in an aggregate function");
+        FailUngrouped(st, ast, pre_cols);
       }
       for (const auto& a : ast.args) self(self, a);
       if (ast.filter) self(self, *ast.filter);
