@@ -3061,11 +3061,7 @@ measured on Apple Silicon.
   one row. With a million groups of 15 rows DuckDB needs a third of the time,
   and `row_number` in Quixote is slightly faster than `first`. Almost every
   thread meets almost every group there, so 32 partial states of a group are
-  merged at the end. Quixote has a grouping that avoids this by sending each key
-  to one partition. It refuses every aggregate whose operand is a struct, which
-  also covers `list` and `string_agg`. On another host `median` over a million
-  groups took it and needed 114 ms, `list` 304 ms and `arg_max` 356 ms. Carrying
-  the stored bytes of one row through the partitions is the next step.
+  merged at the end. The next note is about that.
 
   DuckDB turns `first(x ORDER BY y)` into a running comparison, but it keeps the
   general form of an ordered aggregate for `arg_max(x, y ORDER BY z)`, which
@@ -3087,6 +3083,69 @@ measured on Apple Silicon.
     - At one thread TPC-H at SF 1 took as many user instructions as `61a84211`,
       and ClickBench over three of its files 0.25% more.
     - `arg_max(x, y, n)` and these aggregates with `OVER` are not supported.
+
+- **`list`, `string_agg`, `arg_max`, `first`, `corr` and their relatives use the
+  [partitioned grouping](#hash-partitioned-grouping-for-many-groups):** it sends
+  each key to one partition once a context holds many groups, so that nothing is
+  left to merge at the end. It used to refuse these aggregates, because their
+  operand is a struct. A row now travels as the bytes that the aggregate would
+  store for that row alone, and the partition merges them as it merges the state
+  of a context.
+
+  Milliseconds and peak working memory at SF 10, against `01abc004`, `-O2`, one
+  socket of a quiet dual 64-core EPYC 7763 host, best run of two alternating
+  processes for each build:
+
+  | 15M orders by a computed key | 16 threads | Peak, MiB | 32 threads | Peak, MiB |
+  | --- | ---: | ---: | ---: | ---: |
+  | `arg_max`, 100,000 groups | 204 → 188 | 359 → 331 | 151 → 117 | 625 → 374 |
+  | `arg_max`, 300,000 groups | 355 → 206 | 1,066 → 310 | 237 → 125 | 1,169 → 386 |
+  | `arg_max`, 1 million groups | 565 → 240 | 1,960 → 322 | 381 → 141 | 1,975 → 396 |
+  | `first` by two keys, 1 million groups | 597 → 246 | 1,962 → 316 | 384 → 146 | 1,968 → 417 |
+  | `corr`, 100,000 groups | 165 → 190 | 308 → 353 | 121 → 120 | 613 → 427 |
+  | `corr`, 1 million groups | 566 → 243 | 2,020 → 396 | 344 → 148 | 2,200 → 483 |
+  | `list`, 1 million groups | 515 → 266 | 2,170 → 712 | 355 → 161 | 2,268 → 770 |
+  | `string_agg`, 1 million groups | 584 → 314 | 2,740 → 1,012 | 374 → 191 | 2,704 → 1,086 |
+
+  The statements of the note above beside DuckDB 2.0.1, with
+  `benchmarks/compare_sql.py` on the same host. 32 threads, no declared keys, no
+  spill directory, v1 files, median of three rounds in milliseconds. The v2 files
+  give the same picture:
+
+  | Statement | Before | After | DuckDB |
+  | --- | ---: | ---: | ---: |
+  | `first`, newest order by customer, 1 million groups | 430 | 143 | 120 |
+  | `arg_max(o_clerk, o_orderkey)` by customer | 445 | 165 | 122 |
+  | `list` of the orders by customer | 559 | 257 | 236 |
+  | `string_agg` of the clerks by customer | 782 | 382 | 466 |
+  | `corr` of price and quantity by part, 2 million groups of 30 | 1,548 | 501 | 498 |
+  | `first`, earliest line by supplier, 100,000 groups of 600 | 369 | 348 | 290 |
+  | `regr_slope` by supplier, 100,000 groups of 600 | 344 | 340 | 253 |
+
+    - **`corr` over 100,000 groups is 15% slower at 16 threads.** Its state has a
+      fixed size and adding a pair to it is cheap. With 150 rows for each group a
+      context absorbs about nine rows in its own table for each state that is
+      merged. Through the partitions every row travels. With fewer than about
+      65,000 groups at 16 threads nothing changes, and from 300,000 on the
+      partitions win.
+    - Leaving a grouping in its contexts when the last batch brought few new
+      groups was tried and dropped. It helped `corr`, `arg_max` and one integer
+      sum by one integer key. With two decimal sums the partitions were faster
+      from 70,000 groups on, whatever the keys, so it would have slowed down
+      common queries.
+    - At first, writing each row field by field took about half of the time of
+      `first` over 100,000 groups. A small buffer, a cheaper look at the type and
+      fetching the stored bytes ahead of time took `arg_max` over 60M rows in a
+      million groups from 1,274 to 694 ms.
+    - Sending only the two numbers of a pair in place of its 48 bytes of totals
+      took another 2 to 10% off `corr`. It was left out, because the stored state
+      would have had two forms.
+    - A long value is copied once more on its way. `arg_max` over strings of
+      about 2 KB in 200,000 groups went from 689 to about 1,100 ms. With 400 bytes
+      the partitions were still faster. `max` over such strings behaves the same.
+    - `covar_pop` by part and supplier at SF 1 now runs in 256 MiB, where 512 MiB
+      were too little. In four such queries every limit that was enough before
+      still is, with and without a spill directory.
 
 - **`bit_and`, `bit_or`, `bit_xor` and `count_if`:** the bitwise aggregates keep
   one 64-bit word in the accumulator that `sum` uses. `count_if` is a count of a
