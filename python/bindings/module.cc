@@ -1463,7 +1463,7 @@ void Bind(nb::module_& module) {
       std::vector<Expr> aggregates; aggregates.reserve(expressions.size());
       for (nb::handle expression : expressions) aggregates.push_back(Expression(expression));
       return std::make_unique<PyQuery>(self.query.value->GroupBy(self.keys, std::move(aggregates)), self.query.session);
-    }, "Aggregate sum/count/count_rows expressions. No arguments returns distinct keys.");
+    }, "Aggregate sum/count/count_rows expressions. No arguments returns distinct keys.\nWithout keys, all rows are one group, also when there are none.");
   nb::class_<QueryProfile>(module, "QueryProfile")
     .def("summary", &QueryProfile::Summary)
     .def("to_dict", [](const QueryProfile& p) {
