@@ -604,6 +604,15 @@ class Parser {
     return ExplainAst{p, analyze, std::move(q)};
   }
 
+  bool ParseIfNotExists(bool or_replace) {
+    const Position p = Peek().pos;
+    if (!MatchKw("if")) return false;
+    ExpectKw("not");
+    ExpectKw("exists");
+    if (or_replace) Fail(p, "CREATE takes either OR REPLACE or IF NOT EXISTS, not both");
+    return true;
+  }
+
   StatementBody ParseCreate() {
     const Position p = Peek().pos;
     ExpectKw("create");
@@ -615,7 +624,7 @@ class Parser {
       v.pos = p;
       v.or_replace = or_replace;
       v.temporary = temp;
-      if (MatchKw("if")) { ExpectKw("not"); ExpectKw("exists"); v.if_not_exists = true; }
+      v.if_not_exists = ParseIfNotExists(or_replace);
       ParseQualifiedName(v.catalog, v.schema, v.name);
       if (AtSym("(")) v.columns = ParseColumnAliasList();
       ExpectKw("as");
@@ -631,7 +640,7 @@ class Parser {
       t.pos = p;
       t.or_replace = or_replace;
       t.temporary = temp;
-      if (MatchKw("if")) { ExpectKw("not"); ExpectKw("exists"); t.if_not_exists = true; }
+      t.if_not_exists = ParseIfNotExists(or_replace);
       ParseQualifiedName(t.catalog, t.schema, t.name);
       if (MatchSym("(")) {
         do { t.columns.push_back(ParseColumnDef()); } while (MatchSym(","));
