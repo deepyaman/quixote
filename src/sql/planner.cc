@@ -3111,8 +3111,21 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
   // 3. Determine whether grouping/aggregation applies.
   std::vector<ExprAst> resolved_group_by;
   if (sel.group_by_all) {
+    // A subquery that reads a column of these rows is a key like that column. One that reads their groups is not.
+    const auto subquery_reads_row = [&](const ExprAst& expr) {
+      bool rows = false, groups = false;
+      ForEachSubquery(expr, [&](const ExprAst& ast) {
+        if (!ReadsOuter(st, ast.subquery, rel.columns)) return;
+        rows = true;
+        (void)ReplaceOuterParts(st, ast.subquery, rel.columns, [&](const ExprAst& part, size_t) -> std::optional<ExprAst> {
+          groups = groups || IsAggregateCall(part) || IsGroupingCall(part);
+          return std::nullopt;
+        });
+      });
+      return rows && !groups;
+    };
     for (const auto& it : items) {
-      if (ContainsAggregate(it.expr) || (!HasColumnRef(it.expr) && !ContainsUnnest(it.expr))) continue;
+      if (ContainsAggregate(it.expr) || (!HasColumnRef(it.expr) && !ContainsUnnest(it.expr) && !subquery_reads_row(it.expr))) continue;
       if (ContainsWindow(it.expr)) {
         Fail(it.expr.pos, "GROUP BY ALL cannot group on a window expression");
       }
