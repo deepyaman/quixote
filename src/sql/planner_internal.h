@@ -476,7 +476,8 @@ struct PlannedSelect {
   PlannedSelect& operator=(const PlannedSelect&) = delete;
 
   const SelectAst& sel;
-  std::vector<ColumnRef> from;  // the columns of its FROM, once that and WHERE are planned
+  // The columns of its FROM, once that and WHERE are planned. Only kept for the subqueries in its other clauses.
+  std::vector<ColumnRef> from;
 
  private:
   PlannerState& st_;
@@ -585,7 +586,7 @@ std::vector<bool> RepeatedOutputs(const std::vector<std::string>& names, const s
 // are different expressions. `names` holds the names as the query wrote them.
 void RequireOneOutput(const ExprAst& key, bool distinct_on, const std::vector<std::string>& names,
                       const std::vector<bool>& repeats);
-ExprAst ResolveWhereAliases(const SelectAst& sel, const std::vector<ColumnRef>& input);
+std::optional<ExprAst> ResolveWhereAliases(const SelectAst& sel, const std::vector<ColumnRef>& input);
 // All of them at once for a correlated subquery, whose names must be settled before the
 // remaining ones are looked up in the outer query.
 SelectAst ResolveSubqueryAliases(const SelectAst& sel, const std::vector<ColumnRef>& input);
@@ -790,6 +791,22 @@ void ForEachPart(const ExprAst& ast, const Visit& visit) {
   for (const auto& arg : ast.args) visit(arg);
   if (ast.filter) visit(*ast.filter);
   if (ast.window) ForEachPart(*ast.window, visit);
+}
+
+// The filter of an expression, to be changed. Copies of an expression share it with the original, and that belongs to the
+// statement, which can be planned again. So this gives `ast` one of its own.
+inline ExprAst& OwnFilter(ExprAst& ast) {
+  ast.filter = std::make_shared<ExprAst>(*ast.filter);
+  return *ast.filter;
+}
+
+// Whether an expression, or one that ForEachPart finds in it, is what `is` looks for.
+template <class Is>
+bool AnyPart(const ExprAst& ast, const Is& is) {
+  detail::CheckStack();
+  bool found = is(ast);
+  if (!found) ForEachPart(ast, [&](const ExprAst& part) { found = found || AnyPart(part, is); });
+  return found;
 }
 
 // Calls `f` for each column that an expression names. A subquery inside it is not entered, except
