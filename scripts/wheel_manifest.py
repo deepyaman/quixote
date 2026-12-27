@@ -163,7 +163,6 @@ BINDING_TESTS = (
     "test_large_types",
     "test_leak_warnings",
     "test_lifecycle",
-    "test_list_length",
     "test_map",
     "test_math_expr",
     "test_nested_parquet",
