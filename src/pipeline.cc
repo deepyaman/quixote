@@ -226,6 +226,9 @@ class GroupMemory final : public std::pmr::memory_resource {
 struct GroupSpill {
   static constexpr size_t fanout = 16;
   static constexpr size_t max_fanout = 128;
+  // The least memory for each context with which all of them write groups by text at once. With less, the parts of a frame
+  // get so small that a partition which has to be divided again takes longer than with one context.
+  static constexpr uint64_t text_flush_bytes = 32 << 20;
   using Files = std::pmr::vector<std::optional<SpillFile>>;
   struct BufferedRun {
     explicit BufferedRun(std::pmr::memory_resource* resource) : frames(resource) {}
@@ -405,6 +408,11 @@ struct GroupSpill {
   }
 
   void Push(Files& files, unsigned level) { PushTo(files, runs, level); }
+  // After the last row of the input. Texts that are divided again go into few files, because their frames are small by then.
+  void PushInput() {
+    Push(partitions, 1);
+    if (long_key_bytes) partitions.resize(fanout);
+  }
   static void PushTo(Files& files, std::pmr::vector<Run>& dest, unsigned level) {
     for (auto& file : files) {
       if (file) dest.push_back({std::move(*file), level});
@@ -417,6 +425,7 @@ struct GroupSpill {
   void Write(QueryState& query, const std::shared_ptr<QueryBudget>& budget, Files& files,
              std::optional<Batch>& frame, unsigned level, BudgetResource* resource, size_t context = 0) {
     if (!frame->num_rows()) return;
+    if (context) ParallelSpillFrames().fetch_add(1, std::memory_order_relaxed);
     std::pmr::vector<std::pair<size_t, Batch>> parts(resource);
     {
       GroupState::Buckets buckets(files.size(), resource);
@@ -770,7 +779,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       const auto variable_keys = std::ranges::count_if(plan_->keys, [](const auto& e) {
         return InternedGroupKey(e->type);
       });
-      if (!has_distinct_ && has_variable_groups_ && contexts > 1 && per_context >= (128u << 20) &&
+      if (!has_distinct_ && has_variable_groups_ && contexts > 1 && per_context >= GroupSpill::text_flush_bytes &&
           std::ranges::all_of(plan_->keys, [](const auto& e) {
             return !InternedGroupKey(e->type) || e->op == Op::Column;
           }) &&
@@ -795,6 +804,9 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
 #else
         spill_->partitions.resize(64);
 #endif
+      } else if (spill_->parallel_flush && spill_->long_key_bytes) {
+        // A frame takes a sixteenth of the memory of its context, so its parts keep about 64 KiB each.
+        spill_->partitions.resize(std::min<size_t>(64, std::bit_floor(per_context >> 20)));
       }
       spill_->input_columns = input_->scan ? projection.outputs.size() : input_->schema.fields.size();
       // Bound concurrent group growth between opportunities to flush.
@@ -4005,7 +4017,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
       }
       spill.source = 0;
       spill.position = 0;
-      if (eof_) spill.Push(spill.partitions, 1);
+      if (eof_) spill.PushInput();
       spill.phase = eof_ ? GroupSpill::Phase::Read : GroupSpill::Phase::Input;
       query.Wake();
     }
@@ -4187,7 +4199,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
   size_t ParallelFlushFrameBytes() const {
     const auto free_bytes = GroupHeadroom();
     const auto per_context = budget_->state()->limit / groups_.size();
-    const uint64_t target = per_context >= (128u << 20)
+    const uint64_t target = per_context >= (128u << 20) || spill_->long_key_bytes
         ? std::min<uint64_t>(16 << 20, per_context / 16)
         : std::min<uint64_t>(8 << 20, per_context / 64);
     const uint64_t free_cap = std::max<uint64_t>(64 << 10, free_bytes / groups_.size() / 8);
@@ -4247,7 +4259,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         spill.numeric.clear();
       }
       spill.phase = eof_ ? GroupSpill::Phase::Read : GroupSpill::Phase::Input;
-      if (eof_) spill.Push(spill.partitions, 1);
+      if (eof_) spill.PushInput();
       query.Wake();
     }
     return InvokeResult::Ready;

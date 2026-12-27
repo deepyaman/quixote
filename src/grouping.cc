@@ -2116,6 +2116,11 @@ std::atomic<uint64_t>& LargestTextBatch() {
   return bytes;
 }
 
+std::atomic<size_t>& ParallelSpillFrames() {
+  static std::atomic<size_t> frames{0};
+  return frames;
+}
+
 PrepareMergeTestHooks& PrepareMergeHooks() {
   static PrepareMergeTestHooks hooks;
   return hooks;
