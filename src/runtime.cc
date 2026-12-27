@@ -222,6 +222,10 @@ struct RuntimeState : MemoryObserver {
 
   // Whether the query gets a wake after `generation` within the time to look, while nobody else could use this thread.
   bool WakeComes(const QueryState& query, uint64_t generation) const {
+    // When the result of the only context is complete, just the caller can go on. It ends the query itself if the context
+    // does not run any more, and else it has to sleep once more. If there are others, one can still wake the rest. Who
+    // had stopped looking would then need a new task, for nothing.
+    if (query.context_count_ == 1 && query.complete_ && query.complete_->load(std::memory_order_acquire)) return false;
     const auto time = std::chrono::nanoseconds(LookTime().load(std::memory_order_relaxed));
     if (time <= time.zero()) return false;
     // Whoever looks goes for the next batch at once. If many do, they are in each other's way.
@@ -1491,7 +1495,7 @@ std::shared_ptr<QueryState> RuntimeAccess::Start(Session& session, Invocation in
 std::shared_ptr<QueryState> RuntimeAccess::Start(const SessionBinding& binding, Invocation invoke,
     std::optional<uint64_t> memory_limit, std::function<void()> cancel_hook, std::size_t contexts,
     std::optional<uint64_t> reservation, bool serial_start, std::shared_ptr<QueryProfiler> profiler,
-    std::size_t usual_contexts) {
+    std::size_t usual_contexts, const std::atomic<bool>* complete) {
   const auto limit = MemoryLimit(binding, memory_limit);
   auto grant = reservation.value_or(limit);
   if (!invoke || limit == 0 || contexts == 0 || grant == 0 || grant > limit)
@@ -1502,6 +1506,7 @@ std::shared_ptr<QueryState> RuntimeAccess::Start(const SessionBinding& binding, 
                                            std::move(invoke), std::move(cancel_hook), contexts, serial_start);
   query->profiler = std::move(profiler);
   query->SetExtra(usual_contexts);
+  query->SetComplete(complete);
   {
     if (runtime->IsForkedChild()) {
       throw EngineError(ErrorCode::Invalid, "runtime cannot be used after fork");
