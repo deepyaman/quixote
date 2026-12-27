@@ -786,7 +786,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
           std::ranges::all_of(plan_->values, [](const auto& e) {
             return !e->type.has_byte_offsets() && !e->type.is_nested();
           })) {
-        // Even repeated copies of a direct key fit inside half a flush frame.
+        // Even repeated copies of a direct key fit inside a small part of a flush frame.
         spill_->long_key_bytes = std::min<uint64_t>(8 << 20, per_context / 64) / 2 /
             std::max<size_t>(1, variable_keys);
       }
@@ -4517,7 +4517,7 @@ class Pipeline final : public std::enable_shared_from_this<Pipeline>, public Sca
         spill.phase = Phase::DistinctRead;
         return InvokeResult::Ready;
       }
-      spill.Push(spill.partitions, 1);
+      spill.PushInput();
       spill.phase = Phase::Read;
     }
 

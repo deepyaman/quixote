@@ -763,17 +763,19 @@ void CheckNumericPartitionDiskTransitions(const std::filesystem::path& directory
 void CheckTextGroupsOfAllContexts(const std::filesystem::path& directory) {
   const Schema schema{{{"s", Type::Utf8}, {"v", Type::Int64}}};
   constexpr size_t kRows = 480'000, kBatch = 8'000, kGroups = kRows / 2;
-  struct Case { uint64_t limit; size_t long_text; bool parallel; };
-  for (const auto& [limit, long_text, parallel] : {Case{64 << 20, 0, true}, Case{63 << 20, 0, false}, Case{64 << 20, 300 << 10, false}}) {
+  // The number of the group with a long text decides when it comes: in the first batch, or after groups are on disk.
+  struct Case { uint64_t limit; size_t long_text, long_group; bool parallel; };
+  for (const auto& [limit, long_text, long_group, parallel] :
+       {Case{64 << 20, 0, 0, true}, Case{63 << 20, 0, 0, false}, Case{64 << 20, 300 << 10, 7, false},
+        Case{64 << 20, 300 << 10, kGroups - 1, true}}) {
     auto storage = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 512 << 20);
     std::vector<Batch> batches;
     for (size_t first = 0; first < kRows; first += kBatch) {
       std::vector<std::string> texts;
       std::vector<Cell> values;
       for (size_t i = first; i < first + kBatch; ++i) {
-        // The long text is in the first batch, before anything is on disk.
         const auto id = std::to_string(i % kGroups);
-        texts.push_back(std::string(i % kGroups == 7 && long_text ? long_text : 90, 'x') + id);
+        texts.push_back(std::string(i % kGroups == long_group && long_text ? long_text : 90, 'x') + id);
         values.push_back(int64_t(i % kGroups));
       }
       const std::array columns{MakeStrings(storage, kBatch, 4, [&](size_t i) -> StringValue { return texts[i]; }),
@@ -793,7 +795,7 @@ void CheckTextGroupsOfAllContexts(const std::filesystem::path& directory) {
       for (size_t row = 0; row < kGroups; ++row) {
         const auto id = static_cast<size_t>(*sums[row] / 2);
         CHECK(id < kGroups && !seen[id] && *sums[row] % 2 == 0 && counts[row] == 2);
-        CHECK(bytes[row] == static_cast<int64_t>((id == 7 && long_text ? long_text : 90) + std::to_string(id).size()));
+        CHECK(bytes[row] == static_cast<int64_t>((id == long_group && long_text ? long_text : 90) + std::to_string(id).size()));
         seen[id] = true;
       }
     }
