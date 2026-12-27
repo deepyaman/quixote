@@ -3143,17 +3143,30 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
   std::vector<ExprAst> resolved_group_by;
   if (sel.group_by_all) {
     // A subquery that reads a column of these rows is a key like that column. One that reads their groups is not.
-    const auto subquery_reads_row = [&](const ExprAst& expr) {
-      bool rows = false, groups = false;
+    const auto subquery_reads_row = [&](ExprAst expr) {
+      // Inside of a subquery, `rel` also has columns of the query around it. They have one value for each group and make no
+      // key, so NULL stands for them here. `rel.columns` stays whole, because the planner remembers what a FROM reads.
+      const bool reads_around = rows && MapColumnsFurtherIn(expr, [&](const ExprAst& c) -> std::optional<ExprAst> {
+        const auto& around = rows->domain.rel.columns;
+        const auto found = std::ranges::find(around, c.physical, &ColumnRef::physical);
+        if (found == around.end()) return std::nullopt;
+        ExprAst null;
+        null.kind = ExprKind::Null;
+        null.pos = c.pos;
+        return CastTo(std::move(null), found->type, c.pos);
+      });
+      bool reads_row = false, groups = false;
       ForEachSubquery(expr, [&](const ExprAst& ast) {
-        if (!ReadsOuter(st, ast.subquery, rel.columns)) return;
-        rows = true;
+        const bool reads = ReadsOuter(st, ast.subquery, rel.columns);
+        reads_row = reads_row || reads;
+        if (!reads && !reads_around) return;
         (void)ReplaceOuterParts(st, ast.subquery, rel.columns, [&](const ExprAst& part, size_t) -> std::optional<ExprAst> {
+          reads_row = true;  // further in, where ReadsOuter does not look
           groups = groups || IsAggregateCall(part) || IsGroupingCall(part);
           return std::nullopt;
         });
       });
-      return rows && !groups;
+      return reads_row && !groups;
     };
     for (const auto& it : items) {
       if (ContainsAggregate(it.expr) || (!HasColumnRef(it.expr) && !ContainsUnnest(it.expr) && !subquery_reads_row(it.expr))) continue;
