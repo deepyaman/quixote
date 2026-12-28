@@ -61,6 +61,7 @@ BRANCH = "https://github.com/kenn-io/quixote/tree/benchmark-data"
 MARKER = re.compile(r"(<!-- benchmarks: (?P<call>[^>]+?) -->)(?P<body>(?:(?!<!-- benchmarks).)*?)(<!-- /benchmarks -->)", re.DOTALL)
 
 LABELS = {machine.name: machine.label for machine in MACHINES.values()}
+PLACES = {"epyc-7763": "Server", "ryzen-ai-9-hx-370": "Mini-PC", "m5max": "Laptop"}
 # What can change how fast Quixote is: everything but these.
 NOT_THE_ENGINE = (".github", "benchmarks", "docs", "examples", "scripts", "tests", "uv.lock", "*.md")
 DATA = {"tpch-1": "TPC-H SF 1", "tpch-10": "TPC-H SF 10", "tpch-100": "TPC-H SF 100", "clickbench": "ClickBench"}
@@ -522,8 +523,8 @@ class Pages:
                 _seconds(sum(ms for query, ms in cell["queries_ms"].items() if query not in lost) / 1e3) for _, cell in columns) + " |")
         return "\n".join([*lines, *self._failures(place, rows, [threads])])
 
-    def fastest(self, place: str, threads: str, ours: str = "quixote-sql-open") -> str:
-        """Which engine is the fastest at which queries, so that no total hides where another one is ahead of us.
+    def _won(self, place: str, threads: str, ours: str) -> tuple[list, dict[str, dict[str, list[str]]]]:
+        """The rows, and by engine and set of files the queries at which it is the fastest.
 
         Of Quixote only `ours` counts, or its versions and its plans would take queries from each other.
         """
@@ -537,6 +538,15 @@ class Pages:
             for query in sorted({query for its in times.values() for query in its}):
                 ran = [engine for engine in times if query in times[engine]]
                 won.setdefault(min(ran, key=lambda engine: times[engine][query]), {}).setdefault(files, []).append(query)
+        return rows, won
+
+    def wins(self, table: str, threads: str, engine: str, ours: str = "quixote-sql-open") -> str:
+        """At how many queries an engine is the fastest, as the table of `fastest` has it."""
+        return str(len(self._won(_place(table), threads, ours)[1].get(engine, {}).get(table.split("/")[-1], [])))
+
+    def fastest(self, place: str, threads: str, ours: str = "quixote-sql-open") -> str:
+        """Which engine is the fastest at which queries, so that no total hides where another one is ahead of us."""
+        rows, won = self._won(place, threads, ours)
         lines = [*self._caption(place, ()), "| Fastest engine | `v1` files | `v2` files |", "| --- | --- | --- |"]
         for engine in sorted(won, key=lambda engine: (engine != ours, -sum(map(len, won[engine].values())))):
             named = (won[engine].get(files, []) for files in ("v1", "v2"))
@@ -648,6 +658,12 @@ class Pages:
         rounds = [cell["rounds_s"] for _, _, result in self._rows(place) for cell in result["threads"].values() if "fails" not in cell]
         return f"{max(max(r) / min(r) - 1 for r in rounds):.0%}"
 
+    def factor(self, table: str, threads: str, engine: str, other: str) -> str:
+        """Only the number, for a sentence with several of them. It would claim a difference between equal times, so they are refused."""
+        if not (said := self.ratio(table, threads, engine, other)).endswith(" times as long as"):
+            raise ValueError(f"{engine} and {other} take about as long in {table}, so use the marker `ratio`")
+        return said.removesuffix(" times as long as")
+
     def ratio(self, table: str, threads: str, engine: str, other: str) -> str:
         """For a sentence such as "DuckDB takes ... Quixote", on the same files. Differences that rounds show too do not count."""
         a, b = self._time(table, threads, engine), self._time(table, threads, other)
@@ -672,7 +688,8 @@ def charts_of(summary: dict) -> dict[str, str]:
         _, machine, condition = _parts(place)
         if any(_parts(at)[2] != condition for at, _ in chart["at"]):
             raise ValueError(f"{chart['name']}: one chart cannot show both conditions")
-        title = f"{condition}: {chart['title']}"
+        # The large charts say the condition in their second line.
+        title = chart["title"] if kind in ("overview", "against", "runner_up") else f"{condition}: {chart['title']}"
         if kind == "totals":
             subtitle, drawn, data = "Total of all queries, lower is better", [], []
             for at, n in chart["at"]:
@@ -680,6 +697,36 @@ def charts_of(summary: dict) -> dict[str, str]:
                 rows = [row for row in pages._rows(at) if "fails" not in row[2]["threads"][str(n)]]
                 data.append((f"{_parts(at)[1]}, {n} threads", [(_label(e), files, r["threads"][str(n)]["total_s"]) for e, files, r in rows]))
                 drawn += rows
+        elif kind == "overview":
+            subtitle, drawn, data = chart["subtitle"], [], []
+            for at, n in chart["at"]:
+                rows = [row for row in pages._rows(at, both=True) if row[0] in chart["engines"]]
+                failing += pages._failures(at, rows, [n])
+                rows = [row for row in rows if "fails" not in row[2]["threads"][str(n)]]
+                data.append((f"{_parts(at)[0]}, {len(rows[0][2]['threads'][str(n)]['queries_ms'])} queries", [(_label(e), files, r["threads"][str(n)]["total_s"]) for e, files, r in rows]))
+                drawn += rows
+        elif kind == "against":
+            subtitle, drawn, data = chart["subtitle"], [], []
+            for at, n in chart["at"]:
+                rows = [next(row for row in pages._rows(at, both=True) if row[:2] == (engine, chart["files"])) for engine in chart["engines"]]
+                cells = [pages._time(f"{at}/{chart['files']}", n, engine) for engine in chart["engines"]]
+                if _equal(*cells):
+                    raise ValueError(f"{chart['name']}: {' and '.join(chart['engines'])} take about as long in {at}/{chart['files']} at {n} threads, so this chart cannot call one of them faster")
+                data.append((at.split("/")[1], f"{PLACES[at.split('/')[1]]}, {n} threads", *(cell["total_s"] for cell in cells)))
+                drawn += rows
+        elif kind == "runner_up":
+            subtitle, drawn, data = chart["subtitle"], [], []
+            for at, n in chart["at"]:
+                rows, cells = pages._rows(at, both=True), []
+                for files in ("v1", "v2"):
+                    times = {row[0]: (row[2]["threads"][str(n)]["total_s"], row) for row in rows if row[1] == files and "fails" not in row[2]["threads"][str(n)]}
+                    seconds, mine = times[chart["ours"]]
+                    theirs, other = min((time for engine, time in times.items() if engine.split("@")[0] not in QUIXOTE), key=lambda time: time[0])
+                    if theirs <= seconds or _equal(*(row[2]["threads"][str(n)] for row in (mine, other))):
+                        raise ValueError(f"{chart['name']}: {other[0]} is not behind {chart['ours']} in {at}/{files} at {n} threads, so this chart cannot call it the next fastest")
+                    cells.append((seconds, _label(other[0]), theirs))
+                    drawn += [mine, other]
+                data.append((at.split("/")[1], f"{PLACES[at.split('/')[1]]}, {n} threads", _parts(at)[0], cells))
         elif kind == "scaling":
             subtitle = f"{machine}, logarithmic scales, lower is better"
             rows = pages._rows(place)
@@ -700,7 +747,8 @@ def charts_of(summary: dict) -> dict[str, str]:
         # A chart is often copied without the text around it.
         footer = " ".join(["Medians of all runs.", ", ".join(versions) + ".", *dict.fromkeys(filter(None, failing))])
         for mode in ("light", "dark"):
-            drawings[f"{chart['name']}-{mode}.svg"] = getattr(draw, kind)(title, subtitle, footer, data, mode)
+            more = [tuple(map(_label, chart["engines"]))] if kind == "against" else [_label(chart["ours"])] if kind == "runner_up" else []
+            drawings[f"{chart['name']}-{mode}.svg"] = getattr(draw, kind)(title, subtitle, footer, data, *more, mode)
     return drawings
 
 

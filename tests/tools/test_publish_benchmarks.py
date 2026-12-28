@@ -187,6 +187,7 @@ def test_a_table_names_the_queries_at_which_another_engine_is_faster(data: Path)
     assert publish.render(f"fastest {WARM} 64", summary).splitlines()[2:] == [
         "| Fastest engine | `v1` files | `v2` files |", "| --- | --- | --- |", "| Quixote SQL | 20, all others | 0 |",
         f"| DuckDB | 0 | 21: {duckdb} |", "| Polars plans | 2: Q02, Q17 | 0 |", "| chDB | 0 | 1: Q14 |"]
+    assert [publish.render(f"wins {WARM}/{files} 64 {engine}", summary) for files, engine in (("v1", "polars"), ("v2", "polars"), ("v2", CACHED))] == ["2", "0", "21"]
     with pytest.raises(ValueError, match="no result for acero"):
         publish.render(f"fastest {WARM} 64 acero", summary)
 
@@ -261,6 +262,11 @@ def test_small_differences_are_equal_in_both_directions(ours, theirs, expected):
     engines = {name: {"threads": {"64": {"rounds_s": rounds, "total_s": sum(rounds) / len(rounds)}}} for name, rounds in (("a", ours), ("b", theirs))}
     summary = {"tables": {"t": {"engines": engines}}}
     assert (publish.render("ratio t 64 a b", summary), publish.render("ratio t 64 b a", summary)) == expected
+    if expected[0] == "about as long as":
+        with pytest.raises(ValueError, match="use the marker `ratio`"):
+            publish.render("factor t 64 a b", summary)
+    else:
+        assert publish.render("factor t 64 a b", summary) == expected[0].split()[0]
 
 
 def test_whatever_is_missing_makes_a_set_incomplete(data: Path):
@@ -916,6 +922,88 @@ def test_charts_show_every_engine_and_file_set_of_the_summary(data: Path):
     (long, short, coming, _), (ours, released) = _bars(charts["totals-light.svg"], "DuckDB"), _bars(charts["totals-light.svg"], "Quixote SQL")
     assert [short / long, coming / long, ours / long, released / long] == pytest.approx([0.6, 160 / 150, 2.222 / 3.333, 2.444 / 3.333], abs=0.002)
     assert {"DuckDB (v1)", "DuckDB (v2)", "Quixote SQL (v1)", "Q01", "Q22"} <= set(_texts(charts["queries-light.svg"]))
+
+
+def test_an_overview_has_the_suites_beside_each_other(data: Path):
+    describe(data, extra=f"""
+[[chart]]
+name = "overview"
+kind = "overview"
+title = "Total time"
+subtitle = "Every query has run once before"
+engines = ["quixote-sql-open", "polars", "{CACHED}"]
+at = [["{WARM}", 64], ["{WARM.replace("tpch-100", "clickbench")}", 64]]
+""")
+    drawn = publish.charts_of(publish.collect(data))["overview-light.svg"]
+    texts = _texts(drawn)
+    assert {"Total time", "Every query has run once before", "TPC-H SF 100, 22 queries", "ClickBench, 43 queries"} <= set(texts)
+    # Polars does not run ClickBench. Nobody should take a missing bar for a very short one.
+    assert texts.count("not measured") == 1 and "chDB" not in texts
+    # DuckDB takes 3.33 and 2.00 s on TPC-H and 6.51 and 3.91 s on ClickBench, and it is the slowest here. So its bars are the longest in both.
+    (tpch, tpch_v2, clickbench, clickbench_v2) = _bars(drawn, "DuckDB")
+    assert (tpch, tpch_v2 / tpch, clickbench_v2 / clickbench) == pytest.approx((clickbench, 0.6, 0.6), abs=0.01)
+    assert ["3.3 s", "2.0 s", "6.5 s", "3.9 s"] == [text for text in texts if text in ("3.3 s", "2.0 s", "6.5 s", "3.9 s")]
+
+
+@pytest.mark.parametrize(("files", "winner", "saved"), [("v1", "ClickHouse local", "20% less time"), ("v2", "DuckDB", "25% less time")])
+def test_a_chart_of_two_engines_has_the_bar_on_the_side_of_the_faster_one(data: Path, files: str, winner: str, saved: str):
+    describe(data, extra=f"""
+[[chart]]
+name = "two"
+kind = "against"
+title = "Who is faster"
+subtitle = "Of two engines"
+engines = ["{CACHED}", "clickhouse-local"]
+files = "{files}"
+at = [["{WARM}", 8], ["{WARM}", 64]]
+""")
+    summary = publish.collect(data)
+    drawn = publish.charts_of(summary)["two-dark.svg"]
+    texts = _texts(drawn)
+    assert {"DuckDB is faster", "ClickHouse local is faster", "Server, 8 threads", "Server, 64 threads"} <= set(texts) and texts.count(saved) == 2
+    bars = [node for node in ET.fromstring(drawn).iter(f"{SVG}path") if node.get("fill")]
+    assert [node.get("fill") for node in bars] == [draw.COLORS[winner]["dark"]] * 2
+    # The first number is where a bar begins, in the middle, and the second where it ends.
+    begin, end = map(float, re.match(r"M([\d.]+) [\d.]+H([\d.]+)", bars[0].get("d")).groups())
+    assert (end > begin) == (winner == "DuckDB")
+    # 4% apart, and so are the rounds of one of them.
+    engines = summary["tables"][f"{WARM}/{files}"]["engines"]
+    engines[CACHED]["threads"]["64"].update(total_s=10.0, rounds_s=[9.8, 10.2])
+    engines["clickhouse-local"]["threads"]["64"].update(total_s=10.4, rounds_s=[10.4, 10.4])
+    with pytest.raises(ValueError, match=f"{CACHED} and clickhouse-local take about as long in {WARM}/{files} at 64 threads"):
+        publish.charts_of(summary)
+
+
+def test_a_chart_names_the_next_fastest_engine_of_each_cell(data: Path):
+    describe(data, extra=f"""
+[[chart]]
+name = "next"
+kind = "runner_up"
+title = "Quixote and the next fastest engine"
+subtitle = "Total time"
+ours = "{OPENED}"
+at = [["{WARM}", 64], ["{WARM}", 8]]
+""")
+    summary = publish.collect(data)
+    # DuckDB takes 2.00 s with the v2 files, and Quixote 2.22 s.
+    with pytest.raises(ValueError, match=f"{CACHED} is not behind {OPENED} in {WARM}/v2 at 64 threads"):
+        publish.charts_of(summary)
+    for files in ("v1", "v2"):
+        for cell in summary["tables"][f"{WARM}/{files}"]["engines"][OPENED]["threads"].values():
+            cell["total_s"] /= 2
+    # Our own plans are faster than these 2.67 s, and they are no other engine.
+    summary["tables"][f"{WARM}/v1"]["engines"]["polars"]["threads"]["64"]["total_s"] = 2.4
+    drawn = publish.charts_of(summary)["next-light.svg"]
+    texts = _texts(drawn)
+    assert {"Server, 64 threads", "Server, 8 threads", "TPC-H SF 100", "V1 files", "V2 files"} <= set(texts)
+    assert {"1.1 s, Polars plans 2.4 s", "1.1 s, DuckDB 2.0 s", "\u221254%", "\u221244%"} <= set(texts)
+    faint = [node.get("d") for node in ET.fromstring(drawn).iter(f"{SVG}path") if node.get("opacity") == "0.3"]
+    ours = _bars(drawn, "Quixote SQL")
+    assert len(faint) == len(ours) == 4 and [length / 186 for length in ours[:2]] == pytest.approx([1.111 / 2.4, 1.111 / 2.0], abs=0.01)
+    # A lead of 4% that the rounds show too is none.
+    summary["tables"][f"{WARM}/v1"]["engines"]["polars"]["threads"]["64"].update(total_s=1.155, rounds_s=[1.13, 1.18])
+    with pytest.raises(ValueError, match=f"polars is not behind {OPENED} in {WARM}/v1 at 64 threads"):
+        publish.charts_of(summary)
 
 
 def test_a_release_of_quixote_is_paler_than_main(data: Path):
