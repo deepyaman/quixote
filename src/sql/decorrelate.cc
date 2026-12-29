@@ -5000,6 +5000,16 @@ namespace {
 // row is compared with.
 enum class SubqueryUse { Value, Existence, Comparison };
 
+// Whether there is an aggregate in an expression, a table or a query, in any place and at any depth.
+template <class Node>
+bool HasAggregateAnywhere(const Node& node) {
+  detail::CheckStack(node.nesting);
+  bool found = false;
+  if constexpr (std::same_as<Node, ExprAst>) found = IsAggregateCall(node);
+  if (!found) ForEachPartOf(node, [&](const auto& part) { found = found || HasAggregateAnywhere(part); });
+  return found;
+}
+
 // Whether the functions below can answer a correlated subquery by joining on the equalities in
 // its WHERE. They evaluate its SELECT list from its own rows alone.
 bool JoinsByEquality(const QueryAst& sub, const SelectAst& sel, const std::vector<ColumnRef>& own,
@@ -5017,8 +5027,14 @@ bool JoinsByEquality(const QueryAst& sub, const SelectAst& sel, const std::vecto
       })) {
     return false;
   }
-  if (use == SubqueryUse::Existence) {  // nothing reads the SELECT list
-    return !sel.having && std::ranges::all_of(sel.items, [](const auto& it) { return it.exclude.empty() && it.replace.empty(); });
+  if (use == SubqueryUse::Existence) {
+    // Nothing reads the SELECT list. But an aggregate in a subquery there can belong to this query and make a total of it,
+    // with a row for each outer row. That is rare, so nobody asks here to which query one belongs.
+    const auto nested = [](const ExprAst& e) {
+      return AnyPart(e, [](const ExprAst& part) { return part.subquery && HasAggregateAnywhere(*part.subquery); });
+    };
+    return !sel.having && std::ranges::all_of(sel.items, [](const auto& it) { return it.exclude.empty() && it.replace.empty(); }) &&
+           std::ranges::none_of(sel.items, nested, &SelectItemAst::expr) && std::ranges::none_of(sub.order_by, nested, &OrderAst::expr);
   }
   bool aggregate = sel.having.has_value();
   for (const auto& it : sel.items) aggregate = aggregate || ContainsAggregate(it.expr);
