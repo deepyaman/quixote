@@ -47,6 +47,7 @@ std::string Show(const ValuePtr& value) {
   std::string op, more;
   switch (value->op) {
     case Op::Literal: case Op::Given: op = "literal", more = ", \"text\": " + Json(value->text); break;
+    case Op::Key: op = "key", more = ", \"key\": " + std::to_string(value->index); break;
     case Op::Source: op = "source", more = ", \"column\": " + std::to_string(value->index); break;
     case Op::Found: op = "found", more = ", \"step\": " + std::to_string(value->step) + ", \"column\": " + std::to_string(value->index); break;
     case Op::Own: op = "step", more = ", \"step\": " + std::to_string(value->step); break;
@@ -61,6 +62,12 @@ std::string Show(const ValuePtr& value) {
     case Op::Mean: op = "mean"; break;
     case Op::Min: op = "min"; break;
     case Op::Max: op = "max"; break;
+    case Op::First: op = "first"; break;
+    case Op::Last: op = "last"; break;
+    case Op::ArgMin: op = "arg_min"; break;
+    case Op::ArgMax: op = "arg_max"; break;
+    case Op::Prior: op = "prior", more = ", \"distance\": " + std::to_string(value->index); break;
+    case Op::Next: op = "next", more = ", \"distance\": " + std::to_string(value->index); break;
     case Op::Missing: op = "missing"; break;
     case Op::Divide: op = "/"; break;
     case Op::Equal: op = "=="; break;
@@ -80,15 +87,33 @@ std::string Show(const ValuePtr& value) {
     case Op::Otherwise: op = "otherwise"; break;
     case Op::Function: op = value->text; break;
   }
-  if (!value->parts.empty()) more += ", \"parts\": " + List<ValuePtr>(value->parts, Show);
+  const auto& window = value->window;
+  const auto first = value->parts.begin(), peers = first + static_cast<std::ptrdiff_t>(Arguments(*value)), end = peers + static_cast<std::ptrdiff_t>(window.peers);
+  using Rows = Window::Kind;
+  if (window.kind != Rows::Members) {
+    const auto* way = window.kind == Rows::LastRows ? (window.full ? "last rows" : "last up to rows") : window.kind == Rows::LastTime ? "last time" : window.kind == Rows::History ? "history" :
+                      window.kind == Rows::NextRows ? "next rows" : window.kind == Rows::NextTime ? "next time" : "within";
+    more += ", \"along\": " + Json(way);
+    if (window.length) more += ", \"length\": " + std::to_string(window.length);
+    if (window.kind == Rows::Within) more += ", \"within\": " + List<ValuePtr>({peers, end}, Show);
+  }
+  if (value->filtered) more += ", \"where\": " + Show(value->parts.back());
+  if (peers != first) more += ", \"parts\": " + List<ValuePtr>({first, peers}, Show);
   return "{\"op\": " + Json(op) + ", " + OfType(value->type) + more + "}";
 }
 
 std::string Show(const Step& step) {
   if (const auto* value = std::get_if<ValuePtr>(&step)) return "{\"value\": " + Show(*value) + "}";
   const auto& lookup = std::get<Lookup>(step);
+  std::string cut;
+  const auto bound = [&](const ValuePtr& value, const char* word) {
+    if (value) cut += (cut.empty() ? "" : ", ") + ("[" + Json(word)) + ", " + Show(value) + "]";
+  };
+  bound(lookup.lower, lookup.from ? "from" : "after");
+  bound(lookup.upper, lookup.through ? "through" : "before");
+  bound(lookup.known, "known");
   return "{\"lookup\": {\"table\": " + std::to_string(lookup.table) + ", \"keys\": " + List<ValuePtr>(lookup.keys, [](const auto& key) { return Show(key); }) +
-         ", \"upper\": " + Show(lookup.upper) + ", \"through\": " + (lookup.through ? "true" : "false") + "}}";
+         ", \"cut\": [" + cut + "]}}";
 }
 
 std::string Show(const TableCore& table) {
@@ -97,10 +122,11 @@ std::string Show(const TableCore& table) {
   const auto* kind = input ? "input" : table.kind == Kind::Rows ? "rows" : table.kind == Kind::Groups ? "groups" : "one";
   return "{\"name\": " + Json(table.name) + ", \"kind\": " + Json(kind) + ", \"columns\": " +
          List<Column>(table.columns, [](const Column& column) {
-           return "{\"name\": " + Json(column.name) + ", " + OfType(column.type) + (column.value ? ", \"value\": " + Show(column.value) : "") + "}";
+           return "{\"name\": " + Json(column.name) + ", " + OfType(column.type) + (column.hindsight ? ", \"hindsight\": true" : "") + (column.value ? ", \"value\": " + Show(column.value) : "") + "}";
          }) +
          ", \"keys\": " + Places(table.keys) + ", \"series\": " + Places(table.series) + (table.time ? ", \"time\": " + std::to_string(*table.time) : "") +
-         ", \"ties\": " + Places(table.ties) + ", \"clock\": " + (table.clock ? "true" : "false") +
+         ", \"ties\": " + Places(table.ties) + ", \"clock\": " + (table.clock ? "true" : "false") + (table.delay ? ", \"delay\": " + std::to_string(table.delay) : "") +
+         ", \"status\": " + Json(table.status == TableCore::Status::Constant ? "constant" : table.status == TableCore::Status::Timed ? "timed" : "open") +
          (input ? "" : ", \"source\": " + std::to_string(table.source) + (table.where.empty() ? "" : ", \"where\": " + List<ValuePtr>(table.where, [](const auto& condition) { return Show(condition); })) +
                           ", \"steps\": " + List<Step>(table.steps, [](const Step& step) { return Show(step); })) + "}";
 }

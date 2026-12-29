@@ -49,10 +49,21 @@ struct Reading {
   std::string text;
 };
 
+// The rows of the table itself that an aggregate goes along.
+struct Along {
+  enum class Way : uint8_t { Last, LastUpTo, Next, History, Within };
+  Way way;
+  Place place;
+  NodePtr size;  // Of Last and Next: a number of rows, or a length of time.
+  bool rows;     // Whether `size` counts rows.
+  std::vector<NodePtr> peers;  // Of Within: what the rows have in common. Nothing for `all`.
+};
+
 // The part of a program that is one value, or one row.
 struct Node {
   enum class Kind : uint8_t {
     Int, Decimal, Float, Text, Bool,  // `text` is the value, for a Text without its quotes.
+    Duration,    // `text` is the number of nanoseconds.
     Name,        // `text`
     Column,      // `text` of parts[0], which is a row or the name of a table.
     Minus,       // of parts[0]
@@ -67,7 +78,7 @@ struct Node {
     And, Or,     // of parts[0] and parts[1]
     If,          // parts[0] is the condition, then come both values.
     Otherwise,   // parts[0], or parts[1] if that is missing.
-    Call,        // `text` is the function, and the parts are its arguments.
+    Call,        // `text` is the function, and the parts are its arguments. Without any, an `along` is about its rows themselves.
     Rows,        // The rows of the table `text` whose series are the parts, up to `upper`.
   };
   Kind kind;
@@ -76,7 +87,12 @@ struct Node {
   std::vector<NodePtr> parts = {};
   NodePtr upper = {};
   bool through = false;  // Whether `upper` itself belongs to it.
+  NodePtr lower = {}, known = {};  // Of Rows: the other bounds of a cut.
+  bool from = false;               // Whether `lower` itself belongs to it.
+  bool at = false;                 // `upper` is the only time that belongs to it.
   std::string_view lower_word = {}, upper_word = {};  // Of Between. Static.
+  std::unique_ptr<Along> along = {};  // Of a Call, or null.
+  NodePtr condition = {};             // Of a Call: what stands behind `where`.
   std::vector<Reading> readings = {};  // Of an Otherwise that could be read in several ways, as text for a message.
   // The levels below this one. The parser has a limit, so whoever walks a tree can call itself.
   std::size_t depth = 1;
@@ -112,6 +128,7 @@ struct Input {
   Place place;
   std::vector<InputColumn> columns = {};
   Places places = {};  // Of the columns.
+  NodePtr known = {};  // When a row is known, such as `ts + 2 h`.
   std::vector<ColumnRole> roles = {};  // As they stand in the program. The order of a key is the order in a lookup.
 };
 
@@ -123,6 +140,15 @@ struct Line {
   NodePtr value = {};  // Not for Keep.
   bool all = false;    // For Keep: all but `names`, and not just these.
   std::vector<std::pair<std::string, Place>> names = {};
+  bool hindsight = false;
+};
+
+// Such as `sym`, or `time start = floor(ts, 5 min)`.
+struct GroupKey {
+  std::string name;
+  Place place;
+  bool time = false;   // Whether the program says that this one is the time of the groups.
+  NodePtr value = {};  // Null for a column of the source.
 };
 
 struct Table {
@@ -132,8 +158,9 @@ struct Table {
   Kind kind = Kind::Rows;
   std::string source = {};
   Place source_place = {};
-  std::vector<std::pair<std::string, Place>> keys = {};  // For Groups.
+  std::vector<GroupKey> keys = {};  // For Groups.
   NodePtr where = {};  // At the end of the header.
+  bool hindsight = false;
   std::vector<Line> lines = {};
 };
 

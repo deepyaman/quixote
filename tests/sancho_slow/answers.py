@@ -7,7 +7,7 @@ import re
 
 import pyarrow as pa
 
-from .core import Aggregate, Expr, Lines, Members, Pick, Rows, Table
+from .core import Aggregate, Expr, Lines, Members, Own, Pick, Rows, Table
 from .tables import Program
 from .values import ProgramFails, Type, Unsettled, fits, to_float
 
@@ -23,7 +23,9 @@ def answer(core: list[dict], data: dict[str, pa.Table]) -> pa.Table:
     for printed in core:
         if printed["name"] in inputs:
             must_fit(printed, inputs[printed["name"]])
-    rows = Program({table.name: rows_of(table, inputs[table.name]) for table in tables if table.kind == "input"}).rows(tables[-1])
+    program = Program({table.name: rows_of(table, inputs[table.name]) for table in tables if table.kind == "input"})
+    for table in tables:  # An error counts also in a table that is needed, but of which nobody asks for a row.
+        rows = program.rows(table)
     columns = tables[-1].columns
     return pa.table([array([row.values[name] for row in rows], kind) for name, kind in columns.items()],
                     schema=pa.schema([pa.field(name, arrow(kind), kind.optional) for name, kind in columns.items()]))
@@ -104,6 +106,7 @@ class Reader:
         name = [column["name"] for column in printed["columns"]]
         order = [*([printed["time"]] if "time" in printed else []), *printed["ties"]]
         made.seen = made.lines = Lines([name[i] for i in printed["series"]], [(name[i], False) for i in order], Type("instant") if printed["clock"] else None)
+        made.delay = printed.get("delay", 0)
         keys = printed["keys"] if made.kind == "group" else []
         columns = sorted(self.needed[self.at] | {*printed["series"], *order, *keys})
         made.columns = {name[i]: type_of(printed["columns"][i]) for i in columns}
@@ -115,12 +118,15 @@ class Reader:
         self.before_rows = True
         made.where = [self.expr(e, 0) for e in printed.get("where", [])]
         self.before_rows = False
+        # The rows are sorted by the roles first. Everything else can look at other rows.
         values = [(name[i], self.expr(printed["columns"][i]["value"], whose)) for i in columns if i not in keys]
         steps = []
         for i in reversed(range(len(printed["steps"]))):
             if i in self.steps and "value" in printed["steps"][i]:
                 steps.append((f"step {i}", self.expr(printed["steps"][i]["value"], whose)))
-        made.roles = [*reversed(steps), *values]
+        roles = {name[i] for i in [*printed["series"], *order]}
+        made.roles = [value for value in values if value[0] in roles]
+        made.equations = [*reversed(steps), *(value for value in values if value[0] not in roles)]
 
     def reads(self, table: int, column: int | None = None) -> Table:
         self.needed.setdefault(table, set())
@@ -140,9 +146,9 @@ class Reader:
         if op == "missing":
             return Expr("value", kind)
         if op == "source":
-            if whose is not None:
-                return self.column(e, self.printed["source"], whose)
-            return Expr("pick", kind, [self.column(e, self.printed["source"], "member")], Pick("first", Members("member")))  # A key: all have it.
+            return self.column(e, self.printed["source"], whose)
+        if op == "key":
+            return Expr("column", kind, [], ("own", self.printed["columns"][e["key"]]["name"]))
         if op == "step":
             if self.before_rows:
                 return self.expr(self.printed["steps"][e["step"]]["value"], whose)
@@ -153,11 +159,27 @@ class Reader:
             row, table = f"row of step {e['step']}", lookup["table"]
             series = [self.core[table]["columns"][i]["name"] for i in self.core[table]["series"]]
             rows = Rows(row, self.reads(table), list(zip(series, [self.expr(key, whose) for key in lookup["keys"]], strict=True)),
-                        [("through" if lookup["through"] else "before", self.expr(lookup["upper"], whose))])
+                        [(word, self.expr(bound, whose)) for word, bound in lookup["cut"]])
             return Expr("pick", kind, [self.column(e, table, row)], Pick("last", rows))
-        if op in ("count", "sum", "mean", "min", "max"):
-            return Expr("aggregate", kind, [self.expr(part, "member") for part in e.get("parts", [])], Aggregate(op, Members("member")))
+        if op == "floor" and kind.name == "instant":
+            return Expr("floor_instant", kind, [self.expr(e["parts"][0], whose)], int(e["parts"][1]["text"]))
+        if op in ("prior", "next"):
+            return Expr("shift", kind, [self.expr(e["parts"][0], whose)], e["distance"] if op == "prior" else -e["distance"])
+        if op in ("count", "sum", "mean", "min", "max", "first", "last", "arg_min", "arg_max"):
+            line = self.along(e, whose) if "along" in e else Members("member")
+            inside = whose if "along" in e else "member"  # Along rows of this table each of them becomes the current one.
+            condition = self.expr(e["where"], inside) if "where" in e else None
+            return Expr("aggregate", kind, [self.expr(part, inside) for part in e.get("parts", [])], Aggregate(op, line, condition, "along" in e))
         return Expr("missing" if op == "is_missing" else op, kind, [self.expr(part, whose) for part in e["parts"]])
+
+
+    def along(self, e: dict, whose) -> Own:
+        way, *of = e["along"].split(" ", 1)
+        if way == "within":
+            return Own("walked", way, within=[self.expr(peer, whose) for peer in e["within"]])
+        if of == ["time"]:
+            return Own("walked", way, span=e["length"])
+        return Own("walked", way, count=e.get("length"), full=of == ["rows"] and way == "last")
 
 
 def type_of(printed: dict) -> Type:
@@ -168,9 +190,9 @@ def type_of(printed: dict) -> Type:
 def literal(text: str, kind: Type):
     if kind.name == "bool":
         return text == "true"
-    if kind.name in ("int", "decimal", "float", "instant"):
+    if kind.name in ("int", "decimal", "float", "instant", "duration"):
         number = Fraction(text.replace("_", ""))
-        return to_float(number) if kind.name == "float" else fits(int(number) if kind.name == "int" else number, kind)
+        return to_float(number) if kind.name == "float" else fits(number if kind.name == "decimal" else int(number), kind)
     if kind.name == "text":
         return text
     raise NotImplementedError(f"a literal of the type {kind.name}")
