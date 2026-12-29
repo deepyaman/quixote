@@ -2595,6 +2595,15 @@ bool ContainsReduction(const ExprNode& node);
 BoundPlan BindDistinctAggregates(const BoundPlan& source, const std::vector<Expr>& keys, const std::vector<Expr>& expressions);
 }  // namespace
 
+// Every row has a constant, as in `count(1)`, so nobody has to look at it. Not for a distinct count, which counts it once.
+static std::shared_ptr<const BoundExpr> CountsAllRows(std::shared_ptr<const BoundExpr> reduction) {
+  if (reduction->op != Op::Count || reduction->left->op != Op::Literal || reduction->left->nullable) return reduction;
+  auto rows = std::make_shared<BoundExpr>(*reduction);
+  rows->op = Op::CountRows;
+  rows->left.reset();
+  return rows;
+}
+
 BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expressions) {
   const PlanWorkAllowance allowance(expressions.size());
   if (std::ranges::any_of(expressions, CallsHost)) return BindHostGroups(input, {}, expressions);
@@ -2635,7 +2644,7 @@ BoundPlan BindSelect(const BoundPlan& input, const std::vector<Expr>& expression
     }
     plan.aggregate = binding.aggregate;
     first = false;
-    plan.values.push_back(std::move(binding.expr));
+    plan.values.push_back(CountsAllRows(std::move(binding.expr)));
     plan.schema.fields.push_back(std::move(binding.field));
   }
   CheckNames(plan.schema);
@@ -3154,7 +3163,7 @@ BoundPlan BindGroupBy(const BoundPlan& input, const std::vector<Expr>& keys,
       value->nullable = binding.field.nullable = false;
       binding.expr = std::move(value);
     }
-    plan.values.push_back(std::move(binding.expr));
+    plan.values.push_back(CountsAllRows(std::move(binding.expr)));
     plan.schema.fields.push_back(std::move(binding.field));
   }
   CheckNames(plan.schema);
