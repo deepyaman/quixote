@@ -10,6 +10,7 @@
 namespace quixote::detail {
 struct Input;
 struct HostFunction;
+struct UnreadColumn;
 enum class SetKind;
 // Private completion handle: Python polls the same collecting sink used by C++.
 class Collection {
@@ -80,6 +81,10 @@ struct QueryAccess {
   static Query WithSchema(const Query& query, Schema schema);
   // The same rows, marked as read whole by one of several readers (QueryData::read_whole).
   static Query ReadWhole(const Query& query);
+  // The same rows, of data that have these columns besides (UnreadOf).
+  static Query WithUnread(const Query& query, std::shared_ptr<const std::vector<UnreadColumn>> unread);
+  // The columns that cannot be read of the files or the Arrow data that this query reads as they are, or null.
+  static std::shared_ptr<const std::vector<UnreadColumn>> UnreadOf(const Query& query);
   // The same rows. If the last step of `query` is a join that keeps left rows, they come out in the order in which they came,
   // and the matches of each stand together, in memory and on disk.
   static Query KeepOrder(const Query& query);
