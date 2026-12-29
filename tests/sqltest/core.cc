@@ -92,8 +92,9 @@ std::string Show(const ValuePtr& value) {
   using Rows = Window::Kind;
   if (window.kind != Rows::Members) {
     const auto* way = window.kind == Rows::LastRows ? (window.full ? "last rows" : "last up to rows") : window.kind == Rows::LastTime ? "last time" : window.kind == Rows::History ? "history" :
-                      window.kind == Rows::NextRows ? "next rows" : window.kind == Rows::NextTime ? "next time" : "within";
+                      window.kind == Rows::NextRows ? "next rows" : window.kind == Rows::NextTime ? "next time" : window.kind == Rows::Other ? "rows of step" : "within";
     more += ", \"along\": " + Json(way);
+    if (window.kind == Rows::Other) more += ", \"step\": " + std::to_string(value->step);
     if (window.length) more += ", \"length\": " + std::to_string(window.length);
     if (window.kind == Rows::Within) more += ", \"within\": " + List<ValuePtr>({peers, end}, Show);
   }
@@ -112,7 +113,7 @@ std::string Show(const Step& step) {
   bound(lookup.lower, lookup.from ? "from" : "after");
   bound(lookup.upper, lookup.through ? "through" : "before");
   bound(lookup.known, "known");
-  return "{\"lookup\": {\"table\": " + std::to_string(lookup.table) + ", \"keys\": " + List<ValuePtr>(lookup.keys, [](const auto& key) { return Show(key); }) +
+  return "{\"lookup\": {\"table\": " + std::to_string(lookup.table) + ", \"by\": " + (lookup.by_key ? "\"key\"" : "\"series\"") + (lookup.many ? ", \"many\": true" : "") + (lookup.where ? ", \"where\": " + Show(lookup.where) : "") + ", \"keys\": " + List<ValuePtr>(lookup.keys, [](const auto& key) { return Show(key); }) +
          ", \"cut\": [" + cut + "]}}";
 }
 
@@ -128,7 +129,11 @@ std::string Show(const TableCore& table) {
          ", \"ties\": " + Places(table.ties) + ", \"clock\": " + (table.clock ? "true" : "false") + (table.delay ? ", \"delay\": " + std::to_string(table.delay) : "") +
          ", \"status\": " + Json(table.status == TableCore::Status::Constant ? "constant" : table.status == TableCore::Status::Timed ? "timed" : "open") +
          (input ? "" : ", \"source\": " + std::to_string(table.source) + (table.where.empty() ? "" : ", \"where\": " + List<ValuePtr>(table.where, [](const auto& condition) { return Show(condition); })) +
-                          ", \"steps\": " + List<Step>(table.steps, [](const Step& step) { return Show(step); })) + "}";
+                          ", \"steps\": " + List<Step>(table.steps, [](const Step& step) { return Show(step); }) +
+                          (table.having.empty() ? "" : ", \"having\": " + List<TableCore::End>(table.having, [](const auto& end) { return Show(end.value); })) +
+                          (table.sort.empty() ? "" : ", \"sort\": " + List<TableCore::End>(table.sort, [](const auto& end) { return "[" + Show(end.value) + ", " + (end.down ? "true" : "false") + "]"; })) +
+                          (table.sorted && table.sort.empty() ? ", \"sorted\": true" : "") +
+                          (table.first ? ", \"first\": " + std::to_string(*table.first) + ", \"for_each\": " + Places(table.for_each) : "")) + "}";
 }
 }  // namespace
 

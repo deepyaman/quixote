@@ -108,7 +108,7 @@ class Reader:
         made.seen = made.lines = Lines([name[i] for i in printed["series"]], [(name[i], False) for i in order], Type("instant") if printed["clock"] else None)
         made.delay = printed.get("delay", 0)
         keys = printed["keys"] if made.kind == "group" else []
-        columns = sorted(self.needed[self.at] | {*printed["series"], *order, *keys})
+        columns = sorted(self.needed[self.at] | {*printed["series"], *order, *keys, *printed.get("for_each", [])})
         made.columns = {name[i]: type_of(printed["columns"][i]) for i in columns}
         if made.kind == "input":
             return
@@ -120,6 +120,11 @@ class Reader:
         self.before_rows = False
         # The rows are sorted by the roles first. Everything else can look at other rows.
         values = [(name[i], self.expr(printed["columns"][i]["value"], whose)) for i in columns if i not in keys]
+        made.having = [self.expr(e, whose) for e in printed.get("having", [])]
+        made.sort = [(self.expr(e, whose), down) for e, down in printed.get("sort", [])]
+        made.sorted = "sorted" in printed
+        if "first" in printed:
+            made.first = printed["first"], [name[i] for i in printed["for_each"]]
         steps = []
         for i in reversed(range(len(printed["steps"]))):
             if i in self.steps and "value" in printed["steps"][i]:
@@ -151,29 +156,39 @@ class Reader:
             return Expr("column", kind, [], ("own", self.printed["columns"][e["key"]]["name"]))
         if op == "step":
             if self.before_rows:
-                return self.expr(self.printed["steps"][e["step"]]["value"], whose)
+                return Expr("line", kind, [self.expr(self.printed["steps"][e["step"]]["value"], whose)])
             self.steps.add(e["step"])
             return Expr("column", kind, [], ("own", f"step {e['step']}"))
         if op == "found":
             lookup = self.printed["steps"][e["step"]]["lookup"]
             row, table = f"row of step {e['step']}", lookup["table"]
-            series = [self.core[table]["columns"][i]["name"] for i in self.core[table]["series"]]
+            if "many" in lookup:
+                return self.column(e, table, row)  # An aggregate goes along them.
+            by_key = lookup["by"] == "key"
+            series = [self.core[table]["columns"][i]["name"] for i in self.core[table]["keys" if by_key else "series"]]
+            self.needed.setdefault(table, set()).update(self.core[table]["keys"] if by_key else [])
             rows = Rows(row, self.reads(table), list(zip(series, [self.expr(key, whose) for key in lookup["keys"]], strict=True)),
                         [(word, self.expr(bound, whose)) for word, bound in lookup["cut"]])
-            return Expr("pick", kind, [self.column(e, table, row)], Pick("last", rows))
+            return Expr("pick", kind, [self.column(e, table, row)], Pick("key" if by_key else "last", rows))
         if op == "floor" and kind.name == "instant":
             return Expr("floor_instant", kind, [self.expr(e["parts"][0], whose)], int(e["parts"][1]["text"]))
         if op in ("prior", "next"):
             return Expr("shift", kind, [self.expr(e["parts"][0], whose)], e["distance"] if op == "prior" else -e["distance"])
         if op in ("count", "sum", "mean", "min", "max", "first", "last", "arg_min", "arg_max"):
             line = self.along(e, whose) if "along" in e else Members("member")
-            inside = whose if "along" in e else "member"  # Along rows of this table each of them becomes the current one.
+            inside = whose if "along" in e else "member"  # Along rows of this table each of them becomes the current one. Beside others it stays.
             condition = self.expr(e["where"], inside) if "where" in e else None
-            return Expr("aggregate", kind, [self.expr(part, inside) for part in e.get("parts", [])], Aggregate(op, line, condition, "along" in e))
+            return Expr("aggregate", kind, [self.expr(part, inside) for part in e.get("parts", [])], Aggregate(op, line, condition, isinstance(line, Own)))
         return Expr("missing" if op == "is_missing" else op, kind, [self.expr(part, whose) for part in e["parts"]])
 
 
-    def along(self, e: dict, whose) -> Own:
+    def along(self, e: dict, whose) -> Own | Rows:
+        if e["along"] == "rows of step":
+            lookup = self.printed["steps"][e["step"]]["lookup"]
+            table = lookup["table"]
+            series = [self.core[table]["columns"][i]["name"] for i in self.core[table]["series"]] if lookup["keys"] else []
+            return Rows(f"row of step {e['step']}", self.reads(table), list(zip(series, [self.expr(key, whose) for key in lookup["keys"]], strict=True)),
+                        [(word, self.expr(bound, whose)) for word, bound in lookup["cut"]], self.expr(lookup["where"], whose) if "where" in lookup else None)
         way, *of = e["along"].split(" ", 1)
         if way == "within":
             return Own("walked", way, within=[self.expr(peer, whose) for peer in e["within"]])

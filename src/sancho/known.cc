@@ -57,6 +57,7 @@ class Known {
       for (const auto mode : {kRow, kSource}) {
         ranges_[mode].push_back(value ? Of(**value, mode) : Range{});
         until_[mode].push_back(value ? Until(**value, mode) : OfLookup(std::get<Lookup>(step), mode));
+        if (const auto* lookup = std::get_if<Lookup>(&step); lookup && lookup->where) until_[mode].back() = std::max(until_[mode].back(), Until(*lookup->where, mode));
       }
     }
   }
@@ -73,7 +74,7 @@ class Known {
       case Op::Own: return until_[mode][value.step];
       case Op::Found: return std::max(until_[mode][value.step], Foreign(above_[std::get<Lookup>(table_.steps[value.step]).table], value.index));
       default: {
-        Span out = LooksAlong(value) ? Rows(value) : kNever;
+        Span out = LooksAlong(value) ? Rows(value) : OfOther(value) ? until_[mode][value.step] : kNever;
         for (const auto& part : value.parts) out = std::max(out, Until(*part, mode));
         return out;
       }
@@ -85,7 +86,10 @@ class Known {
     detail::CheckStack();
     if (value.type.kind != Kind::Instant) return {};
     switch (value.op) {
-      case Op::Source: return value.index == source_.time && (mode == kSource || table_.kind == TableCore::Kind::Rows) ? Range{0, 0} : Range{};
+      case Op::Source:
+        if (value.index != source_.time) return {};
+        if (mode == kSource || table_.kind == TableCore::Kind::Rows) return {0, 0};
+        return table_.time ? Range{0, table_.delay - source_.delay} : Range{};  // A member of a group comes so much later at most.
       case Op::Key: return value.index == table_.time ? Range{0, 0} : Range{};
       case Op::Own: return ranges_[mode][value.step];
       case Op::Found: {
@@ -145,29 +149,39 @@ class Known {
       }
       if (LooksAlong(*at) && Rows(*at) > limit) return Forward(*at);
       if (at->op != Op::Found) {
-        at = late(at->parts);
-        if (!at) return {{0, 0}, "it depends on later data", ""};
-        continue;
+        if (const auto* part = late(at->parts)) {
+          at = part;
+          continue;
+        }
+        if (!OfOther(*at)) return {{0, 0}, "it depends on later data", ""};
       }
       const auto& lookup = std::get<Lookup>(table_.steps[at->step]);
       const auto& other = above_[lookup.table];
-      if (Foreign(other, at->index) > limit) return Late(other, at->index);
+      if (at->op == Op::Found && Foreign(other, at->index) > limit) return Late(other, at->index);
       if (const auto* part = late(Parts(lookup))) {
         at = part;
         continue;
       }
-      const auto end = Cut(lookup, mode);
-      if (end >= kAlways)
-        return {lookup.place, "the rows of '" + other.name + "' have no end in time that can be compared with this row", "write `" + lookup.example + "`"};
-      const auto text = "it uses rows of '" + other.name + "' that can become known up to " + Shown(limit <= kNever ? end : end - limit) + " after this row";
-      if (!other.delay) return {lookup.place, text, "write `" + lookup.example + "`"};
-      return {lookup.place, text, "a row of '" + other.name + "' is known " + Shown(other.delay) + " after its time: write `known by " + TimeName() + "` at the end of the cut"};
+      if (Cut(lookup, mode) <= limit && other.status != Status::Open) return {lookup.place, "the condition for the rows of '" + other.name + "' depends on later data", ""};
+      return Beyond(lookup, mode, limit);
     }
   }
 
   std::string TimeName() const { return table_.columns[*table_.time].name; }
 
  private:
+  // Why the cut of a lookup lets through what is not known yet.
+  Reason Beyond(const Lookup& lookup, Mode mode, Span limit) const {
+    const auto& other = above_[lookup.table];
+    if (other.status == Status::Open) return {lookup.place, "'" + other.name + "' is complete only at the end of the data", ""};
+    const auto end = Cut(lookup, mode);
+    if (end >= kAlways)
+      return {lookup.place, "the rows of '" + other.name + "' have no end in time that can be compared with this row", "write `" + lookup.example + "`"};
+    const auto text = "it uses rows of '" + other.name + "' that can become known up to " + Shown(limit <= kNever ? end : end - limit) + " after this row";
+    if (!other.delay) return {lookup.place, text, "write `" + lookup.example + "`"};
+    return {lookup.place, text, "a row of '" + other.name + "' is known " + Shown(other.delay) + " after its time: write `known by " + TimeName() + "` at the end of the cut"};
+  }
+
   // Whether it is the time of the row itself.
   bool IsTime(const Value& value) const {
     const auto* at = &value;
@@ -222,6 +236,9 @@ class Known {
     const auto& other = above_[lookup.table];
     auto out = kAlways;
     if (lookup.known) out = Of(*lookup.known, mode).high;
+    // A time in the key is a cut, too.
+    for (std::size_t k = 0; lookup.by_key && k < lookup.keys.size(); ++k)
+      if (other.keys[k] == other.time) out = std::min(out, Plus(Of(*lookup.keys[k], mode).high, other.delay));
     if (!lookup.upper) return out;
     // On a grid the row before a point is a whole step before it.
     const auto multiple = lookup.through || !other.multiple ? 0 : Multiple(*lookup.upper);
@@ -286,6 +303,19 @@ void Settle(TableCore& table, const Core& above) {
     Refuse(reason.place.line ? reason.place : place, what + " looks ahead: " + reason.text, after(reason) + whole);
   };
   for (const auto& condition : table.where) check(*condition, "`where`", table.place);
+  const auto end = [&](const Value& value, const std::string& what, Place place) {
+    if (known.Until(value, Known::kRow) <= table.delay) return;
+    const auto reason = known.Why(value, Known::kRow, table.delay);
+    Refuse(reason.place.line ? reason.place : place, what + " looks ahead: " + reason.text, after(reason) + whole);
+  };
+  for (const auto& condition : table.having) end(*condition.value, "`having`", condition.place);
+  for (const auto& key : table.sort) end(*key.value, "`sort by`", key.place);
+  if (table.first) {
+    const auto time = known.TimeName();
+    if (std::ranges::find(table.for_each, *table.time) == table.for_each.end())
+      Refuse(table.first_place, "which rows are the first is settled only at the end of the data", "write `first " + std::to_string(*table.first) + " rows for each " + time + "`, or " + whole);
+    for (const auto column : table.for_each) end(*table.columns[column].value, "`for each " + table.columns[column].name + "`", table.first_place);
+  }
   for (const auto key : table.keys)
     if (!rows) check(*table.columns[key].value, "the group key '" + table.columns[key].name + "'", table.columns[key].place);
   for (std::size_t c = rows ? 0 : table.keys.size(); c < table.columns.size(); ++c) {

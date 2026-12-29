@@ -45,6 +45,7 @@ struct Window {
     NextRows,  // The `length` rows behind it.
     NextTime,  // Those behind it whose time is at most `length` nanoseconds later.
     Within,    // All rows with the same peers, or all if there are none.
+    Other,     // Rows of another table, which a step says. The current row stays the same, and the parts read the others as Found.
   };
   Kind kind = Kind::Members;
   int64_t length = 0;
@@ -88,21 +89,29 @@ struct Value {
   std::vector<ValuePtr> parts = {};
   Window window = {};     // Of an aggregate.
   bool filtered = false;  // Whether the last part of an aggregate is a condition: only rows count for which it is true.
+  Place place = {.line = 0};  // Of an operation that has no result for some values, or line 0.
   std::size_t nodes = 1;  // Of this and all below it. A part can stand in several places, and counts in each.
 };
 
 inline bool Aggregates(const Value& value) { return value.op >= Value::Op::Count && value.op <= Value::Op::ArgMax; }
 // Whether it depends on other rows of its own table.
 inline bool LooksAlong(const Value& value) {
-  return value.op == Value::Op::Prior || value.op == Value::Op::Next || (Aggregates(value) && value.window.kind != Window::Kind::Members);
+  return value.op == Value::Op::Prior || value.op == Value::Op::Next ||
+         (Aggregates(value) && value.window.kind != Window::Kind::Members && value.window.kind != Window::Kind::Other);
 }
+inline bool OfOther(const Value& value) { return Aggregates(value) && value.window.kind == Window::Kind::Other; }
 // How many parts of an aggregate are its arguments.
 inline std::size_t Arguments(const Value& value) { return value.parts.size() - value.window.peers - value.filtered; }
 
-// The last row of a table, in the order of its time, whose series are the same as `keys`, within a cut. Each part of the cut can be null.
-// One that is missing for a row lets nothing through.
+// The last row of a table, in the order of its time, whose series are the same as `keys`, within a cut. Or the one row whose key they are,
+// if it is within the cut. A second row with that key is an error. Each part of the cut can be null. One that is missing for a row lets
+// nothing through.
 struct Lookup {
   std::size_t table;
+  bool by_key = false;
+  bool of_member = false;  // Whether each member of a group looks for a row, before there are groups.
+  bool many = false;       // All such rows for which `where` is true, for aggregates. Without `keys` those of all series.
+  ValuePtr where = {};     // Reads the row as Found of this step. Can be null.
   std::vector<ValuePtr> keys = {};
   ValuePtr lower = {}, upper = {};      // Bounds of its time.
   bool from = false, through = false;   // Whether a row at these times counts.
@@ -133,6 +142,8 @@ struct TableCore {
   // Places in `columns`. No two rows have the same `keys`; of an input nobody has checked that. Rows of one series stand in
   // one line, in the order of `time`. Those of one time are in the order of `ties`, and else as in the source.
   std::vector<std::size_t> keys = {}, series = {}, ties = {};
+  // Whether there can be only one row, so that a lookup needs no key, and whether that one is always there.
+  bool at_most_one = false, exactly_one = false;
   std::optional<std::size_t> time = {};
   bool clock = false;  // Whether a row is known `delay` nanoseconds after its `time`. Without it, `time` is only an order.
   int64_t delay = 0;
@@ -146,6 +157,19 @@ struct TableCore {
   // are left, but for those that a condition reads.
   std::vector<ValuePtr> where = {};
   std::vector<Step> steps = {};  // Each reads only steps above it. One that nothing reads is not computed.
+
+  // The end of a table, in this order. All values are steps.
+  struct End {
+    ValuePtr value;
+    Place place;
+    bool down = false;
+  };
+  std::vector<End> having = {};        // What has to be true for a finished row.
+  std::vector<End> sort = {};          // Rows that are the same in these stay in their order. A missing value comes last, also downward.
+  bool sorted = false;  // Whether the rows stand in the order of a `sort by`, of this table or of the one that `keep only` picks from.
+  std::optional<int64_t> first = {};   // Only so many rows are left, or so many with the same values in the columns
+  std::vector<std::size_t> for_each = {};  // in these places.
+  Place first_place = {};
 
   void Add(Column column);  // Its name is new here.
   std::optional<std::size_t> Find(std::string_view name) const;

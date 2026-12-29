@@ -103,7 +103,7 @@ def test_a_mistake_has_the_exception_of_its_kind_and_its_place(session):
         session.sancho(PROGRAM.replace("count()", "(" * 600 + "1" + ")" * 600), tables={"trades": TRADES, "quotes": QUOTES})
     # A missing value where the program allows none is found when the rows are read.
     query = session.sancho(PROGRAM, tables={"trades": TRADES, "quotes": QUOTES.set_column(2, "mid", pa.array([10.0, None]))})
-    with pytest.raises(ValueError, match="line 10, column 3: a value of quotes.mid is missing"):
+    with pytest.raises(ValueError, match="^Sancho error at line 10, column 3: a value of quotes.mid is missing"):
         query.collect()
 
 
@@ -139,6 +139,8 @@ def test_a_value_that_does_not_fit_is_refused(session, kind, value, error, messa
     with pytest.raises(error, match="line 2, column 11: ") as raised:
         session.sancho(GIVEN.format(kind), params={"value": value})
     assert message in str(raised.value)
+    with pytest.raises(TypeError, match="declare a number, such as `parameter minutes : int`, and write `minutes \\* 1 min`"):
+        session.sancho(GIVEN.format("duration"), params={"value": datetime.timedelta(minutes=5)})
     with pytest.raises(ValueError, match="there is a value for 'other', and the program has no such parameter\n    it has value"):
         session.sancho(GIVEN.format("int"), params={"value": 1, "other": 2})
 
@@ -161,6 +163,14 @@ def test_mistakes_are_data_for_a_program_that_repairs_them(session):
     session.close()
     with pytest.raises(ValueError, match="session is closed"):
         session.check_sancho(PROGRAM)
+
+
+def test_a_value_that_fails_says_where_in_the_program(session):
+    query = session.sancho("input t\n  x : int\n\ntable r: each row of t\n  y = x * 3\n", tables={"t": pa.table({"x": [2**62]})})
+    with pytest.raises(ValueError, match="^Sancho error at line 5, column 9: integer overflow"):
+        query.collect()
+    with pytest.raises(ValueError, match="^Sancho error at line 5, column 9 of the program behind 'mine': integer overflow"):
+        session.sql("SELECT y FROM mine", tables={"mine": query}).collect()
 
 
 def test_adbc_statement_has_a_language():

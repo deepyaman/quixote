@@ -68,9 +68,18 @@ A table has
 | `source` | the place of a table above |
 | `where` | conditions, or absent. A row of the source, or a member of a group, for which one of them is not true plays no part. They can read steps |
 | `steps` | what is computed for each row or group before its columns. Each step reads only those above it |
+| `having` | conditions for the finished rows, or absent. A row stays if all are true |
+| `sort` | what sorts the rows that stay, or absent: expressions, each with whether it goes down. A missing value comes last in both cases, and rows that are the same keep their order |
+| `first`, `for_each` | how many rows are left, or absent: of all rows, or of those that are the same in the columns in these places |
+
+A table with `keep only` stands there twice under the same name. The second one has the rows of the first one with fewer columns, in the same order.
 
 A step is `{"value": EXPRESSION}` or `{"lookup": …}`. A lookup finds one row or none: the last one of `table`, in the order of that table, whose series are the same as `keys` and which every bound in `cut` lets
-through. A bound is a word and a moment: `from`, `after`, `before` and `through` are about the time of the row, and `known` about when it is known. A bound that is missing lets nothing through.
+through. With `"by": "key"` it is the row whose keys are the same, and none if the cut does not let it through. Two rows with that key are an error. A table
+with one row needs no keys. A bound is a word and a moment: `from`, `after`, `before` and `through` are about the time of the row, and `known` about when it is known. A bound that is missing lets nothing through.
+
+With `"many": true` it stands for all such rows, for aggregates: without `keys` those of all series, and with a `where` only those for which it is true. There
+`found` is a column of such a row.
 
 An expression has `op`, `type` and `optional`, and most have `parts`, which are expressions:
 
@@ -105,6 +114,7 @@ table itself, which are then no members of a group. Each of them takes the place
 | `history` | | the current row and all before it |
 | `next rows`, `next time` | `length` | the rows behind it: so many, or those at most so many nanoseconds later |
 | `within` | `within` | all rows for which these expressions have the same values |
+| `rows of step` | `step` | the rows of another table that this step stands for. The current row stays as it is, and the parts read the others with `found` |
 
 An aggregate is computed for every row or group, and what a window looks along for every row. So an error in it counts, also if no row looks at it, if a full window
 is still too short, or in the branch of an `if` that is not taken.
