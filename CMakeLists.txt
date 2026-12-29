@@ -94,7 +94,8 @@ add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src
   src/cast_text.cc src/host_aggregate.cc src/host_function.cc src/list_join.cc src/list_search.cc src/list_series.cc src/list_unnest.cc src/map_pack.cc src/sql/host_calls.cc src/sql/host_write.cc src/sql/unnest_calls.cc src/sql/table_functions.cc src/active_statement.cc src/cancel_token.cc
   src/conditional_ops.cc src/filtered_collect.cc src/page_heap.cc src/masked_projection.cc src/masked_reduce.cc
   src/sql/catalog.cc src/sql/types.cc src/sql/parser.cc src/sql/cardinality.cc src/sql/join_order.cc
-  src/sql/select_names.cc src/sql/math_functions.cc src/sql/decorrelate.cc src/sql/planner.cc src/sql/merge.cc src/sql/rewrite.cc src/sql/unnest.cc)
+  src/sql/select_names.cc src/sql/math_functions.cc src/sql/decorrelate.cc src/sql/planner.cc src/sql/merge.cc src/sql/rewrite.cc src/sql/unnest.cc
+  src/sancho/syntax.cc src/sancho/check.cc src/sancho/plan.cc src/sancho/session.cc)
 add_library(Quixote::core ALIAS quixote_core)
 # Only the SQL binder needs the release string; keep version bumps from rebuilding all of core.
 set_property(SOURCE src/sql/decorrelate.cc APPEND PROPERTY COMPILE_DEFINITIONS
@@ -640,6 +641,11 @@ if(QUIXOTE_BUILD_ADBC)
     target_link_libraries(adbc_alloc_test PRIVATE Quixote::adbc)
     add_test(NAME adbc_alloc COMMAND adbc_alloc_test)
     set_tests_properties(adbc_alloc PROPERTIES LABELS adbc TIMEOUT 30)
+    add_executable(adbc_sancho_test tests/native/adbc_sancho_test.cc)
+    target_include_directories(adbc_sancho_test PRIVATE src tests/support)
+    target_link_libraries(adbc_sancho_test PRIVATE Quixote::adbc)
+    add_test(NAME adbc_sancho COMMAND adbc_sancho_test)
+    set_tests_properties(adbc_sancho PROPERTIES LABELS adbc TIMEOUT 30)
     add_executable(stack_depth_test tests/native/stack_depth_test.cc tests/support/failing_new.cc)
     target_include_directories(stack_depth_test PRIVATE src tests/support)
     target_link_libraries(stack_depth_test PRIVATE Quixote::adbc)
