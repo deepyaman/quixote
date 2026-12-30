@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "grouping.h"
+#include "growth_room.h"
 #include "swiss_table.h"
 #include <algorithm>
 #include <atomic>
@@ -87,6 +88,14 @@ struct RadixGroupLayout {
 // query runs.
 std::atomic<size_t>& PartitionedGroupingActivationGroups();
 
+// For tests with few rows: the rows of a buffer, and the bytes that may wait in all queues, if not zero. And what the step
+// after the input has grouped: how many rows, and a bit for each context that had some of them.
+struct PartitionTestHooks {
+  std::atomic<size_t> chunk_rows{0}, queue_bytes{0};
+  std::atomic<uint64_t> rows_at_end{0}, contexts_at_end{0};
+};
+PartitionTestHooks& PartitionHooks();
+
 // Counts the groups that all contexts of a grouping have met so far, while each
 // still has a table of its own. If there are many, the partitions can start long
 // before one context holds kActivateGroups of them.
@@ -117,9 +126,13 @@ class GroupCensus {
   // `input_rows` rows if the filter goes on as it began. It does not guess from the first
   // rows how many groups will come: that depends on their order.
   bool ManyGroups(uint64_t input_rows, size_t contexts) const;
-  // Whether the rows are so many that the count will hardly change the answer. It
-  // costs each batch a few microseconds, so it ends then.
-  bool Done() const { return rows_.load(std::memory_order_relaxed) >= 8 * uint64_t{limit_}; }
+  // Whether the rows are so many that the count will hardly change the answer. It costs each batch a few microseconds, so
+  // it ends then. Keys that come in clusters need the most rows: with ten rows for each, only every tenth starts a group.
+  // If a filter drops rows, nobody knows how many are left for the partitions. So it ends before it finds such clusters.
+  bool Done() const {
+    const auto rows = rows_.load(std::memory_order_relaxed);
+    return rows >= (read_rows_.load(std::memory_order_relaxed) > rows ? 8 : 32) * uint64_t{limit_};
+  }
 
  private:
   static constexpr size_t kWords = 256, kBits = 64 * kWords;
@@ -127,6 +140,10 @@ class GroupCensus {
   std::pmr::vector<std::atomic<uint64_t>> bits_;
   std::atomic<uint64_t> rows_{0}, read_rows_{0};
 };
+
+// How many groups `rows` rows have, if `seen` of them have `groups`. Of n keys that are all as likely, k rows meet about
+// n * (1 - exp(-k / n)). In another order of the keys the number can be far off, so it may only decide about speed.
+double ExpectedGroups(double groups, double seen, double rows);
 
 // High-cardinality hash-partitioned grouping state.
 //
@@ -246,6 +263,32 @@ class RadixGroupState {
   // The most rows that wait in one partition.
   size_t LongestQueue() const;
 
+  // From now on a table grows only if so many bytes stay free, so that everything can still go to disk. That needs copies of
+  // the longest text, so LongText says whether a row had more than `longest_text` bytes of it. Call it before any worker
+  // scatters rows. The plan has to be one whose groups take no memory that GroupState::GrowthOfPartition leaves out.
+  void KeepFree(uint64_t bytes, uint64_t longest_text) {
+    room_.emplace(bytes);
+    longest_text_ = std::max<uint64_t>(longest_text, 2 * kChunkTextBytes);
+    asks_ = true;
+  }
+  bool Asks() const { return asks_; }
+  uint64_t KeptFree() const { return asks_ ? room_->kept() : 0; }
+  bool LongText() const { return long_text_.load(std::memory_order_relaxed); }
+  // Whether a table could not grow. From then on no rows are grouped any more. They wait in their queues, and the groups
+  // have to go to disk before more input comes.
+  bool Full() const { return asks_ && room_->Refused(); }
+  // The rows for a context's own table cannot wait. So the context takes the room that this table can need with the next
+  // batch before that comes, and keeps it until then. If there is none, the partitions are full.
+  void KeepRoomForOwn(size_t worker, uint64_t bytes) {
+    auto& kept = workers_[worker].own_room;
+    kept.reset();
+    if (auto room = Ask(bytes)) kept.emplace(std::move(*room));
+  }
+  // How many bytes it takes at most to group all rows that wait, if each starts a group. If there are so many, the end of
+  // the work needs no more questions. Call both only while no context runs.
+  uint64_t BytesToFinish() const;
+  void StopAsking() { asks_ = false; }
+
   // Whether the worker has handed over all the groups it held when the
   // partitions were made, and how many groups of its current state it has
   // handed over so far.
@@ -324,6 +367,7 @@ class RadixGroupState {
 
   // Spill-flush helpers (called with no active workers, monotonically freeing memory).
   std::optional<Batch> PopPartials(size_t p);
+  void PushPartials(size_t p, Batch batch);
   void DropPartitionLookup(size_t p);
   bool DrainSpillSlice(size_t p, size_t max_rows);
 
@@ -332,6 +376,8 @@ class RadixGroupState {
   const RadixGroupLayout& layout() const { return layout_; }
   size_t queued_bytes() const { return queued_bytes_.load(std::memory_order_relaxed); }
 
+  // No context can begin to read another part of the input, and few of them still read their last one.
+  void InputEnds() { input_ends_.store(true, std::memory_order_relaxed); }
   bool MarkWorkerFlushedEof() {
     return eof_workers_flushed_.fetch_add(1, std::memory_order_acq_rel) + 1 == workers_.size();
   }
@@ -356,6 +402,7 @@ class RadixGroupState {
   // chunks and what the workers hold for the partitions. Each of these rows
   // can become a group at end of input. Call only while no context runs a batch.
   size_t PendingRows() const;
+  size_t QueuedRows(size_t p) const { return partitions_[p].queued_rows.load(std::memory_order_relaxed); }
   size_t PendingBytes() const;
   // Set under the pipeline's lock by the first context at end of input.
   bool finalize_started = false;
@@ -367,7 +414,7 @@ class RadixGroupState {
     uint32_t length = 0;
 
     std::string_view Resolve(std::string_view copy_buf) const noexcept {
-      if (!length) return {};
+      if (!length) [[unlikely]] return {};
       return direct ? std::string_view(direct, length) : std::string_view(copy_buf.data() + offset, length);
     }
   };
@@ -397,6 +444,7 @@ class RadixGroupState {
     // current batch.
     std::pmr::vector<uint8_t> own_part;
     std::pmr::vector<uint32_t> own_rows;
+    std::optional<GrowthRoom::Taken> own_room;
     size_t drain_rows = 0;
     // Where FlushLocalGroupState goes on, and the groups of its current
     // range for each partition.
@@ -448,6 +496,7 @@ class RadixGroupState {
           drain_partials(r), drain_chunks(r) {}
   };
 
+  bool CanWaitForTheEnd(size_t rows, size_t bytes, size_t queued_bytes) const;
   uint64_t FreeBytes() const;
   bool EnoughForAPass(size_t rows, size_t bytes) const;
   // The rows of a chunk with their text, without the room that is left in it.
@@ -476,7 +525,12 @@ class RadixGroupState {
   size_t QueueBlock(StagedChunk& block, size_t p);
   void DrainOrTakeBack(WorkerState& w, size_t p, bool past_limit);
   void EnsurePartitionInitialized(size_t p);
-  void MakeRoom(size_t p, size_t rows);
+  // Returns nothing if there is no room. Else the bytes are taken as long as the caller keeps what it gets.
+  using Room = std::optional<GrowthRoom::Taken>;
+  Room Ask(uint64_t bytes) { return asks_ && bytes ? room_->Take(*budget_->state(), bytes) : Room(std::in_place); }
+  // Lets the table of a partition grow for so many rows with so much text, or returns nothing.
+  Room MakeRoom(size_t p, size_t rows, size_t text_bytes);
+  bool GrowsTight(const GroupState& state, uint64_t free) const { return state.ReservedBytes() * num_partitions_ > free; }
   void MergePartitionPartials(size_t p, const Batch& batch);
   void IngestStagedChunk(size_t p, const StagedChunk& chunk,
                          std::pmr::vector<int64_t>& kbuf,
@@ -498,8 +552,12 @@ class RadixGroupState {
   size_t max_recycled_chunks_;
   std::atomic<size_t> queued_bytes_{0};  // of the staged rows in the queues
   std::atomic<size_t> partial_bytes_{0};
-  std::atomic<bool> deferring_{false};
+  std::atomic<bool> deferring_{false}, input_ends_{false};
   size_t block_bytes_ = 0;
+  std::optional<GrowthRoom> room_;
+  uint64_t longest_text_ = 0;
+  std::atomic<bool> long_text_{false};
+  bool asks_ = false;  // Changes only while no context runs.
   // The deferred rows of the sampled partition that are grouped. Those that wait do not count: if the context that
   // groups them is late, the other partitions must look at themselves.
   std::atomic<size_t> sampled_input_rows_{0};

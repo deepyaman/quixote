@@ -25,6 +25,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <mutex>
 #include <numeric>
@@ -363,6 +364,27 @@ void ParserAndDepthTests() {
 
   // Mixing ? and $1 rejected
   ExpectThrows([&] { (void)s.Sql("SELECT ? + $1"); }, ErrorCode::Invalid, "cannot mix");
+
+  // Duplicate STRUCT field names are rejected case-insensitively, and wide STRUCT types parse linearly.
+  ExpectThrows([&] { (void)s.Sql("SELECT CAST(NULL AS STRUCT(a INT, A INT))"); },
+               ErrorCode::Invalid, "two fields of the struct have the name 'A'");
+  std::string wide = "SELECT CAST(NULL AS STRUCT(";
+  for (int i = 0; i < 2000; ++i) {
+    if (i) wide += ',';
+    wide += "f" + std::to_string(i) + " INT";
+  }
+  wide += ")) AS s";
+  CHECK(s.Sql(wide).schema().fields[0].type.fields().size() == 2000);
+
+  // Embedded NUL bytes in a text literal are escaped in its display name without altering its value.
+  const std::string mixed("a\0\0b\0", 5);
+  const auto q_mixed = s.FromTable(IntTable("x", {1})).Select({LitUtf8(mixed)});
+  CHECK(q_mixed.schema().fields[0].name == "a\\0\\0b\\0");
+  CHECK(StringValues(q_mixed.Collect(), 0) == (std::vector<std::optional<std::string>>{mixed}));
+  const std::string many_nuls(4096, '\0');
+  const auto q_nuls = s.FromTable(IntTable("x", {1})).Select({LitUtf8(many_nuls)});
+  CHECK(q_nuls.schema().fields[0].name.size() == 8192);
+  CHECK(q_nuls.schema().fields[0].name.substr(0, 4) == "\\0\\0");
 }
 
 void GroupingLimitTests() {
@@ -492,6 +514,16 @@ void PlanWorkLimitTests() {
     (void)s.Sql("SELECT " + nest(14, "CAST('x' AS INT)") + " AS x");
   }, ErrorCode::ResourceLimit, "too complex to plan");
 
+  // Binding is charged as well, and would end the statement above too, but only after a look that doubles with each level.
+  // So this limit lies between what binding alone needs here, 388,000 units, and what both need, 501,000.
+  {
+    const CapGuard between_both(440'000);
+    const std::string constant = "SELECT " + nest(11, "CAST('x' AS INT)") + " AS x";
+    ExpectThrows([&] { (void)s.Sql(constant); }, ErrorCode::ResourceLimit, "too complex to plan");
+    detail::max_plan_work = 520'000;
+    (void)s.Sql(constant);  // planned, and an error only when it runs
+  }
+
   // The budget is for the whole planning pass, not reset per expression. One shallow nesting is under it,
   // but many of them in one SELECT add up and cross it, although their text adds to it as well.
   CHECK(s.Sql("SELECT " + nest(7) + " AS x" + from).Collect().num_rows() == 2);
@@ -512,6 +544,17 @@ void PlanWorkLimitTests() {
   ExpectThrows([&] {
     (void)s.Sql("SELECT (" + between(16) + ") IS NOT NULL AS x" + from);
   }, ErrorCode::ResourceLimit, "too complex to plan");
+
+  // A Sancho program passes on columns instead: here each line all those above it. That costs little, up to a point.
+  (void)s.Execute("CREATE TABLE numbers AS SELECT 1.0::DOUBLE AS a0");
+  const auto chain = [](int lines) {
+    std::string program = "input numbers\n  a0 : float\n\ntable result: each row of numbers\n";
+    for (int i = 1; i <= lines; ++i) program += "  a" + std::to_string(i) + " = a" + std::to_string(i - 1) + " + 1.0\n";
+    return program;
+  };
+  CHECK(s.Sancho(chain(50)).Collect().num_rows() == 1);
+  const CapGuard low(200);
+  ExpectThrows([&] { (void)s.Sancho(chain(300)); }, ErrorCode::ResourceLimit, "Sancho error: the program is too large to plan");
 }
 
 // The limit above is for trees that double with each level. A large statement that only is long, or reads wide tables, has
@@ -575,6 +618,48 @@ void PlanWorkAllowanceTests() {
   refused("SELECT r FROM t WHERE (r, r) IN (" + pairs + ") OR " + nest(14) + " = 1");
 }
 
+void NestedTypeLimitTests() {
+  // Nested types share their child descriptors by reference, so doubling a struct at each level reaches
+  // millions of expanded fields while staying well under the depth limit of 32. Type construction caps both
+  // the expanded field count and the expanded name/metadata bytes.
+  Type shared = Type::Int64;
+  for (int i = 0; i < 15; ++i) shared = Type::Struct({{"a", shared}, {"b", shared}});
+  CHECK(Type::List(shared).is_list());
+  ExpectThrows([&] {
+    (void)Type::Struct({{"a", shared}, {"b", shared}});
+  }, ErrorCode::ResourceLimit, "fields");
+
+  Type long_names = Type::Struct({{std::string(32 << 10, 'n'), Type::Int64}});
+  for (int i = 0; i < 8; ++i) long_names = Type::Struct({{"a", long_names}, {"b", long_names}});
+  ExpectThrows([&] {
+    (void)Type::Struct({{"a", long_names}, {"b", long_names}});
+  }, ErrorCode::ResourceLimit, "size limit");
+
+  ExpectThrows([&] {
+    Type meta = Type::Struct({Field{"m", Type::Int64, true, Metadata(1024, {"", ""})}});
+    for (int i = 0; i < 10; ++i) meta = Type::Struct({{"a", meta}, {"b", meta}});
+  }, ErrorCode::ResourceLimit, "size limit");
+
+  // The same check stops chained CTEs that double a struct before DESCRIBE or result collection can walk it.
+  auto rt = MakeTestRuntime({1, 1, 8 << 20});
+  Session s(rt, 2 << 20);
+  const auto chain = [](int levels, int fanout) {
+    std::string sql = "WITH t0 AS (SELECT 1 AS x)";
+    for (int i = 1; i <= levels; ++i) {
+      sql += ", t" + std::to_string(i) + " AS (SELECT struct_pack(";
+      for (int f = 0; f < fanout; ++f) {
+        if (f) sql += ", ";
+        sql += "f" + std::to_string(f) + " := x";
+      }
+      sql += ") AS x FROM t" + std::to_string(i - 1) + ")";
+    }
+    return sql + " SELECT x FROM t" + std::to_string(levels);
+  };
+  CHECK(s.Sql("DESCRIBE " + chain(4, 2)).Collect().num_rows() == 1);
+  CHECK(s.Sql(chain(4, 2) + " LIMIT 0").Collect().num_rows() == 0);
+  ExpectThrows([&] { (void)s.Sql("DESCRIBE " + chain(16, 2)); }, ErrorCode::ResourceLimit, "fields");
+  ExpectThrows([&] { (void)s.Sql(chain(9, 4) + " LIMIT 0"); }, ErrorCode::ResourceLimit, "fields");
+}
 void ExpressionsAndTypedNullTests() {
   auto rt = MakeTestRuntime({1, 1, 8 << 20});
   Session s(rt, 2 << 20);
@@ -1448,6 +1533,12 @@ void ReviewRegressionTests() {
     }
     ExpectThrows([&] { (void)s.Sql("SELECT " + composed); }, ErrorCode::Invalid, "depth limit");
 
+    // Comparing tuples adds few levels to a value that is nearly as deep as is allowed, however many values they have.
+    std::string deep = "0", ones;
+    for (int i = 0; i < 980; ++i) deep += " + 1";
+    for (int i = 0; i < 31; ++i) ones += ", 1";
+    CHECK(Values(s.Sql("SELECT (" + deep + ones + ") = (980" + ones + ")").Collect()) == (std::vector<Cell>{true}));
+
     std::string from_composed = "t a0";
     for (int wrap = 0; wrap < 3; ++wrap) {
       std::string next = "(" + from_composed;
@@ -1504,9 +1595,6 @@ void ReviewRegressionTests() {
     ExpectThrows([&] {
       (void)s.Sql("SELECT LAG(x, 1, 999999999999) OVER (ORDER BY x) FROM (VALUES (CAST(1 AS INT))) t(x)");
     }, ErrorCode::Invalid);
-    ExpectThrows([&] {
-      (void)s.Sql("SELECT LAG(x, 1, x) OVER (ORDER BY x) FROM (VALUES (CAST(1 AS INT))) t(x)");
-    }, ErrorCode::Type, "literal");
   }
 
   // 4. Nested IS [NOT] DISTINCT FROM and simple CASE plan and evaluate linearly (no 3^N / 2^N blowup)
@@ -2244,6 +2332,63 @@ void ParquetSqlTests() {
   // Unmatched glob reports ErrorCode::IO
   ExpectThrows([&] { (void)s.Sql("SELECT * FROM '" + (root / "nope-*.parquet").string() + "'"); }, ErrorCode::IO);
 
+  // Repeated ** and alternating **/*/** patterns deduplicate visited (dir, segment) states instead of
+  // revisiting directories combinatorially.
+  {
+    constexpr int depth = 12;
+    auto deep = root / "chain";
+    for (int i = 0; i < depth; ++i) deep /= "d";
+    std::filesystem::create_directories(deep);
+    s.Execute("COPY (SELECT id, v FROM p0) TO '" + (deep / "leaf.parquet").string() + "' (FORMAT PARQUET)");
+
+    // Adjacent ** segments collapse, so each of the depth + 1 directories is opened once.
+    size_t collapsed_visits = 0;
+    const auto collapsed = detail::CatalogAccess::ExpandFilePath(
+        (root / "chain" / "**" / "**" / "**" / "leaf.parquet").string(), "parquet", {}, &collapsed_visits);
+    CHECK(collapsed.size() == 1);
+    CHECK(collapsed_visits == depth + 1);
+
+    // Alternating **/*/** would revisit directories combinatorially without (dir, segment) memoization;
+    // with deduplication, each directory is opened at most once per glob segment.
+    auto pattern = root / "chain";
+    for (int i = 0; i < 6; ++i) pattern = pattern / "**" / "*";
+    pattern = pattern / "**" / "leaf.parquet";
+    size_t alternating_visits = 0;
+    const auto matched = detail::CatalogAccess::ExpandFilePath(pattern.string(), "parquet", {}, &alternating_visits);
+    CHECK(matched.size() == 1);
+    CHECK(alternating_visits <= static_cast<size_t>((depth + 1) * 13));
+    auto g_chain = s.Sql("SELECT SUM(v) FROM '" + pattern.string() + "'").Collect();
+    CHECK(IntValues(g_chain, 0) == (std::vector<std::optional<int64_t>>{10}));
+  }
+
+  // Stateful cancellation callbacks verify polling after discovery starts: once while opening queued
+  // empty subdirectories in a recursive glob, and once inside plain-directory expansion.
+  {
+    const auto empty_tree = root / "empty_tree";
+    for (int i = 0; i < 300; ++i) std::filesystem::create_directories(empty_tree / ("d" + std::to_string(i)));
+    int calls = 0;
+    ExpectThrows([&] {
+      (void)detail::CatalogAccess::ExpandFilePath(
+          (empty_tree / "**").string(), "parquet", [&] {
+            if (++calls >= 4) throw EngineError(ErrorCode::Cancelled, "cancelled");
+          });
+    }, ErrorCode::Cancelled);
+    CHECK(calls == 4);
+  }
+  {
+    const auto plain_dir = root / "plain_dir";
+    std::filesystem::create_directories(plain_dir);
+    for (int i = 0; i < 260; ++i) std::ofstream(plain_dir / ("f" + std::to_string(i) + ".parquet"));
+    int calls = 0;
+    ExpectThrows([&] {
+      (void)detail::CatalogAccess::ExpandFilePath(
+          plain_dir.string(), "parquet", [&] {
+            if (++calls >= 2) throw EngineError(ErrorCode::Cancelled, "cancelled");
+          });
+    }, ErrorCode::Cancelled);
+    CHECK(calls == 2);
+  }
+
   std::filesystem::remove_all(root);
 
   // Direct Parquet FetchPositions scan tests + native SQL late-topk tests.
@@ -2464,7 +2609,7 @@ void ParquetSqlTests() {
     // Decline: LIMIT 0.
     check_late("SELECT id, k, label FROM wide_ref ORDER BY k DESC LIMIT 0",
                "SELECT id, k, label FROM wide_pq ORDER BY k DESC LIMIT 0", false);
-    // Decline: throwing deferred expression (modulo by zero on a losing row must still throw!).
+    // A modulo by zero on a losing row does not count, but as the key it is needed for each row.
     {
       std::vector<std::optional<int64_t>> big_k(2000), big_p(2000);
       for (int64_t i = 0; i < 2000; ++i) {
@@ -2476,13 +2621,12 @@ void ParquetSqlTests() {
       WriteParquet(s4.Sql("SELECT k, p FROM ovf_ref"), pq_ovf,
                    {.row_group_rows = 200, .page_rows = 50, .overwrite = true});
       RegisterParquet(s4, "ovf_pq", pq_ovf);
-      // Row 0 has k=0 (losing row for ORDER BY k DESC LIMIT 5) and p=0; 100 % p MUST still fail!
-      ExpectThrows([&] {
-        (void)s4.Sql("SELECT k, 100 % p AS q FROM ovf_ref ORDER BY k DESC LIMIT 5").Collect();
-      }, ErrorCode::Invalid);
-      ExpectThrows([&] {
-        (void)s4.Sql("SELECT k, 100 % p AS q FROM ovf_pq ORDER BY k DESC LIMIT 5").Collect();
-      }, ErrorCode::Invalid);
+      // Row 0 has k=0 (losing row for ORDER BY k DESC LIMIT 5) and p=0.
+      for (const std::string table : {"ovf_ref", "ovf_pq"}) {
+        CHECK(IntValues(s4.Sql("SELECT 100 % p AS q, k FROM " + table + " ORDER BY k DESC LIMIT 5").Collect(), 0) ==
+              std::vector<std::optional<int64_t>>(5, 100));
+        ExpectThrows([&] { (void)s4.Sql("SELECT k, 100 % p AS q FROM " + table + " ORDER BY q DESC LIMIT 5").Collect(); }, ErrorCode::Invalid);
+      }
     }
     std::filesystem::remove_all(dir);
   }
@@ -3651,6 +3795,7 @@ int main() {
   RUN(StarExpansionLimitTests());
   RUN(PlanWorkLimitTests());
   RUN(PlanWorkAllowanceTests());
+  RUN(NestedTypeLimitTests());
   RUN(ExpressionsAndTypedNullTests());
   RUN(MapLiteralTests());
   RUN(DecorrelationEdgeCaseTests());

@@ -27,13 +27,11 @@ Problems ready for an agent are GitHub issues labeled
 [`agent-ready`](https://github.com/kenn-io/quixote/issues?q=is%3Aopen+label%3Aagent-ready).
 Each issue states what is wrong, how it was measured, and what counts as done.
 
-Two main tracks are open right now:
+The two largest problems are:
 
 - **SQL speed.** The [SQL frontend](sql.md#query-optimizer) runs all 22 TPC-H
   queries unmodified, but some of them take longer than the hand-written plans.
-  The [benchmarks page](benchmarks.md#hand-written-plans-vs-sql-sf-100-64-cores)
-  compares the two query by query for release 0.5.0. The largest gaps there are
-  in Q18, Q21, Q07 and Q20.
+  The [benchmark details](benchmarks-details.md#tpc-h-sf-100-on-a-server) compare the two query by query.
 - **Scaling past 32 cores.** High-cardinality ClickBench `GROUP BY` queries
   (`Q16` to `Q18`, `Q32` to `Q34`) still leave room to scale.
 

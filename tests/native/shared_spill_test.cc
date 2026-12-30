@@ -339,11 +339,11 @@ void RowsOfTheApplicationDoNotPileUp() {
   constexpr int64_t kTexts = LargeTexts::kBatches * LargeTexts::kEach;
   const std::function<Query(Session&, const Query&)> steps[]{
       [](Session&, const Query& q) { return q.Limit(kTexts - 1); },
-      [](Session&, const Query& q) { return q.Select({Col("x"), Col("t"), Col("t").Substr(1, 2).Upper().Alias("u")}).Limit(kTexts - 1); },
+      [](Session&, const Query& q) { return q.Select({Col("x").Add(Col("t").Substr(1, 2).Upper().Length()).Alias("x"), Col("t")}).Limit(kTexts - 1); },
       [](Session& s, const Query& q) {
         return q.AsofJoin(Numbers(s, 100, 100).Select({Col("x").Alias("at"), Col("x").Alias("y")}), {}, {}, "x", "at");
       },
-      [](Session&, const Query& q) { return q.Window({}, {}, {RowNumber().Alias("n")}); },
+      [](Session&, const Query& q) { return q.Window({}, {}, {RowNumber().Alias("n")}).Select({Col("x").Add(Col("n")).Alias("x"), Col("t")}); },
       [](Session& s, const Query& q) {
         s.RegisterQuery("texts", q);
         return s.Sql("SELECT x, t, unnest([x, x + 1]) AS e FROM texts");
@@ -430,6 +430,42 @@ void AMissedContextIsMadeUpFor() {
   channel.unlock();
   query->Wait();
   CHECK(returned == 2 && results[0] == InvokeResult::Waiting && results[1] == InvokeResult::Ready);
+}
+
+// If the first thread has no memory to set the store up, the query fails. But another thread can come to the store before
+// that is known, and must find it as if nobody had been there.
+void AnotherContextComesAfterAFailedStart() {
+  auto runtime = MakeTestRuntime({1, 1, 64 << 20});
+  Session session(runtime, 1 << 20);
+  const auto rows = std::make_shared<OutputState>();
+  const auto part = std::make_shared<SharedResult>();
+  rows->PushBatch(FixtureBatch(schema, {Range(0, 10)}));
+  rows->finished = true;
+  const auto store = StoreRows(rows, part, schema, 2);
+  bool failed = false;
+  const auto query = RuntimeAccess::Start(session, [&](QueryState& state, size_t index) {
+    if (failed) return store(state, index);
+    const auto others = MutableBuffer::Allocate(state.budget(), state.budget()->state()->Available());
+    try {
+      store(state, index);
+    } catch (const EngineError& error) {
+      failed = error.code() == ErrorCode::ResourceLimit;
+    }
+    return failed ? InvokeResult::Ready : InvokeResult::Finished;
+  }, {}, {}, 1);
+  query->Wait();
+  CHECK(failed && part->output->table && Values(*part->output->table) == Range(0, 10));
+}
+
+// With memory left, the store leaves the rows in the channel until more of them come. But no thread makes the next large
+// text before the last one has left the channel. So the store has to take that one, or both wait forever.
+void LargeTextsLeaveTheChannel() {
+  const Directory directory;
+  auto runtime = MakeTestRuntime({1, 1, 64 << 20, directory.path});
+  Session session(runtime, 6500 << 10);
+  const auto rows = session.Sql("WITH p AS (SELECT i % 4 AS g, string_agg(repeat('ab', 125000), '') AS t FROM range(16) r(i) GROUP BY i % 4) "
+                                "SELECT (SELECT sum(length(t)) FROM p) AS a, (SELECT max(g) FROM p) AS b").Collect();
+  CHECK(Values(rows, 0) == std::vector<Cell>{4'000'000} && Values(rows, 1) == std::vector<Cell>{3});
 }
 
 // Four threads of two readers have each read frames of 128 KiB. They must not keep the last one for the rest of the query.
@@ -615,6 +651,8 @@ int main() {
   RUN(RowsOfTheApplicationDoNotPileUp());
   RUN(ACopyThatDoesNotFitIsMadeInParts());
   RUN(AMissedContextIsMadeUpFor());
+  RUN(AnotherContextComesAfterAFailedStart());
+  RUN(LargeTextsLeaveTheChannel());
   RUN(AReaderLetsGoOfItsLastRows());
   RUN(TheLastReaderFreesTheRows());
   RUN(AStoppedReaderFreesTheRows());

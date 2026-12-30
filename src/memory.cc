@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <limits>
@@ -594,6 +595,26 @@ void ForgetLargePages([[maybe_unused]] void* ptr) noexcept {
 #endif
 }
 
+// Before the C++ allocator gets a request for a small block. glibc enlarges the heap of a thread only by the block
+// that does not fit any more, and each such step stops all other threads that touch new memory at that moment.
+// A grouping can ask for 1 GB in small blocks, and with 192 threads the first one of a process spent more than half
+// of its time in these steps. A larger block that goes back at once enlarges the heap for many blocks in one step.
+// Nobody writes to it, so its pages take no memory before blocks use them, and the budget counts those blocks. The
+// setting for larger heaps, M_TOP_PAD, is not for a library to change: it holds for the whole process.
+void EnlargeHeapInLargeSteps([[maybe_unused]] std::size_t bytes) noexcept {
+#if defined(__GLIBC__)
+  constexpr std::size_t kStep = std::size_t{1} << 20;
+  thread_local constinit std::size_t left = 0;  // Of the last step, if no request found a freed block.
+  if (bytes <= left) {
+    left -= bytes;
+    return;
+  }
+  void* volatile block = std::malloc(kStep);  // The compiler may drop the pair without volatile.
+  std::free(block);
+  left = kStep / 2;  // Blocks that no budget counts come from the same heap.
+#endif
+}
+
 // The query's budget has granted the bytes, which took the runtime to `working` bytes. Kept
 // memory then makes room. That is also necessary for a block that comes from kept memory: another thread may
 // be making room at this moment and take what this one has used for what went back.
@@ -610,6 +631,8 @@ void* AllocateClaimed(MemoryLedger& ledger, uint64_t working, std::pmr::memory_r
     }
   }
   ledger.MakeRoom(working);
+  // The page heap has raised the limits beyond which glibc would map this step on its own and return it.
+  if (pages && plain && !PageHeap::Serves(bytes, alignment)) EnlargeHeapInLargeSteps(bytes);
   auto* ptr = upstream.allocate(bytes, alignment);
   if (array && plain) PreferLargePages(ptr, bytes);
   return ptr;
@@ -653,7 +676,19 @@ BudgetResource::BudgetResource(const std::shared_ptr<QueryBudget>& budget,
   if (!upstream_) throw EngineError(ErrorCode::Invalid, "missing upstream allocator");
 }
 
-void* BudgetResource::do_allocate(std::size_t bytes, std::size_t alignment) {
+void* BudgetResource::do_allocate(std::size_t bytes, std::size_t alignment) { return Take(bytes, alignment, false); }
+
+void* BudgetResource::TryAllocate(std::size_t bytes, std::size_t alignment) {
+  try {
+    return Take(bytes, alignment, true);
+  } catch (const std::bad_alloc&) {
+    return nullptr;
+  } catch (const EngineError&) {  // The query is over.
+    return nullptr;
+  }
+}
+
+void* BudgetResource::Take(std::size_t bytes, std::size_t alignment, bool optional) {
   CheckAlignment(alignment);
   for (;;) {
     allocating_.fetch_add(1, std::memory_order_seq_cst);
@@ -667,7 +702,8 @@ void* BudgetResource::do_allocate(std::size_t bytes, std::size_t alignment) {
     std::atomic<uint32_t>& count;
     ~Leave() { count.fetch_sub(1, std::memory_order_seq_cst); }
   } leave{allocating_};
-  const auto working = state_->Reserve(bytes);
+  const auto working = state_->Reserve(bytes, optional);
+  if (!working) return nullptr;
   live_bytes_.fetch_add(bytes, std::memory_order_relaxed);
   try {
     return AllocateClaimed(*state_->ledger, *working, *upstream_, bytes, alignment, true);

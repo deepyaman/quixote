@@ -14,6 +14,9 @@ column or a missing file is an error here already. The rows are read when you ca
 `collect()`, `to_arrow()`, `to_polars()` or `stream()`, or write them with
 `sink_parquet()`.
 
+To write queries in Sancho alongside SQL on the same tables, see
+[Sancho for SQL users](sancho/from-sql.md).
+
 ## Register tables and run a query
 
 Run `examples/sql.py` to register an Arrow table, create a view and group it.
@@ -107,6 +110,9 @@ Only `read_parquet` also takes:
 
 - a list of files, directories or globs: `FROM read_parquet(['a.parquet', 'more/*.parquet'])`
 - a string parameter: `FROM read_parquet(?)`
+- `binary_as_string => true` after the path, for files that
+  [do not say which columns are text](parquet.md#read-query-and-write). DuckDB's
+  `binary_as_string = true` means the same.
 
 `DESCRIBE 'sales/*.parquet'` inspects the schema of a Parquet file, directory or
 glob. Glob matches are read in sorted path order, and all matched files must
@@ -432,8 +438,8 @@ is special about some of them.
 | For | Functions |
 | --- | --- |
 | Text | `length` (`len`, `char_length`, `character_length`), `octet_length` (`byte_length`, `strlen`), `bit_length`, `lower` (`lcase`), `upper` (`ucase`), `initcap`, `concat`, `concat_ws`, `trim` (`btrim`), `ltrim`, `rtrim`, `substr` (`substring`), `left`, `right`, `lpad`, `rpad`, `repeat`, `replace`, `translate`, `reverse`, `strpos` (`instr`), `position(x IN s)`, `contains`, `starts_with` (`prefix`), `ends_with` (`suffix`), `split_part`, `string_split` (`str_split`, `split`, `string_to_array`), `regexp_matches` (`regexp_like`), `regexp_extract`, `regexp_replace`, `ascii`, `chr`, `hex` (`to_hex`), `from_hex`, `md5`, `encode`, `decode` |
-| Numbers | `abs`, `ceil` (`ceiling`), `floor`, `round`, `trunc`, `sign`, `mod`, `power` (`pow`), `sqrt`, `cbrt`, `exp`, `ln`, `log`, `log10`, `log2`, `pi`, `degrees`, `radians`, `sin`, `cos`, `tan`, `cot`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `gcd` (`greatest_common_divisor`), `lcm` (`least_common_multiple`), `xor`, `isnan`, `isinf`, `isfinite` |
-| Dates and times | `current_date` (`today`), `current_timestamp` (`now`), `extract(part FROM d)`, `date_part` (`datepart`), `year`, `quarter`, `month`, `week` (`weekofyear`), `day`, `dayofweek` (`weekday`, `dow`), `isodow`, `dayofyear` (`doy`), `hour`, `minute`, `second`, `millisecond`, `microsecond`, `epoch`, `epoch_ms`, `dayname`, `monthname`, `last_day`, `date_trunc`, `time_bucket`, `date_diff(unit, start, end)` (`datediff`), `date_diff_days(end, start)`, `date_add`, `date_add_days`, `make_date`, `make_time`, `make_timestamp`, `to_timestamp`, `strftime`, `strptime`, `try_strptime` |
+| Numbers | `abs`, `ceil` (`ceiling`), `floor`, `round`, `round_even` (`roundbankers`), `trunc`, `sign`, `mod`, `power` (`pow`), `sqrt`, `cbrt`, `exp`, `ln`, `log`, `log10`, `log2`, `pi`, `degrees`, `radians`, `sin`, `cos`, `tan`, `cot`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `gcd` (`greatest_common_divisor`), `lcm` (`least_common_multiple`), `xor`, `isnan`, `isinf`, `isfinite` |
+| Dates and times | `current_date` (`today`), `current_timestamp` (`now`), `extract(part FROM d)`, `date_part` (`datepart`), `year`, `quarter`, `month`, `week` (`weekofyear`), `day`, `dayofweek` (`weekday`, `dow`), `isodow`, `dayofyear` (`doy`), `hour`, `minute`, `second`, `millisecond`, `microsecond`, `epoch`, `epoch_ms`, `dayname`, `monthname`, `last_day`, `date_trunc`, `time_bucket`, `date_diff(unit, start, end)` (`datediff`), `date_diff_days(end, start)`, `date_add`, `date_add_days`, `make_date`, `make_time`, `make_timestamp`, `to_timestamp`, `strftime`, `strptime`, `try_strptime`, `ts AT TIME ZONE z` (`timezone(z, ts)`) |
 | Lists | `list_value` (`list_pack`), `len` (`list_length`, `array_length`, `cardinality`), `list_element` (`list_extract`, `array_extract`), `list_slice` (`array_slice`), `list_contains` (`list_has`, `array_contains`, `array_has`), `list_position` (`list_indexof`, `array_position`, `array_indexof`), `list_concat` (`list_cat`, `array_concat`, `array_cat`), `list_append` (`array_append`, `array_push_back`), `list_prepend(x, l)` (`array_prepend`), `array_push_front(l, x)`, `range`, `generate_series`, `unnest` (`unlist`) |
 | Structs and maps | `struct_pack`, `struct_extract` (`struct_field`), `map`, `map_extract` (`element_at`), `map_keys`, `map_values`, `cardinality` |
 | Any type | `coalesce`, `ifnull` (`nvl`), `nullif`, `if` (`iff`), `greatest`, `least`, `typeof`, `version` |
@@ -461,6 +467,10 @@ is special about some of them.
 - `round`, `floor`, `ceil` and `trunc` of an integer return its own type. `round(x, -2)`
   gives hundreds, and is an error if the result does not fit. DuckDB returns `DOUBLE` for
   `floor` and `ceil`, and a wider type for `round` of an unsigned integer.
+- `round_even(x, n)` rounds like `round(x, n)`, but a number exactly in the middle goes
+  to the even digit and not away from zero: `round_even(2.5, 0)` is 2 and
+  `round_even(3.5, 0)` is 4. The number that is stored counts. So `2.675` is in the
+  middle as a `DECIMAL`, and `2.675::DOUBLE` is not, because it is a little less.
 - One-argument `log(x)` is base 10; `log(base, x)` takes the base first.
   `sqrt`, `ln`, `log`, `log10`, `log2`, `exp`, `power`/`pow`, and `pi()` return
   `DOUBLE` with IEEE 754 `NaN`/`inf` at domain edges. `sign` returns `TINYINT`.
@@ -568,6 +578,21 @@ is special about some of them.
 - `millisecond` and `microsecond` of a `TIMESTAMP` or `TIME`, also in `extract`
   and `date_part`, count the seconds too, as in DuckDB: for 12.345 seconds,
   `millisecond` is 12345.
+- `ts AT TIME ZONE 'Europe/Berlin'`, or `timezone('Europe/Berlin', ts)`, turns a
+  `TIMESTAMPTZ` into the local time there, as a `TIMESTAMP`, and a `TIMESTAMP` or
+  `DATE` that means local time into a `TIMESTAMPTZ`. So
+  `extract(hour FROM ts AT TIME ZONE 'Europe/Berlin')` is the hour in Berlin, and
+  `(ts AT TIME ZONE 'Europe/Berlin')::DATE` the day there.
+  - A local time that comes twice because clocks go back is the later one. One that is
+    skipped because they go forward counts with the offset before: 02:30 is then
+    03:30. DuckDB and PostgreSQL do the same.
+  - The zone is a constant with a name of the IANA database, in any case. An offset such
+    as `'+02:00'` is an error, and so is a zone from a column. `'Etc/GMT-2'` is always
+    two hours *ahead* of UTC.
+  - The rules are those of the IANA database 2026f. They are part of Quixote, so the
+    answer is the same on each computer, and a new rule comes with a new release. For
+    times before 1970 each city has its own history, while DuckDB gives many the one of
+    a larger city nearby.
 - `strftime(ts, format)`, `strptime(text, format)` and `try_strptime` take a
   constant [format](semantics.md#date-formats) with DuckDB's specifiers.
   `dayname`, `monthname`, `last_day`, `make_date`, `make_time`,
@@ -578,7 +603,16 @@ is special about some of them.
   timestamp to the nearest millisecond.
 - `time_bucket(INTERVAL '15 minutes', ts)` returns the start of the bucket. As in
   DuckDB, buckets of months count from January 2000 and all others from Monday,
-  3 January 2000. A third argument for the origin is not supported.
+  3 January 2000. `time_bucket(INTERVAL 1 DAY, ts, 'Europe/Berlin')` counts them in the
+  local time of a zone: buckets of days, weeks, months and years begin at midnight there,
+  so a day can have 23 or 25 hours, while `INTERVAL 24 HOURS` stays 24. `ts` is a
+  `TIMESTAMPTZ`. Where midnight comes twice, as in Havana on 3 November 2024, a day begins
+  with the first one, so each time is in the bucket of its local date; DuckDB can count that
+  hour to the day before.
+  The third argument can also be a constant date or timestamp where one of the buckets
+  begins, as in `time_bucket(INTERVAL 7 DAY, d, DATE '2024-01-02')` for weeks from a
+  Tuesday, or an interval to shift them by. For months only the month of an origin
+  counts.
 - `INTERVAL` can be added to and subtracted from `DATE` and `TIMESTAMP` columns
   and constants. The text form takes several parts and the usual abbreviations:
   `INTERVAL '1 year 2 months'`, `'1 day 02:03:04'`, `'1h30m'`, `'2 weeks ago'`.
@@ -588,7 +622,10 @@ is special about some of them.
   microsecond `TIMESTAMP`. `TIMESTAMP(s/ms/ns) +/- INTERVAL` keeps or widens
   its unit rather than converting `s`/`ms` to `us`. A fraction of a week or a
   smaller unit is supported in the text form, and one of a month or longer is
-  not. `INTERVAL (expr) DAY` with a column is not supported yet.
+  not.
+- The number of units can come from a column: `ts + n * INTERVAL 1 DAY`,
+  `ts + INTERVAL (n) DAY` and `ts + to_days(n)` are the same, for all ten units
+  (`to_months`, `to_hours`, ...). `n` is a whole number; DuckDB also takes fractions.
 - `date_diff(unit, start, end)` (and `datediff`) supports the same ten units
   across dates, timestamps (including mixed date/timestamp inputs), and times
   (for sub-day units). It counts UTC unit boundary crossings (with `week`
@@ -623,6 +660,11 @@ range in string-literal `date_diff` or sub-day `INTERVAL` folding.
   `md5(x)` returns lower-case digits. `from_hex` requires a constant.
 - `reverse(s)` reverses Unicode code points as in PostgreSQL rather than
   grapheme clusters as in DuckDB.
+- `regexp_matches`, `regexp_extract` and `regexp_replace` take options as a constant at the
+  end, as in DuckDB: `i` ignores case, `s` lets `.` match a newline too, `l` looks for the
+  pattern as plain text, and `g` in `regexp_replace` changes every match, as in
+  `regexp_replace(s, 'colou?r', 'color', 'gi')`. `c`, `m`, `n` and `p` ask for what holds
+  without them. Any other letter is an error.
 - `SIMILAR TO` and `~`, `!~`, `~*`, `!~*` follow DuckDB: `SIMILAR TO` runs a
   full-string regular expression match (without PostgreSQL's `%`/`_` wildcards
   or `ESCAPE`), and `~` searches anywhere in the string. All five require a
@@ -758,9 +800,8 @@ specification under `QUALIFY`.
   Grouping sets expand up to 1,024 sets, read their input once per set, and are
   not supported inside correlated subqueries.
 
-Not supported yet: `arg_max(x, y, n)`; `median`, quantiles, `string_agg`,
-`list`, `arg_max`, `arg_min` and the statistics of two numbers with `OVER`; and
-subqueries in grouping-set keys.
+Not supported yet: `arg_max(x, y, n)`; `string_agg`, `list` and quantiles of
+`DISTINCT` values with `OVER`; and subqueries in grouping-set keys.
 
 ### Subqueries
 
@@ -784,8 +825,8 @@ subqueries in grouping-set keys.
   Use `LATERAL` for several columns or rows.
 - Quixote does not run such a subquery once for each outer row. It joins on the
   equalities, or it answers each distinct combination of the outer values with one
-  join. Without an equality between the two queries that join tests every pair of
-  rows.
+  join. Without an equality or a [range](#joins-and-common-table-expressions) between
+  the two queries that join tests every pair of rows.
 
 - An aggregate that reads only outer columns belongs to the outer query, also in a
   subquery: `HAVING EXISTS (SELECT 1 FROM budgets b WHERE b.amount < sum(o.amount))`.
@@ -804,10 +845,17 @@ window functions, `QUALIFY`, `DISTINCT ON` or `GROUPING SETS`.
 
 ### Joins and common table expressions
 
-- `ON` takes any comparison for every kind of join. Without an equality between
-  the two tables, a join tests every pair of rows, so its time grows with the
-  product of their row counts. Comparisons of numbers, dates and times are much
-  faster there than functions and texts. The join keeps one of the tables in memory
+- `ON` takes any comparison for every kind of join. An equality looks its rows up,
+  and so does `a.x IS NOT DISTINCT FROM b.x`, which also finds a `NULL` for a `NULL`,
+  except for `BLOB` and `TIME` columns, lists, structs and maps. A range of a number,
+  date or time is looked up as well, among the rows with equal keys or among all rows:
+  `q.ts <= t.ts AND q.ts > t.ts - INTERVAL 5 MINUTE`, `x BETWEEN r.low AND r.high`, or
+  only one end. The value to look for can be calculated, but from the columns of one
+  table. For `t.ts - q.ts < ...` or two ranges with `OR`, the join tests all rows with
+  equal keys. Without an equality and a range between the two tables, it tests every
+  pair of rows, so its time grows with the product of their row counts. Comparisons of
+  numbers, dates and times are much faster there than functions and texts. Without an
+  equality, the join keeps one of the tables in memory
   and does not spill. An outer join keeps the one it estimates to be smaller.
   A `SEMI`, `ANTI` or `FULL JOIN` without an equality tests every pair even for a
   condition that reads only one table, such as `c.id < 3`. `WHERE EXISTS` gives the
@@ -830,8 +878,10 @@ window functions, `QUALIFY`, `DISTINCT ON` or `GROUPING SETS`.
   which it finds nothing. The subquery can do what a correlated subquery can.
   Write `LATERAL`, as PostgreSQL requires. DuckDB also accepts such a subquery
   without the word. If the subquery compares with the outer row by `<`, `>` or `<>`,
-  a condition outside, such as `WHERE l.b = 2`, is tested only after every pair is
-  made.
+  a condition outside, such as `l.b = t.b` or one on a computed column, is tested
+  only after every pair is made. Inside of the subquery it is tested before. That can
+  give other rows if the subquery has a `LIMIT`, an aggregate or a window function, or
+  if it is behind a `LEFT JOIN`, which keeps the rows without a match.
 - Without `LATERAL`, a subquery in `FROM` reads only its own names. With two of
   them joined, each with its own `rn`, `QUALIFY rn = 1` always filters on the `rn`
   beside it. DuckDB 2.0.1 reads the first `rn` in the second subquery.
@@ -893,13 +943,13 @@ The SQL frontend rewrites a query before it runs. These are its main optimizatio
 order of the list says nothing about the order in which they happen:
 
 - **Cost-based join ordering and build-side selection.** Estimates input sizes
-  from Parquet row-group metadata and runs DPccp join enumeration to pick the
-  join tree and hash-join build sides.
+  from Parquet row-group metadata, and from a few rows of large tables in memory.
+  Then runs DPccp join enumeration to pick the join tree and hash-join build sides.
 - **Whole-plan column pruning.** Drops unused columns top-down across scans,
-  joins, aggregates, and subqueries. A column that can fail, such as a cast from
-  text or a division, can stay: `SELECT id, row_number() OVER (ORDER BY id)
-  FROM (SELECT id, CAST(s AS INTEGER) AS v FROM t)` fails for a text that is no
-  number, although nobody reads `v`. Leave such a column out of the subquery.
+  joins, aggregates, and subqueries. What nobody reads is not computed, so it
+  cannot fail: `SELECT id FROM (SELECT id, CAST(s AS INTEGER) AS v FROM t)` works
+  for a text that is no number. `DISTINCT`, and `UNION` without `ALL`, read all
+  columns of their input.
 - **Predicate pushdown and constant folding.** Folds constant scalar expressions
   during binding (sizing bare integer literals by their significant digits in
   decimal arithmetic) and pushes `BETWEEN` and per-leaf `OR` predicates into
@@ -921,20 +971,21 @@ order of the list says nothing about the order in which they happen:
   picks `n` groups from the first rows and skips the rows of all others.
   `SELECT DISTINCT ... LIMIT n` stops reading once it has `n` rows.
 
-The [benchmarks page](benchmarks.md#hand-written-plans-vs-sql-sf-100-64-cores) compares
-SQL with Quixote's hand-written plans for all 22 TPC-H queries, and shows how both scale
-from 1 to 64 cores. Its numbers are from release 0.5.0.
+The [benchmark details](benchmarks-details.md#tpc-h-sf-100-on-a-server) compare SQL with Quixote's hand-written plans for
+all 22 TPC-H queries. With Quixote 0.6.0 on 64 cores, SQL takes <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 quixote-sql-open -->9.64 s<!-- /benchmarks --> for all of them, and the plans take <!-- benchmarks: time tpch-100/epyc-7763/warm-session/v1 64 quixote -->8.36 s<!-- /benchmarks -->.
 
 ## Known limits
 
-- **Metadata-only cardinality estimates.** Cost-based join ordering currently
-  uses Parquet row-group metadata without column histograms or distinct-value
-  sketches.
-- **Some plans are slower than hand-written ones.** In release 0.5.0, 20 of the 22 TPC-H
-  queries ran within 1.5x of a hand-written plan at SF 100, and Q18 and Q21 took twice as
-  long. [#119](https://github.com/kenn-io/quixote/issues/119) tracks this.
-- **Large constants.** An argument of `range` or `generate_series` and the
-  default of `lag` or `lead` are computed while SQL plans the statement. That can
+- **Rough cardinality estimates.** Cost-based join ordering uses the row-group
+  metadata of Parquet files, without column histograms or distinct-value sketches.
+  Of a table in memory it looks at 1,024 rows, if the tables of a join have a
+  million rows or more together. Both can be far off, and a query then joins its
+  tables in a slower order.
+- **Some plans are slower than hand-written ones.** The
+  [times per query](benchmarks-details.md#tpc-h-sf-100-on-a-server) show which.
+  [#119](https://github.com/kenn-io/quixote/issues/119) tracks this.
+- **Large constants.** An argument of `range` or `generate_series` and a
+  constant default of `lag` or `lead` are computed while SQL plans the statement. That can
   take up to 16 MiB for each of them, enough for a text of about 3 million
   characters. A text that is written out has no such limit.
 - **Nesting depth.** A statement that nests too deeply raises an error. The
