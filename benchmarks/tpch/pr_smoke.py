@@ -1841,6 +1841,13 @@ def _tool_version_line(executable: str) -> str:
     return first[0].strip() if first else "unknown"
 
 
+def code_shift(size: int, platform: str = sys.platform) -> str:
+    """The line of C++ that moves the code by that many bytes; see BUILD_SHIFTS."""
+    # On macOS the Python module is linked without what nobody uses, unless it has a name that has to stay.
+    name = ".no_dead_strip _QxPad\\n_QxPad:\\n" if platform == "darwin" else ""
+    return f'asm(".text\\n{name}.skip {size}, 0x90\\n");'
+
+
 def _build_stamp(sha: str, shift: int = 0) -> str:
     payload = {
         "sha": sha,
@@ -1964,7 +1971,7 @@ def prepare_worktree_and_build(
         if not source.is_file():
             raise BuildPhaseError("infra", f"there is no {SHIFTED_SOURCE} to shift the code with")
         with source.open("a", encoding="utf-8") as text:
-            text.write(f'\nasm(".text\\n.skip {shift}, 0x90\\n");\n')
+            text.write(f"\n{code_shift(shift)}\n")
 
     # Clear previous build directory so stale CMake cache entries and orphaned
     # object files cannot affect builds or simd_audit.py.

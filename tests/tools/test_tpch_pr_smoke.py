@@ -1989,7 +1989,10 @@ def test_prepare_worktree_and_build_clears_stale_build_dir_on_sha_change(tmp_pat
     source = wt / pr_smoke.SHIFTED_SOURCE
     pr_smoke.prepare_worktree_and_build(repo, wt, bld, sha1, shift=21040)
     assert len(uv_calls) == 4 and not stale.exists()
-    assert source.read_text(encoding="utf-8") == 'int f();\n\nasm(".text\\n.skip 21040, 0x90\\n");\n'
+    assert source.read_text(encoding="utf-8") == f"int f();\n\n{pr_smoke.code_shift(21040)}\n"
+    assert pr_smoke.code_shift(21040, "linux") == 'asm(".text\\n.skip 21040, 0x90\\n");'
+    # Without a name that has to stay, the linker of macOS drops the bytes from the Python module.
+    assert pr_smoke.code_shift(21040, "darwin") == 'asm(".text\\n.no_dead_strip _QxPad\\n_QxPad:\\n.skip 21040, 0x90\\n");'
     pr_smoke.prepare_worktree_and_build(repo, wt, bld, sha1, shift=9008)
     assert source.read_text(encoding="utf-8").count("asm") == 1 and ".skip 9008," in source.read_text(encoding="utf-8")
     pr_smoke.prepare_worktree_and_build(repo, wt, bld, sha1)
