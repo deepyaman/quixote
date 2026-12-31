@@ -1454,6 +1454,60 @@ class Plan final : public ScanPlan {
     }
   }
   bool CanFetchPositions() const override { return !positions && !coverage && !reuse; }
+  CheapReads CheapPositions(std::span<const std::shared_ptr<const BoundExpr>> predicates) const override {
+    CheapReads out;
+    out.end = AllRows();
+    const auto survives = Survivors(predicates);
+    for (size_t g = 0; g < metadata.groups.size(); ++g) {
+      if (!survives[g]) continue;
+      out.begins.push_back(metadata.groups[g].ordinal);
+      out.rows += VisibleRows(metadata.groups[g]);
+    }
+    return out;
+  }
+  uint64_t NextVisible(uint64_t position) const override {
+    if (!hidden) return position;
+    auto at = hidden->From(position);
+    return hidden->NextVisible(at, position);
+  }
+  std::optional<double> TextBytes(size_t column, std::span<const std::shared_ptr<const BoundExpr>> predicates) const override {
+    double bytes = 0;
+    const auto survives = Survivors(predicates);
+    for (size_t g = 0; g < metadata.groups.size(); ++g)
+      if (survives[g]) bytes += metadata.groups[g].footer->ExtentOf(column, metadata.groups[g].index).text;
+    return bytes;
+  }
+  // Which row groups can have a row for the predicates, and have any at all.
+  std::vector<bool> Survivors(std::span<const std::shared_ptr<const BoundExpr>> predicates) const {
+    std::vector<size_t> identity(metadata.schema.fields.size());
+    std::iota(identity.begin(), identity.end(), size_t{0});
+    ScanProjection proj;
+    proj.filtering = true;
+    proj.filters = identity;
+    proj.predicates = predicates;
+    std::vector<bool> survives(metadata.groups.size());
+    if (predicates.empty() || !ContradictoryRanges(proj))
+      for (size_t g = 0; g < metadata.groups.size(); ++g) {
+        const auto& group = metadata.groups[g];
+        survives[g] = (predicates.empty() || MayMatch(Layout(group), group, identity, predicates)) && VisibleRows(group) > 0;
+      }
+    return survives;
+  }
+  bool HasFewValues(size_t c) const override {
+    // A few row groups stand for all. A value takes about eight bytes in a dictionary: a text has four for its length alone. A
+    // writer goes on without a dictionary that has become too large, but not without one so small.
+    constexpr double kValueBytes = 8, kRowsPerValue = 256;
+    const auto& groups = metadata.groups;
+    if (metadata.schema.fields[c].type.is_nested()) return false;
+    for (size_t g = 0; g < groups.size(); g += std::max<size_t>(1, groups.size() / 4)) {
+      if (groups[g].MadeUp(c) || !groups[g].rows) continue;
+      const auto chunk = groups[g].Column(c);
+      if (chunk.dictionary_bytes <= 0 || chunk.length <= 0) return false;
+      const double unpacked = std::max(1.0, static_cast<double>(chunk.uncompressed_bytes) / static_cast<double>(chunk.length));
+      if (static_cast<double>(chunk.dictionary_bytes) * unpacked / kValueBytes > static_cast<double>(groups[g].rows) / kRowsPerValue) return false;
+    }
+    return true;
+  }
   std::optional<ScanCosts> CostsOf(std::span<const size_t> columns) const override {
     // A few row groups stand for all. A wide table has too many chunks to look at each.
     constexpr size_t kSample = 4;
@@ -1547,24 +1601,16 @@ class Plan final : public ScanPlan {
     };
     for (const auto& predicate : predicates) VisitColumnRefs(*predicate, keep);
     out.total_rows = *EstimatedRows();
-    std::vector<size_t> identity(ncols);
-    for (size_t c = 0; c < ncols; ++c) identity[c] = c;
-    ScanProjection proj;
-    proj.filtering = true;
-    proj.filters = identity;
-    proj.predicates = predicates;
     std::vector<bool> survives(metadata.groups.size());
     if (positions) {
       out.surviving_rows = positions->size();
       out.surviving_groups = out.surviving_rows ? out.total_groups : 0;
-    } else if (predicates.empty() || !ContradictoryRanges(proj)) {
-      for (size_t g = 0; g < metadata.groups.size(); ++g) {
-        const auto& group = metadata.groups[g];
-        if (!predicates.empty() && !MayMatch(Layout(group), group, identity, predicates)) continue;
-        const auto rows = VisibleRows(group);
+    } else {
+      survives = Survivors(predicates);
+      for (size_t g = 0; g < survives.size(); ++g) {
+        if (!survives[g]) continue;
         ++out.surviving_groups;
-        out.surviving_rows += rows;
-        survives[g] = rows > 0;
+        out.surviving_rows += VisibleRows(metadata.groups[g]);
       }
     }
 
