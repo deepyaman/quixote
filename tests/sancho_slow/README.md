@@ -30,7 +30,13 @@ The first one computes the answers in `tests/sancho` again. The second one write
 the third one gives them to the engine. DuckDB makes the tables for both. The nightly job does that with a new seed.
 
 In about a third of the random programs, some calculations stand in functions: values of columns, keys of groups and the delay of an input.
-`roles.py` writes them out itself, so a key that a function makes from a time has to give both sides the same time and series.
+`roles.py` writes them out itself, so a key that a function makes from a time has to give both sides the same time and series. In about as many,
+some calculations stand in a `define` or a `measure` of the table that they read. The checker has to make the same core of the program with functions and
+definitions and of the one without. Some programs lack a pair of brackets, most often beside an `otherwise`.
+
+A name in a body has one meaning, whatever has the same name where the body is used. `definitions_*.test` try that (`random_definitions.py`). Columns, rows,
+values, definitions, functions and parameters get their names from one small pool there. Each program is written a second time without definitions and with
+names that cannot meet, and the checker has to make the same core of both. **Whoever adds something that has a name adds it there.**
 
 ## No program looks ahead
 

@@ -29,7 +29,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE.parent / "sql_templates"), str(HERE.parents[1] / "scripts")]
 from check_sql_tests import rows_of  # noqa: E402
 from generate import MARK, File, insert  # noqa: E402
-from sancho_slow import every_place, later_data, random_anywhere, random_chains, random_days, roles  # noqa: E402
+from sancho_slow import every_place, later_data, random_anywhere, random_chains, random_days, random_definitions, roles  # noqa: E402
 from sancho_slow.answers import NeverMissing, ProgramFails, Unsettled, answer  # noqa: E402
 
 # The types of a table that fit each type of an input, with values that it can hold. There is no zero: -0.0 and 0.0 are one value,
@@ -872,6 +872,123 @@ def with_functions(random, program, share=0.3):
     return "\n".join(lines)
 
 
+# The functions of many rows, and those that look along them.
+OF_MANY = re.compile(r"\b(count|sum|mean|min|max|first|last|arg_min|arg_max)\(")
+INSIDE = r"(?:[^()\[\]]|\((?:[^()\[\]]|\([^()\[\]]*\))*\))*"
+LOOKED_UP = re.compile(rf"\blast\((?P<by_time>\w+) of (?P<series>{INSIDE})\)\.\w+|\b(?P<by_key>\w+)\[(?P<keys>{INSIDE})\]\.\w+")
+ALONG = re.compile(r"\b(prior|next|exists)\(|\b(of|as|from|after|before|through|within|known|this|rows?|at)\b|\[")
+
+
+def without_calls(value):
+    """What stands outside of the functions of many rows."""
+    while found := OF_MANY.search(value):
+        end = next(at for at in range(found.end(), len(value) + 1) if value[found.end() - 1:at].count("(") == value[found.end() - 1:at].count(")"))
+        value = f"{value[:found.start()]}0{value[end:]}"
+    return value
+
+
+def without_lookups(value, tables):
+    """The same with what a row of one of these tables above is found by in the place of its column."""
+    def read(found):
+        if (found["by_time"] or found["by_key"]) not in tables:
+            return found[0]
+        return f"({re.sub(r'\b(through|before|from|after|at|known by)\b', ',', found['series'] or found['keys'])})"
+
+    return LOOKED_UP.sub(read, value)
+
+
+def brackets(text):
+    """The places of all pairs of brackets around a value that are not those of a function or of a list."""
+    pairs, opened = [], []
+    for found in re.finditer(r'"[^"\n]*"|[()\n]', text):
+        if found[0] == "(":
+            opened.append(found.start())
+        elif found[0] == ")" and opened:
+            pairs.append((opened.pop(), found.start()))
+        elif found[0] == "\n":
+            opened = []
+    return [(a, b) for a, b in pairs if not re.search(r"\w *$", text[:a]) or re.search(r"\b(if|else|and|or|not|otherwise|where) *$", text[:a])]
+
+
+def with_its_condition(value):
+    """`sum(a where b)` as the measure `sum(a)` and the condition of its use, `(where b)`. Nothing if the value is not one function of many rows with a condition."""
+    found = OF_MANY.match(value)
+    if not found or without_calls(value) != "0":
+        return None
+    where = next((at for at in range(found.end(), len(value)) if value[at:].startswith("where ") and value[found.end():at].count("(") == value[found.end():at].count(")")), None)
+    return where and (f"{value[:where].rstrip()})", f"(where {value[where + len('where '):]}")
+
+
+def with_definitions(random, program, share=0.4):
+    """The same program with some calculations in a `define` or `measure` of the table that they read. It has to be one that reads only columns of that table,
+    because a definition means those, whatever has their names where it is used."""
+    blocks = [block.split("\n") for block in re.split(r"\n\n+", program.strip("\n"))]
+    of_program = set(re.findall(r"^(?:let|parameter) (\w+)", program, re.MULTILINE))
+    columns, given, made, above = {}, {}, 0, {}  # For each table above those columns that its text names, its definitions, and the tables above it.
+
+    def names(value):
+        return [name for name in re.findall(NAME, re.sub(r'"[^"]*"', "", value)) if (name[0].isalpha() or name[0] == "_") and name not in {*NO_NAMES, "where"}]
+
+    for block in blocks:
+        head = re.match(r"(?:hindsight )?(input|table) (\w+)(?:: (each row|each group|one group) of (\w+))?", block[0])
+        if not head:
+            continue
+        kind, name, form, source = head.groups()
+        above[name] = set(above)
+        if kind == "input":
+            columns[name] = {found[1] for line in block[1:] if (found := re.match(r"  (?:(?:key|series|time) )?(\w+) *:", line))}
+            continue
+        known, own = columns.get(source, set()), set()
+        keys = re.search(r" by (.*?)(?: where .*)?$", block[0]) if form == "each group" else None
+        own |= {re.match(r"(?:time )?(\w+)", key)[1] for key in keys[1].split(", ")} if keys and "(" not in keys[1] else set()
+        for at, line in enumerate(block[1:], 1):
+            found = re.match(r"(  (?:hindsight |let )?)(\w+)( = )(.+)$", line)
+            if not found:
+                continue
+            value = found[4]
+            known_here = without_lookups(value, above.get(source, set()))
+            read = [word.removeprefix(source + ".") for word in names(known_here)]
+            simple = not ALONG.search(re.sub(r'"[^"]*"', "", known_here)) and all(word in known and word not in own and word not in of_program for word in read)
+            many = bool(OF_MANY.search(known_here))
+            parted = with_its_condition(value) if form != "each row" else None  # Few values have one that fits here, so those are taken more often.
+            fits = many and not names(without_calls(known_here)) if form != "each row" else not many and " where " not in known_here
+            if simple and read and fits and random.random() < (0.9 if parted else share):
+                parted = parted if random.random() < 0.7 else None
+                made += 1
+                before = source + "." if random.random() < 0.2 else ""
+                condition = ""
+                if parted:
+                    value, condition = parted
+                named = f"defined_{made}"
+                while not many and random.random() < 0.6:  # A part of it is a definition of its own, best one beside an `otherwise`.
+                    parts = [(a, b + 1, value[a + 1:b]) for a, b in brackets(value)]
+                    beside = [(a, b, part) for a, b, part in parts if value[:a].endswith(" otherwise ") or value[b:].startswith(" otherwise ")]
+                    beside += [(*found.span(), found[0]) for found in re.finditer(r"(?<![\w.])[A-Za-z_][\w.]*(?= otherwise )", value) if found[0].removeprefix(source + ".") in known]
+                    if not (parts := beside or parts):
+                        break
+                    a, b, part = random.choice(parts)
+                    made += 1
+                    given.setdefault(source, []).append(f"  define defined_{made} = {part}")
+                    value = f"{value[:a]}defined_{made}{value[b:]}"
+                given.setdefault(source, []).append(f"  {'measure' if many else 'define'} {named} = {value}")
+                block[at] = f"{found[1]}{found[2]}{found[3]}{before}{named}{condition}"
+            own.add(found[2])
+        only = [set(re.findall(r"\w+", line[len("  keep only "):])) for line in block if line.startswith("  keep only ")]
+        columns[name] = {found[1] for line in block[1:] if (found := re.match(r"  (?:hindsight )?(\w+) = ", line))} | (own if keys else set())
+        columns[name] = columns[name] & only[0] if only else columns[name]
+    return "\n\n".join("\n".join([*block, *given.get((re.match(r"(?:hindsight )?(?:input|table) (\w+)", block[0]) or ["", ""])[1], [])]) for block in blocks)
+
+
+def without_brackets(random, program):
+    """The same program without one pair of brackets that no word stands before. It can mean something else then, or lack a pair that it needs."""
+    pairs = brackets(program)
+    if not pairs:
+        return program
+    beside = [(a, b) for a, b in pairs if program[:a].endswith(" otherwise ") or program[b + 1:].startswith(" otherwise ") or " otherwise " in program[a:b]]
+    a, b = random.choice(beside if beside and random.random() < 0.7 else pairs)  # There a missing pair matters most.
+    return program[:a] + program[a + 1:b] + program[b + 1:]
+
+
 def with_other_letters(random, program):
     """The same program with the names of some time zones in other letters. Their case does not matter."""
     return re.sub(r'"[A-Z]\w+/\w+"', lambda zone: random.choice([zone[0], zone[0].lower(), zone[0].upper()]), program)
@@ -918,6 +1035,19 @@ def cores(sqltest, path):
     return [test.get("core") for test in map(json.loads, listed.stdout.splitlines()) if "program" in test]
 
 
+def the_same(sqltest, path, pairs, head):
+    """The programs that mean something else than the same without functions and definitions, with what the checker says of both."""
+    path.write_text(as_tests(head, [program for pair in pairs for program in pair]), encoding="utf-8")
+    listed = subprocess.run([sqltest, "--list", path], stdout=subprocess.PIPE, check=True, text=True, encoding="utf-8")
+    tests, found = [test for test in map(json.loads, listed.stdout.splitlines()) if "program" in test], {}
+    for (program, _), a, b in zip(pairs, tests[::2], tests[1::2], strict=True):
+        # A definition is checked where it stands. So it does not know what the table around its use has asked, and it can have an `otherwise` that is of no use there.
+        settled = "can be missing, and then neither side is right" in a.get("refused", "") or "this is never missing, so `otherwise`" in b.get("refused", "")
+        if a.get("core") != b.get("core") and not settled:
+            found[program] = f"another program than without functions and definitions:\n  {a.get('refused', a.get('core'))}\n  {b.get('refused', b.get('core'))}"
+    return found
+
+
 def an_answer(file, core):
     """That of the interpreter for the tables as they are now, or nothing where the engine may say something else."""
     if core is None:
@@ -954,7 +1084,7 @@ def write_file(sqltest, path, seed, count, counts):
             print(f"{path}: {difference}\n\n{program}\n", file=sys.stderr, flush=True)
         wrong.update(found)
 
-    late, days, anywhere, chains, places = (path.stem.startswith(name) for name in ("early_or_late", "days", "anywhere", "chains", "places"))
+    late, days, anywhere, chains, places, definitions = (path.stem.startswith(name) for name in ("early_or_late", "days", "anywhere", "chains", "places", "definitions"))
     many = 21 * count if anywhere or places else count
     if days or places:
         if days:
@@ -966,11 +1096,18 @@ def write_file(sqltest, path, seed, count, counts):
             file.insert(table.name, zip(*table.values.values()))
     else:
         for name in random.sample(["trades", "quotes", "t_3"], random.choice([1, 2, 3])):
-            table, text = make_input(file, name, timed=late or anywhere)
+            table, text = make_input(file, name, timed=late or anywhere or definitions)
             inputs.append(table)
             lines += [*text, ""]
-        make = make_early_or_late if late else random_anywhere.a_program if anywhere else random_chains.a_program if chains else make_program
-        programs = [make(random, inputs, lines) for _ in range(many)]
+        if definitions:  # Whether both texts of a pair mean the same is known soon, so that is asked of many more.
+            pairs = [random_definitions.a_pair(random, inputs, lines) for _ in range(20 * count)]
+            report(the_same(sqltest, path, pairs, file.parts))
+            counts["pairs with names that meet"] += len(pairs)
+            programs = [program for program, _ in pairs if program not in wrong][:count]
+            count = len(programs)
+        else:
+            make = make_early_or_late if late else random_anywhere.a_program if anywhere else random_chains.a_program if chains else make_program
+            programs = [make(random, inputs, lines) for _ in range(many)]
     if many > count:  # Whether the process ends is known soon, so that is asked of many more. Those that have an answer go on.
         report(faults(sqltest, path, programs, file.parts))
         programs = [program for program in programs if program not in wrong]
@@ -980,7 +1117,13 @@ def write_file(sqltest, path, seed, count, counts):
     programs = [with_long_lengths(random, program) if random.random() < 0.08 else program for program in programs]
     programs = [with_parameters(random, program) if random.random() < 0.25 else program for program in programs]
     programs = [with_other_letters(random, program) if random.random() < 0.1 else program for program in programs]
+    programs = [without_brackets(random, program) if random.random() < 0.15 else program for program in programs]
+    plain = programs
+    programs = [with_definitions(random, program) if random.random() < 0.3 else program for program in programs]
     programs = [with_functions(random, program) if random.random() < 0.3 else program for program in programs]
+    changed = [pair for pair in zip(programs, plain, strict=True) if pair[0] != pair[1]]
+    report(the_same(sqltest, path, changed, file.parts))
+    counts["with and without definitions"] += len(changed)
     # `keep only` at the end chooses columns, and changes nothing else. The checker makes a table of its own for it, so the programs without it stand here, too.
     whole = {number: programs[number].rpartition("\n")[0] for number in range(count) if programs[number].rpartition("\n")[2].startswith("  keep only ")}
     programs += whole.values()
@@ -1034,7 +1177,7 @@ def write_file(sqltest, path, seed, count, counts):
     return len(wrong)
 
 
-KINDS = ["early_or_late", "programs", "days", "programs", "anywhere", "chains", "places"]  # Of the files.
+KINDS = ["early_or_late", "programs", "days", "programs", "anywhere", "chains", "places", "definitions"]  # Of the files.
 
 
 def main():
@@ -1055,7 +1198,7 @@ def main():
     answered, ordinary = counts.pop("answers"), counts.pop("ordinary")
     print(f"{answered} programs with an answer, of {arguments.files * arguments.programs}. With other data after a moment: {dict(counts)}")
     if wrong:
-        sys.exit(f"{wrong} programs look ahead, change with `keep only`, miss a value that is never missing, have other roles than the text says, or end the process")
+        sys.exit(f"{wrong} programs look ahead, change with `keep only`, miss a value that is never missing, have other roles than the text says, change with a function or a definition, or end the process")
     if ordinary < arguments.files // len(KINDS) * KINDS.count("programs") * arguments.programs / 2:  # In the other files many are refused on purpose.
         sys.exit("most programs are refused, so this tests little")
 

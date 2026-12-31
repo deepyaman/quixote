@@ -286,10 +286,10 @@ void RunFailing(const char* api, const std::function<std::string(const std::stri
 }
 
 // Runs every form at every size through `run`, which returns the error or an empty string.
-void RunForms(const char* api, const std::vector<Form>& forms, const std::function<std::string(const std::string&)>& run) {
+void RunForms(const char* api, const std::vector<Form>& forms, const std::function<std::string(const std::string&)>& run, std::span<const size_t> sizes = kSizes) {
   for (const auto& form : forms) {
     std::fprintf(stderr, "%s, %s\n", api, form.name);
-    for (size_t size : kSizes) {
+    for (size_t size : sizes) {
       if (size > form.most) break;
       const auto error = run(form.sql(size));
       if (!error.empty() && !IsDepthError(error)) {
@@ -464,7 +464,7 @@ void LongChainTest() {
 }
 
 // Programs in Sancho have a parser and a checker of their own.
-void SanchoTest() {
+void SanchoTest(std::span<const size_t> sizes = kSizes) {
   Session session(Runtime::Make({.cpu_threads = 1}));
   (void)session.Execute("CREATE TABLE t AS SELECT 'a' AS s, TIMESTAMPTZ '2026-01-05 14:30:00+00' AS ts, 1.0::DOUBLE AS x");
   (void)session.Execute("CREATE TABLE c AS SELECT 'a' AS s, 'a' AS x");
@@ -480,6 +480,11 @@ void SanchoTest() {
   const auto functions = [&](size_t n, const std::string& first, const std::string& more) {
     return Join(n, "", [&](size_t i) { return "function f" + std::to_string(i) + "(a) = " + (i ? "f" + std::to_string(i - 1) + "(a)" + more : first) + "\n"; }) +
            row("f" + std::to_string(n - 1) + "(x)");
+  };
+  // The same with values that a table defines, and measures of its rows.
+  const auto defined = [&](size_t n, const std::string& word, const std::string& first, const std::string& more, const std::string& use) {
+    return input.substr(0, input.size() - 1) +
+           Join(n, "", [&](size_t i) { return "  " + word + " d" + std::to_string(i) + " = " + (i ? "d" + std::to_string(i - 1) + more : first) + "\n"; }) + "\n" + use + std::to_string(n - 1) + "\n";
   };
   RunForms("sancho", {
       {"sum", [&](size_t n) { return row("x" + Repeat(" + x", n)); }, 150},
@@ -500,6 +505,10 @@ void SanchoTest() {
       {"choices", [&](size_t n) { return row(Repeat("1 if x > 2 else ", n) + "2"); }, 40},
       {"functions that build on one another", [&](size_t n) { return functions(n, "a + 1", " + 1"); }, 60},
       {"functions that pass on a value", [&](size_t n) { return functions(n, "a + 1", ""); }, 5000},
+      {"definitions that build on one another", [&](size_t n) { return defined(n, "define", "x + 1", " + 1", "table r: each row of t\n  y = d"); }, 60},
+      {"definitions that pass on a value", [&](size_t n) { return defined(n, "define", "x + 1", "", "table r: each row of t\n  y = d"); }, 5000},
+      {"measures that build on one another", [&](size_t n) { return defined(n, "measure", "sum(x)", " + 1", "table r: each group of t by s\n  y = d"); }, 60},
+      {"measures with more and more conditions", [&](size_t n) { return defined(n, "measure", "sum(x)", "(where x > 0)", "table r: each row of t\n  let near = t of s through ts\n  y = near.d"); }, 60, 200},
       {"facts", [&](size_t n) { return input + "table r: each row of t where " + Join(n + 1, " and ", [](size_t i) { return "x / " + std::to_string(i) + " is present"; }) + "\n  y = x\n"; }, 100},
       {"values that read one another", [&](size_t n) { return row("x" + Join(n, "", [](size_t i) { return "\n  let a" + std::to_string(i) + " = " + (i ? "a" + std::to_string(i - 1) : "x") + " + x"; }) + "\n  z = a" + std::to_string(n - 1)); }, 300, 700},
       {"tables that read one another", [&](size_t n) { return input + Join(n, "", [](size_t i) { return "table t" + std::to_string(i) + ": each row of t" + (i ? std::to_string(i - 1) : "") + "\n  keep all\n"; }); }, 700},
@@ -513,7 +522,7 @@ void SanchoTest() {
       {"many other rows", [&](size_t n) { return row("0" + Join(n, "", [](size_t i) { return "\n  a" + std::to_string(i) + " = count(t as o through ts where o.s == s and o.x > " + std::to_string(i) + ")"; })); }, 40, 200},
       {"keys in keys", [&](size_t n) { return "input c\n  key s : text\n  x : text\n\ntable r: each row of c\n  y = " + Repeat("c[", n) + "s" + Repeat("].x", n) + "\n"; }, 40, 200},
       {"times that read one another", [&](size_t n) { return row("x" + Join(n, "", [](size_t i) { return "\n  let a" + std::to_string(i) + " = " + (i ? "a" + std::to_string(i - 1) : "ts") + " - 1 s"; }) + "\n  z = last(t of s through a" + std::to_string(n - 1) + ").x"); }, 300, 700},
-  }, run);
+  }, run, sizes);
   // These are refused at every size, and only a stack that is too small for them would end the program.
   const auto refused = [&](const char* name, const std::function<std::string(size_t)>& program) {
     std::fprintf(stderr, "sancho, refused %s\n", name);
@@ -732,7 +741,10 @@ int main() {
   OnSmallStack(NestedExpressionTest);
   OnSmallStack(LongUnionTest);
   OnSmallStack(LongChainTest);
-  OnSmallStack(SanchoTest);
+  OnSmallStack([] { SanchoTest(); });
+  // A thread can get a larger stack than it has asked for. There the limits for depth and for work come first.
+  constexpr size_t kBelowTheLimit[] = {990};
+  if (!kLargeFrames) OnSmallStack([&] { SanchoTest(kBelowTheLimit); }, 4 * kSmallStack);
   OnSmallStack(AdbcTest);
   return 0;
 }

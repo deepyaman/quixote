@@ -98,6 +98,20 @@ std::string List(const std::vector<Column>& columns) {
   for (const auto& c : columns) names.push_back(c.name);
   return sancho::List(names);
 }
+// All that a program can name in a row of the table.
+std::string ListOf(const TableCore& table) {
+  std::vector<std::string> names;
+  for (const auto& [name, defined] : table.definitions) names.push_back(name);
+  return List(table.columns) + (names.empty() ? "" : ", and defined: " + sancho::List(names));
+}
+const Defined* DefinedIn(const TableCore& table, std::string_view name) {
+  const auto at = table.definitions.find(name);
+  return at == table.definitions.end() ? nullptr : &at->second;
+}
+
+[[noreturn]] void OnlyMeasures(const Node& node) {
+  Refuse(node.place, "only a measure takes a condition, and '" + node.text + "' is none", "a function takes one for the rows it goes over, as in `max(near.price where near.size > 1)`");
+}
 
 // One role of a column of an input, which has its type. `key` and `series` tell which columns have these roles.
 void CheckRole(const ColumnRole& role, const InputColumn& of, std::vector<bool>& key, std::vector<bool>& series, TableCore& out) {
@@ -162,9 +176,10 @@ TableCore CheckInput(const Input& input) {
 
 class TableChecker {
  public:
+  static bool IsFunction(const std::string& name) { return FindFunction(name) || words::Has(words::kFunctionsOfRows, name) || name == "exists" || name == "prior" || name == "next"; }
   using Constants = std::map<std::string, ValuePtr>;
-  TableChecker(const Table& table, const Core& above, const std::map<std::string, std::size_t>& places, const Constants& constants)
-      : table_(table), above_(above), places_(places), constants_(constants), source_(above[places.at(table.source)]) {
+  TableChecker(const Table& table, const Core& above, const std::map<std::string, std::size_t>& places, const Constants& constants, Uses& uses)
+      : table_(table), above_(above), places_(places), constants_(constants), uses_(uses), source_(above[places.at(table.source)]) {
     out_.kind = table.kind == Table::Kind::Rows ? TableCore::Kind::Rows :
                 table.kind == Table::Kind::Groups ? TableCore::Kind::Groups : TableCore::Kind::OneGroup;
     out_.name = table.name;
@@ -216,10 +231,16 @@ class TableChecker {
         continue;
       }
       if (line.kind == Line::Kind::Keep) {
-        if (Grouped()) Refuse(line.place, "`keep` is for a table of rows", "a group has many rows; write for example `price = max(price)`");
         const auto first = out_.columns.size();
+        const auto measure = [&](const auto& kept) {
+          const auto* defined = DefinedIn(source_, kept.first);
+          if (!defined && !source_.Find(kept.first)) Unknown(kept.first, kept.second);
+          return defined && defined->kind == Defined::Kind::Measure;
+        };
+        if (Grouped() && (line.all || !std::ranges::all_of(line.names, measure)))
+          Refuse(line.place, "`keep` is for a table of rows, or for measures", "a group has many rows; write for example `price = max(price)`");
         if (line.all) KeepAll(line);
-        else for (const auto& [name, place] : line.names) Keep(name, place);
+        else for (const auto& [name, place] : line.names) DefinedIn(source_, name) ? KeepDefined(name, place) : Keep(name, place);
         for (auto c = first; c < out_.columns.size(); ++c) {
           out_.columns[c].hindsight = line.hindsight;
           out_.columns[c].from_all = line.all;
@@ -271,6 +292,10 @@ class TableChecker {
     out_.exactly_one = (out_.kind == TableCore::Kind::OneGroup || (!Grouped() && source_.exactly_one && out_.where.empty())) && out_.having.empty() && !out_.first;
     for (std::size_t s = 0; s < out_.steps.size(); ++s)
       if (const auto* lookup = std::get_if<Lookup>(&out_.steps[s])) NeedNoRows(*lookup, s);
+    if (passes_) PassOn(source_, out_, [&](const std::string& name) {
+      const auto here = out_.Find(name);
+      return here && out_.columns[*here].value->op == Op::Source && out_.columns[*here].value->index == source_.Find(name);
+    });
     // A `where` below a column says something about that one, too.
     for (auto& column : out_.columns) column.type.optional = column.type.optional && !known_.contains(FactOf(*column.value));
     return std::move(out_);
@@ -296,6 +321,41 @@ class TableChecker {
     return std::ranges::any_of(value.parts, [&](const auto& part) { return ReadsRows(*part, inside); });
   }
 
+  // Checks the body of a definition by itself, for a row of the source or for all of its rows, and tells what it is.
+  Defined::Kind Try(const Node& body, const std::string& name, bool measure) {
+    if (!measure) InheritRoles();
+    const bool row = !measure && Row(body);
+    const auto value = row ? nullptr : Finished(Bind(body), body.place);
+    // Also through a lookup, as in `last(quotes of last(sym) through max(ts)).bid`.
+    const auto finds = [](const Step& step) {
+      const auto* lookup = std::get_if<Lookup>(&step);
+      const auto of_members = [](const ValuePtr& part) { return part && OfMembers(*part); };
+      return lookup && (std::ranges::any_of(lookup->keys, of_members) || of_members(lookup->lower) || of_members(lookup->upper) || of_members(lookup->known) || of_members(lookup->where));
+    };
+    if (measure && !OfMembers(*value) && std::ranges::none_of(out_.steps, finds)) Refuse(body.place, "the measure '" + name + "' is no value of many rows", "a value of one row has a name by `define " + name + " = …`");
+    for (std::size_t s = 0; s < out_.steps.size(); ++s)
+      if (const auto* lookup = std::get_if<Lookup>(&out_.steps[s])) NeedNoRows(*lookup, s);
+    return row ? Defined::Kind::Row : measure ? Defined::Kind::Measure : Defined::Kind::Value;
+  }
+  static bool OfMembers(const Value& value) {
+    detail::CheckStack();
+    return (Aggregates(value) && value.window.kind == Window::Kind::Members) || std::ranges::any_of(value.parts, [](const auto& part) { return OfMembers(*part); });
+  }
+
+  // Hands on each definition all of whose columns `stays`.
+  static void PassOn(const TableCore& from, TableCore& to, const std::function<bool(const std::string&)>& stays) {
+    for (const auto& [name, defined] : from.definitions)
+      if (Fields(*defined.body, stays)) to.definitions.emplace(name, defined);
+  }
+  // Whether `stays` is true for each column that a body names.
+  static bool Fields(const Node& node, const std::function<bool(const std::string&)>& stays) {
+    detail::CheckStack();
+    detail::ChargePlanWork();
+    if (node.kind == Node::Kind::Field) return stays(node.text);
+    const auto all = [&](const NodePtr& part) { return !part || Fields(*part, stays); };
+    return std::ranges::all_of(node.parts, all) && all(node.lower) && all(node.upper) && all(node.known) && all(node.condition);
+  }
+
   // `keep only`: another table with some columns of this one, which stands at `source` and has the same name. Its rows are the same, in
   // the same order.
   static TableCore Only(const TableCore& of, std::size_t source, const Line& line) {
@@ -312,6 +372,7 @@ class TableChecker {
       const auto type = of.columns[column].type;
       out.Add({name, type, of.columns[column].place, Make({.op = Op::Source, .type = type, .index = column})});
     }
+    PassOn(of, out, [&](const std::string& name) { return out.Find(name).has_value(); });
     if (kept(of.keys)) out.keys = places(of.keys);
     if (!kept(of.series) || (of.time && !kept({*of.time})) || !kept(of.ties)) return out;  // Then it has no order that a program could use.
     out.series = places(of.series), out.ties = places(of.ties);
@@ -357,6 +418,18 @@ class TableChecker {
     const Facts facts_;
   };
 
+  // `o` in `count(trades as o where o.price > price)`. It counts only in the text that has it: a definition that is written out there can
+  // have an `o` of its own, and so can what the program gives to it.
+  struct RowName {
+    std::string text;
+    std::uint32_t use;
+    bool Is(const Node& node) const { return node.kind == Node::Kind::Name && node.text == text && node.place.use == use; }
+  };
+  struct Alias {
+    RowName name;
+    std::size_t step;
+  };
+
   // While it lives, names mean those of a row of the group. What an `if` around it has asked was about the group, and not about
   // its rows. An error also has to leave things as they were, because each Knowing around it takes back what it has added.
   class Inside {
@@ -364,7 +437,7 @@ class TableChecker {
     Inside(TableChecker& checker, Scope scope)
         : checker_(checker), scope_(std::exchange(checker.scope_, scope)), known_(std::exchange(checker.known_, checker.asked_by_where_)),
           alias_(std::exchange(checker.alias_, {})), walking_(std::exchange(checker.walking_, {})),
-          beyond_(std::exchange(checker.beyond_, alias_ ? std::optional(alias_->first) : checker.beyond_)) {}
+          beyond_(std::exchange(checker.beyond_, alias_ ? std::optional(alias_->name) : checker.beyond_)) {}
     ~Inside() {
       checker_.alias_ = std::move(alias_);
       checker_.walking_ = walking_;
@@ -380,9 +453,9 @@ class TableChecker {
     const Scope scope_;
     std::map<Fact, std::size_t> known_;
     // The row of another table that stands beside the current one. A look along this table makes other rows the current one, and has none beside it.
-    std::optional<std::pair<std::string, std::size_t>> alias_;
+    std::optional<Alias> alias_;
     const std::optional<std::size_t> walking_;
-    std::optional<std::string> beyond_;
+    std::optional<RowName> beyond_;
   };
 
   void Where(const Node& node) {
@@ -504,6 +577,10 @@ class TableChecker {
       if (out_.Find(key.name)) Refuse(key.place, "the group key '" + key.name + "' is there twice");
       const auto value = [&] {
         const Inside rows(*this, Scope::Key);
+        if (const auto* defined = DefinedIn(source_, key.name)) {
+          if (!key.value) return Finished(Use(key.name, *defined, key.place), key.place);
+          if (key.value->kind != Node::Kind::Name || key.value->text != key.name) Again(key.name, *defined, key.place);
+        }
         if (key.value) return Finished(Bind(*key.value), key.value->place);
         const auto column = source_.Find(key.name);
         if (!column) Unknown(key.name, key.place);
@@ -563,6 +640,115 @@ class TableChecker {
     const auto again = [&](const std::string& what) { Refuse(line.place, "'" + line.name + "' is already " + what, "choose another name"); };
     if (equations_.contains(line.name) || rows_.contains(line.name) || many_.contains(line.name)) again("defined in this table");
     if (out_.Find(line.name)) again("a column of this table");
+    if (const auto* defined = DefinedIn(source_, line.name)) Again(line.name, *defined, line.place);
+  }
+  // Whoever reads the program would take the new value for the one that the source defines.
+  [[noreturn]] void Again(const std::string& name, const Defined& defined, Place place) const {
+    const bool measure = defined.kind == Defined::Kind::Measure;
+    const bool column = Grouped() ? measure : defined.kind == Defined::Kind::Value;
+    Refuse(place, "'" + name + "' is already " + (measure ? "a measure" : "defined") + " in '" + source_.name + "'", std::string("choose another name") + (column ? ", or write `keep " + name + "` for a column with that value" : ""));
+  }
+
+  // A column with the value of a definition or a measure, and its name.
+  void KeepDefined(const std::string& name, Place place) {
+    if (equations_.contains(name)) Refuse(place, "'" + name + "' is already a column of this table");
+    const auto value = Finished(Use(name, *DefinedIn(source_, name), place), place);
+    equations_[name] = out_.steps.size();
+    out_.Add({name, value->type, place, Own(out_.steps.size(), value->type)});
+    out_.steps.emplace_back(value);
+  }
+
+  // The body of a definition as if it stood at `place`, with the columns of the row or the rows `of`, or of the source without any. `also` is
+  // one more condition for the aggregates of a measure.
+  const Node& Expanded(const std::string& name, const Defined& defined, Place place, const Node* of, const Node* also = nullptr) {
+    const auto field = [&](const Node& column, WrittenOut& out) {
+      Node made{.kind = of ? Node::Kind::Column : Node::Kind::Field, .place = out.Moved(column.place), .text = column.text};
+      if (of) made.parts.push_back(out.Given(*of));
+      return WithDepth(std::move(made), most_levels_);
+    };
+    expanded_.push_back(WrittenOut(uses_, {std::make_shared<const std::string>(name), place}, most_levels_, true, field).Body(*defined.body, also, defined.kind == Defined::Kind::Measure ? of : nullptr));
+    return *expanded_.back();
+  }
+
+  // The value of a definition or a measure for the current row of the source, or for the members of a group.
+  ValuePtr Use(const std::string& name, const Defined& defined, Place place, const Node* also = nullptr) {
+    const auto quoted = "'" + name + "'";
+    if (defined.kind == Defined::Kind::Measure) {
+      if (scope_ == Scope::Member) Refuse(place, quoted + " is a measure, which is about many rows itself, so no aggregate can stand around it");
+      if (scope_ == Scope::Key) Refuse(place, "a group key is calculated for each row, and the measure " + quoted + " is about a whole group");
+      if (scope_ == Scope::Filter) Refuse(place, "`where` chooses the rows of the groups, and the measure " + quoted + " is about a whole group", "for a condition on the finished groups write `having`");
+      if (!Grouped()) Refuse(place, quoted + " is a measure, and needs many rows", "a table of groups has the rows of each group. For others write `let near = " + source_.name + " of …`, and then `near." + name + "`");
+    } else if (Grouped() && scope_ == Scope::Line) {
+      if (defined.kind == Defined::Kind::Value) Refuse(place, quoted + " has many values in a group", "write for example `max(" + name + ")`, or put it behind `by`");
+      const auto& body = *defined.body;
+      const auto* rows = body.kind == Node::Kind::Call ? body.parts[0].get() : &body;
+      const auto table = places_.find(rows->text);
+      Refuse(place, quoted + " is a row for each member of a group", "write for example `max(" + name + "." + (table == places_.end() ? "price" : above_[table->second].columns.back().name) + ")`");
+    }
+    if (defined.kind == Defined::Kind::Row) OneOfItsColumns(name, *Row(Expanded(name, defined, place, nullptr)), place);
+    return Bind(Expanded(name, defined, place, nullptr, also));
+  }
+  [[noreturn]] void OneOfItsColumns(const std::string& name, std::size_t row, Place place) const {
+    Refuse(place, "'" + name + "' is a row", "write one of its columns, such as `" + name + "." + Seen(row).columns.front().name + "`");
+  }
+
+  // Whether a body is missing whenever the columns of its row are: it only calculates with them.
+  static bool OnlyCalculates(const Node& body) {
+    const auto plain = [](const Node& node, bool& reads, const auto& self) -> bool {
+      detail::CheckStack();
+      switch (node.kind) {
+        case Node::Kind::Field: reads = true; return true;
+        case Node::Kind::Int: case Node::Kind::Decimal: case Node::Kind::Float: case Node::Kind::Text: case Node::Kind::Bool: case Node::Kind::Duration: case Node::Kind::Period:
+        case Node::Kind::Date: case Node::Kind::Instant: case Node::Kind::TimeOfDay: case Node::Kind::Constant: return true;
+        case Node::Kind::Call: if (!FindFunction(node.text) || node.text == "least" || node.text == "greatest") return false; break;
+        case Node::Kind::Minus: case Node::Kind::Arithmetic: case Node::Kind::Compare: case Node::Kind::Like: break;
+        default: return false;
+      }
+      return std::ranges::all_of(node.parts, [&](const auto& part) { return self(*part, reads, self); });
+    };
+    bool reads = false;
+    return plain(body, reads, plain) && reads;
+  }
+  // The same for a body that is a row of another table. A key that is missing finds the row whose key is.
+  bool OnlyFindsWithRow(const Node& body) const {
+    detail::CheckStack();
+    if (body.kind == Node::Kind::Column) return OnlyFindsWithRow(*body.parts[0]);
+    const auto& rows = body.kind == Node::Kind::Call ? *body.parts[0] : body;
+    const auto& other = above_[Above(rows)];
+    const auto& to = rows.kind == Node::Kind::ByKey ? other.keys : other.series;
+    for (std::size_t i = 0; i < std::min(to.size(), rows.parts.size()); ++i)
+      if (!other.columns[to[i]].type.optional && OnlyCalculates(*rows.parts[i])) return true;
+    return std::ranges::any_of(std::array{rows.lower.get(), rows.upper.get(), rows.known.get()}, [](const Node* bound) { return bound && OnlyCalculates(*bound); });
+  }
+  bool CanLack(std::size_t row) const { return !Seen(row).exactly_one && !known_.contains(RowThere(row)); }
+
+  // What a definition says about the row of this step. Without the row it is missing, as a column of the row would be. So the body
+  // can take for granted that the row is there, as it does where it stands.
+  ValuePtr OfRowThere(std::size_t row, const Defined& defined, const Node& body, Place place) {
+    if (!CanLack(row) || OnlyCalculates(*defined.body)) return Bind(body);
+    std::vector<ValuePtr> values;
+    {
+      const Knowing knowing(known_, Facts{RowThere(row)});
+      values.push_back(Bind(body));
+    }
+    auto lacks = Make({.op = Op::IsMissing, .type = {Kind::Bool, false}, .parts = {OfFound(row, Always(Seen(row)))}});
+    values.push_back(Make({.op = Op::Missing, .type = {Kind::Missing, true}}));
+    values = InOneType(std::move(values), place);
+    const auto type = values[0]->type.With(true);
+    return Make({.op = Op::If, .type = type, .parts = {Make({.op = Op::Not, .type = {Kind::Bool, false}, .parts = {std::move(lacks)}}), std::move(values[0]), std::move(values[1])}});
+  }
+
+  // The same for the row `of` of another table, or for the rows if they are `many`. `row` is its step if that is a row that can be missing.
+  ValuePtr UseOf(const Node& node, const Defined& defined, const Node& of, std::optional<std::size_t> many, std::optional<std::size_t> row = {}) {
+    const auto quoted = "'" + node.text + "'";
+    if (defined.kind == Defined::Kind::Measure) {
+      if (!many) Refuse(node.place, quoted + " is a measure of many rows, and this is one row");
+      if (walking_ == many) Refuse(node.place, quoted + " is a measure, which is about many rows itself, so no aggregate can stand around it");
+      if (of.kind != Node::Kind::Name) Refuse(node.place, "the rows need a name for a measure", "write for example `let near = …` above, and then `near." + node.text + "`");
+    }
+    if (defined.kind == Defined::Kind::Row) OneOfItsColumns(node.text, *Row(Expanded(node.text, defined, node.place, &of)), node.place);
+    const auto& body = Expanded(node.text, defined, node.place, &of, node.condition.get());
+    return row ? OfRowThere(*row, defined, body, node.place) : Bind(body);
   }
 
   void Keep(const std::string& name, Place place) {
@@ -575,6 +761,7 @@ class TableChecker {
 
   // Every column of the source that no other line names, above or below.
   void KeepAll(const Line& line) {
+    passes_ = true;
     for (const auto& [name, place] : line.names) {
       const auto column = source_.Find(name);
       if (!column) Unknown(name, place);
@@ -603,13 +790,19 @@ class TableChecker {
       Refuse(place, "'" + name + "' has many values in a group", "write for example `max(" + name + ")`, or put it behind `by`");
     if (source_.name.empty()) Refuse(place, "there is no '" + name + "' above", "a value for the whole program can only name others above it");
     const bool null = name == "null" || name == "NULL" || name == "None";
-    Refuse(place, "there is no '" + name + "' here", null ? "write `missing`" : source_.name + " has " + List(source_.columns));
+    if (source_.kind == TableCore::Kind::Rows && !null)
+      if (const auto& before = above_[source_.source]; DefinedIn(before, name))
+        Refuse(place, "there is no '" + name + "' here", before.name == source_.name ? "'" + before.name + "' has it only if `keep only` keeps all columns that it needs"
+                                                                                     : "'" + before.name + "' defines it, and '" + source_.name + "' hands on only what it has all columns for, with a line `keep all`");
+    Refuse(place, "there is no '" + name + "' here", null ? "write `missing`" : source_.name + " has " + ListOf(source_));
   }
 
   ValuePtr Named(const std::string& name, Place place) {
     const auto column = source_.Find(name);
     const auto equation = equations_.find(name);
+    const auto* defined = DefinedIn(source_, name);
     if (scope_ != Scope::Line) {
+      if (defined) return Use(name, *defined, place);
       // Whoever reads the program could take it for either.
       const auto key = out_.Find(name);
       const bool calculated = scope_ == Scope::Member && key && *key < out_.keys.size() && !(out_.columns[*key].value->op == Op::Source && out_.columns[*key].value->index == column);
@@ -628,6 +821,7 @@ class TableChecker {
     } else if (column) {
       return OfSource(*column);
     }
+    if (defined) return Use(name, *defined, place);
     if (column) Unknown(name, place);
     return OfProgram(name, place);
   }
@@ -692,7 +886,7 @@ class TableChecker {
   // The step that has this name. In a table of groups it is about a whole group, and has nothing for one of its rows.
   std::optional<std::size_t> StepOf(const std::map<std::string, std::size_t>& names, const Node& node, const char* hint) const {
     const auto at = names.find(node.text);
-    if (at == names.end()) return {};
+    if (at == names.end() || node.place.use) return {};  // The body of a definition knows no names of this table.
     if (scope_ != Scope::Line) Refuse(node.place, "'" + node.text + "' was found for a whole group, and this is about each of its rows", hint);
     return at->second;
   }
@@ -700,8 +894,11 @@ class TableChecker {
   // The step of the lookup, if `node` is one row of another table or a name for one.
   std::optional<std::size_t> Row(const Node& node) {
     if (node.kind == Node::Kind::Name) {
-      return StepOf(rows_, node, "write the lookup itself here");
+      if (const auto step = StepOf(rows_, node, "write the lookup itself here")) return step;
+      const auto* defined = node.place.use ? nullptr : DefinedIn(source_, node.text);
+      return defined && defined->kind == Defined::Kind::Row ? std::optional(OfDefined(node, *defined, nullptr)) : std::nullopt;
     }
+    if (node.kind == Node::Kind::Column) return RowOfRow(node);
     if (node.kind == Node::Kind::ByKey) return ByKey(node, Above(node), node.parts);
     if (node.kind != Node::Kind::Call || node.parts.size() != 1 || node.parts[0]->kind != Node::Kind::Rows) return {};
     if (node.text != "last" && node.text != "first" && node.text != "single") return {};  // An aggregate of them is a value.
@@ -720,6 +917,32 @@ class TableChecker {
     return LookUp(std::move(out));
   }
 
+  // The row that a definition finds for the row `of`, or for that of the source.
+  std::size_t OfDefined(const Node& node, const Defined& defined, const Node* of) {
+    if (node.condition) OnlyMeasures(node);
+    if (!of && Grouped() && scope_ == Scope::Line) (void)Use(node.text, defined, node.place);
+    return *Row(Expanded(node.text, defined, node.place, of));
+  }
+  // The same for a name behind a row, such as `t.quote`, where the table of `t` defines `quote`.
+  std::optional<std::size_t> RowOfRow(const Node& node) {
+    const auto rows = [&](const TableCore& table) { const auto* defined = DefinedIn(table, node.text); return defined && defined->kind == Defined::Kind::Row; };
+    if (std::ranges::none_of(above_, rows)) return {};
+    const auto& of = *node.parts[0];
+    const bool name = of.kind == Node::Kind::Name;
+    const TableCore* table = nullptr;
+    bool can_lack = false;
+    if (alias_ && alias_->name.Is(of)) table = &Seen(alias_->step);
+    else if (const auto many = Many(of)) table = &Seen(*many);
+    else if (const auto row = Row(of)) table = &Seen(*row), can_lack = CanLack(*row);
+    else if (name && of.text == source_.name) return rows(source_) ? std::optional(OfDefined(node, *DefinedIn(source_, node.text), nullptr)) : std::nullopt;
+    else if (const auto at = name ? places_.find(of.text) : places_.end(); at != places_.end() && above_[at->second].at_most_one) table = &above_[at->second], can_lack = !table->exactly_one;
+    if (!table || !rows(*table)) return {};
+    const auto& defined = *DefinedIn(*table, node.text);
+    if (can_lack && !OnlyFindsWithRow(*defined.body))
+      NotYet(node.place, "looking up '" + node.text + "' for a row that can be missing", "say first that the row is there" + (name ? ", with `where " + of.text + " is present`" : std::string()) + ", or write the lookup itself");
+    return OfDefined(node, defined, &of);
+  }
+
   void NeedSeries(const Node& rows, const TableCore& other) const {
     if (other.series.empty()) Refuse(rows.place, "'" + other.name + "' has no series", "a line `series sym : text` says which rows stand in one line");
     if (rows.parts.size() == other.series.size()) return;
@@ -736,6 +959,7 @@ class TableChecker {
     if (node.kind != Node::Kind::Rows) return {};
     if (const auto seen = written_.find(&node); seen != written_.end()) return seen->second;
     if (scope_ != Scope::Line) NotYet(node.place, "an aggregate over another table for the members of a group");
+    if (alias_ && node.condition) NotYet(node.place, "a lookup in a condition about other rows");
     const auto place = Above(node);
     Lookup out{.table = place, .many = true, .place = node.place};
     if (!node.parts.empty()) {
@@ -749,8 +973,8 @@ class TableChecker {
     written_[&node] = step;
     if (!node.condition) return step;
     out_.steps.emplace_back(std::move(out));
-    if (rows_.contains(node.alias) || many_.contains(node.alias) || equations_.contains(node.alias) || node.alias == source_.name) Refuse(node.place, "'" + node.alias + "' already means something here", "choose another name for the row");
-    const auto outer = std::exchange(alias_, std::optional(std::pair(node.alias, step)));
+    if (!node.place.use && (rows_.contains(node.alias) || many_.contains(node.alias) || equations_.contains(node.alias) || node.alias == source_.name)) Refuse(node.place, "'" + node.alias + "' already means something here", "choose another name for the row");
+    const auto outer = std::exchange(alias_, Alias{{node.alias, node.place.use}, step});
     Asked asked;
     auto where = Condition(*node.condition, asked);
     alias_ = outer;
@@ -903,6 +1127,10 @@ class TableChecker {
       case Node::Kind::Bool: return Literal(Kind::Bool, node.text);
       case Node::Kind::Missing: return Make({.op = Op::Missing, .type = {Kind::Missing, true}});
       case Node::Kind::Name: return Named(node.text, node.place);
+      case Node::Kind::Field: return [&]() QUIXOTE_OWN_FRAME -> ValuePtr {
+        if (Grouped() && scope_ == Scope::Line) Refuse(node.place, "'" + node.text + "' has many values here", "a measure is one value of many rows, such as `max(" + node.text + ")`");
+        return OfSource(*source_.Find(node.text));
+      }();
       case Node::Kind::Constant: return OfProgram(node.text, node.place);
       case Node::Kind::Column: return OfRow(node);
       case Node::Kind::Minus: return [&]() QUIXOTE_OWN_FRAME -> ValuePtr {
@@ -991,6 +1219,7 @@ class TableChecker {
       if (!texts.empty()) Refuse(node.place, "`otherwise` can be read in two ways here", "write " + texts);
     }
     auto values = InOneType({Bind(*node.parts[0]), Bind(*node.parts[1])}, node.place);
+    if (!values[0]->type.optional && node.accepted) return values[0];
     if (!values[0]->type.optional) Refuse(node.place, "this is never missing, so `otherwise` has nothing to do", "leave it out");
     const auto type = values[0]->type.With(values[1]->type.optional);
     return Make({.op = Op::Otherwise, .type = type, .parts = std::move(values)});
@@ -1067,24 +1296,38 @@ class TableChecker {
 
   QUIXOTE_OWN_FRAME ValuePtr OfRow(const Node& node) {
     const auto& of = *node.parts[0];
+    const auto defined_in = [&](const TableCore& table) {
+      const auto* defined = DefinedIn(table, node.text);
+      if (node.condition && (!defined || defined->kind != Defined::Kind::Measure)) OnlyMeasures(node);
+      return defined;
+    };
     const auto in = [&](std::size_t step) {
       const auto& other = Seen(step);
       const auto column = other.Find(node.text);
-      if (!column) Refuse(node.place, "'" + other.name + "' has no column '" + node.text + "'", "it has " + List(other.columns));
+      if (!column) Refuse(node.place, "'" + other.name + "' has no column '" + node.text + "'", "it has " + ListOf(other));
       return *column;
     };
-    if (of.kind == Node::Kind::Name && beyond_ && of.text == *beyond_ && !(alias_ && of.text == alias_->first))
+    if (beyond_ && beyond_->Is(of) && !(alias_ && alias_->name.Is(of)))
       Refuse(node.place, "'" + of.text + "' is a row of another table, and `prior`, `next` and windows go along the rows of this one", "calculate this in the other table first, as a column of its own, and read that one here");
-    if (of.kind == Node::Kind::Name && alias_ && of.text == alias_->first) return OfWalked(alias_->second, in(alias_->second));
+    if (alias_ && alias_->name.Is(of)) {
+      if (const auto* defined = defined_in(Seen(alias_->step))) return UseOf(node, *defined, of, {});
+      return OfWalked(alias_->step, in(alias_->step));
+    }
     if (const auto many = Many(of)) {
+      const auto* defined = defined_in(Seen(*many));
+      if (defined && (walking_ == many || defined->kind == Defined::Kind::Measure)) return UseOf(node, *defined, of, many);
       if (walking_ != many) Refuse(node.place, "these are many rows, and one value is needed", "write for example `max(" + (of.kind == Node::Kind::Name ? of.text : "rows") + "." + node.text + ")`, with a name for the rows by `let`");
       return OfWalked(*many, in(*many));
     }
-    if (const auto row = Row(of)) return OfFound(*row, in(*row));
+    if (const auto row = Row(of)) {
+      if (const auto* defined = defined_in(Seen(*row))) return UseOf(node, *defined, of, {}, row);
+      return OfFound(*row, in(*row));
+    }
     // Also if a column has that name, as in `trades = count()`: a value has no columns.
     if (of.kind == Node::Kind::Name && of.text == source_.name) {
+      if (const auto* defined = defined_in(source_)) return Use(node.text, *defined, node.place, node.condition.get());
       const auto column = source_.Find(node.text);
-      if (!column) Refuse(node.place, "'" + source_.name + "' has no column '" + node.text + "'", "it has " + List(source_.columns));
+      if (!column) Refuse(node.place, "'" + source_.name + "' has no column '" + node.text + "'", "it has " + ListOf(source_));
       if (!Grouped() || scope_ != Scope::Line) return OfSource(*column);
       for (std::size_t k = 0; k < out_.keys.size(); ++k)
         if (const auto& value = *out_.columns[k].value; value.op == Op::Source && value.index == *column) return OfKey(k);
@@ -1092,8 +1335,9 @@ class TableChecker {
     }
     if (const auto table = of.kind == Node::Kind::Name ? places_.find(of.text) : places_.end(); table != places_.end() && above_[table->second].at_most_one) {
       const auto& other = above_[table->second];
+      if (const auto* defined = defined_in(other)) return UseOf(node, *defined, of, {}, other.exactly_one ? std::nullopt : std::optional(ByKey(of, table->second, {})));
       const auto column = other.Find(node.text);
-      if (!column) Refuse(node.place, "'" + other.name + "' has no column '" + node.text + "'", "it has " + List(other.columns));
+      if (!column) Refuse(node.place, "'" + other.name + "' has no column '" + node.text + "'", "it has " + ListOf(other));
       return OfFound(ByKey(of, table->second, {}), *column);
     }
     if (of.kind == Node::Kind::Name && places_.contains(of.text)) ManyRows(of, "last", node.text);
@@ -1121,6 +1365,13 @@ class TableChecker {
     if (node.text == "exists") return Exists(node);
     const auto& aggregates = kAggregates();
     const auto aggregate = aggregates.find(node.text);
+    if (const auto* defined = aggregate == aggregates.end() && !node.place.use ? DefinedIn(source_, node.text) : nullptr) {
+      const auto quoted = "'" + node.text + "'";
+      if (defined->kind != Defined::Kind::Measure) Refuse(node.place, quoted + " is defined in '" + source_.name + "' and no function", "write `" + node.text + "`");
+      if (!node.parts.empty() || node.along || !node.condition)
+        Refuse(node.place, "the measure " + quoted + " takes only a condition", "write `" + node.text + "`, or for example `" + node.text + "(where price > 10)`");
+      return Use(node.text, *defined, node.place, node.condition.get());
+    }
     if (aggregate == aggregates.end()) {
       static const std::map<std::string, std::string, std::less<>> others{
           {"avg", "mean(x)"}, {"average", "mean(x)"}, {"stddev", "std(x)"}, {"len", "length(x)"}, {"coalesce", "x otherwise y"}, {"ifnull", "x otherwise y"},
@@ -1138,7 +1389,7 @@ class TableChecker {
                                                             {"first", Op::First}, {"last", Op::Last}, {"arg_min", Op::ArgMin}, {"arg_max", Op::ArgMax}};
     return all;
   }
-  static bool IsAggregate(const std::string& name) { return kAggregates().contains(name); }
+  static bool IsAggregate(const std::string& name) { return words::Has(words::kFunctionsOfRows, name); }
 
   // `exists(orders as o where o.cust == id)`: whether there is such a row.
   ValuePtr Exists(const Node& node) {
@@ -1207,12 +1458,13 @@ class TableChecker {
     const auto& name = node.text;
     const bool pair = op == Op::ArgMin || op == Op::ArgMax;
     if (!node.along && scope_ == Scope::Line) {
-      const auto itself = node.parts.size() == 1 ? Many(*node.parts[0]) : std::nullopt;
+      const auto itself = node.parts.size() == 1 ? Many(*node.parts[0]) : node.over && op == Op::Count && node.parts.empty() ? Many(*node.over) : std::nullopt;
       if (itself && op != Op::Count) Refuse(node.place, "`" + name + "` takes values", "name a column of the rows, such as `" + name + "(" + (node.parts[0]->kind == Node::Kind::Name ? node.parts[0]->text : "rows") + "." + Seen(*itself).columns.front().name + ")`");
       auto rows = itself;
       if (!itself) {
         for (const auto& part : node.parts) Walked(*part, rows);
         if (rows && node.condition) Walked(*node.condition, rows);
+        if (!rows && node.over) rows = Many(*node.over);  // As in `sum(1)`.
       }
       if (rows && !itself) NeedArguments(node, op);
       if (rows) return Over(node, op, *rows, !itself);
@@ -1298,6 +1550,8 @@ class TableChecker {
   const Core& above_;
   const std::map<std::string, std::size_t>& places_;
   const Constants& constants_;
+  Uses& uses_;
+  const std::size_t most_levels_ = MostLevels();
   const TableCore& source_;
   TableCore out_{};
   std::map<std::string_view, const Line*> defined_;  // The lines of the whole table that give a name a value, and
@@ -1307,13 +1561,15 @@ class TableChecker {
   std::map<const Node*, std::size_t> written_;           // The steps of those without a name.
   std::map<std::size_t, Facts> there_;                   // What a condition has asked about them.
   std::optional<std::size_t> walking_;                   // Along which ones an aggregate goes.
-  std::optional<std::pair<std::string, std::size_t>> alias_;  // The row that a condition is about.
-  std::optional<std::string> beyond_;                         // Its name, where a look along this table hides it.
+  std::optional<Alias> alias_;                          // The row that a condition is about.
+  std::optional<RowName> beyond_;                       // Its name, where a look along this table hides it.
   std::map<std::string, std::size_t> equations_, rows_;  // The names above, with their step.
   std::size_t inherited_ = 0;  // The first so many columns have a role in the source.
   Scope scope_ = Scope::Line;
   bool choosing_ = false;       // Whether this is the `where` of a table of rows.
   std::optional<Place> along_;  // The first place that looks at other rows of this table.
+  bool passes_ = false;         // Whether it hands on the definitions of its source.
+  std::vector<NodePtr> expanded_;  // What stands for definitions. `written_` knows some of these by their address.
   std::map<Fact, std::size_t> known_, asked_by_where_;  // What is there, and how many say so. The second holds for every row that is left.
 };
 
@@ -1369,7 +1625,7 @@ std::optional<std::string> GivenText(const quixote::Value& value, const Type& ty
 // The constants of a program, one after the other.
 class ConstantChecker {
  public:
-  ConstantChecker(const Program& program, const std::map<std::string, quixote::Value>& params) : program_(program), params_(params) {
+  ConstantChecker(const Program& program, Uses& uses, const std::map<std::string, quixote::Value>& params) : program_(program), uses_(uses), params_(params) {
     std::vector<std::string> known, lacking;
     std::set<std::string_view> names;
     std::optional<Place> first;
@@ -1392,7 +1648,7 @@ class ConstantChecker {
     for (; next_ < program_.constants.size() && program_.constants[next_].place.line < line; ++next_) {
       const auto& constant = program_.constants[next_];
       detail::ChargePlanWork();
-      TableChecker checker(nothing_, none_, places_, values_);
+      TableChecker checker(nothing_, none_, places_, values_, uses_);
       auto value = constant.type ? Parameter(constant, checker) : checker.Constant(*constant.value);
       values_.emplace(constant.name, std::move(value));
     }
@@ -1415,6 +1671,7 @@ class ConstantChecker {
   }
 
   const Program& program_;
+  Uses& uses_;
   const std::map<std::string, quixote::Value>& params_;
   // Constants stand in no table, so there is nothing that they could read but each other.
   const Table nothing_{};
@@ -1423,19 +1680,122 @@ class ConstantChecker {
   TableChecker::Constants values_;
   std::size_t next_ = 0;
 };
+// Gives each name in the body of a definition its one meaning. So nothing at the place of a use can change it.
+class Meaning {
+ public:
+  Meaning(const Core& above, const TableCore& table, const std::map<std::string, std::size_t>& places, const TableChecker::Constants& constants, const Definition& of, Uses& uses)
+      : above_(above), table_(table), places_(places), constants_(constants), of_(of), uses_(uses) {}
+
+  void Settle(NodePtr& at) {
+    detail::CheckStack();
+    auto& node = *at;
+    if (node.kind == Node::Kind::Name) return Name(at);
+    if (node.kind == Node::Kind::Column && node.parts[0]->kind == Node::Kind::Name) {
+      const auto& of = node.parts[0]->text;
+      if (IsAlias(of)) {
+        if (node.condition) Settle(node.condition);
+        return;
+      }
+      if (of == table_.name) {
+        at->parts.clear();
+        at->kind = Node::Kind::Name;
+        return Name(at);
+      }
+    }
+    // `vwap(where size > 1)`. A function with that name comes first, as in a table.
+    if (node.kind == Node::Kind::Call && node.condition && node.parts.empty() && !node.along && !TableChecker::IsFunction(node.text))
+      if (const auto* defined = DefinedIn(table_, node.text); defined && defined->kind == Defined::Kind::Measure) return Name(at);
+    const auto what = std::string(of_.measure ? "a measure is about its own rows" : "a definition is about one row");
+    if (node.along || (node.kind == Node::Kind::Call && (node.text == "prior" || node.text == "next")))
+      Refuse(node.along ? node.along->place : node.place, what + ", and this looks at those around it", "calculate it in a table, as a column of its own");
+    if (!of_.measure && OverItsRows(node))
+      Refuse(node.place, "`" + node.text + "` needs many rows, and " + what, "a value of many rows has a name by `measure " + of_.name + " = …`");
+    for (auto& part : node.parts) Settle(part);
+    for (auto* bound : {&node.upper, &node.lower, &node.known})
+      if (*bound) Settle(*bound);
+    if (!node.condition) return;
+    if (!node.alias.empty()) aliases_.push_back(node.alias);
+    Settle(node.condition);
+    if (!node.alias.empty()) aliases_.pop_back();
+  }
+
+ private:
+  bool IsAlias(const std::string& name) const { return std::ranges::find(aliases_, name) != aliases_.end(); }
+
+  // A name by itself is never that of a row in a condition. That one has a dot behind it.
+  void Name(NodePtr& at) {
+    auto& node = *at;
+    const auto* defined = DefinedIn(table_, node.text);
+    if (node.condition) {
+      if (!defined || defined->kind != Defined::Kind::Measure) OnlyMeasures(node);
+      Settle(node.condition);
+    }
+    if (defined && defined->kind == Defined::Kind::Measure && !of_.measure)
+      Refuse(node.place, "the measure '" + node.text + "' is about many rows, and a definition is about one row", "a value of many rows has a name by `measure " + of_.name + " = …`");
+    if (table_.Find(node.text)) {
+      node.kind = Node::Kind::Field;
+    } else if (defined) {
+      const auto field = [](const Node& column, WrittenOut& out) {
+        return std::make_unique<Node>(Node{.kind = Node::Kind::Field, .place = out.Moved(column.place), .text = column.text});
+      };
+      auto body = WrittenOut(uses_, {std::make_shared<const std::string>(node.text), node.place}, MostLevels(), true, field).Body(*defined->body, node.condition.get());
+      body->bracketed = true;
+      node = std::move(*body);  // It stays where it is, because the readings of an `otherwise` know it by its address.
+    } else if (constants_.contains(node.text)) {
+      node.kind = Node::Kind::Constant;
+    } else if (const auto table = places_.find(node.text); table != places_.end() && node.text != table_.name) {
+      const auto& other = above_[table->second];
+      if (!other.at_most_one) Refuse(node.place, "'" + node.text + "' is a table with many rows", "write one of them, such as `last(" + node.text + " of sym through ts)`, or `" + node.text + "[id]`");
+      node.kind = Node::Kind::ByKey;  // Its only row.
+    } else if (node.text == of_.name) {
+      Refuse(node.place, "'" + node.text + "' uses itself", "a definition can only use those above it");
+    } else if (node.text == table_.name) {
+      Refuse(node.place, "'" + node.text + "' is the table itself, and one value is needed", "write one of its columns, such as `" + table_.columns.front().name + "`");
+    } else {
+      Refuse(node.place, "there is no '" + node.text + "' in '" + table_.name + "' above", table_.name + " has " + ListOf(table_));
+    }
+  }
+
+  const Core& above_;
+  const TableCore& table_;
+  const std::map<std::string, std::size_t>& places_;
+  const TableChecker::Constants& constants_;
+  const Definition& of_;
+  Uses& uses_;
+  std::vector<std::string> aliases_;  // Names of rows in the conditions around.
+};
 }  // namespace
 
-Core Check(const Program& program, const std::map<std::string, quixote::Value>& params) {
+Core Check(Program program, Uses& uses, const std::map<std::string, quixote::Value>& params) {
   Core core;
   std::map<std::string, std::size_t> places;
-  ConstantChecker constants(program, params);
+  ConstantChecker constants(program, uses, params);
+  // Gives a table its definitions. Each can use those above it.
+  const auto define = [&](std::size_t of, std::vector<Definition>& definitions) {
+    for (auto& definition : definitions) {
+      detail::ChargePlanWork();
+      const auto& [name, place, measure, body] = definition;
+      const auto& table = core[of];
+      if (table.Find(name)) Refuse(place, "'" + name + "' is a column of '" + table.name + "'", "choose another name");
+      if (const auto* defined = DefinedIn(table, name))
+        Refuse(place, "'" + name + "' is already defined " + (defined->place.line < table.place.line ? "in '" + core[table.source].name + "', and `keep all` hands it on" : "above"), "choose another name");
+      const auto& known = constants.Above(place.line);
+      Meaning(core, table, places, known, definition, uses).Settle(definition.body);
+      NeedSettled(*definition.body, name);
+      const Table itself{.name = table.name, .place = table.place, .kind = measure ? Table::Kind::OneGroup : Table::Kind::Rows, .source = table.name};
+      const auto kind = TableChecker(itself, core, places, known, uses).Try(*body, name, measure);
+      core[of].definitions.emplace(name, Defined{kind, place, std::move(definition.body)});
+    }
+  };
+  std::size_t given = 0;
   for (const auto& input : program.inputs) {
     places[input.name] = core.size();
     core.push_back(CheckInput(input));
     Settle(core.back(), core);
   }
-  for (const auto& table : program.tables) {
-    auto checked = TableChecker(table, core, places, constants.Above(table.place.line)).Run();
+  for (auto& table : program.tables) {
+    for (; given < program.inputs.size() && program.inputs[given].place.line < table.place.line; ++given) define(given, program.inputs[given].definitions);
+    auto checked = TableChecker(table, core, places, constants.Above(table.place.line), uses).Run();
     Settle(checked, core);
     core.push_back(std::move(checked));
     if (!table.lines.empty() && table.lines.back().kind == Line::Kind::Only) {
@@ -1444,7 +1804,9 @@ Core Check(const Program& program, const std::map<std::string, quixote::Value>& 
       core.push_back(std::move(picked));
     }
     places[table.name] = core.size() - 1;
+    define(core.size() - 1, table.definitions);
   }
+  for (; given < program.inputs.size(); ++given) define(given, program.inputs[given].definitions);
   (void)constants.Above(std::size_t(-1));
   for (const auto& column : core.back().columns)
     if (column.type.kind == Kind::Period) Refuse(column.place, "'" + column.name + "' is a number of days or months, and a result has none");
