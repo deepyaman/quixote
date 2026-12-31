@@ -91,6 +91,7 @@ add_library(quixote_core STATIC src/error.cc src/value.cc src/stack_guard.cc src
   src/kernels.cc src/kernels_project.cc src/kernels_aggregate.cc src/kernels_group.cc src/key_runs.cc src/small_keys.cc src/stored_rows.cc
   src/timeseries/asof_spill.cc src/kernels_ext.cc src/number_ops.cc src/expr_ops.cc src/expression_reuse.cc src/regex_engine.cc src/string_ops.cc src/utf8_check.cc src/grouping.cc src/distinct_group.cc src/group_hash.cc src/group_choice.cc src/radix_group.cc
   src/digest.cc src/sql/text_functions.cc
+  src/one_row.cc
   src/iterate.cc src/date_ops.cc src/time_zone.cc src/date_lanes.cc src/format_ops.cc src/text_lengths.cc src/math_ops.cc src/range_selection.cc src/simd_filter.cc src/selection.cc src/decimal_reduce.cc src/decimal_lanes.cc
   src/cast_text.cc src/host_aggregate.cc src/host_function.cc src/flat_lists.cc src/list_apply.cc src/list_join.cc src/list_order.cc src/list_reduce.cc src/list_search.cc src/list_series.cc src/list_unnest.cc src/map_pack.cc src/sql/host_calls.cc src/sql/host_write.cc src/sql/unnest_calls.cc src/sql/date_steps.cc src/sql/table_functions.cc src/active_statement.cc src/cancel_token.cc
   src/conditional_ops.cc src/filtered_collect.cc src/page_heap.cc src/masked_projection.cc src/masked_reduce.cc
@@ -427,6 +428,11 @@ if(QUIXOTE_BUILD_PARQUET)
     target_link_libraries(parquet_filter_pushdown_test PRIVATE Quixote::parquet)
     add_test(NAME parquet_filter_pushdown COMMAND parquet_filter_pushdown_test)
     set_tests_properties(parquet_filter_pushdown PROPERTIES LABELS parquet TIMEOUT 10)
+    add_executable(one_row_filter_test tests/native/one_row_filter_test.cc)
+    target_include_directories(one_row_filter_test PRIVATE src tests/support)
+    target_link_libraries(one_row_filter_test PRIVATE Quixote::parquet)
+    add_test(NAME one_row_filter COMMAND one_row_filter_test)
+    set_tests_properties(one_row_filter PROPERTIES LABELS parquet TIMEOUT 30)
     add_executable(parquet_hidden_rows_test tests/native/parquet_hidden_rows_test.cc)
     target_include_directories(parquet_hidden_rows_test PRIVATE src tests/support)
     target_link_libraries(parquet_hidden_rows_test PRIVATE Quixote::parquet)
