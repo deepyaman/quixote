@@ -1287,7 +1287,13 @@ void QueryState::WakeTeam(std::size_t size) noexcept {
 }
 
 void QueryState::Wake() noexcept {
-  if (team_here && team_here->query_ == this) return WakeTeam(team_here->size_);
+  if (team_here && team_here->query_ == this) WakeTeam(team_here->size_);
+  else WakeAll();
+  // The query can have ended by now.
+  if (after_wake) after_wake();
+}
+
+void QueryState::WakeAll() noexcept {
   auto state = wake_state_.load();
   while (!(state & 1)) {
     if (!wake_state_.compare_exchange_weak(state, state + 2)) continue;
@@ -1515,6 +1521,12 @@ std::size_t RuntimeAccess::Queries(const SessionBinding& binding) {
   auto& state = *binding.runtime->state_;
   std::lock_guard lock(state.mutex);
   return state.queries.size();
+}
+
+bool RuntimeAccess::HandsOverSteps(const SessionBinding& binding) {
+  auto& state = *binding.runtime->state_;
+  std::lock_guard lock(state.mutex);
+  return state.external_cpu_submitting;  // Each step goes without the lock, but this stays set until the last one has gone.
 }
 
 uint64_t RuntimeAccess::MemoryLimit(const SessionBinding& binding, std::optional<uint64_t> override) {
