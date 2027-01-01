@@ -59,6 +59,8 @@ inline uint64_t SampledRow(uint64_t index, double stride) {
   return static_cast<uint64_t>((double(index) + double(mixed >> 32) * 0x1p-32) * stride);
 }
 inline thread_local SortStepRows sort_step_rows;
+// The most bytes that the marks of a sort have taken (see SortState::Mark), for tests.
+std::atomic<uint64_t>& MostBytesOfMarks();
 // The least memory of a query in which each context keeps a heap of its own, if the sort can use the disk. With texts it takes
 // four times as much, as nobody knows how long they are. Each sort reads it once. Tests set less.
 std::atomic<uint64_t>& HeapsBytes();
