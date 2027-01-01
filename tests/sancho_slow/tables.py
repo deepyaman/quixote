@@ -4,13 +4,14 @@ from __future__ import annotations
 from dataclasses import replace
 import datetime
 import math
+import operator
 
 from . import functions, zones
-from .aggregates import Options, Step, aggregate
+from .aggregates import Options, Step, aggregate, mean
 from .core import Aggregate, Expr, Members, Own, Pick, Rows, Table
-from .lines import (cut_rows, end_of_time, first_for_each, groups, last_rows, last_span, moved, next_rows, next_span, peers, series_of, shifted,
-                    stretches, with_keys)
-from .values import (EPOCH, NeverMissing, ProgramFails, Type, among, all_same, arithmetic, both, compare, converted, either, fits, negated, rounded, same,
+from .lines import (cut_rows, end_of_time, first_for_each, groups, known_at, last_rows, last_span, moved, next_rows, next_span, peers, series_of, shifted,
+                    stretches, valid_row, with_keys)
+from .values import (EPOCH, NeverMissing, ProgramFails, TooLarge, Type, among, all_same, arithmetic, both, compare, converted, either, fits, negated, rounded, same,
                      stably_sorted, to_float)
 
 
@@ -182,7 +183,8 @@ class Making:
 
     def look_at_other_rows(self, e: Expr) -> None:
         """What an aggregate over another table computes from a row of that table alone can be computed for all of its rows, before anybody chooses some. So it
-        is open whether an error in a row that nobody asks for counts."""
+        is open whether an error in a row that nobody asks for counts, but for an int that does not fit: that counts only in the others. If somebody has to look
+        for the row that is valid at the beginning, it is open for the rows before it, too."""
         name, chooses = e.info.line.row, in_parts(e.info.condition)
         guards = [part for part in chooses if of_row_only(part, name)]
         for row in self.program.rows(e.info.line.table):
@@ -191,10 +193,28 @@ class Making:
                 for part in in_parts(e.info.line.condition):
                     if of_row_only(part, name):
                         self.value(part, row, walked)
-                if all(self.holds(part, row, walked) for part in guards):
-                    for part in e.parts:
-                        if of_row_only(part, name):
-                            self.value(part, row, walked)
+            except ProgramFails as error:
+                self.program.open = str(error)
+            try:
+                if not all(self.holds(part, row, walked) for part in guards):
+                    continue
+            except ProgramFails as error:
+                if not isinstance(error, TooLarge):
+                    self.program.open = str(error)
+                continue
+            for part in e.parts:
+                try:
+                    if of_row_only(part, name):
+                        self.value(part, row, walked)
+                except TooLarge:
+                    pass
+                except ProgramFails as error:
+                    self.program.open = str(error)
+        if e.info.line.valid:
+            line = replace(e.info.line, valid=False, cut=[(word, bound) for word, bound in e.info.line.cut if word not in ("from", "after")])
+            try:
+                for row in self.rows:
+                    self.aggregated(replace(e.info, line=line, function="count"), e.parts, Type("int"), row, {})
             except ProgramFails as error:
                 self.program.open = str(error)
 
@@ -320,6 +340,8 @@ class Making:
         return None if not found else found[-1 if pick.way == "last" else 0]
 
     def aggregated(self, a: Aggregate, args: list[Expr], result: Type, row: Row, walked: dict):
+        if a.function == "time_mean":
+            return self.over_time(a, args[0], row, walked)
         line, short = self.line(a.line, row, walked)
         if short:
             return None
@@ -337,6 +359,31 @@ class Making:
         options = Options(**a.options, kinds=[arg.type for arg in args], current=current, length=len(line), last_end=max((step.end for step in steps), default=None))
         return aggregate(a.function, steps, options, result)
 
+    def over_time(self, a: Aggregate, arg: Expr, row: Row, walked: dict):
+        """A mean over time, moment by moment: between two times at which something changes, the value is that of the last row that has come."""
+        rows, time = self.line(a.line, row, walked)[0], column(a.line.table.seen.order[0][0])
+        bounds = {word: self.value(e, row, walked) for word, e in a.line.cut}
+        if not rows or None in bounds.values():
+            return None
+        ends, most = bounds.get("through", bounds.get("before")), None if isinstance(a.line.valid, bool) else a.line.valid
+        begins = bounds.get("from", bounds.get("after", time(rows[0])))
+
+        def of(other: Row) -> object:
+            rows_then = {**walked, a.line.row: other}
+            return None if a.condition is not None and not self.holds(a.condition, row, rows_then) else self.value(arg, row, rows_then)
+
+        def holds(moment, still) -> object:
+            last = [r for r in rows if time(r) <= moment][-1:]
+            return None if not last or most is not None and not still(moment - time(last[0]), most) else of(last[0])
+
+        for other in rows:  # An error counts also in a value that holds for no time.
+            of(other)
+        changes = [begins, ends, *(time(r) for r in rows), *(time(r) + most for r in rows if most is not None)]
+        moments = sorted({moment for moment in changes if begins <= moment <= ends})
+        stretches = [(holds(start, operator.lt), end - start) for start, end in zip(moments, moments[1:])]
+        known = [(value, length) for value, length in stretches if value is not None]
+        return mean([value for value, _ in known], [length for _, length in known]) if known else holds(ends, operator.le)
+
     def end_of(self, line: Members | Own | Rows):
         """The end of the time of a walked row."""
         lines = self.table.lines if isinstance(line, Own) else (line.table if isinstance(line, Rows) else self.table.sources[0]).seen
@@ -351,12 +398,18 @@ class Making:
             return rows, line.full and len(rows) < line.count
         table = line.table
         rows = self.program.rows_with(table, [name for name, _ in line.keys], [self.value(e, row, walked) for _, e in line.keys])
+        chosen, valid = rows, None
+        if line.valid:  # The condition says first which rows there are.
+            chosen = [r for r in rows if line.condition is None or self.holds(line.condition, row, {**walked, line.row: r})]
         if line.cut:
             time, clock = table.seen.order[0][0], table.seen.clock
-            rows = cut_rows(rows, [(word, self.value(e, row, walked)) for word, e in line.cut], column(time),
-                            lambda r: end_of_time(r.values[time], clock) + table.delay)
+            cut = [(word, self.value(e, row, walked)) for word, e in line.cut], column(time), lambda r: known_at(r.values[time], clock, table.period) + table.delay
+            rows = cut_rows(rows, *cut)
+            valid = valid_row(chosen, *cut, None if line.valid is True else line.valid) if line.valid else None
         if line.condition is not None:
             rows = [r for r in rows if self.holds(line.condition, row, {**walked, line.row: r})]
+        if valid and all(r is not valid for r in rows):
+            rows = [valid, *rows]
         if line.last is None:
             return rows, False
         return rows[max(0, len(rows) - line.last):], line.full and len(rows) < line.last

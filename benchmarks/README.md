@@ -66,7 +66,7 @@ uv run --no-sync python benchmarks/clickbench/suite.py --condition warm-session 
 ```
 
 **7. Compare.** Each engine has one result file for a round. `median_ms` in it is the time of a query, and `samples_ms` has the
-single runs. Our times are in [`benchmarks.json`](../docs/user/assets/benchmarks.json) as `queries_ms`. They are
+single runs. Our times are in <!-- benchmarks: summary_file -->[`benchmarks.json`](https://github.com/kenn-io/quixote/blob/92e286d7bff71dfea7535fb456aaeb7bd8720c6e/benchmarks.json)<!-- /benchmarks --> as `queries_ms`. They are
 medians over all runs of all rounds. Compare the ratio between two engines, and not their times,
 unless you have the same processor. If a ratio differs from ours by more than your rounds do, please
 [open an issue](https://github.com/kenn-io/quixote/issues) and attach your result files and `suite.json`.
@@ -148,16 +148,16 @@ DuckDB, DataFusion and Quixote. Polars and chDB map files into memory, and
 Polars has no client of its own. For ClickHouse, `clickhouse-local` is the
 client. chDB puts the same engine into a Python library, in a build of its own. The
 two can differ: with ClickHouse 26.11.1 in both, chDB 4.5.1 took 52 s and `clickhouse-local`
-31 s on TPC-H SF 100 at 64 threads. chDB 4.6.0 contains ClickHouse 26.12.1 and takes 32 s. So
-we measure both. The suites expect the client at `build/clients/clickhouse`:
+31 s on TPC-H SF 100 at 64 threads. chDB 4.6.0 contains ClickHouse 26.12.1 and takes 32 s. We
+measured both until Quixote 0.6.0, and only the client since then. The suites expect the client at `build/clients/clickhouse`:
 
 ```sh
 mkdir -p build/clients && cd build/clients
-release=https://github.com/ClickHouse/ClickHouse/releases/download/v26.12.9.19-stable
-curl -fLO $release/clickhouse-common-static-26.12.9.19-amd64.tgz
-curl -fL $release/clickhouse-common-static-26.12.9.19-amd64.tgz.sha512 | sha512sum -c
-tar xzf clickhouse-common-static-26.12.9.19-amd64.tgz --strip-components=3 \
-  clickhouse-common-static-26.12.9.19/usr/bin/clickhouse
+release=https://github.com/ClickHouse/ClickHouse/releases/download/v26.12.11.7-stable
+curl -fLO $release/clickhouse-common-static-26.12.11.7-amd64.tgz
+curl -fL $release/clickhouse-common-static-26.12.11.7-amd64.tgz.sha512 | sha512sum -c
+tar xzf clickhouse-common-static-26.12.11.7-amd64.tgz --strip-components=3 \
+  clickhouse-common-static-26.12.11.7/usr/bin/clickhouse
 ```
 
 Temporary files of all engines go to `build/tmp`, because `/tmp` is in memory on many
@@ -252,6 +252,32 @@ other programs that it may have.
 we choose a commit. A suite goes on only at the commit where it began. So leave this checkout
 where it is until the set is complete, and name a second one with `--main` for that commit.
 
+## A billion taxi trips
+
+TPC-H and ClickBench read files that one program wrote at one time. The taxi benchmark reads what grew over
+twelve years: 154 files with 1,004,946,312 trips of New York's yellow taxis, from January 2014 to October 2026, as the city
+publishes them. Some are compressed with GZIP and some with ZSTD. Columns change their type or come later, a few dates are
+wrong, and some files say nothing about their smallest and largest values. `taxi/queries.py` has the 13 queries, each with a
+sentence about what it stands for. Two of them need more memory than they get, so they write to disk.
+
+The files take 14.6 GB. The queries need up to 11 GB more for a while, and a machine with 24 GB of memory. It has to be Linux.
+
+```sh
+uv run --no-project benchmarks/taxi/prepare.py build/taxi-data --download
+uv run --no-sync python benchmarks/taxi/benchdb_runner.py build --build-out build/taxi --scratch-dir build/taxi-scratch
+uv run --no-sync python benchmarks/taxi/benchdb_runner.py run --build-out build/taxi --corpus-dir build/taxi-data \
+  --scratch-dir build/taxi-scratch --results-dir build/taxi-results --threads 8
+```
+
+The download takes one file at a time with a pause after each, because the city's server refuses faster clients. With
+`--raw-dir`, `prepare.py` takes files that you already have. It accepts only the files whose checksum is in `files.json`.
+
+Each query runs once without a clock and then two or three times. The three that write most to disk skip the
+first of these runs. `taxi.json` in the results has the time, the CPU time and the peak of the memory for each
+run. For queries that write to disk it also has how much they wrote. `queries.py` sets the memory limits, so a
+new default of the engine does not change the numbers. Every answer is compared with `answers.json`, which was
+checked with a second engine. `taxi/answers.py` makes that file again after a change of a query.
+
 ## Publishing results
 
 `scripts/publish_benchmarks.py` writes every time, ratio, version and setting on
@@ -281,10 +307,12 @@ starts with the condition.
 
 ```sh
 uv run --no-sync python scripts/publish_benchmarks.py collect build/benchmark-data
-uv run --no-sync python scripts/publish_benchmarks.py write
+git -C build/benchmark-data add . && git -C build/benchmark-data commit
+git -C build/benchmark-data push origin HEAD:benchmark-data
+uv run --no-sync python scripts/publish_benchmarks.py write build/benchmark-data
 ```
 
-`collect` writes `docs/user/assets/benchmarks.json` and stops if a reader could
+`collect` writes `benchmarks.json` at the top of that branch and stops if a reader could
 not trust the result. It needs:
 
 - every engine, thread count, set of files, condition and round that `whole_set.py` lists,
@@ -325,9 +353,10 @@ fails in some rounds only. A failure needs as many rounds as a time. If the suit
 the other queries, the table per query shows them, and a second total below it counts only the queries
 that every engine ran.
 
-`write` fills in the markers and draws the charts, in light and dark. The
-documentation build runs `publish_benchmarks.py check`, which fails if a page or a
-chart differs from the summary.
+`write` fills in the markers and draws the charts, in light and dark. The pages link to
+`benchmarks.json` in the commit that they are made from, so commit it before. The documentation
+build runs `publish_benchmarks.py check`, which reads the file from that commit and fails if a page
+or a chart differs from it.
 
 ## TPC-H and ClickBench files with Parquet V2 encodings
 

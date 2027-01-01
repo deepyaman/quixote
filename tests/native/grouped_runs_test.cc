@@ -9,6 +9,7 @@
 #include "quixote/error.h"
 #include "quixote/query.h"
 #include "radix_group.h"
+#include "utf8.h"
 #include <array>
 #include <cmath>
 #include <functional>
@@ -27,24 +28,30 @@ struct Memory {
 };
 constexpr size_t kPartitions = 16, kChunkRows = 64;
 
-// The groups of the input after the partitions, by key, and how many rows were staged for them. For a text stands its length.
-struct Partitioned {
-  std::map<std::vector<Cell>, std::vector<Cell>> groups;
-  size_t staged = 0;
-};
-Partitioned Partition(const BoundPlan& plan, const Batch& input, Selection selection = {}) {
+// Calls `visit` with the groups that each partition has for the input. Returns how many rows were staged for them.
+size_t VisitPartitions(const BoundPlan& plan, const Batch& input, Selection selection, const auto& visit) {
   Memory memory;
   KernelScratch scratch(&memory.resource);
   // No row is drained before the count.
   RadixGroupState radix(&memory.resource, &memory.resource, memory.budget, plan, 2, kPartitions, kChunkRows, 64 << 20);
   CHECK(radix.ScatterBatch(0, scratch, Columns(input), 0, input.num_rows(), selection, 0).empty());
-  Partitioned out{.staged = radix.PendingRows()};
+  const auto staged = radix.PendingRows();
   for (size_t worker = 0; worker < 2; ++worker) radix.FinishWorkerFlush(worker);
   for (size_t p = 0; p < kPartitions; ++p) while (!radix.DrainPartitionFinal(p)) {}
+  for (const auto& target : radix.targets())
+    if (target.state && target.state->size()) visit(ReduceGroups(memory.budget, &memory.resource, plan, *target.state, 0, target.state->size()));
+  return staged;
+}
+
+// These groups by key. For a text stands its length.
+struct Partitioned {
+  std::map<std::vector<Cell>, std::vector<Cell>> groups;
+  size_t staged = 0;
+};
+Partitioned Partition(const BoundPlan& plan, const Batch& input, Selection selection = {}) {
+  Partitioned out;
   const auto keys = plan.keys.size();
-  for (const auto& target : radix.targets()) {
-    if (!target.state || !target.state->size()) continue;
-    const auto batch = ReduceGroups(memory.budget, &memory.resource, plan, *target.state, 0, target.state->size());
+  out.staged = VisitPartitions(plan, input, selection, [&](const Batch& batch) {
     for (size_t r = 0; r < batch.num_rows(); ++r) {
       std::vector<Cell> cells;
       for (size_t c = 0; c < plan.schema.fields.size(); ++c) {
@@ -55,7 +62,7 @@ Partitioned Partition(const BoundPlan& plan, const Batch& input, Selection selec
       CHECK(out.groups.emplace(std::vector<Cell>(cells.begin(), cells.begin() + keys),
                                std::vector<Cell>(cells.begin() + keys, cells.end())).second);
     }
-  }
+  });
   return out;
 }
 Partitioned Partition(const BoundPlan& plan, const Schema& schema, const std::vector<std::vector<Cell>>& columns, Selection selection = {}) {
@@ -127,6 +134,90 @@ void RunsAndNulls() {
   }
 }
 
+// Rows that only count one number have a loop of their own. The numbers come in runs of every length, and again later.
+void CountsOfOneNumber() {
+  for (uint32_t seed = 0; seed < 300; ++seed) {
+    std::mt19937 random(seed);
+    const auto pick = [&](int64_t low, int64_t high) { return std::uniform_int_distribution<int64_t>(low, high)(random); };
+    const size_t c = pick(0, 1), rows = pick(1, 6000), longest = std::array{1, 4, 700}[pick(0, 2)];
+    const int64_t least = c ? INT32_MIN : INT64_MIN, numbers = std::array{3, 200, 100'000}[pick(0, 2)], nulls = pick(0, 1) * 7;
+    std::vector<std::vector<Cell>> columns(4);
+    while (columns[c].size() < rows) {
+      const auto number = pick(0, numbers);
+      const Cell key = nulls && !pick(0, nulls) ? Cell{} : Cell{number % 2 ? least + number : number};
+      for (int64_t n = pick(1, longest); n && columns[c].size() < rows; --n) for (auto& column : columns) column.push_back(key ? *key : Cell{});
+    }
+    for (size_t other = 0; other < columns.size(); ++other) if (other != c) std::ranges::fill(columns[other], Cell{1});
+    std::vector<uint32_t> some;
+    for (uint32_t i = 0; i < rows; ++i) if (pick(0, 3)) some.push_back(i);
+    const auto selection = !some.empty() && pick(0, 1) ? Selection(some) : Selection{};
+    std::map<std::vector<Cell>, std::vector<Cell>> expected;
+    for (size_t i = 0; i < (selection ? some.size() : rows); ++i)
+      ++*expected.try_emplace({columns[c][selection ? some[i] : i]}, std::vector<Cell>{0}).first->second[0];
+    const auto key = Col(kSchema.fields[c].name);
+    CHECK(Partition(BindGroupBy(BindInput(kSchema), {key}, {CountRows()}), kSchema, columns, selection).groups == expected);
+    for (auto& [_, count] : expected) count.clear();
+    CHECK(Partition(BindGroupBy(BindInput(kSchema), {key}, {}), kSchema, columns, selection).groups == expected);
+  }
+}
+
+// The same for one text, in every form that a column of texts can have.
+void CountsOfOneText() {
+  const Schema schema{{{"k", Type::Utf8, true}}};
+  const auto counted = BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()}), once = BindGroupBy(BindInput(schema), {Col("k")}, {});
+  using Text = std::optional<std::string>;
+  for (uint32_t seed = 0; seed < 400; ++seed) {
+    std::mt19937 random(seed);
+    const auto pick = [&](int64_t low, int64_t high) { return std::uniform_int_distribution<int64_t>(low, high)(random); };
+    const bool dictionary = seed % 4 == 3, nulls = pick(0, 1);
+    const size_t rows = pick(1, 4000), longest = std::array{1, 4, 700}[pick(0, 2)], skipped = pick(0, 70);
+    // Texts of the same length, and an empty one. A dictionary has each of them twice.
+    std::vector<std::string> texts{""};
+    for (int64_t i = pick(1, 300); i; --i) texts.push_back(i % 50 ? "text " + std::to_string(1000 + i) : std::string(2000 + i, 'x'));
+    const size_t different = texts.size();
+    if (dictionary) for (size_t i = 0; i < different; ++i) texts.push_back(texts[i]);
+    std::vector<std::optional<uint32_t>> numbers;
+    while (numbers.size() < skipped + rows) {
+      const auto number = nulls && !pick(0, 7) ? std::optional<uint32_t>() : pick(0, 2) ? pick(0, 3) * different % texts.size() : pick(0, texts.size() - 1);
+      for (int64_t n = pick(1, longest); n; --n) numbers.push_back(number);
+    }
+    numbers.resize(skipped + rows);
+
+    Memory memory;
+    const auto read = [&](size_t r) { return numbers[r] ? StringValue(texts[*numbers[r]]) : std::nullopt; };
+    auto column = MakeStrings(memory.budget, numbers.size(), seed % 4 == 2 ? 8 : 4, read);
+    if (dictionary) {
+      auto codes = MutableBuffer::Allocate(memory.budget, numbers.size() * sizeof(uint32_t));
+      for (size_t r = 0; r < numbers.size(); ++r) {
+        const uint32_t code = numbers[r].value_or(0);
+        std::memcpy(codes.data() + r * sizeof(code), &code, sizeof(code));
+      }
+      column = Column(std::move(codes).Freeze(), std::move(column.validity));
+      column.children = NestedColumns::MakeDictionary(memory.budget, Type::Utf8, texts.size(),
+                                                      MakeStrings(memory.budget, texts.size(), 4, [&](size_t i) { return StringValue(texts[i]); }));
+    }
+    column.offset = skipped;
+    const auto input = MakeUncheckedBatch(memory.budget, schema, rows, {&column, 1});
+    std::vector<uint32_t> some;
+    for (uint32_t i = 0; i < rows; ++i) if (pick(0, 3)) some.push_back(i);
+    const auto selection = !some.empty() && pick(0, 1) ? Selection(some) : Selection{};
+
+    std::map<Text, int64_t> expected, got;
+    for (size_t i = 0; i < (selection ? some.size() : rows); ++i) ++expected[Text(read(skipped + (selection ? some[i] : i)))];
+    for (const auto* plan : {&counted, &once}) {
+      got.clear();
+      VisitPartitions(*plan, input, selection, [&](const Batch& batch) {
+        for (size_t r = 0; r < batch.num_rows(); ++r) {
+          const auto n = plan == &once ? 1 : static_cast<int64_t>(ReadLane(ColumnVector(Type::Int64, Columns(batch)[1]), r));
+          CHECK(got.emplace(Text(StringAt(Columns(batch)[0], r)), n).second);
+        }
+      });
+      CHECK(got == expected);
+      for (auto& [_, count] : expected) count = 1;
+    }
+  }
+}
+
 // The values of a run can leave 64 bits although the total of the group fits, and the other way round.
 void SumsOfARunThatDoNotFit() {
   const int64_t all_bits = -1;  // The greatest value without a sign.
@@ -182,7 +273,11 @@ void SumsOfNarrowedNumbers() {
 }
 
 void ARunIsOneStagedRow() {
-  const auto plan = BindGroupBy(BindInput(kSchema), {Col("k"), Col("m")}, {CountRows(), Col("v").Max()});
+  const auto arg = Col("v").ArgMax(Col("d"));
+  const auto& node = ExprAccess::Get(arg);
+  const auto kept = ExprAccess::Store(Op::KeepNumber,
+      StructPack({{"condition", Lit(true)}, {"value", Col("v")}, {"key1", Col("d")}}), node.decimal, node.value);
+  const auto plan = BindGroupBy(BindInput(kSchema), {Col("k"), Col("m")}, {CountRows(), kept});
   // Eight rows for each key. A run ends with the 1,024 rows that are taken at once, and holds at most 256 rows.
   std::vector<std::vector<Cell>> columns(4);
   for (int64_t i = 0; i < 4096; ++i) for (auto& column : columns) column.push_back(i / 8);
@@ -192,9 +287,12 @@ void ARunIsOneStagedRow() {
   for (auto& column : columns) std::ranges::fill(column, 7);
   const auto one = Partition(plan, kSchema, columns);
   CHECK(one.staged == 16 && one.groups.at({7, 7}) == (std::vector<Cell>{4096, 7}));
-  // Without runs each row is staged. The maximum keeps rows with the same key apart.
+  // Without runs each row is staged: KeepNumber keeps rows with the same key apart.
   for (int64_t i = 0; i < 4096; ++i) for (auto& column : columns) column[i] = i % 512;
   CHECK(Partition(plan, kSchema, columns).staged == 4096);
+  // Numeric MIN/MAX does merge non-contiguous rows with the same key.
+  const auto merged = Partition(BindGroupBy(BindInput(kSchema), {Col("k"), Col("m")}, {CountRows(), Col("v").Max()}), kSchema, columns);
+  CHECK(merged.groups.size() == 512 && merged.staged < 4096 && merged.groups.at({3, 3}) == (std::vector<Cell>{8, 3}));
 }
 
 // Runs do not stop rows with equal keys from joining each other in the partitions, whether NULLs in turn with values cut
@@ -304,9 +402,11 @@ void EqualRanksKeepTheFirstOfARun() {
 }
 
 // A context that finds the queue of a partition full groups the partition's rows itself. It must get every row of a
-// run back, with its place in the batch.
-void RowsOfARunAreHandedBack() {
-  const auto plan = BindGroupBy(BindInput(kSchema), {Col("k"), Col("m")}, {CountRows(), Col("v").Max()});
+// run back, with its place in the batch. The column `s` has the numbers as texts.
+void RowsOfARunAreHandedBack(const std::vector<Expr>& keys, const std::vector<Expr>& values) {
+  auto schema = kSchema;
+  schema.fields.push_back({"s", Type::Utf8, true});
+  const auto plan = BindGroupBy(BindInput(schema), keys, values);
   Memory memory;
   KernelScratch scratch(&memory.resource);
   RadixGroupState radix(&memory.resource, &memory.resource, memory.budget, plan, 2, kPartitions, kChunkRows, 16 << 10);
@@ -315,8 +415,13 @@ void RowsOfARunAreHandedBack() {
   const auto batch = [&] {
     std::vector<std::vector<Cell>> columns(4);
     for (int64_t i = 0; i < kRows; ++i) for (auto& column : columns) column.push_back((next + i) / kRun);
+    const auto numbers = FixtureBatch(kSchema, columns);
+    std::vector<std::string> texts;
+    for (const auto& number : columns.front()) texts.push_back(std::to_string(*number));
+    std::vector<Column> all(Columns(numbers).begin(), Columns(numbers).end());
+    all.push_back(MakeStrings(memory.budget, kRows, 4, [&](size_t i) { return StringValue(texts[i]); }));
     next += kRows;
-    return FixtureBatch(kSchema, columns);
+    return MakeUncheckedBatch(memory.budget, schema, kRows, all);
   };
   bool full = false;
   for (int i = 0; i < 1000 && !full; ++i)
@@ -476,7 +581,7 @@ void EndsOfEveryIntegerType() {
       CHECK(mixed.groups.size() == 3);
       for (const auto& [_, ends] : mixed.groups) CHECK(ends == (std::vector<Cell>{groups[0][c], groups[1][c]}));
       const auto found = Partition(BindGroupBy(BindInput(schema), by, {CountRows(), value.Min(), value.Max()}), schema, columns);
-      CHECK(found.groups == extremes && found.staged == (run == 1 ? 4096 : 256));
+      CHECK(found.groups == extremes && found.staged == 16);  // Each stands for at most 256 rows.
       if (schema.fields[c].type == Type::Date32 || schema.fields[c].type == Type::Int64) continue;
       const auto added = Partition(BindGroupBy(BindInput(schema), by, {CountRows(), value.Sum(), value.Avg()}), schema, columns);
       CHECK(added.groups == sums && added.staged == 16);  // Each stands for at most 256 rows.
@@ -517,6 +622,168 @@ void NaNIsTheGreatestOfARun() {
     const auto kind = *key[0] % 5;
     CHECK(kind == 3 ? std::isnan(least) : least == 1.5);
     CHECK(kind == 4 ? greatest == 16.5 : std::isnan(greatest));
+  }
+}
+
+// Non-contiguous rows merge numeric MIN/MAX across wide, floating, boolean, and temporal types,
+// and leave the staged extremum untouched when a companion sum or text extremum rejects the merge.
+void MergedNumericExtremesAcrossTypes() {
+  // 1. UInt64 (including values above INT64_MAX), Boolean, Timestamp, and Float64 (with NaN, inf, NULL).
+  const auto f64_bits = [](double v) { return std::bit_cast<int64_t>(v); };
+  const double nan64 = std::numeric_limits<double>::quiet_NaN();
+  const double inf64 = std::numeric_limits<double>::infinity();
+  const Schema schema{{{"k", Type::Int64, false}, {"u64", Type::UInt64, true}, {"b", Type::Boolean, true},
+                       {"ts", Type::TimestampUs(), true}, {"f64", Type::Float64, true}}};
+  constexpr uint64_t kHigh = (uint64_t{1} << 63) + 17;
+  constexpr uint64_t kMax = UINT64_MAX;
+  // Interleaved keys 0..3 (run length 1 -> FoldRuns cannot fold them; only MergeStagedRow merges them).
+  std::vector<std::vector<Cell>> columns(5);
+  for (int64_t i = 0; i < 4096; ++i) {
+    const int64_t k = i % 4, step = i / 4;
+    columns[0].push_back(k);
+    if (k == 0) {
+      if (step % 5 == 0) {
+        for (size_t c = 1; c < 5; ++c) columns[c].push_back({});
+      } else {
+        const uint64_t u = step % 4 == 1 ? 0 : step % 4 == 2 ? kHigh : step % 4 == 3 ? kMax : uint64_t{42};
+        columns[1].push_back(static_cast<int64_t>(u));
+        columns[2].push_back(step % 3 == 0 ? 1 : 0);
+        columns[3].push_back(step % 2 == 0 ? -1'000'000 - step : 1'000'000 + step);
+        const double v64 = step == 9 ? nan64 : step == 11 ? -inf64 : step == 13 ? inf64 : (step % 2 ? -2.5 : 3.5);
+        columns[4].push_back(f64_bits(v64));
+      }
+    } else if (k == 1) {
+      columns[1].push_back(static_cast<int64_t>(kHigh + static_cast<uint64_t>(step % 7)));
+      columns[2].push_back(1);
+      columns[3].push_back(step * 10);
+      columns[4].push_back(f64_bits(step % 11 == 0 ? -0.0 : static_cast<double>(step % 9) - 4.0));
+    } else if (k == 2) {
+      columns[1].push_back({});
+      columns[2].push_back({});
+      columns[3].push_back({});
+      columns[4].push_back(f64_bits(nan64));
+    } else {
+      for (size_t c = 1; c < 5; ++c) columns[c].push_back({});
+    }
+  }
+  const auto res_u_b_ts = Partition(
+      BindGroupBy(BindInput(schema), {Col("k")},
+                  {Col("u64").Min(), Col("u64").Max(), Col("b").Min(), Col("b").Max(), Col("ts").Min(), Col("ts").Max()}),
+      schema, columns);
+  CHECK(res_u_b_ts.staged < 256);
+  CHECK(res_u_b_ts.groups.at({0}) == (std::vector<Cell>{0, static_cast<int64_t>(kMax), 0, 1, -1'001'022, 1'001'023}));
+  CHECK(res_u_b_ts.groups.at({1}) == (std::vector<Cell>{static_cast<int64_t>(kHigh), static_cast<int64_t>(kHigh + 6), 1, 1, 0, 10230}));
+  CHECK(res_u_b_ts.groups.at({2}) == (std::vector<Cell>{{}, {}, {}, {}, {}, {}}));
+  CHECK(res_u_b_ts.groups.at({3}) == (std::vector<Cell>{{}, {}, {}, {}, {}, {}}));
+
+  const auto res_f64 = Partition(
+      BindGroupBy(BindInput(schema), {Col("k")}, {Col("f64").Min(), Col("f64").Max()}),
+      schema, columns);
+  CHECK(res_f64.staged < 256);
+  const auto as_f64 = [](const Cell& c) { return std::bit_cast<double>(*c); };
+  CHECK(as_f64(res_f64.groups.at({0})[0]) == -inf64 && std::isnan(as_f64(res_f64.groups.at({0})[1])));
+  CHECK(as_f64(res_f64.groups.at({1})[0]) == -4.0 && as_f64(res_f64.groups.at({1})[1]) == 4.0);
+  CHECK(std::isnan(as_f64(res_f64.groups.at({2})[0])) && std::isnan(as_f64(res_f64.groups.at({2})[1])));
+  CHECK(res_f64.groups.at({3}) == (std::vector<Cell>{{}, {}}));
+
+  // 2. Float32 (REAL) with NaN, -inf, +inf, -0.0, finite values, and NULL.
+  {
+    const Session session(Runtime::Make({1, 1, 1 << 30}), 1 << 30);
+    const auto table = session.Sql(
+        "SELECT i % 4 AS k, "
+        "CASE WHEN i % 4 = 0 AND (i // 4) % 5 = 0 THEN CAST(NULL AS REAL) "
+        "     WHEN i % 4 = 0 AND i // 4 = 7 THEN CAST('NaN' AS REAL) "
+        "     WHEN i % 4 = 0 AND i // 4 = 11 THEN CAST('-Infinity' AS REAL) "
+        "     WHEN i % 4 = 0 AND i // 4 = 13 THEN CAST('Infinity' AS REAL) "
+        "     WHEN i % 4 = 0 THEN CAST(CASE WHEN (i // 4) % 2 = 1 THEN -2.5 ELSE 3.5 END AS REAL) "
+        "     WHEN i % 4 = 1 THEN CAST(CASE WHEN (i // 4) % 11 = 0 THEN -0.0 ELSE ((i // 4) % 9) - 4 END AS REAL) "
+        "     WHEN i % 4 = 2 THEN CAST('NaN' AS REAL) "
+        "     ELSE CAST(NULL AS REAL) END AS f32 "
+        "FROM range(4096) AS r(i)").Collect();
+    const auto res_f32 = Partition(
+        BindGroupBy(BindInput(table.schema()), {Col("k")}, {Col("f32").Min(), Col("f32").Max()}),
+        FirstBatch(table));
+    CHECK(res_f32.staged < 256);
+    const auto as_f32 = [](const Cell& c) { return std::bit_cast<float>(static_cast<int32_t>(*c)); };
+    const float inf32 = std::numeric_limits<float>::infinity();
+    CHECK(as_f32(res_f32.groups.at({0})[0]) == -inf32 && std::isnan(as_f32(res_f32.groups.at({0})[1])));
+    CHECK(as_f32(res_f32.groups.at({1})[0]) == -4.0f && as_f32(res_f32.groups.at({1})[1]) == 4.0f);
+    CHECK(std::isnan(as_f32(res_f32.groups.at({2})[0])) && std::isnan(as_f32(res_f32.groups.at({2})[1])));
+    CHECK(res_f32.groups.at({3}) == (std::vector<Cell>{{}, {}}));
+  }
+
+  // 2. Wide Decimal128 (precision > 18) and narrow Decimal128 via SQL + multi-context RadixGroupState.
+  {
+    const Session session(Runtime::Make({4, 1, 256 << 20}), 128 << 20);
+    const auto table = session.Sql(
+        "SELECT i % 3 AS k, "
+        "CASE WHEN i % 7 = 0 THEN CAST(NULL AS DECIMAL(38, 2)) "
+        "     WHEN i % 4 = 0 THEN CAST('-999999999999999999999999.99' AS DECIMAL(38, 2)) "
+        "     WHEN i % 4 = 1 THEN CAST('999999999999999999999999.99' AS DECIMAL(38, 2)) "
+        "     ELSE CAST((i % 100 - 50) AS DECIMAL(38, 2)) END AS dec_w, "
+        "CASE WHEN i % 5 = 0 THEN CAST(NULL AS DECIMAL(10, 2)) ELSE CAST((i % 200 - 100) AS DECIMAL(10, 2)) END AS dec_n "
+        "FROM range(4096) AS r(i)").Collect();
+    const auto plan = BindGroupBy(BindInput(table.schema()), {Col("k")},
+                                  {Col("dec_w").Min(), Col("dec_w").Max(), Col("dec_n").Min(), Col("dec_n").Max()});
+    Memory memory;
+    KernelScratch scratch(&memory.resource);
+    RadixGroupState radix(&memory.resource, &memory.resource, memory.budget, plan, 1, kPartitions, kChunkRows, 64 << 20);
+    const auto& batch = FirstBatch(table);
+    CHECK(radix.ScatterBatch(0, scratch, Columns(batch), 0, batch.num_rows(), {}, 0).empty());
+    radix.FinishWorkerFlush(0);
+    CHECK(radix.PendingRows() < 256);
+    for (size_t p = 0; p < kPartitions; ++p) while (!radix.DrainPartitionFinal(p)) {}
+    size_t groups = 0;
+    for (const auto& target : radix.targets()) {
+      if (!target.state || !target.state->size()) continue;
+      const auto out = ReduceGroups(memory.budget, &memory.resource, plan, *target.state, 0, target.state->size());
+      const auto vw_lo = ColumnVector(plan.schema.fields[1].type, Columns(out)[1], 0);
+      const auto vw_hi = ColumnVector(plan.schema.fields[2].type, Columns(out)[2], 0);
+      const auto vn_lo = ColumnVector(plan.schema.fields[3].type, Columns(out)[3], 0);
+      const auto vn_hi = ColumnVector(plan.schema.fields[4].type, Columns(out)[4], 0);
+      for (size_t r = 0; r < out.num_rows(); ++r) {
+        CHECK(ReadLane(vw_lo, r) == -Int128{999999999999999999LL} * 100000000LL - 99999999LL);
+        CHECK(ReadLane(vw_hi, r) == Int128{999999999999999999LL} * 100000000LL + 99999999LL);
+        CHECK(ReadLane(vn_lo, r) == Int128{-9900});
+        CHECK(ReadLane(vn_hi, r) == Int128{9900});
+      }
+      groups += out.num_rows();
+    }
+    CHECK(groups == 3);
+  }
+
+  // 3. Companion checked SUM overflow rollback must not lose or corrupt MIN/MAX.
+  {
+    const Schema sum_schema{{{"k", Type::Int64, false}, {"s", Type::Int64, false}, {"v", Type::Int64, false}}};
+    const auto sum_plan = BindGroupBy(BindInput(sum_schema), {Col("k")}, {Col("s").Sum(), Col("v").Min(), Col("v").Max()});
+    std::vector<std::vector<Cell>> sum_cols(3);
+    for (int64_t i = 0; i < 1024; ++i) {
+      sum_cols[0].push_back(i % 2);
+      // Alternating +INT64_MAX and -INT64_MAX keeps the true sum at 0, while two adjacent +INT64_MAX rows overflow AddStagedSums.
+      const int64_t step = i / 2;
+      sum_cols[1].push_back((step % 4 < 2) ? INT64_MAX : -INT64_MAX);
+      sum_cols[2].push_back(step == 1 ? -9999 : step == 2 ? 9999 : (step % 50));
+    }
+    const auto out = Partition(sum_plan, sum_schema, sum_cols);
+    CHECK(out.groups.size() == 2);
+    CHECK(out.groups.at({0}) == (std::vector<Cell>{0, -9999, 9999}));
+    CHECK(out.groups.at({1}) == (std::vector<Cell>{0, -9999, 9999}));
+  }
+
+  // 4. Companion text MIN/MAX rejection must not corrupt numeric MIN/MAX.
+  {
+    const Session session(Runtime::Make({1, 1, 1 << 30}), 1 << 30);
+    const auto table = session.Sql(
+        "SELECT i % 2 AS k, "
+        "CASE WHEN i % 4 = 0 THEN 'zzz' WHEN i % 4 = 2 THEN 'a' WHEN i % 4 = 1 THEN 'mmmm' ELSE 'bb' END AS t, "
+        "CASE WHEN i = 2 THEN -500 WHEN i = 3 THEN 500 ELSE i % 10 END AS v "
+        "FROM range(512) AS r(i)").Collect();
+    const auto plan = BindGroupBy(BindInput(table.schema()), {Col("k")}, {Col("t").Min(), Col("v").Min(), Col("v").Max()});
+    const auto out = Partition(plan, FirstBatch(table));
+    CHECK(out.staged < 512);
+    CHECK(out.groups.size() == 2);
+    CHECK(out.groups.at({0}) == (std::vector<Cell>{1, -500, 8}));
+    CHECK(out.groups.at({1}) == (std::vector<Cell>{2, 1, 500}));
   }
 }
 
@@ -564,6 +831,44 @@ void EqualHashesOfDifferentKeys() {
   const auto plan = BindGroupBy(BindInput(table.schema()), {Col("t"), Col("u"), Col("m"), Col("n")}, {CountRows()});
   CHECK(Partition(plan, FirstBatch(table)).groups ==
         (std::map<std::vector<Cell>, std::vector<Cell>>{{{1, 2, 1, 5}, {100}}, {{1, 2, 2, n2}, {100}}, {{1, 3, 1, n3}, {100}}}));
+
+  // Two numbers whose hashes only differ in the 16 bits that nothing but the lookup of their partition would see.
+  const auto unmixed = [](uint64_t mixed) {  // Undoes MixRadixHash64.
+    const uint64_t factor = 0xff51afd7ed558ccdULL;
+    uint64_t inverse = 1;
+    for (int i = 0; i < 64; ++i) inverse *= 2 - factor * inverse;
+    const auto product = (mixed ^ mixed >> 33) * inverse;
+    return product ^ product >> 33;
+  };
+  const auto one = number(0, unmixed(0x123456789abcdef0)), two = number(0, unmixed(0x1234a9879abcdef0));
+  CHECK(one != two && (MixRadixHash64(step(0, one)) ^ MixRadixHash64(step(0, two))) == uint64_t{0xffff} << 32);
+  std::vector<std::vector<Cell>> columns(4);
+  for (int i = 0; i < 200; ++i) for (size_t c = 0; c < 4; ++c) columns[c].push_back(c ? 0 : i % 2 ? one : two);
+  CHECK(Partition(BindGroupBy(BindInput(kSchema), {Col("k")}, {CountRows()}), kSchema, columns).groups ==
+        (std::map<std::vector<Cell>, std::vector<Cell>>{{{one}, {100}}, {{two}, {100}}}));
+}
+
+// A context fills a buffer again that a partition is through with. The rows in it are of no use any more, even if one of them
+// has the key and the place of a row that comes next.
+void RowsOfAnEmptiedBufferAreGone(const std::vector<Expr>& keys) {
+  const auto plan = BindGroupBy(BindInput(kSchema), keys, {CountRows()});
+  Memory memory;
+  KernelScratch scratch(&memory.resource);
+  RadixGroupState radix(&memory.resource, &memory.resource, memory.budget, plan, 1, kPartitions, kChunkRows, 4 << 10);
+  constexpr int64_t kRows = 4096, kRounds = 20;
+  std::vector<std::vector<Cell>> columns(4);
+  for (int64_t i = 0; i < kRows; ++i) for (auto& column : columns) column.push_back(i);
+  const auto input = FixtureBatch(kSchema, columns);
+  for (int64_t round = 0; round < kRounds; ++round)
+    CHECK(radix.ScatterBatch(0, scratch, Columns(input), 0, kRows, {}, 4 * kRows).empty());
+  radix.FinishWorkerFlush(0);
+  for (size_t p = 0; p < kPartitions; ++p) while (!radix.DrainPartitionFinal(p)) {}
+  size_t groups = 0;
+  for (auto& target : radix.targets()) {
+    groups += target.state->size();
+    for (size_t id = 0; id < target.state->size(); ++id) CHECK(target.state->accumulators()[id].count == kRounds);
+  }
+  CHECK(groups == kRows);
 }
 
 // A staged decimal sum has 64 bits. Runs that need more are added row by row.
@@ -592,6 +897,40 @@ void DecimalRunsBeyond64Bits() {
   }
   CHECK(groups == 32 && all == Int128{999'999'999'999'999'999} * 32 + 992);
 }
+// Rows of a partition whose table gets no room wait in its queue, and are counted there. What a context has reserved for its own
+// table is no room for a partition.
+void RowsWithoutRoomWait() {
+  constexpr int64_t rows = 60'000;
+  std::vector<std::vector<Cell>> columns(4);
+  for (int64_t i = 0; i < rows; ++i) {
+    columns[0].push_back(i * 7919);
+    columns[1].push_back(i % 5);
+    columns[2].push_back(i);
+    columns[3].push_back(i % 7);
+  }
+  const auto input = FixtureBatch(kSchema, columns);
+  const auto plan = BindGroupBy(BindInput(kSchema), {Col("k")}, {CountRows(), Col("v").Sum()});
+  // `kept` bytes stay free, and context 1 needs `own` for its table.
+  const auto full = [&](uint64_t kept, uint64_t own) {
+    Memory memory;
+    KernelScratch scratch(&memory.resource);
+    // The queues are short, so partitions group their rows while more come in.
+    RadixGroupState radix(&memory.resource, &memory.resource, memory.budget, plan, 2, kPartitions, kChunkRows, 64 << 10);
+    radix.KeepFree(kept, 0);
+    radix.KeepRoomForOwn(1, own);
+    CHECK(!radix.Full());
+    const auto left = radix.ScatterBatch(0, scratch, Columns(input), 0, rows, {}, rows).size();
+    size_t groups = 0;
+    for (const auto& target : radix.targets()) groups += target.state ? target.state->size() : 0;
+    // Each row has a key of its own. It is in a table, or it waits, or it is for the table of the context.
+    CHECK(groups + radix.PendingRows() + left == rows);
+    return radix.Full();
+  };
+  constexpr uint64_t limit = 256 << 20;
+  CHECK(!full(1 << 20, 0) && !full(1 << 20, limit / 2));
+  CHECK(full(limit, 0));
+  CHECK(full(1 << 20, limit - (2 << 20)));
+}
 }  // namespace
 
 int main() {
@@ -599,20 +938,28 @@ int main() {
     RUN(ARunIsOneStagedRow());
     RUN(RowsOfDifferentWidths());
     RUN(RunsAndNulls());
+    RUN(CountsOfOneNumber());
+    RUN(CountsOfOneText());
     RUN(SumsOfARunThatDoNotFit());
     RUN(SumsOfNarrowedNumbers());
     RUN(EndsOfEveryIntegerType());
     RUN(FloatSumsStaySingle());
     RUN(NaNIsTheGreatestOfARun());
+    RUN(MergedNumericExtremesAcrossTypes());
     RUN(NarrowDecimalsWithoutNulls());
     RUN(EqualHashesOfDifferentKeys());
+    RUN(RowsOfAnEmptiedBufferAreGone({Col("k"), Col("m")}));
+    RUN(RowsOfAnEmptiedBufferAreGone({Col("k")}));
     RUN(DecimalRunsBeyond64Bits());
     RUN(RowsOfARunStillJoin());
     RUN(LongRunsAtTheStartOfEachBatch());
     RUN(RunsAreFoundAgain());
     RUN(QuantilesAcrossRuns());
     RUN(EqualRanksKeepTheFirstOfARun());
-    RUN(RowsOfARunAreHandedBack());
+    RUN(RowsOfARunAreHandedBack({Col("k"), Col("m")}, {CountRows(), Col("v").Max()}));
+    RUN(RowsOfARunAreHandedBack({Col("k")}, {CountRows()}));
+    RUN(RowsOfARunAreHandedBack({Col("s")}, {CountRows()}));
+    RUN(RowsWithoutRoomWait());
     RUN(ErrorsAreThoseOfSingleRows());
     RUN(ASearchTakesNoMemory());
     RUN(ShortestRunsInEveryBatch());

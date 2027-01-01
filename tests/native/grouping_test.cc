@@ -864,9 +864,9 @@ void DistinctFinalTaskClaimAndResume() {
     distinct.MarkWorkerFlushedEof();
   }
   CHECK(distinct.AllEofWorkersFlushed());
-  CHECK(distinct.ClaimFinalTask() == SIZE_MAX);
+  CHECK(distinct.ClaimFinalTask(1) == SIZE_MAX);
   distinct.PrepareFinalTasks();
-  distinct.FinalClaim(1) = distinct.ClaimFinalTask();
+  distinct.FinalClaim(1) = distinct.ClaimFinalTask(1);
   CHECK(distinct.FinalClaim(1) != SIZE_MAX);
   // The owner merges five tuples, reduces seven distinct pairs and folds
   // five groups. A second claimant must never receive the unfinished task.
@@ -878,10 +878,10 @@ void DistinctFinalTaskClaimAndResume() {
     CHECK(target.size() <= before + 2);
     ++turns;
     if (done) break;
-    CHECK(distinct.ClaimFinalTask() == SIZE_MAX);
+    CHECK(distinct.ClaimFinalTask(1) == SIZE_MAX);
   }
   CHECK(turns >= 9 && distinct.MarkFinalTaskDone());
-  CHECK(distinct.ClaimFinalTask() == SIZE_MAX);
+  CHECK(distinct.ClaimFinalTask(1) == SIZE_MAX);
   const auto result = ReduceGroups(budget, &resource, *storage, target, 0, target.size());
   CHECK(SortedRows(Table::FromBatches(result.schema(), {result})) ==
         (Rows{{1, 2, 0}, {2, 2, 0}, {3, 1, 0}, {4, 1, 0}, {5, 1, 0}}));
@@ -1920,6 +1920,39 @@ void LateKeysShareTheMemory() {
   CHECK(std::filesystem::remove(path));
 }
 
+// The sums of keys in order take little memory, and a table of them several times as much. Here all contexts meet a key out of order
+// at the same time, and there is no memory for four tables. Before that, all sums together take 5 MB at most while their arrays double,
+// so nobody goes to disk too early and waits there for the others.
+void KeysOutOfOrderShareTheMemory() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"d", Type::Decimal128(12, 2), false, {}}}, {}};
+  const auto path = MakeTestDirectory("quixote-keys-out-of-order");
+  constexpr size_t contexts = 4;
+  constexpr int64_t groups = 32'000;
+  const auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 4 << 20);
+  auto keys = MutableBuffer::Allocate(budget, (groups + 1) * sizeof(int64_t)), cents = MutableBuffer::Allocate(budget, (groups + 1) * sizeof(int64_t));
+  for (int64_t i = 0; i <= groups; ++i) {
+    const int64_t key = i < groups ? i : -1;
+    std::memcpy(keys.data() + i * sizeof(key), &key, sizeof(key));
+    std::memcpy(cents.data() + i * sizeof(key), &i, sizeof(i));
+  }
+  const std::array columns{Column(std::move(keys).Freeze()), Column(std::move(cents).Freeze(), {}, 0, sizeof(int64_t))};
+  const std::vector<Batch> batches(contexts, MakeSinkBatch(budget, schema, groups + 1, columns));
+  for (const size_t mib : {14, 64}) {
+    const auto runtime = MakeTestRuntime({contexts, 1, 128 << 20, path});
+    Session session(runtime, mib << 20);
+    session.RegisterQuery("t", QueryAccess::Make(session, std::make_shared<Input>(std::make_shared<LateKeys>(batches, false))));
+    const auto sums = session.Sql("SELECT k, sum(d) AS s FROM t GROUP BY k HAVING sum(d) <> 0.04").Collect();
+    CHECK(sums.num_rows() == groups);  // All but the key 1, and one that comes late.
+    session.RegisterTable("sums", sums);
+    const auto wrong = session.Sql("SELECT count(*) AS n FROM sums WHERE s * 100 <> 4 * CASE WHEN k < 0 THEN 32000 ELSE k END").Collect();
+    CHECK(Values(wrong, 0) == std::vector<Cell>{0});
+    CHECK((runtime->stats().total_spilled_bytes == 0) == (mib == 64));
+    CHECK(runtime->stats().spilled_bytes == 0 && std::filesystem::is_empty(path));
+  }
+  CHECK(std::filesystem::remove(path));
+}
+
 // The first 40,000 rows all start a group with a long text, and later rows bring each text twice more. The table of every
 // context would get a copy of most texts. So the partitions have to start, although their buffers take much memory as well.
 void TextsThatComeBackNeedPartitions() {
@@ -2386,7 +2419,7 @@ void SpilledCountsAndCancellation() {
     auto runtime = MakeTestRuntime({1, 1, 16 << 20, path});
     Session session(runtime, 3 << 20);
     const auto binding = RuntimeAccess::Bind(session);
-    auto profiler = std::make_shared<QueryProfiler>(RuntimeAccess::Ledger(binding), 1, 1);
+    auto profiler = std::make_shared<QueryProfiler>(RuntimeAccess::Ledger(binding), 1, 1, 1, std::nullopt);
     auto input = std::make_shared<MergeInput>(batch);
     auto plan = std::make_shared<BoundPlan>(BindGroupBy(BindInput(schema), {Col("k")}, {CountRows()}));
     auto output = std::make_shared<OutputState>();
@@ -3091,6 +3124,49 @@ void RowsDoNotWaitForALateSample() {
   }
 }
 
+// Rows with few groups do not wait: the groups take less memory. But only the beginning of an input of known length
+// decides that. If the rows start to repeat groups later, those that waited have taken the memory already, and only one
+// pass over all of them repays it. The minimum keeps rows with the same key apart until they are grouped.
+void TheBeginningDecidesWhetherRowsWait() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"v", Type::Int64, false, {}}}, {}};
+  const auto plan = BindGroupBy(BindInput(schema), {Col("k")}, {Col("v").Min(), CountRows()});
+  constexpr size_t partitions = 4, chunk_rows = 16, batch_rows = 1024, batches = 32, rows = batches * batch_rows;
+  auto budget = std::make_shared<QueryBudget>(std::make_shared<MemoryLedger>(), 256 << 20);
+  BudgetResource resource(budget);
+  // The share of all rows that wait at the end of input, if the keys repeat after so many. One partition is the sample,
+  // whose rows never wait.
+  const auto waiting = [&](size_t keys, std::optional<uint64_t> input_rows) {
+    KernelScratch scratch(&resource);
+    RadixGroupState radix(&resource, &resource, budget, plan, 1, partitions, chunk_rows, 64 << 10);
+    radix.Defer(input_rows);
+    for (size_t first = 0; first < rows; first += batch_rows) {
+      std::vector<Cell> batch;
+      for (size_t i = first; i < first + batch_rows; ++i) batch.push_back(int64_t(i % keys * 7919));
+      const auto input = FixtureBatch(schema, {batch, batch});
+      CHECK(radix.ScatterBatch(0, scratch, Columns(input), 0, batch_rows, {}, 4 * batch_rows).empty());
+    }
+    const auto queued = radix.queued_bytes();
+    radix.FinishWorkerFlush(0);
+    size_t groups = 0, counted = 0;
+    for (size_t p = 0; p < partitions; ++p) {
+      while (!radix.DrainPartitionFinal(p)) {}
+      const auto& group = *radix.targets()[p].state;
+      groups += group.size();
+      for (size_t id = 0; id < group.size(); ++id) counted += group.accumulators()[id * 2 + 1].count;
+    }
+    CHECK(groups == keys && counted == rows);
+    return double(queued) / double(rows * radix.layout().row_stride);
+  };
+  CHECK(waiting(rows, rows) > 0.6);
+  CHECK(waiting(rows / 4, rows) > 0.6);   // The first quarter has a new key in each row.
+  CHECK(waiting(rows / 16, rows) < 0.2);  // It has each key four times.
+  // If nobody knows how far the input goes on, its rows wait only as long as they need no more than their groups.
+  CHECK(waiting(rows / 4, {}) < 0.2);
+  // So it is if more rows come than were expected.
+  CHECK(waiting(rows / 8, rows / 2) < 0.2);
+}
+
 // A pass over few rows finds little of a large table in the cache. So the rows of a partition wait until there are
 // enough for one: 768 KiB with their text, or fewer if the free memory could not take a group for each.
 void PartitionsCollectRowsForAPass() {
@@ -3675,6 +3751,56 @@ void PartitionCountsItsTuplesInSteps() {
   }
 }
 
+// What it takes to finish the partitions is known before, also if a frequent key sends most tuples to further partitions. At the end some
+// rows still wait, for which the arrays and the lookups may have to grow. That depends on how many there are.
+void FurtherPartitionsCountUntilTheEnd() {
+  using namespace quixote::detail;
+  const Schema schema{{{"k", Type::Int64, false, {}}, {"x", Type::Int64, false, {}}}, {}};
+  const auto tuples = BindGroupBy(BindInput(schema), {Col("k"), Col("x")}, {});
+  constexpr size_t kBatch = 1000, kPartitions = 16;
+  size_t seen_at_the_end = 0;
+  for (size_t batches = 20; batches < 120; batches += 4) {
+    const auto ledger = std::make_shared<MemoryLedger>();
+    const auto budget = std::make_shared<QueryBudget>(ledger, 256 << 20);
+    BudgetResource resource(budget);
+    RadixGroupState radix(&resource, &resource, budget, tuples, 1, kPartitions, 64, 64 << 10);
+    {
+      GroupState seen(&resource, tuples, &resource);
+      for (int64_t i = 0; i < 1000; ++i) {
+        const std::array<int64_t, 2> key{i % 2 ? 7 : i, i};
+        const std::array<uint8_t, 2> valid{1, 1};
+        seen.FindOrInsert(key, valid, HashGroupKey(HashGroupKey(0, key[0], 1), key[1], 1));
+      }
+      radix.DivideByPrefix(1, seen, 256 << 20);
+    }
+    CHECK(radix.targets().size() > kPartitions);
+    PartitionHooks().crowd_groups = 100;
+    KernelScratch scratch(&resource);
+    for (size_t batch = 0; batch < batches; ++batch) {
+      std::vector<Cell> k, x;
+      for (int64_t i = 0; i < int64_t{kBatch}; ++i) k.push_back(i % 10 ? 7 : i), x.push_back(int64_t(batch * kBatch) + i);
+      CHECK(radix.ScatterBatch(0, scratch, Columns(FixtureBatch(schema, {k, x})), 0, kBatch, {}, SIZE_MAX).empty());
+    }
+    PartitionHooks().crowd_groups = 0;
+    radix.FinishWorkerFlush(0);
+    const auto before = ledger->stats().working_live_bytes, to_come = radix.BytesToFinish();
+    const auto peak_before = ledger->stats().peak_working_bytes;
+    while (!radix.LookedUp()) while (!radix.RunLookup(radix.ClaimLookup(), SIZE_MAX).done) {}
+    size_t groups = 0;
+    for (size_t p = 0; p < radix.targets().size(); ++p) {
+      while (!radix.DrainPartitionFinal(p)) {}
+      if (const auto& state = radix.targets()[p].state) groups += state->size();
+    }
+    CHECK(groups == batches * kBatch && PartitionHooks().crowded_partitions);
+    // Only a new peak shows what the end took.
+    const auto peak = ledger->stats().peak_working_bytes;
+    if (peak == peak_before) continue;
+    ++seen_at_the_end;
+    if (peak > before + to_come) throw std::runtime_error("the end took " + std::to_string(peak - before) + " bytes and not " + std::to_string(to_come));
+  }
+  CHECK(seen_at_the_end);
+}
+
 // A Float64 cell as SortedTextRows writes it: its bits.
 std::string FloatCell(double value) { return "F:" + std::to_string(std::bit_cast<int64_t>(value)); }
 
@@ -3821,8 +3947,9 @@ void RepeatedTextKeysShareAStagedRow() {
   const std::vector<StringValue> single{"a", "", {}, "b", "a", "", {}, "b", "ab", "a", large, large};
   std::array column{MakeStrings(budget, single.size(), 4, [&](size_t i) { return single[i]; })};
   const auto texts = MakeSinkBatch(budget, one, single.size(), column);
-  for (const auto& key : {Col("a"), Col("a").Lower()})
-    CHECK((StageAndDrain(one, texts, {key}, {CountRows()}, 7, 2) == std::vector<std::vector<std::string>>{
+  // The two long ones stand together. In a column they are one row.
+  for (const auto& [key, staged] : {std::pair(Col("a"), 6), std::pair(Col("a").Lower(), 7)})
+    CHECK((StageAndDrain(one, texts, {key}, {CountRows()}, staged, 2) == std::vector<std::vector<std::string>>{
         {"<NULL>", "I:2"}, {"S:", "I:2"}, {"S:a", "I:3"}, {"S:ab", "I:1"}, {"S:b", "I:2"}, {"S:" + large, "I:2"}}));
 }
 
@@ -5322,10 +5449,12 @@ int main(int argc, char** argv) {
       RUN(RowsWaitForTheEndOfTheInput());
       RUN(PartitionThatFillsFasterThanItDrainsIsGroupedByItsContext());
       RUN(RowsDoNotWaitForALateSample());
+      RUN(TheBeginningDecidesWhetherRowsWait());
       RUN(RowsOfNewGroupsWaitInAnyOrder());
       RUN(GrowthBytesCoverTheNextBatch());
       RUN(RepeatedKeysShareAStagedRow());
       RUN(PartitionCountsItsTuplesInSteps());
+      RUN(FurtherPartitionsCountUntilTheEnd());
       RUN(StagedRowsCompareWholeKeys());
       RUN(RowsWithTwoValidityBytesAreNotMerged());
       RUN(StagedRowsSplitBeforeTheyOverflow());
@@ -5392,6 +5521,7 @@ int main(int argc, char** argv) {
       RUN(SpillAtGroupMerge());
       RUN(SmallBatchesAtGroupMerge());
       RUN(LateKeysShareTheMemory());
+      RUN(KeysOutOfOrderShareTheMemory());
       RUN(TextsThatComeBackNeedPartitions());
       RUN(DistinctPrefixStreamClosedEarly());
       RUN(MergeInputsFreedBeforeOutput());

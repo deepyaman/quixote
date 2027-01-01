@@ -2,6 +2,7 @@
 // ADBC 1.1 driver over Session::Sql/Execute. Every entry point is noexcept at
 // the C boundary and converts exceptions to ADBC status codes.
 #include "active_statement.h"
+#include "pipeline.h"
 #include "adbc/internal.h"
 
 #include <algorithm>
@@ -617,6 +618,7 @@ Type ParamType(const ArrowSchemaView& view, const std::optional<Type>& inferred)
     case NANOARROW_TYPE_DATE64: return Type::Date64();
     case NANOARROW_TYPE_TIMESTAMP: return Type::Timestamp(UnitOf(view.time_unit), view.timezone ? view.timezone : "");
     case NANOARROW_TYPE_TIME32: case NANOARROW_TYPE_TIME64: return Type::Time(UnitOf(view.time_unit));
+    case NANOARROW_TYPE_DURATION: return Type::Duration(UnitOf(view.time_unit));
     case NANOARROW_TYPE_DECIMAL128: return Type::Decimal128(view.decimal_precision, view.decimal_scale);
     default: Fail(ADBC_STATUS_NOT_IMPLEMENTED, "unsupported parameter type: " + std::string(ArrowTypeString(view.type)));
   }
@@ -846,7 +848,7 @@ std::vector<std::vector<sql::BoundParam>> ParamRows(const BoundData& bound,
           case NANOARROW_TYPE_INT64: case NANOARROW_TYPE_DATE64:
             p.int_val = LoadUnaligned<int64_t>(buf1, phys);
             break;
-          case NANOARROW_TYPE_TIMESTAMP: case NANOARROW_TYPE_TIME64:
+          case NANOARROW_TYPE_TIMESTAMP: case NANOARROW_TYPE_TIME64: case NANOARROW_TYPE_DURATION:
             p.int_val = LoadUnaligned<int64_t>(buf1, phys);  // ticks of the column's own unit
             break;
           case NANOARROW_TYPE_TIME32: p.int_val = LoadUnaligned<int32_t>(buf1, phys); break;
@@ -1015,8 +1017,16 @@ int64_t Ingest(StatementState& st, const Operation& operation) {
   const auto rows = static_cast<int64_t>(data.num_rows());
   const auto status = [&] {
     try {
+      auto materialize_scan = [&](const detail::RegisteredScan& scan) {
+        auto col = detail::QueryAccess::StartCollect(
+            detail::QueryAccess::Make(*st.connection->session, std::make_shared<detail::Input>(scan.plan)));
+        while (!col.WaitFor(std::chrono::milliseconds(10))) {
+          if (operation.Cancelled()) col.Cancel();
+        }
+        return col.Finish();
+      };
       return catalog->Ingest(*target, target->default_schema(), *st.target_table, std::move(data), mode,
-                             [&] { return operation.Cancelled(); });
+                             [&] { return operation.Cancelled(); }, materialize_scan);
     } catch (const EngineError& e) {
       if (e.code() != ErrorCode::Invalid) throw;
       throw EngineError(e.code(), "ingest into " + *st.target_table + ": " + e.what());
@@ -1069,7 +1079,8 @@ void CheckSancho(StatementState& st) {
     if (operation.Cancelled()) Fail(ADBC_STATUS_CANCELLED, "statement was cancelled");
   }};
   const detail::PlanWorkScope scope(work);
-  (void)sancho::Read(program, {}, work);
+  sancho::ProgramText text(sancho::Gather(program, {}));
+  (void)sancho::Read(text, {}, work);
 }
 
 // Whether a value depends on nothing but itself and the parameters. A subquery can read the table that the rows go to,
@@ -1526,14 +1537,17 @@ AdbcStatusCode QxConnectionInit(AdbcConnection* connection, AdbcDatabase* databa
     std::shared_ptr<Runtime> runtime;
     std::shared_ptr<detail::DatabaseCatalog> catalog;
     uint64_t limit;
+    bool usual_limit;
     {
       std::lock_guard lock(db->mutex);
       if (!db->runtime) Fail(ADBC_STATUS_INVALID_STATE, "database is not initialized");
       runtime = db->runtime;
       catalog = db->catalog;
       limit = db->resolved_query_memory_limit;
+      usual_limit = !db->query_memory_limit;
     }
     conn->session = detail::CatalogAccess::NewSession(runtime, limit, catalog);
+    if (usual_limit) detail::RuntimeAccess::LetQueriesGrow(*conn->session);
     conn->query_memory_limit = limit;
 #ifdef QUIXOTE_ADBC_PARQUET
     EnableParquetSql(*conn->session);

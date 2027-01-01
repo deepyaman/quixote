@@ -300,9 +300,9 @@ Value BoundValue(const Type& type, std::string_view bytes) {
   if (type.id() == TypeId::Decimal128)
     return Value::Decimal(type, static_cast<int64_t>(number >> 64), static_cast<uint64_t>(number));
   if (type.integer_bits()) return Value::Integer(type, static_cast<int64_t>(number));
-  // The file has days for both types of dates, and milliseconds in place of seconds.
+  // The file has days for both types of dates, and milliseconds in place of seconds. But a length of time is there as it is.
   if (type == Type::Date64()) return Value::Temporal(type, static_cast<int64_t>(number) * 86'400'000);
-  const bool seconds = !type.is_date() && type.unit() == TimeUnit::Second;
+  const bool seconds = !type.is_date() && !type.is_duration() && type.unit() == TimeUnit::Second;
   return Value::Temporal(type, static_cast<int64_t>(number) / (seconds ? 1000 : 1));
 }
 }
@@ -516,15 +516,26 @@ void AppendFooter(ByteBuffer& bytes, const Schema& schema, ParquetCompression co
       I64(p, 3, column.null_count);
       if (has_upper) p.Bound(5, range.Upper(bounds));
       if (range.has_lower) p.Bound(6, range.Lower(bounds));
-      if (type.is_floating()) {
-        // Bounds of floats leave out NaNs and widen zero to both signs, so
-        // they are not marked as exact.
-        I64(p, 9, column.nan_count);
-      } else {
+      // The bounds of floats leave out NaN. A reader that does not know the count of these must not take them for the extremes.
+      if (!column.nan_count) {
         if (has_upper) { p.writeFieldBegin("", T_BOOL, 7); p.writeBool(range.upper_exact); }
         if (range.has_lower) { p.writeFieldBegin("", T_BOOL, 8); p.writeBool(range.lower_exact); }
       }
+      if (type.is_floating()) I64(p, 9, column.nan_count);
       End(p);
+      // All pages use the dictionary. So it has every value of the column: a reader can look for one there, and sees about how many there
+      // are. That of floats shows which zero the column has, because a bound of zero stands for both.
+      if (column.coded_pages) {
+        p.writeFieldBegin("encoding_stats", T_LIST, 13); p.writeListBegin(T_STRUCT, 2);
+        const auto pages = [&](format::PageType::type kind, ValueEncoding encoding, int32_t count) {
+          p.writeStructBegin("PageEncodingStats");
+          I32(p, 1, kind); I32(p, 2, WireEncoding(encoding)); I32(p, 3, count);
+          End(p);
+        };
+        pages(format::PageType::DICTIONARY_PAGE, Plain, 1);
+        pages(format::PageType::DATA_PAGE_V2, Dictionary, column.coded_pages);
+        p.writeListEnd();
+      }
       if (type.has_byte_offsets()) {
         p.writeFieldBegin("size_statistics", T_STRUCT, 16);
         p.writeStructBegin("SizeStatistics");
@@ -547,7 +558,7 @@ void AppendFooter(ByteBuffer& bytes, const Schema& schema, ParquetCompression co
     I64(p, 5, columns[r * fields].offset); I64(p, 6, compressed); End(p);
   }
   p.writeListEnd();
-  if (std::ranges::any_of(schema.fields, [](const Field& f) { return f.type.offset_width() == 8 || f.type.is_nested(); })) {
+  if (std::ranges::any_of(schema.fields, [](const Field& f) { return f.type.offset_width() == 8 || f.type.is_nested() || f.type.is_duration(); })) {
     p.writeFieldBegin("key_value_metadata", T_LIST, 5);
     p.writeListBegin(T_STRUCT, 1);
     p.writeStructBegin("KeyValue");

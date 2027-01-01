@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "check.h"
+#include "chosen_order.h"
 #include "controlled_source.h"
 #include "executor.h"
 #include "failing_new.h"
@@ -873,6 +874,28 @@ void CountedColumnsAreNotRead() {
   }
 }
 
+// The footer knows the extremes of `k`, but not those of `d`, which has a NaN. The filter cuts the first of three row groups, and
+// only there somebody needs `k`, although it is small and lies beside `d`.
+void KnownColumnsAreNotRead() {
+  const auto file = std::make_shared<Recorded>(Pages(
+      "SELECT range AS a, CASE WHEN range % 1000 = 1 THEN 'nan'::DOUBLE ELSE range * 0.5 END AS d, range * 7919 % 10007 AS k FROM range(9000)", 3000, 300));
+  Session session(MakeTestRuntime({1, 1, 512 * MiB}), 256 * MiB);
+  session.RegisterQuery("t", ScanParquet(session, {{.file = file}}));
+  const auto bytes_of = [&](const std::string& values, const std::string& expected) {
+    file->Take();
+    CHECK(Rows(session.Sql("SELECT " + values + " FROM t WHERE a >= 10").Collect()) == Strings{expected});
+    uint64_t bytes = 0;
+    for (const auto& [begin, end] : file->Take()) bytes += end - begin;
+    return bytes;
+  };
+  for (const auto way : {Way::Groups, Way::Index, Way::Short, Way::Pages}) {
+    const Reads reads_by(way);
+    const auto without = bytes_of("min(d)", "5.000000"), read = bytes_of("min(d), max(k), sum(k)", "5.000000|10006|44988184") - without;
+    const auto known = bytes_of("min(d), max(k)", "5.000000|10006") - without;
+    if (known > read / 2) throw std::runtime_error(std::to_string(known) + " bytes of a known column, and " + std::to_string(read) + " of one that is read");
+  }
+}
+
 // The index of the filter column leaves no row. So nobody needs to know where the pages of the other columns are.
 void NoRowsNeedNoOtherIndex() {
   const auto file = std::make_shared<Recorded>(Pages("SELECT CAST(range AS DOUBLE) AS d, range AS y, range * 2 AS z FROM range(20000)", 20'000, 1));
@@ -1364,6 +1387,22 @@ void ThoseThatRestFinishWithoutARequest() {
   CHECK(Rows(running.Finish()) == Rows(session.Sql("SELECT 161958000::BIGINT AS n").Collect()));
 }
 
+// The scan ends only when all contexts have seen that no file is left. Two of them read, and the others sleep until then. In each
+// order of the steps, whoever takes the last file has to wake them.
+void ThoseThatNeverReadSeeTheEnd() {
+  for (uint64_t seed = 0; seed < 5; ++seed) {
+    const auto [runtime, order] = ChosenOrder::Make({2, 1, 256 * MiB}, ChosenOrder::Calls::AreSteps);
+    order->Seed(seed);
+    Session session(runtime, 128 * MiB);
+    std::vector<ParquetFile> files;
+    for (int i = 0; i < 30; ++i) files.push_back({.file = std::make_shared<Remote>(FilesOfOneGroup()[0])});
+    session.RegisterQuery("t", ScanParquet(session, std::move(files)));
+    auto stream = session.Sql("SELECT count(s) AS n FROM t").Stream();
+    CHECK(order->waiting() > 2);
+    CHECK(order->TakeAll(stream) == 1);
+  }
+}
+
 void SizesAreChecked() {
   Session session(MakeTestRuntime());
   Fails(ErrorCode::Invalid, [&] { (void)ScanParquet(session, {{.file = std::make_shared<Huge>()}}); });
@@ -1432,9 +1471,11 @@ int main(int count, char** names) {
       {"rows of a context that rests", RowsOfAContextThatRestsGoOn},
       {"many requests for a stream", AStreamThatNeedsAllRowsBeginsWithMany},
       {"rest and finish", ThoseThatRestFinishWithoutARequest},
+      {"never read and finish", ThoseThatNeverReadSeeTheEnd},
       {"memory ahead", ReadingAheadNeedsNoMoreMemory},
       {"nested", NestedColumnsAreReadOnce},
       {"counted", CountedColumnsAreNotRead},
+      {"known", KnownColumnsAreNotRead},
       {"no rows", NoRowsNeedNoOtherIndex},
       {"one row", OneRowNeedsNoLaterRequest},
       {"token", ATokenAgreesWithItsCallback},

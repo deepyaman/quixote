@@ -39,7 +39,8 @@ the query uses them.
   `Session::FromSource` or `ScanParquet`. To read data that your application
   supplies, see [Read your own data source](#read-your-own-data-source). Use
   `Filter` to keep rows, `Select`
-  to compute columns, `GroupBy(keys, aggregates)` to reduce rows by key, and
+  to compute columns, `GroupBy(keys, aggregates)` to reduce rows by key, also with several
+  aggregates [in one expression](semantics.md#aggregates-in-one-expression), and
   `query.Limit(rows, offset)` to page through a sorted query. For SQL and ADBC
   from C++, see [SQL](sql.md#c) (`<quixote/sql.h>`) and
   [ADBC](adbc.md#c-and-c) (`<quixote/adbc.h>`).
@@ -48,10 +49,11 @@ the query uses them.
   `Type::Float32`, `Lit("west")` for text and `LitDecimal("0.05")` for an
   exact decimal. Pass a `std::string_view` to `LitBinary` for opaque bytes.
   Use `LitTimestamp({micros, true})` for UTC and `LitTimestamp({micros, false})`
-  for a naive timestamp. For another unit or time zone, or a time of day, use
+  for a naive timestamp. For another unit or time zone, a time of day or a length of time, use
   `LitTicks` with a count in the unit of the type:
-  `LitTicks(nanos, Type::Timestamp(TimeUnit::Nano))` or
-  `LitTicks(seconds, Type::Time(TimeUnit::Second))`. `LitNull(type)` is a null.
+  `LitTicks(nanos, Type::Timestamp(TimeUnit::Nano))`,
+  `LitTicks(seconds, Type::Time(TimeUnit::Second))` or
+  `LitTicks(5000, Type::Duration(TimeUnit::Milli))`. `LitNull(type)` is a null.
   Dates use `std::chrono::sys_days`. Check type descriptors with
   `Type::Date64()`, `Type::LargeUtf8()`, `Type::LargeBinary()`, `Type::Binary()`,
   `Type::TimestampUtc()` and `Type::TimestampUs()`.
@@ -93,7 +95,8 @@ the query uses them.
   In a window, `Expr::EwmMean` and `Expr::EwmMeanByTime` give exponentially weighted means.
   Sort with `query.Sort({{"key"}, {"total", true}})` (here, ascending `key` then
   descending `total`). Call `Collect()` for a table or `Stream()` for a move-only
-  cursor; both accept `ExecutionOptions` with `memory_limit` and `max_contexts`.
+  cursor; both accept `ExecutionOptions` with `memory_limit` and `max_contexts`. Without the second, a query
+  [takes as many threads as its work is worth](python.md#how-many-threads-a-query-takes).
   Without a limit of its own, a query gets that of its session, which is 128 MiB for
   `Session(runtime)`. With 32 threads or more, this can be too little for all of them to
   read a Parquet file at the same time, and the query is slower than it could be. Give the
@@ -683,7 +686,7 @@ The details:
   with `as_int64()` or `as_uint64()`, a `REAL` or `DOUBLE` with `as_double()`, a `DECIMAL`
   with `as_decimal()`, text and binary with `as_string()`, and a `BOOLEAN` with
   `as_bool()`. These fail for NULL, so ask `is_null()` first. `as_int64()` also reads
-  dates, times and timestamps, in the unit of the type: a `Date32` counts days and a
+  dates, times, timestamps and intervals, in the unit of the type: a `Date32` counts days and a
   `Date64` milliseconds. `ToString()` works for every type. A copy of `call` can outlive
   the statement.
 - **What SQL can pass.** Constants and expressions of them, such as `10 * 10` or

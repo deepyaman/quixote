@@ -58,10 +58,17 @@ std::string Show(const ValuePtr& value) {
     case Op::Subtract: op = "-"; break;
     case Op::Multiply: op = "*"; break;
     case Op::Count: op = "count"; break;
+    case Op::CountDistinct: op = "count", more = ", \"distinct\": true"; break;
+    case Op::Any: op = "any"; break;
+    case Op::Every: op = "every"; break;
     case Op::Sum: op = "sum"; break;
     case Op::Mean: op = "mean"; break;
     case Op::Min: op = "min"; break;
     case Op::Max: op = "max"; break;
+    case Op::Quantile: op = "quantile", more = ", \"q\": " + Json(value->text); break;
+    case Op::Std: op = "std"; break;
+    case Op::Corr: op = "corr"; break;
+    case Op::TimeMean: op = "time_mean"; break;
     case Op::First: op = "first"; break;
     case Op::Last: op = "last"; break;
     case Op::ArgMin: op = "arg_min"; break;
@@ -115,19 +122,20 @@ std::string Show(const Step& step) {
   bound(lookup.upper, lookup.through ? "through" : "before");
   bound(lookup.known, "known");
   return "{\"lookup\": {\"table\": " + std::to_string(lookup.table) + ", \"by\": " + (lookup.by_key ? "\"key\"" : "\"series\"") + (lookup.many ? ", \"many\": true" : "") + (lookup.where ? ", \"where\": " + Show(lookup.where) : "") + ", \"keys\": " + List<ValuePtr>(lookup.keys, [](const auto& key) { return Show(key); }) +
-         ", \"cut\": [" + cut + "]}}";
+         ", \"cut\": [" + cut + "]" + (lookup.valid ? ", \"valid\": " + (lookup.valid_for ? std::to_string(*lookup.valid_for) : "true") : "") + "}}";
 }
 
 std::string Show(const TableCore& table) {
   using Kind = TableCore::Kind;
   const bool input = table.kind == Kind::Input;
   const auto* kind = input ? "input" : table.kind == Kind::Rows ? "rows" : table.kind == Kind::Groups ? "groups" : "one";
-  return "{\"name\": " + Json(table.name) + ", \"kind\": " + Json(kind) + ", \"columns\": " +
+  return "{\"name\": " + Json(Shown(table.name)) + ", \"kind\": " + Json(kind) + ", \"columns\": " +
          List<Column>(table.columns, [](const Column& column) {
            return "{\"name\": " + Json(column.name) + ", " + OfType(column.type) + (column.hindsight ? ", \"hindsight\": true" : "") + (column.value ? ", \"value\": " + Show(column.value) : "") + "}";
          }) +
          ", \"keys\": " + Places(table.keys) + ", \"series\": " + Places(table.series) + (table.time ? ", \"time\": " + std::to_string(*table.time) : "") +
          ", \"ties\": " + Places(table.ties) + ", \"clock\": " + (table.clock ? "true" : "false") + (table.delay ? ", \"delay\": " + std::to_string(table.delay) : "") +
+         (table.period ? ", \"period\": [" + Json(table.period->length) + ", " + Json(table.period->zone) + "]" : "") +
          ", \"status\": " + Json(table.status == TableCore::Status::Constant ? "constant" : table.status == TableCore::Status::Timed ? "timed" : "open") +
          (input ? "" : ", \"source\": " + std::to_string(table.source) + (table.where.empty() ? "" : ", \"where\": " + List<ValuePtr>(table.where, [](const auto& condition) { return Show(condition); })) +
                           ", \"steps\": " + List<Step>(table.steps, [](const Step& step) { return Show(step); }) +
@@ -138,9 +146,12 @@ std::string Show(const TableCore& table) {
 }
 }  // namespace
 
-std::string CoreAsJson(std::string_view program) {
+std::string CoreAsJson(const Record& record) {
   try {
-    return "\"core\": " + List<TableCore>(Check(Parse(program)), [](const TableCore& table) { return Show(table); });
+    const auto files = Gather(record.sql, record.files ? *record.files : std::map<std::string, std::string>());
+    Uses uses;
+    const UsesScope scope(uses, files);
+    return "\"core\": " + List<TableCore>(Check(Parse(files, uses), uses), [](const TableCore& table) { return Show(table); });
   } catch (const quixote::EngineError& error) {
     return "\"refused\": " + Json(error.what());
   }

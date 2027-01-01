@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "nested.h"
+#include "string_ops_view.h"
 #include "collected.h"
 #include "kernels_visit.h"
 #include "string_ops.h"
@@ -43,6 +44,13 @@ void BoundEncodedColumn(WorkingBound& bytes, const Type& type, const Column& col
   if (!rows) return;
   const auto start = col.offset + begin;
   bytes.Add(rows);  // Validity tag for each non-null cell.
+  if (type.has_byte_offsets() && Dictionary(col)) {
+    const StringColumnView view(col);
+    for (uint64_t r = 0; r < rows; ++r) {
+      if (const auto s = view.Get(begin + r)) bytes.Add(s->size());
+    }
+    return;
+  }
   if (type.has_list_offsets() || type.has_byte_offsets()) {
     const auto first = StringOffset(col, start), last = StringOffset(col, start + rows);
     if (type.has_list_offsets()) {
@@ -361,7 +369,7 @@ Column NullColumn(const std::shared_ptr<QueryBudget>& budget, Type type, size_t 
   const auto bitmap = (count + 7) / 8;
   auto zeros = [&](size_t bytes) {
     auto buffer = MutableBuffer::Allocate(budget, bytes);
-    std::memset(buffer.data(), 0, bytes);
+    if (bytes) std::memset(buffer.data(), 0, bytes);
     return std::move(buffer).Freeze();
   };
   if (type.is_nested()) return PackCells(budget, type, count, [](size_t) { return CellValue{}; });
@@ -372,6 +380,22 @@ Column NullColumn(const std::shared_ptr<QueryBudget>& budget, Type type, size_t 
 
 uint64_t ColumnRangeBytes(const Type& type, const Column& col, uint64_t start, uint64_t count) {
   if (!count) return 0;
+  if (Dictionary(col)) {
+    const StringColumnView view(col);
+    uint64_t bytes = count + CheckedSize(count, type.offset_width());
+    constexpr uint64_t kSample = 16;
+    if (count <= kSample) {
+      for (uint64_t i = 0; i < count; ++i)
+        if (const auto s = view.Get(start + i)) bytes += s->size();
+      return bytes;
+    }
+    uint64_t sample_bytes = 0;
+    for (uint64_t i = 0; i < kSample; ++i) {
+      const uint64_t row = start + (i * count) / kSample;
+      if (const auto s = view.Get(row)) sample_bytes += s->size();
+    }
+    return bytes + (sample_bytes * count + kSample - 1) / kSample;
+  }
   start += col.offset;
   uint64_t size = count;
   if (type.has_list_offsets() || type.has_byte_offsets()) {

@@ -66,7 +66,7 @@ struct Value {
   enum class Op : uint8_t {
     Literal,  // `text`
     Given,    // `text`, the value of a parameter. It counts as any value of its type, so that a program is right or wrong whatever is given.
-              // Only a length of time in a cut, or the size of a window, goes by what is given.
+              // Only a length of time in a cut, the size of a window, the share of a quantile, or the digits of a `round` go by what is given.
     Missing,
     Source,   // Column `index` of the source row, or in an aggregate and a group key of a member of the group.
     Key,      // The group key in place `index`, outside of an aggregate.
@@ -78,7 +78,7 @@ struct Value {
     // A float, and missing if the second part is 0. Of two floats, or of ints and decimals: those are written as whole numbers of one unit, such as
     // 0.01, and rounded to floats first.
     Divide,
-    Power,  // Of two floats. Missing for 0 to a negative power, and for a negative number to one that is not whole.
+    Power,  // Of two floats. Missing for 0 to a negative power, and for a negative number to one that is not whole. So never to a whole one from 0 on.
     Equal, NotEqual, Less, LessEqual, Greater, GreaterEqual, Like,  // Missing if a part is. NaN is the largest number, and equals itself.
     Same,     // As Equal, but always true or false: missing is the same as missing.
     In,       // Whether the first part equals one of the others. If none does and one is missing, it is missing.
@@ -86,10 +86,17 @@ struct Value {
     If,       // parts[1] if parts[0] is true, or parts[2]. Only that one is computed.
     Otherwise,  // parts[0], or parts[1] if it is missing.
     Function,   // `text` names it, see functions.h.
-    // Over the members of the group for which the part is there. A Count without a part counts them all. Without any, a Count and a Sum
-    // are 0, and the others are missing. A Mean is a float. First and Last go by the order of the members. ArgMin and ArgMax give parts[0]
+    // Over the members of the group for which the part is there. A Count without a part counts them all, and a CountDistinct each value once. Any and
+    // Every say whether the part is true for one, and whether it is false for none. Without any member a Count, a CountDistinct and a Sum are 0, an
+    // Any is false and an Every true. The others are missing. A Mean is a float. First and Last go by the order of the members. ArgMin and ArgMax give parts[0]
     // for the least and the greatest parts[1], and of several the first one. Both parts have to be there.
-    Count, Sum, Mean, Min, Max, First, Last, ArgMin, ArgMax,
+    // The parts of a Quantile, a Std and a Corr are floats, and so is the result. A Quantile has the share of the values below it in `text`, from
+    // 0 to 1, and lies between two values in proportion. A Std is that of a sample. It is missing for one row, and a Corr also where a part is the
+    // same in all rows.
+    // A TimeMean is one of floats, too, and only over rows of another table that is cut at an end. There the row that is valid at the start always
+    // belongs to them. Each value counts from the time of its row, or the start, until the next row, or the end, and no longer than a row is valid. The
+    // time of a missing one does not count. If no time does, it is the value of the last row if that is still valid at the end.
+    Count, CountDistinct, Any, Every, Sum, Mean, Min, Max, Quantile, Std, Corr, First, Last, TimeMean, ArgMin, ArgMax,
     Prior, Next,  // The part, for the row that stands `index` places before or behind this one in its series.
   };
   Op op;
@@ -104,6 +111,8 @@ struct Value {
 };
 
 inline bool Aggregates(const Value& value) { return value.op >= Value::Op::Count && value.op <= Value::Op::ArgMax; }
+// Whether an aggregate has a value without any row, too.
+inline bool OfNothing(Value::Op op) { return op >= Value::Op::Count && op <= Value::Op::Sum; }
 // Whether it depends on other rows of its own table.
 inline bool LooksAlong(const Value& value) {
   return value.op == Value::Op::Prior || value.op == Value::Op::Next ||
@@ -125,6 +134,9 @@ struct Lookup {
   std::vector<ValuePtr> keys = {};
   ValuePtr lower = {}, upper = {};      // Bounds of its time.
   bool from = false, through = false;   // Whether a row at these times counts.
+  // Of many: the last row up to `lower` belongs to them, too, of those that the other bounds and `where` let through. None does if `upper` is before `lower`.
+  bool valid = false;
+  std::optional<int64_t> valid_for = {};  // How many nanoseconds before `lower` it can be at most.
   ValuePtr known = {};                  // The row has to be known by then.
   Place place = {};                     // For messages, with the usual form of such a lookup in the words of the program.
   std::string example = {};
@@ -142,6 +154,18 @@ struct Column {
   bool from_all = false;   // Whether that was said about all columns together.
 };
 
+// What `define` or `measure` gives a name. In the body each column of the table is a Field, and no other name can change its meaning.
+struct Defined {
+  enum class Kind : uint8_t { Value, Row, Measure } kind;
+  Place place;
+  std::shared_ptr<const Node> body;
+};
+
+// A week, a month or another part of the calendar in a time zone.
+struct Period {
+  std::string length, zone;  // `length` is the text of a Period.
+};
+
 struct TableCore {
   enum class Kind : uint8_t { Input, Rows, Groups, OneGroup };
   Kind kind;
@@ -157,6 +181,10 @@ struct TableCore {
   std::optional<std::size_t> time = {};
   bool clock = false;  // Whether a row is known `delay` nanoseconds after its `time`. Without it, `time` is only an order.
   int64_t delay = 0;
+  // If this is set, each time is the beginning of such a period, and a row is known `delay` nanoseconds after the end of its period instead. Only a group
+  // key `floor(…, 1 month)` sets it. Tables made from that one copy the time as it is, and no table has the rows of two others, so no other time can get in.
+  // An input never has one, as nobody knows whether its dates are beginnings.
+  std::optional<Period> period = {};
   // Constant: nothing in it changes with time, by assumption for an input. Timed: a row uses only what is known when it is, but for
   // the columns that are marked. Open: complete only at the end of the data.
   enum class Status : uint8_t { Constant, Timed, Open } status = Status::Constant;
@@ -182,6 +210,8 @@ struct TableCore {
   std::optional<int64_t> first = {};   // Only so many rows are left, or so many with the same values in the columns
   std::vector<std::size_t> for_each = {};  // in these places.
   Place first_place = {};
+  // Names besides the columns, for whoever reads this table. They are written out where they are used, and stand nowhere else in the core.
+  std::map<std::string, Defined, std::less<>> definitions = {};
 
   void Add(Column column);  // Its name is new here.
   std::optional<std::size_t> Find(std::string_view name) const;
@@ -196,6 +226,6 @@ std::string List(const std::vector<std::string>& names);
 // The nearest number of a literal, whatever the locale. Infinite if there is none.
 double NearestFloat(const std::string& text);
 
-// Finds names and types, and refuses what has no meaning or looks into the future.
-Core Check(const Program& program, const std::map<std::string, quixote::Value>& params = {});
+// Finds names and types, and refuses what has no meaning or looks into the future. `uses` gets those of definitions.
+Core Check(Program program, Uses& uses, const std::map<std::string, quixote::Value>& params = {});
 }  // namespace quixote::sancho
