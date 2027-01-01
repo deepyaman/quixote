@@ -3580,7 +3580,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
   auto resolve_gb_expr = [&](const ExprAst& g) -> ExprAst {
     if (g.kind == ExprKind::Number && !g.flag) {
       const int64_t idx = ParseSqlInt64(g.text, g.pos);
-      if (idx < 1 || static_cast<size_t>(idx) > items.size()) {
+      if (idx < 1 || static_cast<uint64_t>(idx) > items.size()) {
         Fail(g.pos, "GROUP BY position " + std::to_string(idx) + " is out of range");
       }
       const auto& target = items[static_cast<size_t>(idx - 1)].expr;
@@ -4360,7 +4360,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
   for (const auto& o : eff_order_by) {
     if (o.expr.kind == ExprKind::Number && !o.expr.flag) {
       const int64_t idx = ParseSqlInt64(o.expr.text, o.expr.pos);
-      if (idx < 1 || static_cast<size_t>(idx) > out_cols.size()) {
+      if (idx < 1 || static_cast<uint64_t>(idx) > out_cols.size()) {
         Fail(o.expr.pos, "ORDER BY position " + std::to_string(idx) + " is out of range");
       }
       sort_keys.push_back({out_cols[static_cast<size_t>(idx - 1)].physical, o.descending, o.nulls_first});
@@ -4407,7 +4407,7 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
   for (const auto& d : eff_distinct_on) {
     if (d.kind == ExprKind::Number && !d.flag) {
       const int64_t idx = ParseSqlInt64(d.text, d.pos);
-      if (idx < 1 || static_cast<size_t>(idx) > out_cols.size()) {
+      if (idx < 1 || static_cast<uint64_t>(idx) > out_cols.size()) {
         Fail(d.pos, "DISTINCT ON position " + std::to_string(idx) + " is out of range");
       }
       push_distinct_on(out_cols[static_cast<size_t>(idx - 1)].physical);
@@ -4746,7 +4746,7 @@ Relation CombineSetOp(PlannerState& st, const SetOpAst& op, Relation left, Relat
       RequireOneOutput(o.expr, false, written, std::vector<bool>(written.size()));
       if (o.expr.kind == ExprKind::Number && !o.expr.flag) {
         const int64_t idx = ParseSqlInt64(o.expr.text, o.expr.pos);
-        if (idx < 1 || static_cast<size_t>(idx) > out_cols.size()) {
+        if (idx < 1 || static_cast<uint64_t>(idx) > out_cols.size()) {
           Fail(o.expr.pos, "ORDER BY position out of range");
         }
         order.push_back({out_cols[static_cast<size_t>(idx - 1)].physical, o.descending, o.nulls_first});
@@ -5102,7 +5102,7 @@ Relation PlanQuery(PlannerState& st, const QueryAst& ast, const Relation* aggreg
     for (const auto& o : ExpandOrderByAll(ast.order_by, rel.columns.size())) {
       if (o.expr.kind == ExprKind::Number && !o.expr.flag) {
         const int64_t idx = ParseSqlInt64(o.expr.text, o.expr.pos);
-        if (idx < 1 || static_cast<size_t>(idx) > rel.columns.size()) Fail(o.expr.pos, "ORDER BY position out of range");
+        if (idx < 1 || static_cast<uint64_t>(idx) > rel.columns.size()) Fail(o.expr.pos, "ORDER BY position out of range");
         keys.push_back({rel.columns[static_cast<size_t>(idx - 1)].physical, o.descending, o.nulls_first});
       } else {
         RefuseOuterRead(st, o.expr, rel.columns);
