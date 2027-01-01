@@ -41,10 +41,14 @@ int64_t WholeNumber(const std::string& text) {
   std::from_chars(text.data(), text.data() + text.size(), number);
   return number;
 }
-// A number that is written out and is the same for all rows, such as the digits of a `round`.
-int64_t Constant(const Called& call, std::size_t place, std::string_view what) {
+// A number that is written out and is the same for all rows, such as the digits of a `decimal`. A parameter can only be one that no type depends on,
+// so that a program is right or wrong whatever is given.
+int64_t Constant(const Called& call, std::size_t place, std::string_view what, bool of_type = true) {
   Need(call, place, Kind::Int);
-  if (!Written(*call.arguments[place])) Refuse(call.places[place], std::string(what) + " is the same for all rows, and stands here as a number", "write for example `" + std::string(FindFunction(call.name)->form) + "`");
+  const auto& value = *call.arguments[place];
+  if (!Written(value) && (of_type || value.op != Value::Op::Given))
+    Refuse(call.places[place], std::string(what) + " is the same for all rows" + (of_type ? ", and stands here as a number" : ""),
+           "write for example `" + std::string(FindFunction(call.name)->form) + "`" + (of_type ? "" : ", or use a `let` or a parameter of the program"));
   return WholeNumber(call.arguments[place]->text);
 }
 const auto& kInt = quixote::Type::Int64;
@@ -156,8 +160,10 @@ ValuePtr CheckWhole(Called call) {
 ValuePtr CheckRound(Called call) {
   if (call.arguments.size() == 1) return CheckWhole(std::move(call));
   NeedNumber(call, 0);
-  const auto digits = Constant(call, 1, "how many digits stay after the point");
+  const auto digits = Constant(call, 1, "how many digits stay after the point", false);
   if (digits < 0) Refuse(call.places[1], "the number of digits after the point is not below 0");
+  // It is there, also if the type of the parameter allows that it is not.
+  if (auto known = *call.arguments[1]; known.type.optional) known.type.optional = false, known.nodes = Value{}.nodes, call.arguments[1] = Make(std::move(known));
   const auto type = call.arguments[0]->type;
   // No float has more digits after the point than 1074.
   if (type.kind == Kind::Int || (type.kind == Kind::Decimal && digits >= type.scale) || digits >= 1074) return std::move(call.arguments[0]);
@@ -475,6 +481,15 @@ Expr LastEndedDay(const Expr& at, const std::string& zone) {
   // rules a day counts when it has ended everywhere, so it can be known late, but not too early.
   const auto everywhere = detail::ExprAccess::AtTimeZone(at, "UTC").Cast(quixote::Type::Date32).DateAddDays(Lit(int64_t{-2}));
   return IfElse(at.GreaterEqual(LitTicks(kFirstZoneDay * kDay, kMoment)).And(at.Less(LitTicks(kEndOfZoneDays * kDay, kMoment))), last, everywhere);
+}
+
+Expr LastEndedPeriod(const Expr& at, const Period& period, bool moments) {
+  // The next day has not ended, so neither has its period.
+  const auto next = LastEndedDay(at, period.zone).DateAddDays(Lit(int64_t{1})).DateTrunc(std::string(*Unit(period.length)));
+  if (!moments) return next.DateAddDays(Lit(int64_t{-1}));
+  const auto before = Moment(next.Cast(quixote::Type::Timestamp(TimeUnit::Nano)), period.zone).Cast(quixote::Type::Int64).Subtract(Lit(int64_t{1})).Cast(kMoment);
+  // `floor` gives no beginning that is so early. Its local time would not fit for the first years that there are.
+  return IfElse(at.Less(LitTicks(kFirstZoneDay * kDay, kMoment)), LitNull(kMoment), before);
 }
 
 const Function* FindFunction(std::string_view name) {

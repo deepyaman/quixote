@@ -41,6 +41,9 @@ is missing if one of its operands is, but for these:
 - `x in (a, b)` is true if `x` equals a member. Else it is missing if `x` or a member is.
 - `least` and `greatest` skip what is missing.
 - `is missing`, `is present` and `same as` are always true or false.
+- A comparison of two names for the same value of the same row is refused, such as `size > size`, also if a line above only gives one of them another
+  name. It says at most whether the value is there, and whoever wrote it meant two rows. Calculated values are not looked into. In the text of a
+  function or of a table with parameters nothing is refused for this, since whoever writes it does not know what the names stand for.
 
 **There are two kinds of equality.** `==` asks about values, and is missing if a side is. *Same
 as* asks who somebody is: missing is the same as missing, and different from every value. The
@@ -75,16 +78,16 @@ else.
 
 | Function | Result |
 | --- | --- |
-| `sqrt`, `ln`, `log10`, `x ^ y` | missing where there is no value, such as `ln(0)`, as for `/` |
+| `sqrt`, `ln`, `log10`, `x ^ y` | missing where there is no value, such as `ln(0)`, as for `/`. A whole `y` from 0 on that is written out always has one |
 | `mod(a, b)` | has the sign of `b`, so `mod(-7, 3)` is 2, and the remainders do not jump at 0. Missing for `b == 0`. Two decimals are first written with the same number of digits after the point, as for a sum, and one that has no room for them is an error |
 | `floor(x)`, `ceil(x)`, `round(x)` | an int, and an error if it does not fit |
-| `round(x, n)` | halves go away from 0: `round(2.5)` is 3, and `round(-2.5)` is -3 |
+| `round(x, n)` | the type of `x`, and `n` is the same for all rows: a number, a `let` or a parameter. Halves go away from 0: `round(2.5)` is 3, and `round(-2.5)` is -3 |
 | `int(x)`, `decimal(x, p, s)` | an error if a part of the number would be lost. `int(round(x))` says that it may. A float is rounded to `s` digits, because it seldom has so few |
 | `int(t)`, `decimal(t, p, s)`, `float(t)` of a text | missing if the whole text is no number as a program writes it, or one that the type does not have, such as `1e999`. An int has only digits, a decimal can have a point, and only a float an exponent |
 | `text(x)` | the value as a program writes it. A float has the fewest digits that read back as the same number: `1.5`, `100.0`, `1e+300` |
-| `median(x)`, `quantile(x, q)` | between the two nearest values, in proportion |
-| `std(x)` | that of a sample, divided by `n - 1`. Missing for one value |
-| `corr(x, y)` | missing if one side does not vary |
+| `median(x)`, `quantile(x, q)` | between the two nearest values, in proportion. `q` is the same for all rows, and 0.5 for a median |
+| `std(x)` | that of a sample, divided by `n - 1`. Missing for one value, and exactly 0 if all are the same |
+| `corr(x, y)` | over the rows that have both. Missing for one row, and if one side does not vary |
 | `left`, `right`, `substring` | count characters from 1. What lies outside of the text is left out |
 | `replace(x, a, b)` | leaves the text as it is if `a` is empty |
 | `length`, `lower`, `upper` | go by code points, one for one: `ß` stays `ß` |
@@ -102,8 +105,8 @@ An expression has no `?` only if a rule shows that it is never missing. It has o
   a number other than 0 that is written out;
 - as an aggregate that is missing for no values. Over all members of a group of `each group of`
   there is at least one, so with an argument without `?` and without `where` the result has none.
-  The same holds for a window that always has the current row in it. `count` and `sum` are never
-  missing for no values.
+  The same holds for a window that always has the current row in it. `count`, `sum`, `any` and `every`
+  are never missing for no values.
 
 **Whoever has asked knows.** Where `x is present` is known to be true, `x` has no `?`: in the
 branch of an `if`, to the right of an `and` or `or`, and below a `where`. Such a fact is about one
@@ -211,6 +214,76 @@ has found belongs to the whole group, so it has no name there. **If the same nam
 another value above, the program is refused.** After `volume = sum(volume)` nobody could be sure
 what `sum(volume)` adds up.
 
+In front of a dot stands a row, so there values and columns play no part. The name is a row of a
+condition around it, then a row or rows that a line above has found, then the source itself, then
+a row that the source defines, then a table of the program with one row. A row that a table
+defines under the name of the table itself is refused where somebody reads it.
+
+### Files
+
+`use a, b from "F"` gives the text the names `a` and `b` of the file `F`. The files are one program,
+in which `F` stands above every file that uses it, and the program itself last. So "above" means the
+same as in one text, and nothing here needs a rule but for names.
+
+- What `F` declares is another thing than what any other file declares, also under the same name. A text sees
+  what it declares above and what it has taken. Everything else in `F` keeps the meaning that it has in
+  `F`: the body of a function, a definition, or a table with parameters never meets a name of the
+  text that uses it.
+- A name can be taken from the file that declares it, unless it begins with `_`. What `F` has taken
+  itself is not among its names.
+- A table with parameters of `F` can be about a table that the text which uses it has not taken. A name in an argument is a column of that table,
+  as always. If a value or a table above the use has it, too, the program is refused, because whoever reads it cannot see the column.
+- `F` cannot use itself, also not through others, and it has no `parameter`. Several files can use the same
+  one, which is then there once.
+- The names of files are only names. Who runs the program gives their texts.
+
+### Functions of a program
+
+`function f(a, b) = E` gives the expression `E` a name. A use `f(x, y)` means the tree of `E` with the
+trees of `x` and `y` in the places of `a` and `b`, as if in brackets. It is written out before
+anything else on this page is looked at. So types, missing values and what a row may know are those
+of the tree at the use, and nothing here needs a rule for functions.
+
+- **A name in `E` has one meaning, settled where the function stands:** a parameter, a value for the
+  whole program above it, or a function above it. Nothing at the place of a use can change it.
+  Everything in `x` and `y` means what it means at the use.
+- `E` names no table and no column, so a function gets rows only through its parameters.
+- A function cannot use itself, and what is written out has at most 100,000 parts for each use.
+
+### Definitions and measures
+
+`define d = E` and `measure m = E` stand at the end of an input or a table `T`. They give a name to a value of each row of `T`, or
+of many of its rows. A use means the tree of `E` in brackets, and is written out like that of a function. So these need no rule
+for types, missing values or later data either.
+
+- **Each name in `E` is settled in `T`:** a row of a condition inside of `E`, a column of `T`, a definition of `T` above it, or a value or a table
+  of the program above it. At the use, the columns are those of the row or the rows for which `E` is asked. A row with a name in
+  `E` is another one than a row with the same name at the use.
+- `E` is checked where it stands, also if nobody uses it: for `define` as a line of `each row of T`, for `measure` as one of `one group of T`.
+  What was accepted there works at each use. So an `otherwise` in it can be of no use where a value is known to be there.
+- **Of a row that is not there, `r.d` is missing,** as a column of it is. It means `E if r is present else missing`.
+- `define` is a value of one row and looks at no neighbors. It can be a row of another table. `measure` is not the same as a column:
+  it is computed from the members each time, so `m` for a group of groups is right where a mean of means is not.
+- `m(where C)` adds `C` to the condition of each aggregate in `E` that goes over the rows of `T`.
+- **`T` hands a definition on** to a table with `keep all`, or through `keep only`, if every column that `E` names is there and is the one of `T`.
+
+### Tables with parameters
+
+`table f(A, b, c = E): H L` is a pattern: a header `H` and lines `L` in which the parameters stand for tables or for values. `table t = f(X, y)`
+means the table `t: H L` with `X` in the places of `A`, and the trees of `y` and `E` in those of `b` and `c`, as if in brackets. It is written out before
+anything else is looked at, like a function. So it needs no rule for types, missing values or later data.
+
+- **What is given for a value is settled first,** as a value of a row of the table that `H` goes along. Nothing in `L` can change that.
+- **A name in `H` and `L` is** a parameter, a line above in `L`, a column of the source, or a value, a function or a table of the program above the pattern. What
+  stands below the pattern has no meaning in it, also if it stands above `t`.
+- **If the source is a parameter, a name that is both something of it and something above is refused.** Of it are its columns and definitions, and above are values
+  and tables. The text of the pattern does not show the columns. So a new column in the input stops the program and does not change its result.
+- **What `X` and `t` are called plays no part in `L`.** `A.x` is the `x` of the table that is given, whatever else is called `x`, and only a parameter in front of a dot,
+  `of`, `as` or `[` stands for a table.
+- The definitions of the pattern are those of `t`, so in them `f` is another name for `t`. A value that reads columns of the source means nothing there.
+- The pattern itself is not checked further than that each parameter is used, and only for tables or only for values.
+- An `otherwise` or a mark for later data can be right for one table and of no use for another one. It is refused if no table needs it.
+
 ## Looking at other rows
 
 ### Rows of another table
@@ -237,8 +310,18 @@ unless a `sort by` says something else.
 
 - `trades of sym from ts - 5 min before ts` are all rows of a series in the cut. They are the rows
   from which `last(…)` takes one.
+- `quotes of sym valid from a through b` are the rows in the cut, and the last one up to `a`. So it adds at most
+  one row, and none if one stands exactly at `a`, or if `b` is before `a`. **All other bounds hold for that row, too:** `before b` leaves
+  out one at `b` also if `a` is the same time, and with `known by` it is the last one of those that are known by then. So no program knows more than
+  without the word, and the [rule](#the-rule) stays as it is. `for up to D` keeps the row only if it is at most `D` older than `a`. A condition on the
+  rows chooses before that. So it reads the other table alone, or asks whether one of its columns equals a value of the current row.
 - `orders as o where o.cust == id` are all rows for which the condition is true. Only `o.…` names
-  the row that is asked about. Everything else is the current row. The condition can be of any
+  the row that is asked about. Everything else is the current row. A comparison that names no
+  column of the rows is refused if it has a name that both tables have: it would be true for all
+  rows or for none, and whoever wrote it meant the rows. So is an argument, as in
+  `arg_max(o.price, size)`. Each comparison counts by itself, also inside of an `if`, an
+  `otherwise` or a value. Only a name can stand for what is missing about the rows, as in
+  `o.open otherwise open`. The condition can be of any
   kind. Without an equality each row is compared with all rows of the other table, which takes
   long for two large ones.
 - In `sum(many.size)` the current row stays as it is, and only `many.…` changes. An aggregate goes
@@ -283,16 +366,30 @@ them stand as the table gives them. This is so for the members of a group, for `
 rows of another table. So in bars over all symbols `last(price)` is the last price of all, and not
 that of the last symbol. In a table without a time it is the last one after a `sort by`.
 
-- The `count` and the `sum` of nothing are 0, all others are missing.
+- The `count` and the `sum` of nothing are 0, `any` of nothing is false and `every` of nothing true. All others are missing.
+- `any(c)` is true if `c` is true for a row, and `every(c)` if it is false for none. A row for which
+  `c` is missing settles neither of them, so `every(c)` is always `not any(not c)`.
+- `count(distinct x)` counts the values of which no two are *the same as* each other.
 - `first` and `last` are the first and the last value that is there, in the order of the rows.
 
 - `arg_max(price, size)` is the price of the row with the largest size, and of several such rows
   the first one.
+- `time_mean(q.bid)` goes over rows of another table that are cut at an end `B`, and over the row
+  that is valid at the start `A` in any case. The value of a row with the time `t` counts from
+  `max(t, A)` until the time of the next of these rows, or until `B`, and no longer than until
+  `t + D` with `for up to D`. The result is the sum of value times length by the sum of the lengths,
+  both over the values that are there. If that is 0, it is the value of the last row, if it is
+  there and not older than `D` at `B`. This is what a cut that ends a moment later tends to. Rows that
+  are not known yet are no next rows, so before one of them the value holds until `B`.
 - A sum of ints or decimals is exact, and an error only if the final sum does not fit.
 - **A sum of floats depends on the order in which it is added up,** and threads add up in another
   order each time. Mostly only the last digits differ from run to run. Where large numbers cancel
-  each other, more does: `1e16`, `1.0` and `-1e16` add up to 0 or to 1. The same holds for a mean.
-  This is the one place where the same data do not always give the same result.
+  each other, more does: `1e16`, `1.0` and `-1e16` add up to 0 or to 1. The same holds for a mean,
+  a `std` and a `corr`. This is the one place where the same data do not always give the same result.
+- `median`, `quantile`, `std` and `corr` round ints and decimals to floats first. So two ints above
+  2^53 can be one value for them. A NaN or an infinity among the values makes `std` and `corr` NaN,
+  also where the other side does not vary. The squares behind them have to fit a float too: numbers
+  that differ by less than about 1e-162 count as the same.
 
 ### Errors
 
@@ -300,6 +397,9 @@ A number that does not fit, a second row for a key, a value that the type of an 
 allow: such an error ends the program, **if the result needs the value**. So these cause no error:
 
 - a row that a `where` has dropped;
+- in what an aggregate reads of another table, such as `o.size * o.size`: **an int that does not fit**
+  in a sum, a difference, a product or a minus, in a row of that table that no row of this one asks
+  for. SQL has the same rule for a row that a query does not need;
 - a line that nothing uses, and a column that neither the result nor a table on the way to it
   reads;
 - the branch of an `if` that is not taken, the right side of an `and` that is settled, and the
@@ -331,7 +431,9 @@ program must not rely on either.
   can be computed for all rows of that table, before anybody chooses some. That is `abs(o.size)` in
   `sum(abs(o.size))`, a part of the condition behind `as o where`, or the `where` of the aggregate.
   What also reads the current row, or stands behind a `where` or an `if` that is not true for the row,
-  is computed only for the rows that are asked for.
+  is computed only for the rows that are asked for. An int that does not fit counts only for them, too,
+  but not in a condition behind `as o where`. With `valid from` and in a `time_mean` it can count for
+  an earlier row of the same series as well, because somebody has to look for the one that is valid.
 - *A `where` reads a line of the table, but only in the branch of an `if` that is not taken.* The
   line can have been computed before the condition is.
 
@@ -352,8 +454,9 @@ Each table has one of three states.
   constant ones. It counts as known from the beginning. That is an *assumption*: a list of today's
   companies was not known ten years ago.
 - **Timed,** with a delay `d`: a row is known at its time plus `d`, and at the
-  [end](#days-and-time-zones) of its time if that is a date. An input has the delay that its line
-  `known ts + 2 h` states, or 0. That is an assumption too: no row comes later than that.
+  [end](#days-and-time-zones) of its time if that is a date. If its time is the beginning of a
+  [period](#periods), a row is known at the end of that, plus `d`. An input has the delay that its
+  line `known ts + 2 h` states, or 0. That is an assumption too: no row comes later than that.
 - **Open:** everything else, such as a total of all trades. It is complete only when the data end.
 
 **Nothing leads back from an open table.** If a table has a clock, it can use an open one only
@@ -483,6 +586,50 @@ The end of the cut `before b` into a table whose time is a date is high(b - 1 da
 and if `b` is `floor(d, …)`, that of `before d`. So `last(daily of sym before date(ts, Z))` is
 accepted for New York, and `through date(ts, Z)` is not.
 
+### Periods
+
+`floor(…, 1 month)` is the beginning of a period of the calendar, as a date or as a moment in a
+zone. The others are a day, a week, a quarter and a year. **A table that is grouped by the
+beginning of a period of its source's time has this period,** and so has every table of its rows.
+A row is known when the last day of its period has ended for good, plus the delay. All numbers
+above are measured from there for such a table. No other time is the beginning of a period for the
+rule: an input does not say it, no table has the rows of two others, and none calculates a new
+time for its rows.
+
+A period `P` **divides** a period `Q` if both are in one zone and each `P` lies within one `Q`: a
+day in all others, a month in a quarter and a year, a quarter in a year. A week divides no other
+one.
+
+- **rest** of a period is how much later it ends than its first day, at most: the most days that
+  it can have, less one, times step. If its beginning is a moment, it is that plus longest.
+- **least rest** is the same, at least: 24 h for each of the least days that it can have, less
+  one, minus the difference between the smallest and the largest distance of the clocks in the
+  zone from UTC. If its beginning is a moment, 24 h more.
+
+| `e` | high(e) |
+| --- | --- |
+| the time of the row, or of a member, if its table has a period | what the lines above say, minus the least rest |
+| the first day of the period of the row, plus `n` days, if the shortest period has more than `n` days | 0 if that is less |
+| `prior` of the time | as the time |
+
+A bound **begins a `P`** if it is the `floor` to a period that `P` divides, the time of this table
+or of its source and that has such a period, the day of one of these in the same zone, or a date
+that is one of these plus or minus a whole number of `P`. If `U` has the period `P` and the delay
+`d`, the end of a cut into it is:
+
+| Cut | End |
+| --- | --- |
+| `before b`, and `b` begins a `P` | high(`b` - 1 day) + `d`. For a moment high(b) + return + `d` |
+| `before b` else | high(`b` - 1 day) + rest + `d`. For a moment high(b) + rest + `d` |
+| `through b`, `at b`, or the time of `U` among the values of a key, if `b` is the time of this table or of its source and begins a `P` | 0 + `d`, or for a member the delay of this table minus that of the source, plus `d` |
+| the same, if `b` is a date that begins a `P`, minus one or more days or months | as `before` that date |
+| the same else | high(b) + rest + `d` |
+| `known by c` | high(c) |
+
+And high(`b` - 1 day) is 0 if `b` is the first day of the period of the row plus this period: that
+day is the last one of it. So `last(daily of sym before month + 1 month)` is the last day of the
+month.
+
 These lines need two facts about the zones. **A date that is skipped does not come later,** and
 **no date comes back after a whole other day.** They are true for all zones in the years 1970 to
 2199, and a test has to keep them true when the rules of the zones are updated.
@@ -490,14 +637,16 @@ These lines need two facts about the zones. **A date that is skipped does not co
 ### The delay of a table
 
 - `each row of T` has the delay of `T`.
-- `each group of T` by the time of `T` itself has it, too.
+- `each group of T` by the time of `T` itself has it, too, and its period.
 - `each group of T by start = floor(ts, w)` has the delay of `T` plus `w`: the last member can
   come `w` after the start.
 - `each group of T` by `day = date(ts, Z)` has the delay of `T`, because a date counts from its
-  end. By the first day of a period of at most `n` days it has that plus `n - 1` times step, and
-  by the beginning of such a period, `floor(ts, 1 month, Z)`, that plus longest too. So all
-  periods of a kind count as long as the longest one. A shorter one is known later than it could
-  be, February by more than four days, but never too early.
+  end.
+- `each group of T` by the beginning of a period has this [period](#periods) and the delay of `T`.
+- If `T` has a period itself, its rows are known so much after their time as the rest of that. So
+  the last three add this rest, but for a period that the one of `T` divides. Quarters that are
+  made from months are known when they have ended. Months that are made from weeks are known up to
+  six days later, because a week can begin in one and end in the next.
 - Without such a key a table of groups has no clock, and is constant or open.
 
 **A table with a clock is accepted** if its source is not open, and until(e) is at most
@@ -544,14 +693,24 @@ induction over `e`:
   so `midnight(d, Z)` is no later than that, and `instant(d, c, Z)` no later than the end of `d`.
   The beginning of a period is the beginning of the date of `at` or of an earlier one, which has
   begun by `at` because of the two facts.
+- *Periods.* Of two periods of one kind the one that begins later ends later. So the time of a row
+  before this one begins no period that ends after that of this row. If `b` begins a `P`, every
+  day before `b` lies in a `P` that ends before `b`, so `before b` lets through only periods whose
+  last day is at most `b - 1 day`. Otherwise the last one that gets through has begun by `b`, and
+  ends at most its rest after that. If `P` divides the period of this row, the `P` that begins
+  with it ends with it at the latest. *The least rest:* let `o` and `p` be the distances of the
+  clocks from UTC just before the first day ends and when the last one has ended. Then the first
+  ends at most at its midnight minus `o`, and the last one at least at its own minus `p`. Between
+  the two midnights are 24 h for each day.
 
 **The same rows are there.** The due rows of the source match. In a table of rows a due row has a
 due source row with the same time and the same delay, and `where` has the same value. In a table
 of groups, `where` and the keys have the same value for each due row of the source. A member comes
 after the time of its group by at most the delay of this table minus that of the source, because
-that is how the delay was made. So if the group is due, all its members are. The group in the
-other run has the same members: one more would have the same key, so it would be due and would
-match.
+that is how the delay was made. With periods this holds for the ends of them: that of the member
+is at most that of the group, or its rest later. So if the group is due, all its members are. The
+group in the other run has the same members: one more would have the same key, so it would be due
+and would match.
 
 **In the same order.** The rows stand by series, time and the order before, or below a `sort by`
 as the source gives them. All of these are the same for due rows. `having` and `sort by` read only
@@ -578,9 +737,12 @@ For every program that is accepted, on all data on which it runs without an erro
 | A lookup finds a missing key by a missing key | never matched it, as a join in SQL does | Groups put missing keys together. A lookup in the table of groups would not find this group |
 | `NaN` equals itself | followed IEEE 754 | Sorting and grouping need an order |
 | `x / 0` is missing | given infinity, or an error | One row with an infinity makes a mean over all rows infinite, and one row without volume should not end a program |
+| `corr` is missing where a side does not vary | been `NaN`, as in SQL | It is a division by 0, and `NaN` would be the largest of all correlations |
 | A sum of nothing is 0 | been missing, as in SQL | The size of no trades is 0. Then a sum needs no `otherwise` |
 | A result that does not fit is an error | wrapped around, or given a float | A wrong number is worse than none |
 | An error counts only if the result needs the value | counted in every column | The engine would have to compute what nobody asked for |
+| Definitions and measures are no columns | been columns that are computed only if needed | `keep all` would bring all of them into the result, and a measure has no value for one row |
+| In a table with parameters, a name that is a value above and a column of the given table is refused | let the column win, as in other tables | Whoever reads the text does not see the columns, and a new one would change the result |
 | A decimal column and a float column do not mix | converted one of them | The program says which digits it is ready to lose |
 | `otherwise` beside a sum needs brackets | had a strength of its own | `price - fee otherwise 0` has two readings. Both fit by their types, and they differ where a fee is missing |
 | `20 rows` means 20 rows, or missing | taken what is there | A mean of three values looks like one of 20 |
@@ -594,6 +756,6 @@ For every program that is accepted, on all data on which it runs without an erro
 for every program. They cost more time. Comparing an int column with a float column is refused
 today. It could be allowed later, by the exact value, and would break no program.
 
-**Later.** These parts have a design and are not on this page: functions, definitions and measures
-of a program, and files that share them; tables with parameters; sessions; a table made from
-several tables or from pairs of rows; and a row for each point in time.
+**Later.** These parts have a design and are not on this page: files that share functions and tables;
+sessions; a table made from several tables or from pairs of rows; and a row
+for each point in time.

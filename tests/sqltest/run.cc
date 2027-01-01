@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "cells.h"
+#include "list_apply.h"
 #include "quixote/error.h"
 #include "quixote/runtime.h"
 #include "quixote/sql.h"
@@ -67,8 +68,10 @@ std::shared_ptr<quixote::Runtime> MakeRuntime(const Settings& settings, const st
   // What the engine does only for many rows or with much memory. A window gets its rows in batches of `output`, and each
   // thread takes a few of them.
   quixote::detail::sort_step_rows.output = 50;  // Fewer find no more, and take far longer.
+  quixote::detail::sort_step_rows.free = 1 << 10;  // A sort can stay in memory with little of it, and has to go to disk late.
   quixote::detail::HeapsBytes() = 1;
   quixote::sql::RowsWorthALook() = 1;
+  quixote::detail::ElementsAtOnce() = 3;
   return MakeTestRuntime(options);
 }
 
@@ -110,7 +113,7 @@ Answer Execute(quixote::Session& session, const Record& record, std::optional<Di
     quixote::ExecutionOptions options;
     if (memory) options.memory_limit = uint64_t{memory} << 10;
     if (record.program) {
-      const auto table = session.Sancho(sql).Collect(options);
+      const auto table = session.Sancho(sql, {}, {}, record.files ? *record.files : std::map<std::string, std::string>()).Collect(options);
       answer.rows = TableRows(table);
       const auto& fields = table.schema().fields;
       for (std::size_t i = 0; i < fields.size(); ++i)

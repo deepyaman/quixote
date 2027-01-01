@@ -9,6 +9,7 @@
 #include <memory_resource>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -26,6 +27,8 @@
 #include "scan_predicate.h"
 #include "shared_subplan.h"
 #include "some_rows.h"
+#include "string_ops_view.h"
+#include "text_hash.h"
 #include "window.h"
 
 namespace quixote::sql {
@@ -86,6 +89,29 @@ const BoundExpr* UnwrapLiteral(const BoundExpr* e) {
   return nullptr;
 }
 
+// A column and what is added to it: for DATE '1970-01-01' + n the column n and 0. With the bounds of the column, a condition on such
+// a value says as much as one on the column itself.
+struct ShiftedCol {
+  const BoundExpr* col = nullptr;
+  Type type = Type::Int64;  // of literals to compare with
+  Int128 by = 0;
+  explicit operator bool() const { return col; }
+};
+
+ShiftedCol UnwrapShiftedCol(const BoundExpr* e) {
+  if (const auto* col = UnwrapLosslessCol(e)) return {col, col->type};
+  if (!e || !e->left || !e->right) return {};
+  // A DATE64 counts milliseconds, so days are not what is added to it.
+  const bool sum = (e->op == Op::Add && e->type.integer_bits()) || (e->op == Op::DateAddDays && e->type == Type::Date32);
+  if (!sum && !(e->op == Op::Subtract && e->type.integer_bits())) return {};
+  const auto* left = UnwrapLosslessCol(e->left.get());
+  const auto* right = sum ? UnwrapLosslessCol(e->right.get()) : nullptr;
+  if (const auto* number = UnwrapLiteral(e->right.get()); left && number)
+    return {left, e->type, sum ? detail::LiteralNumber(*number) : -detail::LiteralNumber(*number)};
+  if (const auto* number = UnwrapLiteral(e->left.get()); right && number) return {right, e->type, detail::LiteralNumber(*number)};
+  return {};
+}
+
 struct ScaledIntBound {
   int64_t value = 0;
   bool open = false;
@@ -122,13 +148,13 @@ std::optional<ScaledIntBound> LiteralAsColumnBound(const BoundExpr& lit, Type co
       col_type.id() == TypeId::Int32 || col_type.id() == TypeId::Int64 ||
       col_type.id() == TypeId::Date32 || col_type.id() == TypeId::kDate64 ||
       col_type.id() == TypeId::Timestamp || col_type.id() == TypeId::kTime32 ||
-      col_type.id() == TypeId::kTime64;
+      col_type.id() == TypeId::kTime64 || col_type.is_duration();
   if (!is_dec_col && !is_int_like_col) return std::nullopt;
 
   // Temporal columns only compare directly with matching temporal units (not scaled decimals).
   const bool is_temporal = col_type.id() == TypeId::Date32 || col_type.id() == TypeId::kDate64 ||
                            col_type.id() == TypeId::Timestamp || col_type.id() == TypeId::kTime32 ||
-                           col_type.id() == TypeId::kTime64;
+                           col_type.id() == TypeId::kTime64 || col_type.is_duration();
   if (is_temporal && lit.type != col_type) return std::nullopt;
 
   const int target_scale = is_dec_col ? col_type.scale() : 0;
@@ -175,6 +201,16 @@ std::optional<ScaledIntBound> LiteralAsColumnBound(const BoundExpr& lit, Type co
     return std::nullopt;
   }
   return ScaledIntBound{static_cast<int64_t>(val), eff_open, exact};
+}
+
+// The same for the column of a shifted one.
+std::optional<ScaledIntBound> LiteralAsColumnBound(const BoundExpr& lit, const ShiftedCol& shifted, BoundDir dir, bool open) {
+  auto bound = LiteralAsColumnBound(lit, shifted.type, dir, open);
+  if (!bound || !shifted.by) return bound;
+  const auto value = bound->value - shifted.by;
+  if (value < std::numeric_limits<int64_t>::min() || value > std::numeric_limits<int64_t>::max()) return std::nullopt;
+  bound->value = static_cast<int64_t>(value);
+  return bound;
 }
 
 bool IsAlwaysNullPredicate(const BoundExpr& expr) {
@@ -390,7 +426,8 @@ double EstimatePredicateSelectivity(
           expr->otherwise->op == Op::TypedNull) {
         return 0.0;
       }
-      const auto* col = UnwrapLosslessCol(expr->left.get());
+      const auto shifted = UnwrapShiftedCol(expr->left.get());
+      const auto* col = shifted.col;
       const auto* lo_lit = UnwrapLiteral(expr->right.get());
       const auto* hi_lit = UnwrapLiteral(expr->otherwise.get());
       if (col && lo_lit && hi_lit) {
@@ -409,8 +446,8 @@ double EstimatePredicateSelectivity(
               std::swap(first_lit, second_lit);
             }
           }
-          auto lo_v = LiteralAsColumnBound(*first_lit, col->type, BoundDir::Lower, false);
-          auto hi_v = LiteralAsColumnBound(*second_lit, col->type, BoundDir::Upper, false);
+          auto lo_v = LiteralAsColumnBound(*first_lit, shifted, BoundDir::Lower, false);
+          auto hi_v = LiteralAsColumnBound(*second_lit, shifted, BoundDir::Upper, false);
           if (lo_v && hi_v) {
             if (lo_v->value > hi_v->value) {
               r.empty = true;
@@ -434,21 +471,22 @@ double EstimatePredicateSelectivity(
       if (expr->left->op == Op::TypedNull || expr->right->op == Op::TypedNull) {
         return 0.0;
       }
-      const auto* lhs_col = UnwrapLosslessCol(expr->left.get());
-      const auto* rhs_col = UnwrapLosslessCol(expr->right.get());
+      const auto lhs_col = UnwrapShiftedCol(expr->left.get());
+      const auto rhs_col = UnwrapShiftedCol(expr->right.get());
       const auto* lhs_lit = UnwrapLiteral(expr->left.get());
       const auto* rhs_lit = UnwrapLiteral(expr->right.get());
       const bool normal = lhs_col && rhs_lit;
       const bool reversed = !normal && rhs_col && lhs_lit;
       if (normal || reversed) {
-        const BoundExpr* col = normal ? lhs_col : rhs_col;
+        const auto& shifted = normal ? lhs_col : rhs_col;
+        const BoundExpr* col = shifted.col;
         const BoundExpr* lit = normal ? rhs_lit : lhs_lit;
         auto& r = ranges[col->column];
         if (col->column < col_stats.size() && col_stats[col->column].has_int_bounds) {
           const bool open = (expr->op == Op::Less);
           const BoundDir dir = (expr->op == Op::Equal) ? BoundDir::Exact
                              : normal ? BoundDir::Upper : BoundDir::Lower;
-          if (auto iv = LiteralAsColumnBound(*lit, col->type, dir, open)) {
+          if (auto iv = LiteralAsColumnBound(*lit, shifted, dir, open)) {
             if (expr->op == Op::Equal) {
               if (!iv->exact) { r.empty = true; continue; }
               TightenLower(r, iv->value, false);
@@ -625,27 +663,79 @@ struct EstimateMemo {
 
 QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wanted, EstimateMemo& memo);
 
+constexpr uint64_t kPieces = 64, kPieceRows = 16;  // At so many rows the planner looks.
+constexpr uint64_t kMostText = 1 << 20;            // Bytes. Reading more takes too long for a plan.
+
+// Counts the different values of a column in pieces of a table.
+class ValueCount {
+ public:
+  explicit ValueCount(std::pmr::memory_resource* memory) : seen_(kSlots, memory) {}
+  // Ends as soon as `text` is more than kMostText. Then the count is good for nothing.
+  void Add(const Type& type, const detail::Column& column, size_t piece, uint64_t row, uint64_t rows, uint64_t& text) {
+    if (type.has_byte_offsets()) {
+      const detail::StringColumnView texts(column);
+      for (; rows; --rows, ++row) {
+        const auto value = texts.Get(row);
+        if (!value) continue;
+        text += value->size();
+        if (text > kMostText) return;
+        Add(*value, piece);
+      }
+      return;
+    }
+    const auto* valid = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
+    const size_t width = column.value_width ? column.value_width : detail::ValueBitWidth(type) / 8;
+    for (row += column.offset; rows; --rows, ++row)
+      if (!valid || detail::bits::GetBit(valid, row)) Add({reinterpret_cast<const char*>(column.values.data()) + row * width, width}, piece);
+  }
+  // About how many there are in the whole table, if each one has many of its rows. The pieces are spread over the table. So if most of the
+  // values come again in another piece, there are few, and those in one or in two pieces only tell how many are missing (Chao's estimate).
+  // In a sorted table each piece can have a value of its own. Then that fills many of its rows.
+  std::optional<double> Most(double all) const {
+    if (!rows_) return {};
+    double different = 0, once = 0, twice = 0, places = 0;
+    for (const auto& value : seen_) {
+      different += value.pieces > 0;
+      once += value.pieces == 1;
+      twice += value.pieces == 2;
+      places += value.pieces;
+    }
+    const auto run = static_cast<double>(rows_) / places;
+    double most;
+    if (2 * once <= different) most = different + once * once / (2 * std::max(twice, 1.0));
+    else if (run >= kRun) most = all / run;
+    else return {};
+    return most * kRowsPerValue <= all ? std::optional(most) : std::nullopt;
+  }
+
+ private:
+  static constexpr double kRun = 8, kRowsPerValue = 4;
+  static constexpr size_t kSlots = 2 * kPieces * kPieceRows;
+  struct Value {
+    uint64_t hash = 0;
+    uint32_t last_piece = 0, pieces = 0;
+  };
+  void Add(std::string_view bytes, size_t piece) {
+    ++rows_;
+    const auto hash = detail::HashText64(bytes);
+    auto slot = hash % kSlots;
+    while (seen_[slot].pieces && seen_[slot].hash != hash) slot = (slot + 1) % kSlots;
+    auto& value = seen_[slot];
+    if (value.pieces && value.last_piece == piece) return;
+    value = {hash, static_cast<uint32_t>(piece), value.pieces + 1};
+  }
+  std::pmr::vector<Value> seen_;  // A hash table. It has room for twice as many values as there can be.
+  uint64_t rows_ = 0;
+};
+
 // What a few rows tell about a table in memory.
 struct FewRows {
+  std::vector<std::optional<double>> most;  // as in QueryStats
   detail::ScanFilterEstimate stats;  // the number of rows and the bounds of columns, as a file has them
   std::optional<double> share;       // of the rows that pass the conditions which were tried
   double error = 0.0;                // how far off the share can easily be
   std::vector<const BoundExpr*> tried, untried;
 };
-
-template <typename T>
-void AddBounds(const detail::Column& column, uint64_t row, uint64_t rows, ScanColumnStats& bounds) {
-  const auto* valid = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
-  for (row += column.offset; rows; --rows, ++row) {
-    if (valid && !(valid[row / 8] >> (row % 8) & 1)) continue;
-    T value;
-    std::memcpy(&value, column.values.data() + row * sizeof(T), sizeof(T));
-    if (!bounds.has_int_bounds) bounds.min_int = bounds.max_int = value;
-    bounds.has_int_bounds = true;
-    bounds.min_int = std::min<int64_t>(bounds.min_int, value);
-    bounds.max_int = std::max<int64_t>(bounds.max_int, value);
-  }
-}
 
 uint64_t TextBytes(const detail::Column& column, uint64_t row, uint64_t rows) {
   const auto offset = [&](uint64_t at) -> uint64_t {
@@ -658,9 +748,7 @@ uint64_t TextBytes(const detail::Column& column, uint64_t row, uint64_t rows) {
 
 // Looks at pieces of a table that are spread evenly over it. Neighbours are often alike, so rows of one piece count as one
 // where it matters how sure this is.
-std::optional<FewRows> LookAt(const Input& input, const BoundPlan& plan, const Columns& bounds) {
-  constexpr uint64_t kPieces = 64, kPieceRows = 16;
-  constexpr uint64_t kMostText = 1 << 20;  // Bytes. Reading more takes too long for a plan.
+std::optional<FewRows> LookAt(const Input& input, const BoundPlan& plan, const Columns& bounds, const Columns& wanted) {
   const auto& fields = input.schema.fields;
   const uint64_t all = detail::RowsInMemory(input);
   FewRows out;
@@ -671,6 +759,9 @@ std::optional<FewRows> LookAt(const Input& input, const BoundPlan& plan, const C
   std::pmr::vector<uint32_t> selection(&memory);
   BoundPlan test;
   Columns texts;
+  std::vector<std::optional<ValueCount>> values(fields.size());
+  for (size_t c = 0; c < fields.size(); ++c)
+    if (Has(wanted, c) && !fields[c].type.is_nested() && fields[c].type != Type::Boolean) values[c].emplace(&memory);
   for (const auto& predicate : plan.predicates) {
     const bool safe = detail::IsNonThrowingScanExpr(*predicate);
     FlattenAnd(*predicate, safe ? out.tried : out.untried);
@@ -681,7 +772,7 @@ std::optional<FewRows> LookAt(const Input& input, const BoundPlan& plan, const C
     });
   }
   bool trying = !test.predicates.empty();
-  uint64_t text = 0, seen = 0;
+  uint64_t text = 0, text_of_values = 0, seen = 0;
   const uint64_t pieces = std::min(kPieces, (all + kPieceRows - 1) / kPieceRows);
   double sum = 0.0, squares = 0.0;
   std::vector<uint64_t> begins(pieces);
@@ -714,17 +805,15 @@ std::optional<FewRows> LookAt(const Input& input, const BoundPlan& plan, const C
     seen += rows;
     for (size_t c = 0; c < fields.size() && c < bounds.size(); ++c) {
       if (!bounds[c]) continue;
-      switch (fields[c].type.id()) {
-        case TypeId::Int8: AddBounds<int8_t>(columns[c], row, rows, out.stats.columns[c]); break;
-        case TypeId::Int16: AddBounds<int16_t>(columns[c], row, rows, out.stats.columns[c]); break;
-        case TypeId::Int32: case TypeId::Date32: AddBounds<int32_t>(columns[c], row, rows, out.stats.columns[c]); break;
-        case TypeId::Int64: case TypeId::Timestamp: AddBounds<int64_t>(columns[c], row, rows, out.stats.columns[c]); break;
-        default: break;
-      }
+      detail::AddIntBounds(columns[c], fields[c].type, row, rows, out.stats.columns[c]);
+      if (values[c] && text_of_values <= kMostText) values[c]->Add(fields[c].type, columns[c], piece, row, rows, text_of_values);
     }
   });
   if (!looked) return {};
   finish_piece();
+  out.most.resize(fields.size());
+  for (size_t c = 0; c < fields.size() && text_of_values <= kMostText; ++c)
+    if (values[c]) out.most[c] = values[c]->Most(static_cast<double>(all)).value_or(static_cast<double>(all));
   for (auto& c : out.stats.columns) {
     c.has_total_bounds = c.has_int_bounds;
     c.total_min_int = c.min_int;
@@ -791,11 +880,18 @@ void AddRanges(const Input& input, const detail::ScanFilterEstimate& scan, Query
   }
 }
 
-QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFilterEstimate>& scan,
+QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFilterEstimate>& scan, const std::optional<FewRows>& seen,
                          Columns wanted, EstimateMemo& memo) {
   QueryStats stats;
   const size_t ncols = input.schema.fields.size();
   stats.col_ndv.resize(ncols);
+  stats.col_most.resize(ncols);
+  for (size_t c = 0; c < std::min(ncols, wanted.size()); ++c) {
+    if (!wanted[c]) continue;
+    if (input.schema.fields[c].type == Type::Boolean) stats.col_most[c] = 2.0;
+    else if (seen) stats.col_most[c] = seen->most[c];
+    else if (input.scan) stats.col_most[c] = input.scan->MostValues(c);
+  }
 
   if (detail::IsInMemory(input)) {
     stats.rows = static_cast<double>(detail::RowsInMemory(input));
@@ -854,9 +950,7 @@ QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFil
     std::vector<std::pair<std::optional<double>, std::optional<double>>> key_ndvs;
     key_ndvs.reserve(j.left_keys.size());
     for (size_t i = 0; i < j.left_keys.size(); ++i) {
-      std::optional<double> nl = j.left_keys[i] < left.col_ndv.size() ? left.col_ndv[j.left_keys[i]] : std::nullopt;
-      std::optional<double> nr = j.right_keys[i] < right.col_ndv.size() ? right.col_ndv[j.right_keys[i]] : std::nullopt;
-      key_ndvs.emplace_back(nl, nr);
+      key_ndvs.push_back(NdvOfKeys(left, j.left_keys[i], right, j.right_keys[i]));
     }
 
     JoinCardEstimate inner = EstimateEquiJoinCardinality(
@@ -873,9 +967,9 @@ QueryStats EstimateInput(const Input& input, const std::optional<detail::ScanFil
         stats.base_rows = inner.base_rows;
         break;
       case JoinType::Left:
-        // An as-of join has exactly one row for each row on its left.
-        stats.rows = j.asof ? left.rows : std::max(left.rows, inner_rows);
-        stats.base_rows = j.asof ? left.base_rows : std::max(left.base_rows, inner.base_rows);
+        // These have exactly one row for each row on their left.
+        stats.rows = j.asof || j.one_partner ? left.rows : std::max(left.rows, inner_rows);
+        stats.base_rows = j.asof || j.one_partner ? left.base_rows : std::max(left.base_rows, inner.base_rows);
         break;
       case JoinType::Right:
         stats.rows = std::max(right.rows, inner_rows);
@@ -1026,7 +1120,7 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wante
     auto bounds = needed;
     for (const auto& predicate : bottom->predicates)
       detail::VisitColumnRefs(*predicate, [&](size_t c) { Mark(bounds, c); });
-    seen = LookAt(input, *bottom, bounds);
+    seen = LookAt(input, *bottom, bounds, needed);
     if (seen) scan = seen->stats;
   }
   if (input.scan && !in_memory) {
@@ -1044,7 +1138,7 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wante
     bounds.resize(input.schema.fields.size());
     scan = input.scan->EstimateScan(bottom->predicates, bounds);
   }
-  QueryStats stats = EstimateInput(input, scan, std::move(needed), memo);
+  QueryStats stats = EstimateInput(input, scan, seen, std::move(needed), memo);
   const std::vector<ScanColumnStats> unknown;
   std::optional<double> having_cap;
 
@@ -1070,6 +1164,7 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wante
 
     if (stage.single_row || stage.row_limit || stage.unnest || stage.host_groups || stage.aggregate || stage.ExtendsRows() || !stage.order.empty()) {
       stats.col_range.clear();
+      stats.col_most.clear();
       stats.looked_at = false;
     }
 
@@ -1190,15 +1285,18 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wante
     // Project / Select stage: propagate column NDV through column passthroughs.
     std::vector<std::optional<double>> next_ndv(stage.values.size(), std::nullopt);
     std::vector<std::optional<std::pair<double, double>>> next_range(stats.col_range.empty() ? 0 : stage.values.size());
+    std::vector<std::optional<double>> next_most(stats.col_most.empty() ? 0 : stage.values.size());
     for (size_t i = 0; i < stage.values.size(); ++i) {
       const auto* col = UnwrapLosslessCol(stage.values[i].get());
       if (col && col->column < stats.col_ndv.size()) {
         next_ndv[i] = stats.col_ndv[col->column];
       }
       if (col && col->op == Op::Column && col->column < stats.col_range.size()) next_range[i] = stats.col_range[col->column];
+      if (col && col->op == Op::Column && col->column < stats.col_most.size()) next_most[i] = stats.col_most[col->column];
     }
     stats.col_ndv = std::move(next_ndv);
     stats.col_range = std::move(next_range);
+    stats.col_most = std::move(next_most);
     KeepUnique(stage, stats.unique);
   }
 
@@ -1207,6 +1305,17 @@ QueryStats EstimatePlan(const Input& input, const BoundPlan& plan, Columns wante
 }
 
 }  // namespace
+
+std::pair<std::optional<double>, std::optional<double>> NdvOfKeys(const QueryStats& left, size_t left_column, const QueryStats& right, size_t right_column) {
+  const auto known = [](const std::vector<std::optional<double>>& values, size_t c) { return c < values.size() ? values[c] : std::nullopt; };
+  const auto l = known(left.col_ndv, left_column), r = known(right.col_ndv, right_column);
+  const auto most_l = known(left.col_most, left_column), most_r = known(right.col_most, right_column);
+  if (!most_l && !most_r) return {l, r};
+  // What EstimateEquiJoinCardinality takes for a column of which nobody knows anything.
+  const double unknown = std::max(1.0, std::min(left.base_rows, right.base_rows));
+  const double ndv_l = l.value_or(r.value_or(unknown)), ndv_r = r.value_or(l.value_or(unknown));
+  return {std::min(ndv_l, most_l.value_or(ndv_l)), std::min(ndv_r, most_r.value_or(ndv_r))};
+}
 
 JoinCardEstimate EstimateEquiJoinCardinality(
     double left_rows, double left_base_rows,
@@ -1269,8 +1378,28 @@ std::atomic<uint64_t>& RowsWorthALook() {
   return rows;
 }
 
+double EstimateShare(const detail::ScanPlan& scan, std::span<const std::shared_ptr<const BoundExpr>> own,
+                     std::span<const std::shared_ptr<const BoundExpr>> conditions) {
+  std::vector<std::shared_ptr<const BoundExpr>> all(own.begin(), own.end());
+  all.insert(all.end(), conditions.begin(), conditions.end());
+  std::vector<const BoundExpr*> parts;
+  for (const auto& condition : conditions) FlattenAnd(*condition, parts);
+  // The bounds of a column do not help here. A few outliers are enough to put the 99th percentile next to the smallest value.
+  const double guess = EstimatePredicateSelectivity(parts, 0, {});
+  const std::vector<bool> no_columns(scan.schema().fields.size());
+  const auto after = scan.EstimateScan(all, no_columns);
+  if (!after) return guess;
+  const auto before = own.empty() ? after->total_rows : scan.EstimateScan(own, no_columns)->surviving_rows;
+  return guess * static_cast<double>(after->surviving_rows) / std::max(1.0, static_cast<double>(before));
+}
+
 double EstimateCardinality(const Query& query) {
   return EstimateQueryStats(query).rows;
 }
+
+struct PartEstimates::Known { EstimateMemo memo; };
+PartEstimates::PartEstimates() : known_(std::make_unique<Known>()) {}
+PartEstimates::~PartEstimates() = default;
+double PartEstimates::RowsOf(const Input& input, const BoundPlan& plan) { return EstimatePlan(input, plan, {}, known_->memo).rows; }
 
 }  // namespace quixote::sql

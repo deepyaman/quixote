@@ -95,28 +95,129 @@ void InternText(StringPool& pool, const StringColumnView& strings, uint64_t begi
   }
 }
 
-// The table of a key for the dictionary of `column`, or null if there is no memory for it.
-EntryStrings* EntriesOf(GroupScratch& scratch, size_t key, const Column& column) {
-  auto& all = scratch.entries;
-  while (all.size() <= key) all.emplace_back(all.get_allocator().resource());
-  auto& known = all[key];
-  if (!known.dictionary.owner_before(column.children) && !column.children.owner_before(known.dictionary)) return &known;
-  known.dictionary.reset();
+// Finds the strings of the texts that `known` has, and lists the other rows in `rest`. Returns how many those are. Reads the buffer of
+// the column 16 bytes at a time, but never behind its end.
+template <class Offset, bool nullable, bool chosen>
+size_t FindShortTexts(const ShortTexts& known, const Column& column, uint64_t begin, size_t first, size_t count, Selection selection, size_t stride,
+                      int64_t* ids, uint8_t* valid, uint32_t* rest) {
+  const auto* const bytes = reinterpret_cast<const char*>(column.values.data());
+  const auto* const offsets = column.offsets.data() + (column.offset + begin) * sizeof(Offset);
+  const auto* const bitmap = reinterpret_cast<const uint8_t*>(column.validity.data());
+  const auto readable = static_cast<int64_t>(column.values.size()) - static_cast<int64_t>(ShortText::kMost);
+  size_t left = 0;
+  for (size_t i = first; i < first + count; ++i) {
+    const size_t row = chosen ? (*selection)[i] : i;
+    std::array<Offset, 2> ends;
+    std::memcpy(&ends, offsets + row * sizeof(Offset), sizeof(ends));
+    const auto size = static_cast<size_t>(ends[1] - ends[0]);
+    const bool present = !nullable || bits::GetBit(bitmap, column.offset + begin + row);
+    valid[i * stride] = present;
+    uint32_t id = 0;
+    if (size <= ShortText::kMost) [[likely]] {
+      const auto text = ends[0] <= readable ? ShortText::ReadAll(bytes + ends[0], size)
+                                            : ShortText::Read(size ? std::string_view(bytes + ends[0], size) : std::string_view());
+      id = known.Find(text, size);
+    }
+    // Zero under a NULL, as everywhere. Its bytes can be anything.
+    ids[i * stride] = present ? int64_t{id} - 1 : 0;
+    rest[left] = static_cast<uint32_t>(i);
+    left += present && !id;
+  }
+  return left;
+}
+
+// Runs `make` and returns true, or returns false if the query does not have the memory that it takes.
+template <class Make>
+bool HasMemoryTo(Make make) {
   try {
-    known.ids.assign(column.children->length, 0);
+    make();
   } catch (const EngineError& error) {
     if (error.code() != ErrorCode::ResourceLimit) throw;
-    return nullptr;
+    return false;
   }
+  return true;
+}
+
+// Makes the table, if it takes little of the memory that is left.
+bool MakeShortTexts(const KernelScratch& kernels, ShortTexts& known, size_t places) {
+  return TakesLittle(kernels, ShortTexts::Bytes(places) / sizeof(uint32_t)) && HasMemoryTo([&] { known.Make(places); });
+}
+
+// What is known of the short texts of a key, or null if the next batch does better without that. Each context has one.
+ShortTexts* ShortTextsOf(const KernelScratch& kernels, GroupScratch& scratch, size_t key, size_t rows) {
+  if (rows < 256) return nullptr;
+  auto& all = scratch.short_texts;
+  while (all.size() <= key) all.emplace_back(all.get_allocator().resource());
+  auto& known = all[key];
+  return !known.Rests() && (known.places() || MakeShortTexts(kernels, known, ShortTexts::kPlaces)) ? &known : nullptr;
+}
+
+// The same as InternText for a column of plain texts, many of which are short and come again.
+void InternShortTexts(const KernelScratch& kernels, ShortTexts& known, StringPool& pool, const Column& column, uint64_t begin, size_t rows,
+                      Selection selection, size_t stride, int64_t* ids, uint8_t* valid) {
+  constexpr size_t kTile = 256;
+  std::array<uint32_t, kTile> rest, numbers;
+  std::array<int64_t, kTile> new_ids;
+  std::array<uint8_t, kTile> new_valid;
+  const StringColumnView strings(column);
+  const auto intern = [&](size_t left) {
+    for (size_t i = 0; i < left; ++i) numbers[i] = selection ? (*selection)[rest[i]] : rest[i];
+    InternText(pool, strings, begin, left, std::span<const uint32_t>(numbers).first(left), 1, new_ids.data(), new_valid.data());
+    for (size_t i = 0; i < left; ++i) {
+      ids[rest[i] * stride] = new_ids[i];
+      const auto text = *strings.Get(begin + numbers[i]);
+      if (text.size() <= ShortText::kMost) known.Add(ShortText::Read(text), text.size(), new_ids[i]);
+    }
+  };
+  constexpr size_t kLook = 4 * kTile;
+  size_t found = 0;
+  for (size_t first = 0; first < rows; first += kTile) {
+    const auto count = std::min(kTile, rows - first);
+    const auto find = [&]<class Offset>() {
+      const auto of = [&]<bool nullable>() {
+        return selection ? FindShortTexts<Offset, nullable, true>(known, column, begin, first, count, selection, stride, ids, valid, rest.data())
+                         : FindShortTexts<Offset, nullable, false>(known, column, begin, first, count, selection, stride, ids, valid, rest.data());
+      };
+      return column.validity.size() ? of.template operator()<true>() : of.template operator()<false>();
+    };
+    const auto left = column.offset_width == 8 ? find.template operator()<int64_t>() : find.template operator()<int32_t>();
+    found += count - left;
+    if (first + count == kLook && 2 * found < kLook &&
+        !(known.WantsMore(kLook, found) && MakeShortTexts(kernels, known, ShortTexts::kMostPlaces))) {
+      // The first rows tell that it does not pay. These have been looked for already, so the others only have to be interned.
+      known.Judge(kLook, found);
+      intern(left);
+      const auto others = selection ? Selection(selection->subspan(kLook)) : Selection{};
+      return InternText(pool, strings, begin + (selection ? 0 : kLook), rows - kLook, others, stride, ids + kLook * stride, valid + kLook * stride);
+    }
+    if (left) intern(left);
+  }
+  known.Judge(rows, found);
+}
+
+// The table of a key for the dictionary of `column`, or null if it would take much of the memory that is left. Each
+// context has one.
+EntryStrings* EntriesOf(const KernelScratch& kernels, GroupScratch& scratch, size_t key, const Column& column) {
+  auto& all = scratch.entries;
+  while (all.size() <= key) all.emplace_back(all.get_allocator().resource());
+  if (auto* const same = scratch.KnownEntries(key, column)) return same;
+  auto& known = all[key];
+  known.dictionary.reset();
+  if (known.ids.capacity() < column.children->length && !TakesLittle(kernels, column.children->length)) return nullptr;
+  if (!HasMemoryTo([&] { known.ids.assign(column.children->length, 0); })) return nullptr;
   known.dictionary = column.children;
   return &known;
 }
 
 // Interns the strings of text key `key` into every `stride`-th entry of `ids` and `valid`.
-void InternStrings(GroupState& groups, size_t key, const Column& column, uint64_t begin, size_t rows,
+void InternStrings(const KernelScratch& scratch, GroupState& groups, size_t key, const Column& column, uint64_t begin, size_t rows,
                    Selection selection, size_t stride, int64_t* ids, uint8_t* valid) {
-  auto* known = Dictionary(column) ? EntriesOf(groups.scratch, key, column) : nullptr;
-  if (!known) return InternText(groups.strings, StringColumnView(column), begin, rows, selection, stride, ids, valid);
+  auto* known = Dictionary(column) ? EntriesOf(scratch, groups.scratch, key, column) : nullptr;
+  if (!known) {
+    if (auto* const short_texts = Dictionary(column) ? nullptr : ShortTextsOf(scratch, groups.scratch, key, rows))
+      return InternShortTexts(scratch, *short_texts, groups.strings, column, begin, rows, selection, stride, ids, valid);
+    return InternText(groups.strings, StringColumnView(column), begin, rows, selection, stride, ids, valid);
+  }
   const StringColumnView texts(*Dictionary(column));
   const auto* numbers = column.values.data() + (column.offset + begin) * sizeof(uint32_t);
   const auto* bitmap = column.validity.size() ? reinterpret_cast<const uint8_t*>(column.validity.data()) : nullptr;
@@ -271,6 +372,8 @@ void LookUp(KernelScratch& scratch, const BoundPlan& plan, std::span<const Colum
   const bool observe = groups.MayAppend() && !groups.Appending();
   const auto has_dictionary = [&](const auto& key) { return key->op == Op::Column && Dictionary(input[key->column]); };
   const auto groups_before = observe ? groups.size() : 0, strings_before = observe ? groups.strings.size() : 0;
+  // For MapFixedKeys. The other ways ask for them themselves.
+  if (!groups.Appending() && (keys == 3 || keys == 4)) PrepareTexts(scratch, plan, input, rows, groups);
   if (groups.Appending()) {
     AppendGroups(scratch, plan, input, begin, count, selection, groups);
   } else if (keys == 2 && (work.fast_pairs = std::ranges::none_of(plan.keys, has_dictionary) &&
@@ -283,7 +386,7 @@ void LookUp(KernelScratch& scratch, const BoundPlan& plan, std::span<const Colum
     work.valid.resize(rows);
     const auto& expr = *plan.keys[0];
     if (expr.op == Op::Column && expr.type.has_byte_offsets()) {
-      InternStrings(groups, 0, input[expr.column], begin, rows, selection, 1,
+      InternStrings(scratch, groups, 0, input[expr.column], begin, rows, selection, 1,
                     work.keys.data(), work.valid.data());
     } else {
       VisitRows(selection.has_value(), selection.value_or(std::span<const uint32_t>{}), [&](auto index) {
@@ -315,7 +418,7 @@ void LookUp(KernelScratch& scratch, const BoundPlan& plan, std::span<const Colum
     for (std::size_t c = 0; c < keys; ++c) {
       const auto& expr = *plan.keys[c];
       if (expr.op == Op::Column && expr.type.has_byte_offsets()) {
-        InternStrings(groups, c, input[expr.column], begin, rows, selection, keys,
+        InternStrings(scratch, groups, c, input[expr.column], begin, rows, selection, keys,
                       work.keys.data() + c, work.valid.data() + c);
         for (std::size_t r = 0; r < rows; ++r)
           work.hashes[r] = HashGroupKey(work.hashes[r], work.keys[r * keys + c], work.valid[r * keys + c]);
@@ -485,6 +588,15 @@ void MapGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<const Co
   else for (const auto id : ids) ++states[id * stride].count;
 }
 
+void PrepareTexts(const KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input, size_t rows, GroupState& groups) {
+  for (size_t c = 0; c < plan.keys.size(); ++c) {
+    const auto& key = *plan.keys[c];
+    if (key.op != Op::Column || !key.type.has_byte_offsets()) continue;
+    if (Dictionary(input[key.column])) EntriesOf(scratch, groups.scratch, c, input[key.column]);
+    else if (auto* const known = ShortTextsOf(scratch, groups.scratch, c, rows)) known->Offer();
+  }
+}
+
 void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<const Column> input,
     uint64_t begin, uint64_t count, Selection selection, GroupState& groups) {
   const auto rows = selection ? selection->size() : count;
@@ -501,7 +613,7 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
     // The values of a distinct aggregate are reduced once its operand's set is complete.
     if (IsDistinctAggregate(expr.op)) continue;
     if (!selection && groups.size() <= GroupState::small_groups &&
-        (expr.op == Op::Sum || expr.op == Op::Avg) && expr.left->type.id() == TypeId::Decimal128) {
+        (expr.op == Op::Sum || expr.op == Op::Avg) && expr.left->type.id() == TypeId::Decimal128 && !expr.exact_sum) {
       if (groups.ReuseDecimalColumn(plan, c)) continue;
       // Evaluate and consume cache-sized blocks. Wide or nullable values keep their exact semantics. Kept results are
       // for whole batches, so what repeats in these values is computed again.
@@ -546,6 +658,17 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
         if (expr.op == Op::Count) {
           for (std::size_t r = 0; r < rows; ++r)
             state[std::size_t(ids[r]) * aggregates + c].count += valid(index(r));
+        } else if (expr.exact_sum && expr.left->type.id() == TypeId::Decimal128) {
+          for (std::size_t r = 0; r < rows; ++r) {
+            const auto row = index(r);
+            if (valid(row)) AddExact(state[std::size_t(ids[r]) * aggregates + c], static_cast<Int128>(get(row)), true);
+          }
+        } else if (expr.exact_sum) {
+          const bool is_unsigned = expr.left->type == Type::UInt64;
+          for (std::size_t r = 0; r < rows; ++r) {
+            const auto row = index(r);
+            if (valid(row)) AddExactLane(state[std::size_t(ids[r]) * aggregates + c], static_cast<int64_t>(get(row)), is_unsigned);
+          }
         } else if (expr.type.id() == TypeId::Decimal128) {
           bool failed = false;
           for (std::size_t r = 0; r < rows; ++r) {
@@ -557,12 +680,6 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
             }
           }
           if (failed) throw EngineError(ErrorCode::Invalid, "decimal sum row count overflow");
-        } else if (expr.exact_sum) {
-          const bool is_unsigned = expr.type == Type::UInt64;
-          for (std::size_t r = 0; r < rows; ++r) {
-            const auto row = index(r);
-            if (valid(row)) AddExactLane(state[std::size_t(ids[r]) * aggregates + c], static_cast<int64_t>(get(row)), is_unsigned);
-          }
         } else {
           for (std::size_t r = 0; r < rows; ++r) {
             const auto row = index(r);
@@ -579,15 +696,52 @@ void AccumulateGroups(KernelScratch& scratch, const BoundPlan& plan, std::span<c
 
 namespace {
 std::pmr::vector<Column> ReduceKeys(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
-                                    const BoundPlan& plan, const GroupState& groups, size_t begin, size_t count) {
+                                    const BoundPlan& plan, const GroupState& groups, size_t begin, size_t count,
+                                    uint64_t coded_text_mask = 0, uint64_t counted_text_mask = 0) {
   std::pmr::vector<Column> columns(resource);
   columns.reserve(plan.schema.fields.size());
   for (std::size_t c = 0; c < plan.keys.size(); ++c) {
     if (plan.keys[c]->type.has_byte_offsets()) {
-      columns.push_back(MakeStrings(budget, count, plan.keys[c]->type.offset_width(), [&](size_t r) -> StringValue {
-        if (!groups.Valid(begin+r)[c]) return {};
-        return groups.strings.Get(groups.Key(begin+r)[c]);
-      }));
+      if (c < 64 && (counted_text_mask & (uint64_t{1} << c))) {
+        columns.push_back(MakeStrings(budget, count, plan.keys[c]->type.offset_width(), [&](size_t r) {
+          return groups.Valid(begin + r)[c] ? StringValue(std::string_view()) : std::nullopt;
+        }));
+        continue;
+      }
+      if (const auto* dict = groups.KeyDictionary(c)) {
+        if (c < 64 && (coded_text_mask & (uint64_t{1} << c))) {
+          auto values = MutableBuffer::Allocate(budget, CheckedSize(count, sizeof(uint32_t)));
+          auto* out = reinterpret_cast<uint32_t*>(values.data());
+          bool any_null = false;
+          for (size_t r = 0; r < count; ++r) {
+            if (groups.Valid(begin + r)[c]) out[r] = static_cast<uint32_t>(groups.Key(begin + r)[c]);
+            else { out[r] = 0; any_null = true; }
+          }
+          Buffer validity;
+          if (any_null) {
+            const size_t bitmap_bytes = (count + 7) / 8;
+            auto bits_buf = MutableBuffer::Allocate(budget, bitmap_bytes);
+            std::memset(bits_buf.data(), 0, bitmap_bytes);
+            for (size_t r = 0; r < count; ++r)
+              if (groups.Valid(begin + r)[c]) bits_buf.data()[r / 8] |= std::byte(1u << (r % 8));
+            validity = std::move(bits_buf).Freeze();
+          }
+          Column col(std::move(values).Freeze(), std::move(validity));
+          col.children = groups.KeyDictionaries()[c];
+          columns.push_back(std::move(col));
+          continue;
+        }
+        const StringColumnView texts(*dict);
+        columns.push_back(MakeStrings(budget, count, plan.keys[c]->type.offset_width(), [&](size_t r) -> StringValue {
+          if (!groups.Valid(begin + r)[c]) return {};
+          return texts.Get(static_cast<uint32_t>(groups.Key(begin + r)[c]));
+        }));
+      } else {
+        columns.push_back(MakeStrings(budget, count, plan.keys[c]->type.offset_width(), [&](size_t r) -> StringValue {
+          if (!groups.Valid(begin+r)[c]) return {};
+          return groups.strings.Get(groups.Key(begin+r)[c]);
+        }));
+      }
       continue;
     }
     OutputColumn output(budget, plan.schema.fields[c], count);
@@ -713,20 +867,23 @@ Batch GroupNumberMerge::Output(const std::shared_ptr<QueryBudget>& budget, Budge
 }
 
 Batch ReduceTuples(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
-                   const BoundPlan& count_plan, const GroupState& tuples, size_t begin, size_t count) {
-  auto columns = ReduceKeys(budget, resource, count_plan, tuples, begin, count);
+                   const BoundPlan& count_plan, const GroupState& tuples, size_t begin, size_t count,
+                   uint64_t coded_text_mask) {
+  auto columns = ReduceKeys(budget, resource, count_plan, tuples, begin, count, coded_text_mask);
   const auto counted = CountedKey(count_plan);
   OutputColumn output(budget, count_plan.schema.fields.back(), count);
   Write(output, Type::Int64, count, [](auto r) { return r; },
         [&](auto r) { return int64_t{counted == SIZE_MAX || tuples.Valid(begin + r)[counted]}; },
         [](auto) { return true; });
   columns.push_back(output.Finish());
-  return MakeBatch(budget, count_plan.schema, count, columns);
+  return coded_text_mask ? MakeUncheckedBatch(budget, count_plan.schema, count, columns)
+                         : MakeBatch(budget, count_plan.schema, count, columns);
 }
 
 Batch ReduceGroups(const std::shared_ptr<QueryBudget>& budget, BudgetResource* resource,
-    const BoundPlan& plan, const GroupState& groups, std::size_t begin, std::size_t count, const QueryState* query) {
-  auto columns = ReduceKeys(budget, resource, plan, groups, begin, count);
+    const BoundPlan& plan, const GroupState& groups, std::size_t begin, std::size_t count, const QueryState* query,
+    uint64_t coded_text_mask, uint64_t counted_text_mask) {
+  auto columns = ReduceKeys(budget, resource, plan, groups, begin, count, coded_text_mask, counted_text_mask);
   const auto aggregates = plan.values.size();
   for (std::size_t c = 0; c < aggregates; ++c) {
     const auto& field = plan.schema.fields[plan.keys.size() + c];
@@ -763,6 +920,9 @@ Batch ReduceGroups(const std::shared_ptr<QueryBudget>& budget, BudgetResource* r
         return FinishExtended(expr, state[r * aggregates], wide ? &groups.Decimal(begin + r, c) : nullptr,
                               &groups.aggregate_storage);
       },[&](auto r){return AggregateValid(expr.op, state[r*aggregates]);});
+    } else if (expr.exact_sum && field.type.id() == TypeId::Decimal128) {
+      Write(output, field.type, count, [](auto r) { return r; }, [=](auto r) { return ExactTotal(state[r * aggregates]); },
+            [=](auto r) { return state[r * aggregates].count != 0; });
     } else if (field.type.id() == TypeId::Decimal128) {
       bool failed = false;
       Write(output, field.type, count, [](auto r) { return r; },
@@ -779,6 +939,7 @@ Batch ReduceGroups(const std::shared_ptr<QueryBudget>& budget, BudgetResource* r
     }
     columns.push_back(output.Finish());
   }
-  return MakeBatch(budget, plan.schema, count, columns);
+  return coded_text_mask ? MakeUncheckedBatch(budget, plan.schema, count, columns)
+                         : MakeBatch(budget, plan.schema, count, columns);
 }
 }  // namespace quixote::detail

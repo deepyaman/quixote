@@ -10,6 +10,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -52,6 +53,20 @@ bool IsNonThrowingScalarBound(const std::vector<ColumnRef>& cols, const Expr& ex
   for (const auto& c : cols) sc.fields.push_back({c.physical, c.type, c.nullable, {}});
   auto plan = detail::BindSelect(detail::BindInput(sc), {expr});
   return plan.values.size() == 1 && plan.values[0] && detail::IsNonThrowingScanExpr(*plan.values[0], overflow);
+}
+
+std::pair<Expr, Expr> LookUpKeys(const std::vector<ColumnRef>& left_cols, Expr left, const std::vector<ColumnRef>& right_cols, Expr right) {
+  const auto leaves_type = [](const std::vector<ColumnRef>& cols, const Expr& key) {
+    if (detail::ExprAccess::Get(key).op != detail::Op::LookUpKey) return false;
+    Schema sc;
+    sc.fields.reserve(cols.size());
+    for (const auto& c : cols) sc.fields.push_back({c.physical, c.type, c.nullable, {}});
+    return detail::BindSelect(detail::BindInput(sc), {key}).values[0]->op == detail::Op::LookUpKey;
+  };
+  auto l = detail::ExprAccess::LookUpKey(left), r = detail::ExprAccess::LookUpKey(right);
+  // Two rows can have the same number outside of the type. Then only the error is right.
+  if (leaves_type(left_cols, l) && leaves_type(right_cols, r)) return {std::move(left), std::move(right)};
+  return {std::move(l), std::move(r)};
 }
 
 bool CanSafelyPushFilterOntoLeaf(const Query& query) {
@@ -286,6 +301,11 @@ size_t LeafField(const Relation& leaf, size_t col_idx) {
 std::optional<double> LookupLeafColNdv(const Relation& leaf, const QueryStats& stats, size_t col_idx) {
   const auto field = LeafField(leaf, col_idx);
   return field < stats.col_ndv.size() ? stats.col_ndv[field] : std::nullopt;
+}
+
+std::optional<double> LookupLeafColMost(const Relation& leaf, const QueryStats& stats, size_t col_idx) {
+  const auto field = LeafField(leaf, col_idx);
+  return field < stats.col_most.size() ? stats.col_most[field] : std::nullopt;
 }
 
 std::optional<Range> LookupLeafColRange(const Relation& leaf, const QueryStats& stats, size_t col_idx) {
@@ -636,14 +656,41 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
   }
   // For two tables without a condition, their sizes tell enough.
   const auto filtered = [](const QueryStats& leaf) { return leaf.rows < leaf.base_rows; };
-  if (rows_of_all >= static_cast<double>(RowsWorthALook().load(std::memory_order_relaxed)) && (n > 2 || std::ranges::any_of(leaf_stats, filtered)))
+  double largest = 0.0, second = 0.0;
+  bool in_memory = false;
+  for (const auto& leaf : leaf_stats) {
+    in_memory |= !leaf.has_parquet_probe;
+    second = std::max(second, std::min(largest, leaf.base_rows));
+    largest = std::max(largest, leaf.base_rows);
+  }
+  const bool many_rows = rows_of_all >= static_cast<double>(RowsWorthALook().load(std::memory_order_relaxed));
+  if (n > 2 ? many_rows || (in_memory && largest * second >= kPairsWorthALook) : many_rows && std::ranges::any_of(leaf_stats, filtered)) {
+    auto without = leaf_stats;
     for (size_t i = 0; i < n; ++i) leaf_stats[i] = EstimateQueryStats(leaves[i].query, compared[i], true);
+    // How many values the rows show helps only if that is known of both sides of every equality. With it, a join looks larger. Beside that, one
+    // over a column of which nobody knows anything looks small, because each value of it counts as unique. And that can be the join that
+    // makes billions of pairs, as over a name behind an outer join. So without the one, the other does not count either.
+    const auto is_known = [&](const ExprAst& side) {
+      const auto c = ResolveUniqueLeafColumn(side, leaves);
+      // The number of values alone does not tell. For the key of a grouping it is a guess.
+      return c && (LookupLeafColRange(leaves[c->leaf], leaf_stats[c->leaf], c->col_idx) || LookupLeafColMost(leaves[c->leaf], leaf_stats[c->leaf], c->col_idx));
+    };
+    const bool all_known = std::ranges::all_of(multi, [&](const MultiLeafPred& p) {
+      return p.ast.kind != ExprKind::Binary || p.ast.text != "=" || p.ast.args.size() != 2 || (is_known(p.ast.args[0]) && is_known(p.ast.args[1]));
+    });
+    // Large tables are worth a look for their conditions, too.
+    if (!all_known && !many_rows) leaf_stats = std::move(without);
+    else if (!all_known) for (size_t i = 0; i < n; ++i) leaf_stats[i].col_most = std::move(without[i].col_most);
+  }
 
   for (auto& ec : equiv_classes) {
     double ec_min_domain = std::numeric_limits<double>::infinity();
+    const auto most = [&](const EquivMember& m) { return LookupLeafColMost(leaves[m.leaf], leaf_stats[m.leaf], m.col_idx); };
     for (auto& m : ec.members) {
       m.ndv = LookupLeafColNdv(leaves[m.leaf], leaf_stats[m.leaf], m.col_idx);
       m.range = LookupLeafColRange(leaves[m.leaf], leaf_stats[m.leaf], m.col_idx);
+    }
+    for (const auto& m : ec.members) {
       const double dom = m.ndv.value_or(std::max(1.0, leaf_stats[m.leaf].base_rows));
       ec_min_domain = std::min(ec_min_domain, dom);
     }
@@ -655,6 +702,9 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
         if (!m.ndv) m.ndv = std::max(1.0, ec_min_domain);
       }
     }
+    // As in NdvOfKeys.
+    for (auto& m : ec.members)
+      if (const auto few = most(m); few && m.ndv) m.ndv = std::min(*m.ndv, *few);
   }
 
   // 3. Classify remaining predicates into direct equalities vs residuals.
@@ -692,6 +742,9 @@ Relation OrderAndExecuteInnerJoins(PlannerState& st,
       de.rhs = c1;
       if (c0) de.lhs_ndv = LookupLeafColNdv(leaves[c0->leaf], leaf_stats[c0->leaf], c0->col_idx);
       if (c1) de.rhs_ndv = LookupLeafColNdv(leaves[c1->leaf], leaf_stats[c1->leaf], c1->col_idx);
+      if (c0 && c1)
+        std::tie(de.lhs_ndv, de.rhs_ndv) = NdvOfKeys(leaf_stats[c0->leaf], LeafField(leaves[c0->leaf], c0->col_idx),
+                                                     leaf_stats[c1->leaf], LeafField(leaves[c1->leaf], c1->col_idx));
       direct_eqs.push_back(de);
     } else if (!pi.synthetic_key_only) {
       ResidualInfo ri;

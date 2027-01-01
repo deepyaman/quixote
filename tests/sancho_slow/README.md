@@ -29,6 +29,34 @@ $ build/dev/sqltest --stress build/generated-sancho
 The first one computes the answers in `tests/sancho` again. The second one writes random programs with the answers of the interpreter, and
 the third one gives them to the engine. DuckDB makes the tables for both. The nightly job does that with a new seed.
 
+In about a third of the random programs, some calculations stand in functions: values of columns, keys of groups and the delay of an input.
+`roles.py` writes them out itself, so a key that a function makes from a time has to give both sides the same time and series. In about as many,
+some calculations stand in a `define` or a `measure` of the table that they read. The checker has to make the same core of the program with functions and
+definitions and of the one without. Some programs lack a pair of brackets, most often beside an `otherwise`.
+
+A name in a body has one meaning, whatever has the same name where the body is used. `definitions_*.test` try that (`random_definitions.py`). Columns, rows,
+values, definitions, functions and parameters get their names from one small pool there. Each program is written a second time without definitions and with
+names that cannot meet, and the checker has to make the same core of both.
+`tables_*.test` do the same for tables with parameters (`random_tables.py`): the second text has each table written out by hand. They also have programs that must be
+refused, because a name in the text means nothing there or could mean two things. A mistake that makes the checker accept too much shows only in these.
+
+**Every kind of name can meet every other one** in `random_names.py`, which has a list of the kinds. The second command makes a thousand such programs for each
+file `tables_*.test`. A program is made of things without names first. Then all get one from the same small pool, also tables, parameters, and tables with parameters. That
+file has the rules of the reference by itself: what a name means to whoever reads the text, and when nobody can know that. **Whoever adds something that has a name
+adds it there,** puts a mistake into the checker that mixes it up with something else, and sees that it is found.
+
+More than half of these programs are in two files. The one with the table of parameters has values, functions and tables that the other does not take, and those get names of
+the other's on purpose: of the table that is being made, of what is given to it, of a row or a column. `random_files.py` cuts the other random programs into files that use
+each other, and does the same with what a file keeps to itself. In both, the second text is one file in which no two things have one name.
+
+**A condition about rows of another table needs their name** if both tables have the column. `random_rows.py` has this rule a second time, over the trees of its programs.
+It nests conditions in all forms of the language, takes the name of the rows away from one column, and the checker has to say the same as that rule about both texts. The
+same command runs it. **Whoever adds a form that can hold a condition adds it there.**
+
+`std` and `corr` are rounded in the random programs, because the engine rounds on its way and the interpreter does not. What has to be exact is asked by itself:
+where a number does not change, `std` is 0 and `corr` is missing, whatever stood in the window before. `steady_*.test` have numbers that stay the
+same for up to a hundred rows, in groups, windows, and around a time (`random_statistics.py`).
+
 ## No program looks ahead
 
 The checker refuses a program unless it can prove that no row uses later data ([the rule and its proof](../../docs/design/sancho.md#what-a-row-may-know)).
@@ -62,6 +90,11 @@ a line there,** and runs it once, in several processes: `--part 0/8` is the firs
 ```console
 $ uv run --no-sync python tests/sancho_slow/every_place.py --lines 2 build/dev/sqltest build/every-place
 ```
+
+`valid_*.test` have cuts with the row that was still valid when they begin (`random_valid.py`). Many rows have the same time there or stand exactly at a beginning.
+
+`errors_*.test` have one or two rows with a number that is too large to be squared (`random_errors.py`). The interpreter says whether a program has an answer or has to end
+with an error, and both stand in the file. Where it is open whether an error counts, the program is left out.
 
 `chains_*.test` has tables that are made of one another below a `sort by`, with all that lets somebody see the order of their rows (`random_chains.py`).
 
@@ -103,7 +136,8 @@ through. With `"by": "key"` it is the row whose keys are the same, and none if t
 with one row needs no keys. A bound is a word and a moment: `from`, `after`, `before` and `through` are about the time of the row, and `known` about when it is known. A bound that is missing lets nothing through.
 
 With `"many": true` it stands for all such rows, for aggregates: without `keys` those of all series, and with a `where` only those for which it is true. There
-`found` is a column of such a row.
+`found` is a column of such a row. With `valid`, the last row up to the beginning of the cut belongs to them, too, unless the cut ends before that. `valid` is `true`, or
+how many nanoseconds before the beginning it can be at most. The `where` chooses before that row is looked for.
 
 An expression has `op`, `type` and `optional`, and most have `parts`, which are expressions:
 
@@ -122,7 +156,10 @@ An expression has `op`, `type` and `optional`, and most have `parts`, which are 
 | `same`, `is_missing` | `parts` | `x same as y` and `x is missing`, which are never missing themselves |
 | `not`, `and`, `or` | `parts` | with three values, as in SQL |
 | `if`, `otherwise` | `parts` | the condition and both values, and a value with the one that takes its place |
-| `count`, `sum`, `mean`, `min`, `max` | `parts` | over the members of the group, or along rows of the table. A `count` without a part counts them all. A `sum` of nothing is 0 |
+| `count`, `sum`, `mean`, `min`, `max` | `parts` | over the members of the group, or along rows of the table. A `count` without a part counts them all, and one with `"distinct": true` each value once. A `sum` of nothing is 0 |
+| `any`, `every` | `parts` | whether the part is true for one of them, and whether it is false for none. False and true for nothing |
+| `quantile` | `q`, `parts` | also a `median`, with 0.5. Between two values in proportion. This one and the next two take floats |
+| `std`, `corr` | `parts` | the deviation of a sample, and the correlation of two parts. Both are missing for one row, and `corr` also if a part never changes |
 | `first`, `last` | `parts` | the value of the first or last member that has one, in the order of the source |
 | `arg_min`, `arg_max` | `parts` | the first part, of the member where the second is least or greatest, the first such member in the order of the source. Members without the second play no part |
 | `prior`, `next` | `distance`, `parts` | the part, for the row that stands so many places before or behind this one in its series |

@@ -126,9 +126,14 @@ bool MapColumnTuple(GroupState& group, std::span<const Column> input, uint64_t b
     if (key->op != Op::Column || (!key->type.has_byte_offsets() && key->type != Type::Int32 &&
         key->type != Type::Int64 && key->type != Type::Date32)) return false;
   }
-  constexpr size_t tile = DeferDistinct ? 256 : 64;
+  constexpr size_t tile = DeferDistinct ? 256 : 64, look = 1024;
   const PackedLayout layout(N);
   const size_t rows = selection ? selection->size() : count;
+  // What is known of the short texts of each key, as long as most rows are found there.
+  std::array<ShortTexts*, N> short_texts{};
+  std::array<size_t, N> found{};
+  for (size_t c = 0; c < std::min(N, group.scratch.short_texts.size()); ++c)
+    if (auto& known = group.scratch.short_texts[c]; known.TakeOffer()) short_texts[c] = &known;
   for (size_t first = 0; first < rows; first += tile) {
     const auto n = std::min(rows - first, tile);
     std::array<int64_t, N> keys[tile];
@@ -141,33 +146,82 @@ bool MapColumnTuple(GroupState& group, std::span<const Column> input, uint64_t b
       const auto* bitmap = reinterpret_cast<const uint8_t*>(column.validity.data());
       const IntegerKeyLanes lanes{column.values.data(), bitmap, begin + column.offset,
                                   type == Type::Int64 ? 8u : 4u};
-      const StringColumnView strings(column);
-      StringValue previous;
-      int64_t previous_id = 0;
-      for (size_t i = 0; i < n; ++i) {
-        const auto r = selection ? (*selection)[first + i] : first + i;
-        bool present;
-        int64_t value = 0;
-        if (type.has_byte_offsets()) {
-          const auto text = strings.Get(begin + r);
-          present = text.has_value();
-          if (present) {
-            if (text != previous) {
-              previous_id = group.InternKey(*text);
-              previous = text;
-            }
-            value = previous_id;
-          }
-        } else {
-          present = !column.validity.size() || bits::GetBit(bitmap, lanes.offset + r);
-          if (present) value = lanes.width == 8 ? lanes.Read<int64_t>(r) : lanes.Read<int32_t>(r);
-        }
+      const auto row = [&](size_t i) { return selection ? (*selection)[first + i] : first + i; };
+      const auto add = [&](size_t i, bool present, int64_t value) {
         keys[i][c] = value;
         valid[i][c] = present;
         if constexpr (DeferDistinct) {
           fits &= !present || uint64_t(value) < layout.masks[c];
           packed[i] = (packed[i] << layout.bits[c]) | (present ? uint64_t(value) : layout.masks[c]);
         } else hashes[i] = HashGroupKey(hashes[i], value, present);
+      };
+      const auto* const dictionary = Dictionary(column);
+      if (auto* const known = dictionary ? group.scratch.KnownEntries(c, column) : nullptr) {
+        const StringColumnView texts(*dictionary);
+        for (size_t i = 0; i < n; ++i) {
+          const auto at = lanes.offset + row(i);
+          if (column.validity.size() && !bits::GetBit(bitmap, at)) {
+            add(i, false, 0);
+            continue;
+          }
+          uint32_t entry;
+          std::memcpy(&entry, lanes.data + at * sizeof(entry), sizeof(entry));
+          auto& id = known->ids[entry];
+          if (!id) id = static_cast<uint32_t>(group.InternKey(*texts.Get(entry)) + 1);
+          add(i, true, int64_t{id} - 1);
+        }
+        continue;
+      }
+      const StringColumnView strings(column);
+      StringValue previous;
+      int64_t previous_id = 0;
+      const auto intern = [&](const StringValue& text) {
+        if (text != previous) {
+          previous_id = group.InternKey(*text);
+          previous = text;
+        }
+        return previous_id;
+      };
+      if (auto*& known = short_texts[c]) {
+        for (size_t i = 0; i < n; ++i) {
+          const auto text = strings.Get(begin + row(i));
+          if (!text) {
+            ++found[c];
+            add(i, false, 0);
+            continue;
+          }
+          if (text->size() > ShortText::kMost) {
+            add(i, true, intern(text));
+            continue;
+          }
+          const auto words = strings.HasBytes(*text, ShortText::kMost) ? ShortText::ReadAll(text->data(), text->size()) : ShortText::Read(*text);
+          auto id = int64_t{known->Find(words, text->size())} - 1;
+          found[c] += id >= 0;
+          if (id < 0) {
+            id = intern(text);
+            known->Add(words, text->size(), id);
+          }
+          add(i, true, id);
+        }
+        if (const auto seen = first + n; seen == rows || (seen == look && 2 * found[c] < look)) {
+          known->Judge(seen, found[c]);
+          known = nullptr;
+        }
+        continue;
+      }
+      for (size_t i = 0; i < n; ++i) {
+        const auto r = row(i);
+        bool present;
+        int64_t value = 0;
+        if (type.has_byte_offsets()) {
+          const auto text = strings.Get(begin + r);
+          present = text.has_value();
+          if (present) value = intern(text);
+        } else {
+          present = !column.validity.size() || bits::GetBit(bitmap, lanes.offset + r);
+          if (present) value = lanes.width == 8 ? lanes.Read<int64_t>(r) : lanes.Read<int32_t>(r);
+        }
+        add(i, present, value);
       }
     }
     size_t i = 0;
@@ -995,6 +1049,7 @@ void GroupState::PruneOrderedRange(size_t begin, const SumFilter& filter) {
 }
 
 void GroupState::ExpandOrderedSums() {
+  if (compact_sums_ && before_expanding) (*before_expanding)();
   if (!compact_sums_) return;
   valid_.resize(keys_.size(), 1);
   hashes_.reserve(keys_.size());
@@ -1011,7 +1066,7 @@ bool GroupState::AccumulateNarrowSum(std::span<const Column> input, uint64_t beg
                                      bool filtered) {
   if (aggregate_count_ != 1 || key_count_ != 1) return false;
   const auto& sum = *plan.values.front();
-  if (sum.op != Op::Sum || sum.type.id() != TypeId::Decimal128 || sum.left->op != Op::Column) return false;
+  if (sum.op != Op::Sum || sum.type.id() != TypeId::Decimal128 || sum.exact_sum || sum.left->op != Op::Column) return false;
   const auto& col = input[sum.left->column];
   if ((col.value_width != 4 && col.value_width != 8) || col.validity.size()) return false;
   // Non-null sorted runs can keep the signed sum in the unused integer
@@ -1151,7 +1206,13 @@ void GroupState::FinishDistinctRange(size_t added, const DenseCarries& carries) 
   for (const auto& [offset, amount] : carries) count_carries_[offset] += amount;
 }
 
-void GroupState::MoveBitmapTo(GroupState& empty) {
+void GroupState::PutAside(GroupState& empty) {
+  if (compact_sums_) {
+    empty.keys_.swap(keys_);
+    empty.accumulators_.swap(accumulators_);
+    std::swap(empty.compact_sums_, compact_sums_);
+    return;
+  }
   empty.distinct_bits_.swap(distinct_bits_);
   empty.dense_counts_.swap(dense_counts_);
   empty.count_carries_.swap(count_carries_);
@@ -1241,16 +1302,35 @@ size_t GroupState::StoredTexts() const {
   return std::ranges::count_if(plan.values, [](const auto& e) { return e->type.has_byte_offsets(); });
 }
 
-namespace {
-// How a vector grows until `need` entries have room: its last size, and the one before, which stands beside it while the
-// entries move. Most libraries double a full one, and Microsoft's adds half. This is enough for both.
-struct VectorGrowth { size_t last, before; };
-VectorGrowth GrowVector(size_t capacity, size_t need) {
-  if (need <= capacity + capacity / 2) return {2 * capacity, capacity};
-  if (need <= 2 * capacity) return {capacity / 4 * 9 + 9, capacity / 2 * 3 + 3};  // Once, or two times by half.
-  return {2 * need, need};
+std::optional<GroupState::CollectedRoom> GroupState::RoomForCollected(uint64_t next_bytes, size_t rows) const {
+  const auto& values = aggregate_storage.strings;
+  if (values.size() > (size_t{1} << 18)) return {};
+  // A batch can fill most strings if it goes to those that have the least room left for what they hold.
+  constexpr uint64_t kShares = 64;
+  std::array<uint64_t, kShares + 1> held{}, left{};
+  CollectedRoom room;
+  for (const auto& string : values) {
+    const uint64_t capacity = string.capacity(), free = capacity - string.size();
+    const auto share = free * kShares / capacity;
+    const bool small = capacity < GroupKeyStorage::kLarge;
+    held[share] += small ? 2 * capacity : capacity;
+    left[share] += free;
+    room.largest = std::max(room.largest, capacity);
+    room.merged += string.size() * (small ? 4 : 2);
+  }
+  // A string can double several times in one batch. In the end it takes less than twice what it holds, so it grows by what it took
+  // and twice its part of the batch. A small one leaves as much again behind.
+  room.more = 4 * next_bytes + GrowthBytes(rows).value_or(0);
+  for (uint64_t share = 0; share <= kShares; ++share) {
+    if (left[share] > next_bytes) {
+      room.more += share ? std::min(held[share], 2 * next_bytes * kShares / share) : held[share];
+      break;
+    }
+    room.more += held[share];
+    next_bytes -= left[share];
+  }
+  return room;
 }
-}  // namespace
 
 std::optional<size_t> GroupState::GrowthBytes(size_t rows) const {
   if (DistinctWords() || !packed_rows_.empty() || compact_sums_ || !ranges_.empty()) return {};
@@ -1269,28 +1349,24 @@ std::optional<size_t> GroupState::GrowthBytes(size_t rows) const {
   add(aggregate_storage.numbers, rows * StoredNumbers());
   add(aggregate_storage.strings, rows * StoredTexts());
   if (size() + rows > slots_.size() / 2) bytes += 6 * (size() + rows) * sizeof(slots_[0]);
-  const auto texts = std::ranges::count_if(plan.keys, [](const auto& key) { return InternedGroupKey(key->type); });
+  size_t texts = 0;
+  for (size_t c = 0; c < key_count_; ++c)
+    if (InternedGroupKey(plan.keys[c]->type) && !KeyDictionary(c)) ++texts;
   return texts ? bytes + strings.GrowthBytes(rows * texts) : bytes;
 }
 
-GroupState::Growth GroupState::GrowthOfPartition(size_t rows, bool tight) const {
-  Growth growth;
-  const auto groups = size() + rows;
-  const auto add = [&](const auto& array, size_t per_group, bool in_steps) {
-    const auto need = array.size() + rows * per_group;
-    if (need <= array.capacity()) return;
-    const auto [last, before] = in_steps ? VectorGrowth{std::max(groups, size() + size() / 8) * per_group, array.capacity()} : GrowVector(array.capacity(), need);
-    growth.more += (last - array.capacity()) * sizeof(array[0]);
-    growth.moved = std::max(growth.moved, before * sizeof(array[0]));
-  };
-  add(keys_, key_count_, tight);
-  add(valid_, key_count_, tight);
-  add(accumulators_, aggregate_count_, tight);
-  add(decimal_sums_, decimal_count_, tight);
-  add(aggregate_storage.numbers, StoredNumbers(), false);
-  add(aggregate_storage.strings, StoredTexts(), false);
-  if (const auto texts = std::ranges::count_if(plan.keys, [](const auto& key) { return InternedGroupKey(key->type); }))
-    growth.more += strings.GrowthBytes(rows * texts);
+ArrayGrowth GroupState::GrowthOfPartition(size_t rows, bool tight) const {
+  ArrayGrowth growth;
+  growth.Add(keys_, rows * key_count_, tight);
+  growth.Add(valid_, rows * key_count_, tight);
+  growth.Add(accumulators_, rows * aggregate_count_, tight);
+  growth.Add(decimal_sums_, rows * decimal_count_, tight);
+  growth.Add(aggregate_storage.numbers, rows * StoredNumbers(), false);
+  growth.Add(aggregate_storage.strings, rows * StoredTexts(), false);
+  size_t texts = 0;
+  for (size_t c = 0; c < key_count_; ++c)
+    if (InternedGroupKey(plan.keys[c]->type) && !KeyDictionary(c)) ++texts;
+  if (texts) growth.more += strings.GrowthBytes(rows * texts);
   return growth;
 }
 
@@ -1305,13 +1381,30 @@ void GroupState::AllowAppending() {
   text_added_.assign(texts, 0);
 }
 
+std::string_view GroupState::KeyText(size_t c, int64_t lane) const {
+  if (const auto* dict = KeyDictionary(c)) return *StringColumnView(*dict).Get(static_cast<uint32_t>(lane));
+  return strings.Get(lane);
+}
+
+uint64_t GroupState::KeyTextHash(size_t c, int64_t lane) const {
+  if (const auto* dict = KeyDictionary(c)) return HashText(*StringColumnView(*dict).Get(static_cast<uint32_t>(lane)));
+  return strings.HashOf(lane);
+}
+
+void GroupState::AppendCountedGroup(int64_t key, bool valid, uint64_t count) {
+  partition_indexed_ = true;
+  keys_.push_back(valid ? key : 0);
+  valid_.push_back(valid ? 1 : 0);
+  accumulators_.resize(accumulators_.size() + aggregate_count_, {.count = count});
+}
+
 uint64_t GroupState::KeyHash(size_t id) const {
   const auto key = Key(id);
   const auto valid = Valid(id);
   uint64_t hash = 0;
   for (size_t c = 0; c < key_count_; ++c) {
     const bool text = valid[c] && plan.keys[c]->type.has_byte_offsets();
-    hash = HashGroupKey(hash, text ? static_cast<int64_t>(strings.HashOf(key[c])) : key[c], valid[c]);
+    hash = HashGroupKey(hash, text ? static_cast<int64_t>(KeyTextHash(c, key[c])) : key[c], valid[c]);
   }
   return hash;
 }
@@ -1542,7 +1635,7 @@ size_t CountedKey(const BoundPlan& count) {
 uint32_t GroupState::PartitionHash(std::span<const int64_t> keys, std::span<const uint8_t> valid) const {
   uint32_t hash = 0;
   for (size_t c = 0; c < keys.size(); ++c) {
-    const auto part = InternedGroupKey(plan.keys[c]->type) && valid[c] ? static_cast<uint32_t>(strings.HashOf(keys[c]))
+    const auto part = InternedGroupKey(plan.keys[c]->type) && valid[c] ? static_cast<uint32_t>(KeyTextHash(c, keys[c]))
                                                                       : HashNumericGroupKey(keys[c], valid[c]);
     hash ^= part + 0x9e3779b9u + (hash << 6) + (hash >> 2);
   }
@@ -1672,12 +1765,20 @@ void GroupState::Merge(const GroupState& other, std::size_t begin, std::size_t c
     GroupHash hash = 0;
     for (size_t c = 0; c < key_count_; ++c) {
       if (valid[c] && InternedGroupKey(plan.keys[c]->type)) {
-        const auto local = static_cast<size_t>(key[c]);
-        if (local >= translated.size()) key[c] = strings.Intern(other.strings, local);
-        else {
-          auto& mapped = translated[local];
-          if (mapped < 0) mapped = strings.Intern(other.strings, local);
-          key[c] = mapped;
+        if (KeyDictionary(c) && KeyDictionary(c) == other.KeyDictionary(c)) {
+          // Both states share canonical codes for the same dictionary.
+        } else if (KeyDictionary(c)) {
+          throw EngineError(ErrorCode::Internal, "cannot merge incompatible text key into dictionary-coded group state");
+        } else if (other.KeyDictionary(c)) {
+          key[c] = strings.Intern(other.KeyText(c, key[c]));
+        } else {
+          const auto local = static_cast<size_t>(key[c]);
+          if (local >= translated.size()) key[c] = strings.Intern(other.strings, local);
+          else {
+            auto& mapped = translated[local];
+            if (mapped < 0) mapped = strings.Intern(other.strings, local);
+            key[c] = mapped;
+          }
         }
       }
       hash = HashGroupKey(hash, key[c], valid[c]);
@@ -1695,7 +1796,7 @@ void GroupState::Merge(const GroupState& other, std::size_t begin, std::size_t c
     const auto key = other.Key(i);
     const auto valid = other.Valid(i);
     for (size_t c = 0; c < key_count_; ++c) {
-      if (!valid[c] || !InternedGroupKey(plan.keys[c]->type)) continue;
+      if (!valid[c] || !InternedGroupKey(plan.keys[c]->type) || other.KeyDictionary(c)) continue;
       if (entries) other.strings.PrefetchEntry(static_cast<size_t>(key[c]));
       else strings.PrefetchIntern(other.strings, static_cast<size_t>(key[c]));
     }
@@ -1748,7 +1849,17 @@ void GroupState::MapGroups(const GroupState& other, std::span<const uint32_t> ro
     std::ranges::copy(other.Key(rows[r]), key.begin());
     GroupHash hash = 0;
     for (size_t c = 0; c < key_count_; ++c) {
-      if (valid[c] && InternedGroupKey(plan.keys[c]->type)) key[c] = strings.Intern(other.strings, static_cast<size_t>(key[c]));
+      if (valid[c] && InternedGroupKey(plan.keys[c]->type)) {
+        if (KeyDictionary(c) && KeyDictionary(c) == other.KeyDictionary(c)) {
+          // Both states share canonical codes for the same dictionary.
+        } else if (KeyDictionary(c)) {
+          throw EngineError(ErrorCode::Internal, "cannot map incompatible text key into dictionary-coded group state");
+        } else {
+          key[c] = other.KeyDictionary(c)
+              ? strings.Intern(other.KeyText(c, key[c]))
+              : strings.Intern(other.strings, static_cast<size_t>(key[c]));
+        }
+      }
       hash = HashGroupKey(hash, key[c], valid[c]);
     }
     ids[r] = FindOrInsert(key, valid, hash);
@@ -2100,6 +2211,11 @@ PrepareMergeTestHooks& PrepareMergeHooks() {
   return hooks;
 }
 
+std::function<void()>& AfterCollecting() {
+  static std::function<void()> hook;
+  return hook;
+}
+
 bool NumericPartitions::Supports(const BoundPlan& plan) {
   if (plan.keys.empty() || plan.keys.size() > max_keys || plan.values.size() > max_values ||
       !ShortPartialBytes(plan)) return false;
@@ -2271,7 +2387,7 @@ Batch GroupState::EncodePartials(const std::shared_ptr<QueryBudget>& budget, con
       const bool present = valid.empty() || valid[c];
       if (present && InternedGroupKey(plan.keys[c]->type)) {
         record.Put(uint8_t{1});
-        record.PutText(strings.Get(keys[c]));
+        record.PutText(KeyText(c, keys[c]));
       } else record.PutInteger(present, keys[c]);
     }
     if (destination) {
@@ -2335,7 +2451,7 @@ size_t GroupState::EncodePartial(size_t row, std::byte* destination, uint8_t wid
     const bool present = valid.empty() || valid[c];
     if (present && InternedGroupKey(plan.keys[c]->type)) {
       record.Put(uint8_t{1});
-      record.PutText(strings.Get(keys[c]));
+      record.PutText(KeyText(c, keys[c]));
     } else record.PutInteger(present, keys[c]);
   }
   if (destination) {
@@ -2385,7 +2501,7 @@ Batch GroupState::EncodeSelectedPartials(const std::shared_ptr<QueryBudget>& bud
   return width == 8 ? frame.template operator()<int64_t>() : frame.template operator()<int32_t>();
 }
 
-uint64_t GroupState::RadixKeyHash(size_t id) const {
+uint64_t GroupState::RadixKeyHash(size_t id, size_t first_keys) const {
   std::array<int64_t, 4> decoded;
   std::array<uint8_t, 4> presence;
   std::span<const int64_t> key;
@@ -2402,16 +2518,47 @@ uint64_t GroupState::RadixKeyHash(size_t id) const {
     valid = Valid(id);
   }
   uint64_t h = 0;
-  for (size_t c = 0; c < key_count_; ++c) {
+  for (size_t c = 0; c < std::min<size_t>(key_count_, first_keys); ++c) {
     const bool present = valid.empty() || valid[c] != 0;
     uint64_t lane = 0x9e3779b97f4a7c15ULL;
     if (present) {
-      if (InternedGroupKey(plan.keys[c]->type)) lane = strings.HashOf(key[c]);
+      if (InternedGroupKey(plan.keys[c]->type) && !KeyDictionary(c)) lane = KeyTextHash(c, key[c]);
       else lane = RadixNumericLaneHash(key[c], true);
     }
     h = RadixStepHash(h, lane);
   }
   return MixRadixHash64(h);
+}
+
+uint64_t DifferentGroups(std::span<const GroupState* const> states, uint64_t room, std::pmr::memory_resource* resource,
+                         const std::function<bool()>& stop) {
+  uint64_t sum = 0, most = 0;
+  for (const auto* state : states) sum += state->size(), most = std::max<uint64_t>(most, state->size());
+  // There is room for twice as many keys as should come.
+  const auto wanted = std::min<uint64_t>(1 << 18, room / (2 * sizeof(uint64_t)));
+  if (wanted < 1024) return sum;
+  std::pmr::vector<uint64_t> sample(resource);
+  try {
+    sample.reserve(std::min(sum, 2 * wanted));
+  } catch (const EngineError& error) {
+    if (error.code() != ErrorCode::ResourceLimit) throw;
+    return sum;
+  }
+  const int shift = std::bit_width(sum / wanted);  // One key in so many powers of two.
+  for (const auto* state : states) {
+    for (size_t id = 0; id < state->size(); ++id) {
+      if (id % 65536 == 0 && stop()) return sum;
+      const auto hash = state->RadixKeyHash(id);  // The same in each state, also for texts and wide decimals.
+      if (shift && hash >> (64 - shift)) continue;
+      if (sample.size() == sample.capacity()) return sum;
+      sample.push_back(hash);
+    }
+  }
+  std::ranges::sort(sample);
+  const auto found = static_cast<double>(std::ranges::unique(sample).begin() - sample.begin());
+  // The error is that of a random count, and four times as much is as good as never exceeded.
+  const auto high = shift ? (found + 4 * std::sqrt(found) + 16) * std::exp2(shift) : found;
+  return std::clamp(static_cast<uint64_t>(high), most, sum);
 }
 
 void GroupState::MapKeysWithSwiss(SwissTable& table, swiss_util::TempVectorStack& temp,
@@ -2454,6 +2601,87 @@ void GroupState::MapKeysWithSwiss(SwissTable& table, swiss_util::TempVectorStack
     table.map(static_cast<int>(count), hashes.data() + begin, ids.data() + begin, &temp, equal, append, &input,
               key_count_ == 1 ? &one : nullptr);
   }
+}
+
+void GroupState::FindGroups(const SwissTable& table, swiss_util::TempVectorStack& temp, const GroupState& source,
+                            std::span<const uint32_t> ids, std::span<const uint32_t> hashes, std::span<uint8_t> found) const {
+  constexpr size_t kBatch = 256;
+  struct Input {
+    const GroupState& groups;
+    KeyRows rows;
+  };
+  static const SwissTable::EqualImpl equal = [](int count, const uint16_t* selected, const uint32_t* gids, uint32_t* mismatches,
+                                                uint16_t* output, void* context) {
+    const auto& [groups, rows] = *static_cast<const Input*>(context);
+    *mismatches = DifferentKeys(groups.key_count_, count, selected, gids, rows, {groups.keys_.data(), groups.valid_.data()}, output);
+  };
+  std::pmr::vector<int64_t> keys(kBatch * key_count_, resource_);
+  std::pmr::vector<uint8_t> valid(kBatch * key_count_, resource_);
+  // The number of the latest text of each key there and here. Many groups in a row share a text.
+  std::pmr::vector<int64_t> theirs(key_count_, -1, resource_), ours(key_count_, -1, resource_);
+  for (size_t first = 0; first < ids.size(); first += kBatch) {
+    const auto count = static_cast<int>(std::min(kBatch, ids.size() - first));
+    for (int i = 0; i < count; ++i) {
+      const auto key = source.Key(ids[first + i]);
+      std::ranges::copy(source.Valid(ids[first + i]), valid.begin() + i * static_cast<std::ptrdiff_t>(key_count_));
+      for (size_t c = 0; c < key_count_; ++c) {
+        auto lane = key[c];
+        if (InternedGroupKey(plan.keys[c]->type) && !KeyDictionary(c) && source.Valid(ids[first + i])[c]) {
+          if (theirs[c] != lane) ours[c] = strings.Find(source.strings.Get(lane), source.strings.HashOf(lane)), theirs[c] = lane;
+          lane = ours[c];  // No key here has -1.
+        }
+        keys[i * key_count_ + c] = lane;
+      }
+    }
+    std::array<uint8_t, kBatch / 8> matches;
+    std::array<uint8_t, kBatch> slots;
+    std::array<uint32_t, kBatch> groups;
+    Input input{*this, {keys.data(), valid.data()}};
+    table.prefetch_blocks(count, hashes.data() + first);
+    table.early_filter(count, hashes.data() + first, matches.data(), slots.data());
+    table.find(count, hashes.data() + first, matches.data(), slots.data(), groups.data(), &temp, equal, &input);
+    for (int i = 0; i < count; ++i) found[ids[first + i]] = matches[i / 8] >> (i % 8) & 1;
+  }
+}
+
+size_t GroupState::MoveGroups(std::span<const uint8_t> marked, size_t begin, size_t end, size_t kept) {
+  assert(partition_indexed_ && !aggregate_count_ && marked.size() == size());
+  for (size_t id = begin; id < end; ++id) {
+    if (marked[id]) continue;
+    if (kept != id) {
+      std::ranges::copy(Key(id), keys_.begin() + static_cast<std::ptrdiff_t>(kept * key_count_));
+      std::ranges::copy(Valid(id), valid_.begin() + static_cast<std::ptrdiff_t>(kept * key_count_));
+    }
+    ++kept;
+  }
+  return kept;
+}
+
+bool GroupState::DropGroups(size_t& next, size_t& kept, size_t most, const std::function<bool(size_t group)>& dropped) {
+  const auto move = [&](auto& data, size_t width, size_t from) {
+    if (width && from != kept) std::copy_n(data.data() + from * width, width, data.data() + kept * width);
+  };
+  for (const size_t end = next + std::min(size() - next, most); next < end; ++next) {
+    if (dropped(next)) continue;
+    move(keys_, key_count_, next);
+    move(valid_, key_count_, next);
+    move(accumulators_, aggregate_count_, next);
+    move(decimal_sums_, decimal_count_, next);
+    if (!hashes_.empty()) move(hashes_, 1, next);
+    ++kept;
+  }
+  if (next < size()) return false;
+  keys_.resize(kept * key_count_);
+  valid_.resize(kept * key_count_);
+  accumulators_.resize(kept * aggregate_count_);
+  decimal_sums_.resize(kept * decimal_count_);
+  if (!hashes_.empty()) hashes_.resize(kept);
+  return true;
+}
+
+void GroupState::KeepFirst(size_t groups) {
+  keys_.resize(groups * key_count_);
+  valid_.resize(groups * key_count_);
 }
 
 void GroupState::MergePartialPayload(size_t id, std::string_view record, uint8_t width,
@@ -2627,8 +2855,24 @@ size_t GroupState::KeyTextBytes() const {
   size_t bytes = 0;
   for (size_t id = hashes_.size() - count; id < hashes_.size(); ++id)
     for (size_t c = 0; c < key_count_; ++c)
-      if (Valid(id)[c] && plan.keys[c]->type.has_byte_offsets()) bytes += strings.Get(Key(id)[c]).size();
+      if (Valid(id)[c] && plan.keys[c]->type.has_byte_offsets()) bytes += KeyText(c, Key(id)[c]).size();
   return count ? bytes / count : 0;
+}
+
+size_t GroupState::AverageKeyText() const {
+  constexpr size_t kGroups = 1024;
+  const size_t groups = hashes_.size(), step = std::max<size_t>(1, groups / kGroups);
+  size_t bytes = 0, count = 0;
+  for (size_t id = 0; id < groups; id += step, ++count)
+    for (size_t c = 0; c < key_count_; ++c)
+      if (Valid(id)[c] && plan.keys[c]->type.has_byte_offsets()) bytes += KeyText(c, Key(id)[c]).size();
+  return count ? (bytes + count - 1) / count : 0;
+}
+
+uint64_t GroupState::FilledBytes() const {
+  constexpr size_t kLookup = 8, kString = 24;  // A string has an entry in its pool, and a place in the lookup of that.
+  return size() * (kLookup + key_count_ * (sizeof(int64_t) + 1) + aggregate_count_ * sizeof(Accumulator) + decimal_count_ * sizeof(DecimalSum)) +
+      strings.size() * kString + strings.bytes();
 }
 
 size_t GroupState::ReservedBytes() const {
@@ -2636,9 +2880,30 @@ size_t GroupState::ReservedBytes() const {
       decimal_sums_.capacity() * sizeof(DecimalSum);
 }
 
-void GroupState::ShrinkToFit() {
+void GroupState::ReleaseTexts(size_t most_groups) {
+  const auto pooled = [&](size_t c) { return InternedGroupKey(plan.keys[c]->type) && !KeyDictionary(c); };
+  size_t texts = 0;
+  for (size_t c = 0; c < key_count_; ++c) texts += size() * pooled(c);
+  if (size() > most_groups || strings.size() / 2 <= texts) return;
+  try {
+    auto kept = strings.Empty();
+    std::pmr::vector<int64_t> keys(keys_, resource_);
+    for (size_t c = 0; c < key_count_; ++c)
+      if (pooled(c))
+        for (size_t id = 0; id < size(); ++id)
+          if (Valid(id)[c]) keys[id * key_count_ + c] = kept.Intern(strings, static_cast<size_t>(Key(id)[c]));
+    strings = std::move(kept);
+    keys_ = std::move(keys);
+  } catch (const EngineError& error) {
+    // Without memory for a copy the texts stay as they are.
+    if (error.code() != ErrorCode::ResourceLimit) throw;
+  }
+}
+
+void GroupState::ShrinkToFit(size_t most_groups) {
+  ReleaseTexts(most_groups);
   auto shrink = [](auto& data) {
-    if (data.capacity() / 2 > data.size()) data.shrink_to_fit();
+    if (data.capacity() / 2 > data.size()) ShrinkIfPossible(data);
   };
   shrink(keys_);
   shrink(valid_);
@@ -2798,7 +3063,7 @@ bool GroupState::KeepTopK(const GroupTopK& top, size_t step_rows) {
     return key ? valid_[i * key_count_ + column] != 0 : AggregateValid(expr.op, acc(i));
   };
   auto text = [&](size_t i) -> std::string_view {
-    if (key) return strings.Get(Key(i)[column]);
+    if (key) return KeyText(column, Key(i)[column]);
     return aggregate_storage.strings[acc(i).sum];
   };
   auto value = [&](size_t i) -> Int128 {
@@ -2815,7 +3080,7 @@ bool GroupState::KeepTopK(const GroupTopK& top, size_t step_rows) {
     if (ExtendedAggregate(expr))
       return FinishExtended(expr, acc(i), WideAggregate(expr) ? &Decimal(i, column) : nullptr,
                             &aggregate_storage);
-    if (type.id() == TypeId::Decimal128) return std::bit_cast<Int128>(Decimal(i, column).low);
+    if (type.id() == TypeId::Decimal128) return expr.exact_sum ? ExactTotal(acc(i)) : std::bit_cast<Int128>(Decimal(i, column).low);
     if (type == Type::UInt64) return acc(i).sum;
     return std::bit_cast<int64_t>(acc(i).sum);
   };
@@ -2858,10 +3123,11 @@ bool GroupState::KeepTopK(const GroupTopK& top, size_t step_rows) {
     // Validate before discarding a row, even if HAVING would also reject it.
     for (size_t c = 0; c < aggregate_count_; ++c) {
       const auto& e = *plan.values[c];
-      if (e.exact_sum)
+      const auto limit = LimitOfTotal(e);
+      if (limit == TotalLimit::Bits64)
         for (size_t i = begin; i < end; ++i)
           if (!FitsResult(accumulators_[i * aggregate_count_ + c], e.type)) ThrowSumOverflow(e.place);
-      if (e.op != Op::Sum || e.type.id() != TypeId::Decimal128) continue;
+      if (limit != TotalLimit::Digits38) continue;
       Int128 checked;
       for (size_t i = begin; i < end; ++i)
         if (!Decimal(i, c).Get(e.type, checked)) ThrowAt(e.place, ErrorCode::Invalid, "decimal sum overflow");
@@ -2962,6 +3228,7 @@ void GroupState::Reset() {
   std::pmr::vector<uint64_t>(resource_).swap(packed_rows_);
   compact_sums_ = false;
   partition_indexed_ = false;
+  key_dictionaries_.clear();
   DropLookup();
 }
 
@@ -2969,7 +3236,7 @@ std::optional<SumFilter> SumFilter::Bind(const BoundPlan& group, const BoundPlan
   if (!next || next->predicates.size() != 1 || group.keys.size() != 1 ||
       (group.keys[0]->type != Type::Int32 && group.keys[0]->type != Type::Int64) ||
       group.values.size() != 1 || group.values[0]->op != Op::Sum ||
-      group.values[0]->type.id() != TypeId::Decimal128) return {};
+      group.values[0]->type.id() != TypeId::Decimal128 || group.values[0]->exact_sum) return {};
   const auto& pred = *next->predicates[0];
   if (!pred.left || !pred.right) return {};
   const bool swapped = pred.left->op == Op::Literal;

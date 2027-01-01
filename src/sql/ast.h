@@ -33,6 +33,7 @@ class SqlText : public detail::SourceText {
   Position At(size_t line, size_t column) const;
   // The error, and below it the line with a mark at the place. Of a long line, only the part around it.
   std::string Describe(uint64_t at, const std::string& message) const override;
+  bool Describes(std::string_view message) const override;
   void ReadAs(const std::string& name) const override;
 
  private:
@@ -107,6 +108,9 @@ enum class ExprKind : uint8_t {
   Call,
   Subscript,
   Tuple,
+  // The name that a lambda or a list comprehension gives an element, or the place of the element. Set by the parser, so nobody
+  // takes it for a column. `param_index` tells it apart from those of others around it: see Parser::MakeListApply.
+  Element,
 };
 
 // The arguments of an expression. Deep ones are destroyed in a loop.
@@ -583,12 +587,12 @@ SqlExecutionResult ExecuteScript(Session& session, std::string_view text, const 
 
 // EXPLAIN ANALYZE in two parts, for callers that run the profiled query as their
 // own stream: the query an EXPLAIN statement describes, and the one-row "plan"
-// table reporting it with the profile of its run.
+// table reporting it with the profile of its run, which had these options.
 Query PlanExplained(const Session& session, const StatementAst& stmt,
                     const std::map<std::string, Query>& tables,
                     const std::vector<BoundParam>& params = {},
                     const TableResolver& resolver = {});
-Table ExplainAnalyzeResult(const Query& planned, const std::optional<QueryProfile>& profile);
+Table ExplainAnalyzeResult(const Query& planned, const std::optional<QueryProfile>& profile, const ExecutionOptions& options = {});
 
 // Inspect expected parameter types from a parsed statement where inferable.
 // Unknown/unconstrained placeholders return std::nullopt (mapped to Arrow NullType in ADBC).

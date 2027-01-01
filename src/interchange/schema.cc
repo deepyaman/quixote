@@ -124,6 +124,7 @@ Field ReadField(const ArrowSchema* schema, unsigned depth = 0) {
     case NANOARROW_TYPE_TIME32: case NANOARROW_TYPE_TIME64:
       type = Type::Time(UnitFromArrow(view.time_unit));
       break;
+    case NANOARROW_TYPE_DURATION: type = Type::Duration(UnitFromArrow(view.time_unit)); break;
     case NANOARROW_TYPE_STRING: type = Type::Utf8; break;
     case NANOARROW_TYPE_INT64: type = Type::Int64; break;
     case NANOARROW_TYPE_BOOL: type = Type::Boolean; break;
@@ -201,6 +202,9 @@ void WriteField(const Field& field, ArrowSchema* child) {
                                        field.type.id() == TypeId::kTime32 ? NANOARROW_TYPE_TIME32 : NANOARROW_TYPE_TIME64,
                                        UnitToArrow(field.type.unit()), nullptr), error);
       break;
+    case TypeId::kDuration:
+      Check(ArrowSchemaSetTypeDateTime(child, NANOARROW_TYPE_DURATION, UnitToArrow(field.type.unit()), nullptr), error);
+      break;
     case TypeId::Utf8: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_STRING), error); break;
     case TypeId::Int64: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_INT64), error); break;
     case TypeId::Boolean: Check(ArrowSchemaSetType(child, NANOARROW_TYPE_BOOL), error); break;
@@ -245,10 +249,11 @@ Schema ReadSchema(const ArrowSchema* schema, UnreadColumns* unread) {
       if (error.code() != ErrorCode::NotImplemented) throw;
       auto type = TypeName(column);
       auto why = "cannot read the Arrow column '" + name + "'" + (column->n_children ? " of type " + type : "") + ": " + error.what();
-      others.push_back({static_cast<size_t>(i), name, std::move(type), std::move(why), !std::strcmp(column->format, "+s")});
+      others.push_back({.place = static_cast<size_t>(i), .name = name, .type = std::move(type), .why = std::move(why), .is_struct = !std::strcmp(column->format, "+s"),
+                        .no_values = !std::strcmp((column->dictionary ? column->dictionary : column)->format, "n")});
     }
   }
-  if (!others.empty() && (!unread || result.fields.empty())) throw EngineError(ErrorCode::NotImplemented, others.front().why);
+  if (!others.empty() && !unread) throw EngineError(ErrorCode::NotImplemented, others.front().why);
   if (unread) *unread = std::move(others);
   return result;
 }

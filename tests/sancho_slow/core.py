@@ -53,6 +53,7 @@ class Rows:
     condition: Expr | None = None
     last: int | None = None
     full: bool = False
+    valid: bool | int = False  # Whether the row that is valid where the cut begins belongs to them, too, or how many nanoseconds before that it can be.
 
 
 @dataclass(eq=False)
@@ -102,3 +103,4 @@ class Table:
     first: tuple[int, list[str]] | None = None
     seen: Lines = field(default_factory=Lines)  # For the tables below. `keep only` can take the lines away.
     delay: int = 0
+    period: tuple[int, int, str] | None = None  # The months and the days of the periods that its times begin, and their time zone.

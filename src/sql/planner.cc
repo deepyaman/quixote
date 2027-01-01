@@ -244,7 +244,7 @@ Query RenameToFresh(PlannerState& st, const Query& q, std::string qualifier,
 }
 
 void RequireReadable(const ColumnRef& column, Position pos) {
-  if (column.unreadable) Fail(pos, column.unreadable->why, ErrorCode::NotImplemented);
+  if (column.unreadable) Fail(pos, column.unreadable->why, column.unreadable->code);
 }
 
 ExprAst FieldOf(const ColumnRef& column, const std::string& field, Position pos) {
@@ -380,11 +380,14 @@ detail::FileScanOptions OptionsOf(const TableRefAst& ref) {
   detail::FileScanOptions options;
   for (size_t i = PathArguments(ref).size(), first = i; i < ref.func_args.size(); ++i) {
     const auto& [name, pos] = ref.arg_names[i];
-    if (detail::FoldAscii(name) != "binary_as_string") Fail(pos, "read_parquet has no option '" + name + "', only: binary_as_string");
-    if (i > first) Fail(pos, "read_parquet gets 'binary_as_string' twice");
+    const auto option = detail::FoldAscii(name);
+    if (option != "binary_as_string" && option != "union_by_name")
+      Fail(pos, "read_parquet has no option '" + name + "', only: binary_as_string, union_by_name");
+    for (size_t before = first; before < i; ++before)
+      if (detail::FoldAscii(ref.arg_names[before].text) == option) Fail(pos, "read_parquet gets '" + option + "' twice");
     const auto& value = ref.func_args[i];
-    if (value.kind != ExprKind::Boolean) Fail(value.pos, "binary_as_string is TRUE or FALSE");
-    options.binary_as_string = value.flag;
+    if (value.kind != ExprKind::Boolean) Fail(value.pos, option + " is TRUE or FALSE");
+    (option == "union_by_name" ? options.union_by_name : options.binary_as_string) = value.flag;
   }
   return options;
 }
@@ -625,7 +628,11 @@ Relation ExpandStoredObject(PlannerState& st, const detail::StoredCatalogObject&
     rel.source = std::make_shared<const SourceRead>(SourceRead{obj.version, std::move(q)});
     return rel;
   };
-  if (const auto* t = std::get_if<detail::TableCatalogEntry>(&obj.payload)) return read(detail::QueryAccess::WithUnread(st.session.FromTable(t->table), t->unread));
+  if (const auto* t = std::get_if<detail::TableCatalogEntry>(&obj.payload))
+    return read(detail::QueryAccess::WithUnread(
+        t->scan ? detail::QueryAccess::Make(st.session, std::make_shared<detail::Input>(t->scan->plan))
+                : st.session.FromTable(t->table),
+        t->unread));
   if (const auto* r = std::get_if<detail::QueryCatalogEntry>(&obj.payload)) {
     ReadAs(r->query, obj.name);
     return read(r->query);
@@ -1054,8 +1061,9 @@ Relation ExecuteInnerJoinPair(PlannerState& st, Relation left, Relation right,
     auto lb = BindExpr(st, la, left.columns);
     auto rb = BindExpr(st, ra, right.columns);
     auto [lu, ru] = UnifyPair(st, std::move(lb), std::move(rb), la.pos);
-    add_key(std::move(lu.expr), left, left_keys, left_computed);
-    add_key(std::move(ru.expr), right, right_keys, right_computed);
+    auto [lk, rk] = LookUpKeys(left.columns, std::move(lu.expr), right.columns, std::move(ru.expr));
+    add_key(std::move(lk), left, left_keys, left_computed);
+    add_key(std::move(rk), right, right_keys, right_computed);
   }
   // Leave an input that already has exactly its columns as it is. A projection between
   // two joins, even one that changes nothing but a name, is a pipeline stage of its own.
@@ -1519,8 +1527,9 @@ Relation PlanJoin(PlannerState& st, JoinInputs source) {
         detail::ExprAccess::Get(ru.expr).op != detail::Op::Column) plain_keys = false;
     std::string lk = st.FreshCol("__jk");
     std::string rk = st.FreshCol("__jk");
-    lproj.push_back(std::move(lu.expr).Alias(lk));
-    rproj.push_back(std::move(ru.expr).Alias(rk));
+    auto [lkey, rkey] = LookUpKeys(left.columns, std::move(lu.expr), right.columns, std::move(ru.expr));
+    lproj.push_back(std::move(lkey).Alias(lk));
+    rproj.push_back(std::move(rkey).Alias(rk));
     lkeys.push_back(std::move(lk));
     rkeys.push_back(std::move(rk));
   }
@@ -2234,7 +2243,7 @@ std::vector<SelectItemAst> ExpandSelectStars(const std::vector<SelectItemAst>& i
           expanded.alias = it.replace[i];
         }
         if (c.unreadable && expanded.expr.physical == c.physical)
-          Fail(it.expr.pos, c.unreadable->why + ". Name the columns to read, or leave this one out with EXCLUDE", ErrorCode::NotImplemented);
+          Fail(it.expr.pos, c.unreadable->why + ". Name the columns to read, or leave this one out with EXCLUDE", c.unreadable->code);
         // Stop while expanding, not after the whole list is built, so a star over a wide input or
         // stars multiplied through nested views cannot allocate an unbounded SELECT list. Each level's
         // output feeds the next as input, so capping every expansion bounds the whole chain.
@@ -2537,6 +2546,26 @@ bool CanProjectGroupKey(const detail::BoundExpr& e, const std::map<size_t, size_
   }
 }
 
+// The most values that a column can have, and the rows of the input. No number if nobody knows.
+std::pair<std::optional<double>, double> MostValues(const Relation& rel, const std::string& name) {
+  const auto& fields = rel.query.schema().fields;
+  const auto stats = EstimateQueryStats(rel.query, std::span(&name, 1));
+  const size_t column = std::ranges::find(fields, name, &Field::name) - fields.begin();
+  return {column < stats.col_ndv.size() ? stats.col_ndv[column] : std::nullopt, stats.base_rows};
+}
+
+// Whether the only key, a column of whole numbers, has very many values. Nothing if nobody knows. With fewer, one set of the
+// different (key, value) pairs is faster than to group by both first, and takes a fraction of the memory.
+std::optional<bool> HasManyGroups(const Relation& rel, const GroupEnv& group) {
+  if (group.keys.size() != 1) return {};
+  const auto& key = group.keys.front();
+  const auto* column = GroupKeyColumn(rel, *key.ast);
+  if (!column || (key.type != Type::Int32 && key.type != Type::Int64)) return {};
+  constexpr double kFewKeys = 1.0 / 256;  // For each row. To group by both was faster with 1 / 100, also for sorted rows.
+  const auto [keys, rows] = MostValues(rel, column->physical);
+  return keys ? std::optional(*keys > rows * kFewKeys) : std::nullopt;
+}
+
 // DistinctState can skip adjacent equal (key, value) pairs for these
 // integer columns. Text tuples are cheaper to deduplicate separately.
 // So are pairs with very many keys: each thread has a part of nearly every group then, and to put these together takes
@@ -2549,24 +2578,11 @@ bool PreferSingleStageDistinctCount(const Relation& rel, const GroupEnv& group) 
   const auto& fields = rel.query.schema().fields;
   const auto value = std::ranges::find(fields, count->left->name, &Field::name);
   if (value == fields.end() || value->type != Type::Int64) return false;
-  // The most values that a column can have, and the rows of the input. No number if nobody knows.
-  const auto count_values = [&](const std::string& name) {
-    const auto stats = EstimateQueryStats(rel.query, std::span(&name, 1));
-    const size_t column = std::ranges::find(fields, name, &Field::name) - fields.begin();
-    return std::pair(column < stats.col_ndv.size() ? stats.col_ndv[column] : std::nullopt, stats.base_rows);
-  };
-  if (!group.keys.empty()) {
-    const auto& key = group.keys.front();
-    const auto* column = GroupKeyColumn(rel, *key.ast);
-    if (!column || (key.type != Type::Int32 && key.type != Type::Int64)) return false;
-    constexpr double kFewKeys = 1.0 / 256;  // For each row. The step of its own was faster with 1 / 100, also for sorted rows.
-    const auto [keys, rows] = count_values(column->physical);
-    return keys && *keys <= rows * kFewKeys;
-  }
+  if (!group.keys.empty()) return HasManyGroups(rel, group) == false;
 
   // A global DISTINCT can use one bit per value for dense integers. Keep
   // that plan when the column's range is smaller than the input row count.
-  const auto [values, rows] = count_values(value->name);
+  const auto [values, rows] = MostValues(rel, value->name);
   return !values || *values >= rows;
 }
 
@@ -3768,7 +3784,9 @@ Relation PlanSelectOnce(PlannerState& st, const SelectAst& sel, const std::vecto
       if (gb_aggs.size() == 1 && PreferSingleStageDistinctCount(rel, genv)) {
         gb_aggs.push_back(CountRows().Alias(st.FreshCol("__gcnt")));
       }
-      rel.query = GroupByKeys(rel.query, std::move(gb_keys), std::move(gb_aggs));
+      const auto many = has_distinct_agg && gb_aggs.size() > 1 ? HasManyGroups(rel, genv) : std::nullopt;
+      rel.query = many ? detail::QueryAccess::GroupBy(rel.query, std::move(gb_keys), std::move(gb_aggs), many)
+                       : GroupByKeys(rel.query, std::move(gb_keys), std::move(gb_aggs));
     }
     // Keep pre-agg column list in `pre_cols` for matching column-based GROUP BY keys,
     // while `rel.columns` now reflects the post-aggregate relation!
@@ -4593,7 +4611,7 @@ bool CanStandFor(const Type& from, const Type& to) {
   if (from.is_binary() || to.is_binary()) return from.is_binary() && to.is_binary();
   if (from.is_text() || to.is_text()) return true;
   const auto temporal = [](const Type& type) { return type.is_date() || type.is_time() || type.id() == TypeId::Timestamp; };
-  if (temporal(from) != temporal(to)) return false;
+  if (temporal(from) != temporal(to) || from.is_duration() != to.is_duration()) return false;
   return !temporal(from) || from.is_time() == to.is_time() || (from.id() == TypeId::Timestamp && from.timezone().empty());
 }
 
@@ -5254,7 +5272,7 @@ StoredTable ResolveStoredTable(const detail::SessionCatalog& cat, const detail::
   if (!stored) Fail(pos, "cannot " + std::string(verb) + " " + name + ": it is not a stored table");
   // The new rows would be without the column.
   if (stored->unread) Fail(pos, "cannot " + std::string(verb) + " " + name + ": " + stored->unread->front().why, ErrorCode::NotImplemented);
-  return {std::move(target), stored->table, object->version};
+  return {std::move(target), stored->table, object->version, stored->scan};
 }
 
 void PublishRewrite(detail::SessionCatalog& cat, const StoredTable& stored, const std::string& name, Table rows,
@@ -5533,8 +5551,8 @@ Query PlanExplained(const Session& session, const StatementAst& stmt,
   });
 }
 
-Table ExplainAnalyzeResult(const Query& planned, const std::optional<QueryProfile>& profile) {
-  return MakeUtf8Table({"plan"}, {{planned.Explain() + FormatProfileSummary(profile)}});
+Table ExplainAnalyzeResult(const Query& planned, const std::optional<QueryProfile>& profile, const ExecutionOptions& options) {
+  return MakeUtf8Table({"plan"}, {{detail::QueryAccess::Explain(planned, options.memory_limit) + FormatProfileSummary(profile)}});
 }
 
 // The columns that CREATE TABLE lists.
@@ -5705,12 +5723,12 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
     Query planned = PlanExplainedAs(active, session, stmt, tables, params, resolver);
     if (!ex->analyze) {
       check_cancelled();
-      return {MakeUtf8Table({"plan"}, {{planned.Explain()}}), -1};
+      return {MakeUtf8Table({"plan"}, {{detail::QueryAccess::Explain(planned, options.memory_limit)}}), -1};
     }
     ExecutionOptions prof_opts = options;
     prof_opts.profile = true;
     Table res = collect(planned, prof_opts);
-    return {ExplainAnalyzeResult(planned, res.profile()), -1};
+    return {ExplainAnalyzeResult(planned, res.profile(), options), -1};
   }
 
   const auto cached = CachedResolver(resolver);
@@ -5804,11 +5822,14 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
     }
     auto statement = std::make_optional<StatementState>(active, &stmt, statement_time_us);
     const PreparedChanges prepared = PrepareChanges(*cat, statement->catalog, stmt);
-    const Table& read = prepared.stored.table;
     if (const auto* del = std::get_if<DeleteAst>(&stmt.body); del && !del->where) {
-      PublishRewrite(*cat, prepared.stored, del->name, Table::FromBatches(read.schema(), {}), cancelled, del->pos);
-      return {std::nullopt, static_cast<int64_t>(read.num_rows())};
+      const uint64_t rows = prepared.stored.scan ? prepared.stored.scan->rows : prepared.stored.table.num_rows();
+      PublishRewrite(*cat, prepared.stored, del->name, Table::FromBatches(prepared.stored.table.schema(), {}), cancelled, del->pos);
+      return {std::nullopt, static_cast<int64_t>(rows)};
     }
+    const Table read = prepared.stored.scan
+                           ? run.collect(detail::QueryAccess::Make(session, std::make_shared<detail::Input>(prepared.stored.scan->plan)))
+                           : prepared.stored.table;
     auto planned = [&] {
       PlannerState st{session, *statement, tables, params};
       st.table_resolver = active_resolver;
@@ -5845,15 +5866,23 @@ static SqlExecutionResult ExecuteAs(const detail::ActiveStatement& active, Sessi
       return {std::nullopt, write->Write(prepared.query, prepared.schema, prepared.columns, options, cancelled, error_stands)};
     std::optional<Table> rows;
     try {
-      rows = detail::WithSchema(collect(prepared.query, options), prepared.schema);
+      rows = detail::WithSchema(run.collect(prepared.query), prepared.schema);
     } catch (const EngineError& e) {
       if (e.code() == ErrorCode::Cancelled || typeid(e) != typeid(EngineError)) throw;  // One of the host stays as it is.
       throw EngineError(e.code(), std::string("INSERT into ") + ins->name + ": " + e.what());
     }
     const auto inserted = static_cast<int64_t>(rows->num_rows());
+    auto materialize_scan = [&](const detail::RegisteredScan& scan) {
+      try {
+        return run.collect(detail::QueryAccess::Make(session, std::make_shared<detail::Input>(scan.plan)));
+      } catch (const EngineError& e) {
+        if (e.code() == ErrorCode::Cancelled || typeid(e) != typeid(EngineError)) throw;
+        throw EngineError(e.code(), std::string("INSERT into ") + ins->name + ": " + e.what());
+      }
+    };
     using Status = detail::DatabaseCatalog::IngestStatus;
     switch (cat->Ingest(*prepared.target.db, prepared.target.schema, ins->name, std::move(*rows),
-                        detail::DatabaseCatalog::IngestMode::Append, cancelled)) {
+                        detail::DatabaseCatalog::IngestMode::Append, cancelled, materialize_scan)) {
       case Status::Ok: break;
       case Status::Cancelled: detail::ThrowCancelled();
       case Status::NotFound: Fail(ins->pos, "table does not exist: " + ins->name);
@@ -5967,18 +5996,21 @@ std::vector<std::optional<Type>> InferParameterTypes(
   return PlanForTypes(session, stmt, tables, {}, known_params);
 }
 
-bool IsStandaloneExpr(const ExprAst& ast, bool no_columns) {
+bool IsStandaloneExpr(const ExprAst& ast, bool no_columns, int64_t own_elements) {
   if (no_columns && IsCurrentDateOrTimestamp(ast)) return true;
+  if (ast.kind == ExprKind::Element) return ast.param_index / 2 >= own_elements;
   if (ast.kind == ExprKind::Column || ast.kind == ExprKind::Star ||
       ast.kind == ExprKind::ScalarSubquery || ast.kind == ExprKind::Exists ||
       ast.kind == ExprKind::InSubquery || ast.kind == ExprKind::QuantifiedSubquery) {
     return false;
   }
   if (ast.kind == ExprKind::Call && (ast.window || ContainsAggregate(ast) || ContainsUnnest(ast))) return false;
+  // The functions over lists inside of this one have higher numbers.
+  if (ast.kind == ExprKind::Call && ast.text == "__list_apply") own_elements = std::min(own_elements, ast.param_index);
   for (const auto& a : ast.args) {
-    if (!IsStandaloneExpr(a, no_columns)) return false;
+    if (!IsStandaloneExpr(a, no_columns, own_elements)) return false;
   }
-  if (ast.filter && !IsStandaloneExpr(*ast.filter, no_columns)) return false;
+  if (ast.filter && !IsStandaloneExpr(*ast.filter, no_columns, own_elements)) return false;
   return true;
 }
 

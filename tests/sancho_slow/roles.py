@@ -20,6 +20,8 @@ TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|\d[\d_]*(?:\.[\d_]+)?(?:[eE][-+]?\d+)?|\w
 WORDS = {"and", "or", "not", "if", "else", "otherwise", "is", "in", "like", "from", "after", "before", "through", "where", "within", "of", "as"}
 UNITS = {"ns": 1, "us": 10**3, "ms": 10**6, "s": 10**9, "min": 60 * 10**9, "h": 3600 * 10**9}
 MOST_DAYS = {"day": 1, "week": 7, "month": 31, "quarter": 92, "year": 366}  # Of a period.
+PERIODS = {"day": "0 1", "week": "0 7", "month": "1 0", "quarter": "3 0", "year": "12 0"}  # As the core writes them.
+WITHIN = {"day": PERIODS, "week": {"week"}, "month": {"month", "quarter", "year"}, "quarter": {"quarter", "year"}, "year": {"year"}}  # Those that have whole ones of it.
 
 
 class Differs(AssertionError):
@@ -40,12 +42,14 @@ class Shape:
     zone: str | None = None  # Of a time that is a date.
     clock: bool = False
     delay: int | None = 0  # Nothing if it is written in a way that is not read here.
+    period: tuple[str, str] | None = None  # What each time begins, such as a month, and its time zone. Then the delay counts from the end of that.
     ties: list[str] = field(default_factory=list)
     sorted: bool = False  # Whether a `sort by` here or above says in which order the rows are given out.
     sort: list[bool] = field(default_factory=list)  # For each value of `sort by` whether it goes down.
     first: int | None = None
     counted: bool = True  # Whether `first` could be read.
     for_each: list[str] = field(default_factory=list)
+    definitions: dict[str, list[str]] = field(default_factory=dict)  # The bodies, in which nothing else that has a name is left but columns.
 
 
 def split(tokens: list[str], sign: str = ",") -> list[list[str]]:
@@ -64,6 +68,11 @@ def without_brackets(tokens: list[str]) -> list[str]:
     while tokens[:1] == ["("] and tokens[-1] == ")" and all(sum((t == "(") - (t == ")") for t in tokens[:n]) > 0 for n in range(1, len(tokens))):
         tokens = tokens[1:-1]
     return tokens
+
+
+def is_definition(line: list[str]) -> bool:
+    """Whether this is `define a = b` or `measure a = b`, and not a column with such a name."""
+    return line[0] in ("define", "measure") and line[1] not in ("=", ":")
 
 
 def in_lines(program: str) -> list[tuple[bool, list[str]]]:
@@ -108,6 +117,8 @@ class Reader:
     def __init__(self, program: str, moments: dict[str, list[str]]):
         self.moments = moments
         self.values: dict[str, list[str]] = {}  # Of the whole program.
+        self.functions: dict[str, tuple[list[str], list[str]]] = {}  # The parameters and the body, in which no other function and no value of the program is left.
+        self.patterns: dict[str, tuple[dict[str, list[str] | None], list[str], list[list[str]]]] = {}  # The parameters of a table with their defaults, its header and its lines.
         self.shapes: dict[str, list[Shape]] = {}  # For each name the table, and one more behind it if `keep only` picks from it.
         declared: list[list[list[str]]] = []
         for belongs, tokens in in_lines(program):
@@ -118,19 +129,75 @@ class Reader:
         for (head, *lines) in declared:
             if head[0] in ("let", "parameter"):
                 self.values[head[1]] = head[head.index("=") + 1:] if "=" in head else []
+            elif head[0] == "function":
+                end = head.index(")")
+                parameters = [names[0] for names in split(head[3:end])]
+                self.functions[head[1]] = parameters, self.plain(head[end + 2:], Shape("", "", columns=parameters))
             elif head[0] == "input":
-                self.shapes[head[1]] = [self.input(head[1], lines)]
+                self.shapes[head[1]] = [self.input(head[1], [line for line in lines if not is_definition(line)])]
+                self.define(self.shapes[head[1]][-1], lines)
             else:
-                self.table(head[2:] if head[0] == "hindsight" else head[1:], lines)
+                self.table_or_pattern(head[2:] if head[0] == "hindsight" else head[1:], lines)
+
+    def table_or_pattern(self, head: list[str], lines: list[list[str]]) -> None:
+        """`table bars(T, width): …` is kept, and `table minutes = bars(trades, 1 min)` is the same with what is given in the places of the parameters."""
+        name, sign, *rest = head
+        if sign == ":":
+            self.table(head, lines)
+        elif sign == "(":
+            end = next(n for n in range(2, len(head) + 1) if head[1:n].count("(") == head[1:n].count(")"))
+            parameters = {part[0]: part[2:] or None for part in split(head[2:end - 1])}
+            self.patterns[name] = parameters, head[end:], lines
+        else:
+            parameters, header, lines = self.patterns[rest[0]]
+            given, parts = dict(parameters), split(rest[2:-1])
+            for parameter, part in zip(parameters, parts):
+                if part[1:2] != [":"]:
+                    given[parameter] = part
+            given |= {part[0]: part[2:] for part in parts if part[1:2] == [":"]}
+            # In its definitions the table can look into itself, by the name that it has there. All else that has this name is something of its own.
+            itself = {rest[0]: [name]}
+            written = [[word for at, token in enumerate(line) for word in self.argument(itself if is_definition(line) and token == rest[0] and line[at + 1:at + 2] in (["."], ["of"], ["as"], ["["]) else given, line, at, token)]
+                       for line in (header, *lines)]
+            self.table([name, *written[0]], written[1:])
+
+    def define(self, made: Shape, lines: list[list[str]]) -> None:
+        for line in filter(is_definition, lines):
+            made.definitions[line[1]] = self.plain(line[3:], made)
 
     def plain(self, tokens: list[str], source: Shape | None) -> list[str]:
-        """An expression with the values of the program put in for their names. A column of the source hides them."""
-        out = []
-        for at, token in enumerate(tokens):
-            unit = at > 0 and tokens[at - 1][0].isdigit() and (token in UNITS or token.rstrip("s") in MOST_DAYS)
-            named = token in self.values and not unit and not (source and token in source.columns) and tokens[at - 1:at] != ["."] and tokens[at + 1:at + 2] not in (["("], ["."])
+        """An expression with the values and the functions of the program and the definitions of the source put in for their names. A column of the
+        source hides a value."""
+        out, at = [], 0
+        while at < len(tokens):
+            token, called = tokens[at], tokens[at + 1:at + 2] == ["("]
+            if called and token in self.functions:
+                end = next(n for n in range(at + 2, len(tokens) + 1) if tokens[at + 1:n].count("(") == tokens[at + 1:n].count(")"))
+                parameters, body = self.functions[token]
+                given = dict(zip(parameters, (self.plain(part, source) for part in split(tokens[at + 2:end - 1])), strict=True))
+                out += ["(", *(word for n, part in enumerate(body) for word in self.argument(given, body, n, part)), ")"]
+                at = end
+                continue
+            if source and token in source.definitions and self.names(tokens, at) and tokens[at + 1:at + 2] != ["."]:
+                out += ["(", *source.definitions[token], ")"]
+                at += 1
+                continue
+            named = token in self.values and self.names(tokens, at) and not (source and token in source.columns) and tokens[at + 1:at + 2] != ["."]
             out += ["(", *self.plain(self.values[token], None), ")"] if named else [token]
+            at += 1
         return without_brackets(out)
+
+    @staticmethod
+    def names(tokens: list[str], at: int) -> bool:
+        """Whether a word stands for a value, and is no unit, no column behind a point and no function."""
+        unit = at > 0 and tokens[at - 1][0].isdigit() and (tokens[at] in UNITS or tokens[at].rstrip("s") in MOST_DAYS)
+        return not unit and tokens[at - 1:at] != ["."] and tokens[at + 1:at + 2] != ["("]
+
+    def argument(self, given: dict[str, list[str]], body: list[str], at: int, word: str) -> list[str]:
+        """What stands for one word of a body where the function is used."""
+        if word not in given or not self.names(body, at):
+            return [word]
+        return given[word] if len(given[word]) == 1 else ["(", *given[word], ")"]
 
     def number(self, tokens: list[str], source: Shape) -> int | None:
         """A whole number, which can have a name or be calculated from others. Nothing if it is written in another way."""
@@ -180,13 +247,19 @@ class Reader:
         if kind == "rows":
             for column in (*source.keys, *source.series, *([source.time] if source.time else []), *source.ties):
                 self.add(made, column)
-            made = replace(made, keys=source.keys, series=source.series, time=source.time, zone=source.zone, clock=source.clock, delay=source.delay, ties=source.ties, sorted=source.sorted)
+            made = replace(made, keys=source.keys, series=source.series, time=source.time, zone=source.zone, clock=source.clock, delay=source.delay, period=source.period, ties=source.ties, sorted=source.sorted)
         elif kind == "groups":
             by = head[5:]
             depths = [sum((t in "([") - (t in ")]") for t in by[:at]) for at in range(len(by))]
             end = next((at for at, token in enumerate(by) if token == "where" and not depths[at]), len(by))
             self.group_keys(made, source, split(by[:end]))
-        only = self.lines(made, source, lines)
+        calculated = [line for line in lines if not is_definition(line)]
+        only = self.lines(made, source, calculated)
+        if kind == "rows" and any(line[:2] == ["keep", "all"] and line[2:3] != ["="] for line in calculated):  # Those of the source whose columns are all still there, with the same values.
+            new = {line[line[0] == "hindsight"] for line in calculated if line[1 + (line[0] == "hindsight")] == "="}
+            made.definitions = {word: body for word, body in source.definitions.items() if all(token in made.columns and token not in new for token in body if token in source.columns)}
+        if not only:
+            self.define(made, lines)
         self.shapes[name] = [made]
         if only:
             stays = {column for column in made.columns if column in only}
@@ -194,7 +267,9 @@ class Reader:
             if not stays.issuperset(made.keys):
                 picked.keys = []
             if not stays.issuperset([*made.series, *([made.time] if made.time else []), *made.ties]):
-                picked = replace(picked, series=[], time=None, zone=None, clock=False, delay=0, ties=[])
+                picked = replace(picked, series=[], time=None, zone=None, clock=False, delay=0, period=None, ties=[])
+            picked.definitions = {word: body for word, body in made.definitions.items() if all(token in only for token in body if token in made.columns)}
+            self.define(picked, lines)
             self.shapes[name].append(picked)
 
     @staticmethod
@@ -212,40 +287,55 @@ class Reader:
             self.add(made, name)
             found = self.moment(rest[1:] or [name], source) if source.clock else None
             if found or said:
-                moments.append((said, name, *(found or (None, 0))))
+                moments.append((said, name, *(found or (None, 0, None))))
         made.keys, made.ties = list(made.columns), list(made.columns)
         if not source.clock:
             made.time = next((name for said, name, *_ in moments if said), None) or next((name for name in made.keys if name in self.moments[made.name]), None)
         elif moments:
-            _, made.time, made.zone, later = max(moments, key=lambda moment: moment[0])
+            _, made.time, made.zone, later, made.period = max(moments, key=lambda moment: moment[0])
             made.clock = True
             made.delay = None if source.delay is None or later is None else source.delay + later
         if made.time:
             made.series = [name for name in made.keys if name != made.time]
 
-    def moment(self, tokens: list[str], source: Shape) -> tuple[str | None, int | None] | None:
-        """Whether a key is made from the time of the source: the zone if it is a day, and how long after it the last row can come."""
+    @staticmethod
+    def rest(source: Shape) -> int:
+        """How much later than its time the period of a row of the source ends at most."""
+        if not source.period:
+            return 0
+        (unit, zone), (longest, step) = source.period, lengths(source.period[1])
+        return (0 if source.zone else longest) + (MOST_DAYS[unit] - 1) * step
+
+    def moment(self, tokens: list[str], source: Shape) -> tuple[str | None, int | None, tuple[str, str] | None] | None:
+        """Whether a key is made from the time of the source: the zone if it is a day, how long after it the last row can come, and the period that it begins. Then
+        the last row can come so long after the end of that."""
         tokens = self.plain(tokens, source)
         if tokens in ([source.time], [source.name, ".", source.time]):
-            return source.zone, 0
+            return source.zone, 0, source.period
         # One call and nothing behind it. A value that was put in for its name has brackets, too, as in `floor(ts, 2 s) + (1 s)`.
         if len(tokens) < 4 or tokens[1] != "(" or without_brackets(tokens[1:]) == tokens[1:]:
             return None
         function, arguments = tokens[0], [self.plain(part, source) for part in split(tokens[2:-1])]
         of_time = arguments[0] in ([source.time], [source.name, ".", source.time])
         if function == "date" and len(arguments) == 2 and of_time and not source.zone:
-            return zone_of(arguments[1][0]), 0  # A day counts from its end, so all of it is there.
+            return zone_of(arguments[1][0]), self.rest(source), None  # A day counts from its end, so all of it is there.
         if function != "floor" or len(arguments) < 2:
             return None
         if len(arguments[1]) == 2 and arguments[1][1].rstrip("s") in MOST_DAYS and arguments[1][1] != "s":
-            most = MOST_DAYS[arguments[1][1].rstrip("s")] if arguments[1][0] == "1" else None
-            if len(arguments) == 3 and of_time and not source.zone:
-                longest, step = lengths(zone_of(arguments[2][0]))
-                return None, None if most is None else longest + (most - 1) * step
-            day = self.moment(arguments[0], source) if len(arguments) == 2 else None
-            zone = day[0] if day and arguments[0][0] != "floor" else None
-            return (zone, None if most is None else (most - 1) * lengths(zone)[1]) if zone else None
-        return (None, self.duration(arguments[1], source)) if of_time and not source.zone else None
+            unit = arguments[1][1].rstrip("s")
+            if arguments[1][0] != "1":
+                return None
+            if len(arguments) == 3:
+                zone, of_zone = (zone_of(arguments[2][0]), None) if of_time and not source.zone else (None, None)
+            else:
+                day = self.moment(arguments[0], source)
+                zone = of_zone = day[0] if day and arguments[0][0] != "floor" else None
+            if not zone:
+                return None
+            fits = not source.period or source.period[1] == zone and unit in WITHIN[source.period[0]]
+            return of_zone, 0 if fits else self.rest(source), (unit, zone)
+        width = self.duration(arguments[1], source) if of_time and not source.zone else None
+        return (None, None if width is None else width + self.rest(source), None) if of_time and not source.zone else None
 
     @staticmethod
     def picks(line: list[str]) -> bool:
@@ -298,10 +388,10 @@ def compare(program: str, core: list[dict]) -> None:
         def named(those):
             return [columns[one] for one in those]
         have = {"kind": printed["kind"], "columns": columns, "keys": named(printed["keys"]), "series": named(printed["series"]), "time": named([printed["time"]] if "time" in printed else []),
-                "clock": printed["clock"], "delay": printed.get("delay", 0), "ties": named(printed["ties"]), "sorted": "sorted" in printed or "sort" in printed,
+                "clock": printed["clock"], "delay": printed.get("delay", 0), "period": printed.get("period"), "ties": named(printed["ties"]), "sorted": "sorted" in printed or "sort" in printed,
                 "sort": [down for _, down in printed.get("sort", [])], "first": printed.get("first"), "for each": named(printed.get("for_each", [])), "source": printed.get("source")}
         want = {"kind": shape.kind, "columns": shape.columns, "keys": shape.keys, "series": shape.series, "time": [shape.time] if shape.time else [], "clock": shape.clock,
-                "delay": have["delay"] if shape.delay is None else shape.delay, "ties": shape.ties, "sorted": shape.sorted, "sort": shape.sort, "first": shape.first if shape.counted else have["first"], "for each": shape.for_each,
+                "delay": have["delay"] if shape.delay is None else shape.delay, "period": [PERIODS[shape.period[0]], shape.period[1]] if shape.period else None, "ties": shape.ties, "sorted": shape.sorted, "sort": shape.sort, "first": shape.first if shape.counted else have["first"], "for each": shape.for_each,
                 "source": places[shape.source][-1] if shape.source else None}
         for what, should in want.items():
             if have[what] != should:

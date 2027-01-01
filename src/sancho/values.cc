@@ -32,6 +32,18 @@ int64_t DaysAfterFirst(const std::string& period) {
   const auto [months, days] = MonthsAndDays(period);
   return (months == 12 ? 366 : months == 3 ? 92 : months == 1 ? 31 : days) - 1;
 }
+int64_t LeastDaysAfterFirst(const std::string& period) {
+  const auto [months, days] = MonthsAndDays(period);
+  return (months == 12 ? 365 : months == 3 ? 90 : months == 1 ? 28 : days) - 1;
+}
+
+Period PeriodOf(const Value& value) { return {value.parts[1]->text, value.parts.size() == 3 ? value.parts[2]->text : value.type.zone}; }
+
+bool Divides(const Period& part, const Period& whole) {
+  const auto [months, days] = MonthsAndDays(part.length);
+  const auto [all_months, all_days] = MonthsAndDays(whole.length);
+  return part.zone == whole.zone && (days == 1 || (months ? all_months && all_months % months == 0 : all_days && all_days % days == 0));
+}
 
 std::string ZoneName(const std::string& name, Place place) {
   if (const auto spelled = detail::TimeZone::Spelled(name); !spelled.empty()) return std::string(spelled);
@@ -165,7 +177,7 @@ constexpr auto kWhichFloat = "write `float(x)` for the one that is no float";
 // A float beside a decimal of a column: neither has all values of the other. A decimal that is written out takes the type of the float.
 void NoDecimal(const std::vector<ValuePtr>& values, Place place) {
   for (const auto& value : values)
-    if (value->type.kind == Kind::Decimal && value->op != Op::Literal) Refuse(place, "a decimal and a float have no exact result together", "write `float(x)` for the decimal");
+    if (value->type.kind == Kind::Decimal && value->op != Op::Literal) Refuse(place, "a decimal and a float have no exact result together", "write `float(x)` for the decimal. A number in the program is a float with an `e`, as in `1.0e0`");
 }
 
 // Values of which one is chosen, or that are compared: all in the type that they have in common.
