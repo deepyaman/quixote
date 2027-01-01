@@ -54,7 +54,9 @@ def must_fit(printed: dict, data: pa.Table) -> None:
         name, kind = column["name"], type_of(column)
         if name not in data.column_names:
             raise ProgramFails(f"the table {printed['name']} has no column {name}")
-        if not holds(kind, data.schema.field(name).type):
+        # The type "null" says nothing about the values, and another one only if there is a value. But a type that allows none to be missing has to fit.
+        have = data.schema.field(name).type
+        if not holds(kind, have) and not pa.types.is_null(have) and not (kind.optional and data.column(name).null_count == len(data)):
             raise ProgramFails(f"{printed['name']}.{name} is {data.schema.field(name).type} in the data, which is no {kind}")
 
 
@@ -78,7 +80,9 @@ def holds(kind: Type, have: pa.DataType) -> bool:
 
 
 def values(name: str, kind: Type, column: pa.ChunkedArray) -> list:
-    if kind.name == "date":
+    if column.null_count == len(column):
+        found = [None] * len(column)
+    elif kind.name == "date":
         found = column.cast(pa.date32()).cast(pa.int32()).to_pylist()
     elif column.type == pa.month_day_nano_interval():  # What DuckDB has. The difference of two times has no months.
         found = [None if value is None else value.days * 86_400 * 10**9 + value.nanoseconds for value in column.to_pylist()]
