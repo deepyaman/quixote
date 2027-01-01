@@ -690,11 +690,27 @@ uint64_t RadixGroupState::LargestPartition(size_t group_bytes) const {
   return bytes;
 }
 
-void RadixGroupState::Defer(std::optional<uint64_t> input_rows) {
+uint64_t RadixGroupState::GroupsToCome(size_t group_bytes) const {
+  uint64_t rows = 0, waiting = 0;
+  for (const auto& part : partitions_) {
+    rows += part.queued_rows.load(std::memory_order_relaxed);
+    waiting += part.waiting_bytes;
+  }
+  const uint64_t text = waiting - std::min(waiting, rows * layout_.row_stride), groups = NewGroups(rows) * group_bytes + text;
+  return LargestPartition(group_bytes) * std::min(workers_.size(), num_partitions_) + groups - std::min(groups, waiting);
+}
+
+void RadixGroupState::Defer(std::optional<uint64_t> input_rows, uint64_t cheap_bytes, bool groups_stay) {
   expected_rows_ = input_rows;
+  cheap_bytes_ = cheap_bytes;
+  groups_stay_ = groups_stay;
   const size_t chunk_bytes = chunk_rows_ * layout_.row_stride;
-  const size_t block_bytes = std::min<size_t>(kBlockBytes + chunk_bytes - 1,
-                                              FreeBytes() / 8 / (workers_.size() * num_partitions_));
+  const uint64_t blocks = workers_.size() * num_partitions_;
+  // With many contexts a block of the usual size could be larger than all rows that a context has for a partition. Not with texts,
+  // because nobody knows yet how long they are.
+  const bool known = input_rows && layout_.text_offsets.empty() && *input_rows < UINT64_MAX / layout_.row_stride;
+  const uint64_t rows_bytes = known ? *input_rows * layout_.row_stride : UINT64_MAX;
+  const size_t block_bytes = std::min({uint64_t{kBlockBytes + chunk_bytes - 1}, FreeBytes() / 8 / blocks, rows_bytes / blocks});
   block_bytes_ = chunk_bytes * std::max<size_t>(1, block_bytes / chunk_bytes);
   for (auto& w : workers_) {
     w.blocks.reserve(num_partitions_);
@@ -765,7 +781,7 @@ void RadixGroupState::CheckPartition(size_t p, size_t queued) {
   const uint64_t rows_before = part.grouped_bytes, groups_before = part.added_bytes;
   // A pass takes whole blocks. Those of rows with text are small, and a context has joined the rows of each group in them.
   const size_t rows = DrainPartitionPass(p, layout_.text_offsets.empty() ? 1 : kFewestPassRows);
-  if (!rows || part.added_bytes - groups_before >= part.grouped_bytes - rows_before) {
+  if (!rows || TableBytes(part.added_bytes - groups_before) >= part.grouped_bytes - rows_before) {
     part.checked_rows.store(queued, std::memory_order_relaxed);
     part.drains.store(false, std::memory_order_relaxed);
   }
@@ -2324,9 +2340,27 @@ void RadixGroupState::SampleGroups(size_t rows) {
   const bool text = !layout_.text_offsets.empty(), first = text && !std::exchange(sample_decides_, true);
   const auto rows_so_far = input_rows_.load(std::memory_order_relaxed);
   // Texts can get longer than the first ones, so that there is no longer memory for all rows.
-  const bool decided = !first && expected_rows_ && rows_so_far > *expected_rows_ / 4 && rows_so_far <= *expected_rows_ &&
-      queued_bytes_.load(std::memory_order_relaxed) <= FreeBytes();
-  if ((text ? part.added_bytes : groups.FilledBytes()) < part.grouped_bytes && !decided) deferring_.store(false, std::memory_order_relaxed);
+  const bool all_fit = expected_rows_ && rows_so_far <= *expected_rows_ && queued_bytes_.load(std::memory_order_relaxed) <= FreeBytes();
+  if (all_fit && !first && rows_so_far > *expected_rows_ / 4) return;
+  const uint64_t counted = text ? part.added_bytes : groups.FilledBytes();
+  if (all_fit ? RowsTakeTooMuch(counted, rows_so_far) : counted < part.grouped_bytes) deferring_.store(false, std::memory_order_relaxed);
+}
+
+bool RadixGroupState::RowsTakeTooMuch(uint64_t group_bytes, uint64_t rows_so_far) const {
+  const uint64_t row_bytes = partitions_[kSampledPartition].grouped_bytes;
+  const double all = double(*expected_rows_) / double(std::max<uint64_t>(1, rows_so_far));
+  // Neighbors with the same key have become one row, so the sample can show that fewer bytes wait than so many rows have. Not with
+  // texts: to copy a long one takes longer than to find it in the table.
+  const double most = double(*expected_rows_) * double(layout_.row_stride), likely = double(row_bytes) * double(num_partitions_) * all;
+  if (layout_.text_offsets.empty() && std::min(most, likely) <= double(cheap_bytes_)) return false;
+  if (TableBytes(group_bytes) < row_bytes) return true;
+  // If all groups stay, this looks ahead to the end of the input, because later rows start fewer groups than the first ones. The
+  // first eighth of it shows too little for that.
+  if (!groups_stay_ || rows_so_far < *expected_rows_ / 8) return false;
+  const auto& groups = *targets_[kSampledPartition].state;
+  const double rows = double(sampled_rows_);
+  const double to_come = ExpectedGroups(double(groups.size()), rows, rows * all) / double(std::max<size_t>(1, groups.size())) - 1;
+  return double(TableBytes(group_bytes)) + double(TableBytes(groups.FilledBytes())) * to_come < double(row_bytes) * all;
 }
 
 // An eighth more than the sample has, because the partitions differ. A table that is too small still grows.
@@ -2566,14 +2600,32 @@ bool RadixGroupState::DrainQueue(size_t p, size_t max_rows) {
   return true;
 }
 
+namespace {
+// The hashes of the first keys of some tuples, in order.
+std::pmr::vector<uint64_t> SamplePrefixes(const GroupState& seen, size_t keys, std::pmr::memory_resource* memory) {
+  constexpr size_t kSample = 8192;
+  std::pmr::vector<uint64_t> sample(memory);
+  for (size_t id = 0, step = std::max<size_t>(1, seen.size() / kSample); id < seen.size(); id += step) sample.push_back(seen.RadixKeyHash(id, keys));
+  std::ranges::sort(sample);
+  return sample;
+}
+}  // namespace
+
+bool RadixGroupState::ManyPrefixes(const GroupState& seen, size_t keys, std::pmr::memory_resource* memory) {
+  auto sample = SamplePrefixes(seen, keys, memory);
+  size_t once = 0;
+  for (size_t first = 0, next = 0; first < sample.size(); first = next) {
+    while (next < sample.size() && sample[next] == sample[first]) ++next;
+    once += next - first == 1;
+  }
+  return once * 10 >= sample.size();
+}
+
 void RadixGroupState::DivideByPrefix(size_t keys, const GroupState& seen, uint64_t headroom_bytes) try {
   assert(!layout_.counts_of_number && !deferring_.load(std::memory_order_relaxed));  // Tuples have several keys, and do not wait.
   const auto further = std::min<size_t>(256, std::bit_ceil(4 * workers_.size()));
   if (headroom_bytes / 4 < FirstBytes(workers_.size(), num_partitions_ + further, chunk_rows_, layout_.row_stride)) return;
-  constexpr size_t kSample = 8192;
-  std::pmr::vector<uint64_t> sample(table_resource_);
-  for (size_t id = 0, step = std::max<size_t>(1, seen.size() / kSample); id < seen.size(); id += step) sample.push_back(seen.RadixKeyHash(id, keys));
-  std::ranges::sort(sample);
+  const auto sample = SamplePrefixes(seen, keys, table_resource_);
   std::pmr::vector<std::atomic<bool>> crowded(num_partitions_, crowded_.get_allocator());
   size_t in_crowds = 0;
   for (size_t first = 0, next = 0; first < sample.size(); first = next) {
